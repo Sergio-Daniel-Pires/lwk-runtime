@@ -1,0 +1,32 @@
+# Build artifacts
+build/
+bin/
+lib/
+*.o
+*.a
+*.so
+*.exe
+*.dll
+*.sys
+./vscode
+
+# VS Code specific
+.vscode/ipch/
+.vscode/.cmaketools.json
+.vscode/launch.json
+.vscode/tasks.json
+# Note: Mantemos settings.json para compartilhar a configuração do clangd
+
+# Language Server (clangd)
+.clangd/
+compile_commands.json
+.cache/
+
+# Core Dumps
+core
+core.*
+
+# Temporary Files
+*.swp
+*~
+.DS_Store

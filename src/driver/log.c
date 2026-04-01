@@ -1,0 +1,34 @@
+#include "driver/log.h"
+#include <stdarg.h>
+#include <time.h>
+
+static log_level_t g_log_level = LOG_LEVEL_DEBUG;
+
+void log_set_level(log_level_t level) {
+    g_log_level = level;
+}
+
+static const char* level_strings[] = {
+    "\033[34mDEBUG\033[0m", // Blue
+    "\033[32mINFO\033[0m",  // Green
+    "\033[33mWARN\033[0m",  // Yellow
+    "\033[31mERROR\033[0m"  // Red
+};
+
+void log_internal(log_level_t level, const char* file, int line, const char* fmt, ...) {
+    if (level < g_log_level) return;
+
+    time_t now = time(NULL);
+    struct tm* tm_info = localtime(&now);
+    char time_buf[20];
+    strftime(time_buf, sizeof(time_buf), "%H:%M:%S", tm_info);
+
+    printf("[%s] [%s] [%s:%d] ", time_buf, level_strings[level], file, line);
+
+    va_list args;
+    va_start(args, fmt);
+    vprintf(fmt, args);
+    va_end(args);
+
+    printf("\n");
+}

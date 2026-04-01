@@ -1,0 +1,31 @@
+#ifndef PE_LOADER_H
+#define PE_LOADER_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+typedef struct _PE_IMAGE {
+    void* base_address;
+    size_t image_size;
+    void* entry_point;
+} PE_IMAGE;
+
+/**
+ * @brief Carrega o arquivo PE (.sys) e mapeia seções em memória virtual.
+ *        NÃO aplica realocações nem resolve imports.
+ * @param file_path Caminho para o driver.
+ * @return PE_IMAGE Estrutura populada ou com base_address = NULL em caso de erro.
+ */
+PE_IMAGE pe_load(const char* file_path);
+
+/**
+ * @brief Aplica as realocações baseando-se no base_address real vs ImageBase do cabeçalho.
+ */
+int pe_apply_relocations(PE_IMAGE* image);
+
+/**
+ * @brief Resolve a IAT (Import Address Table).
+ */
+int pe_resolve_imports(PE_IMAGE* image);
+
+#endif

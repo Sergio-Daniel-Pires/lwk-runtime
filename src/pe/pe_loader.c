@@ -1,0 +1,112 @@
+#include "pe/pe_loader.h"
+#include "pe/pe_format.h"
+#include "driver/log.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+PE_IMAGE pe_load(const char* file_path) {
+    PE_IMAGE image = {0};
+    FILE* file = fopen(file_path, "rb");
+    if (!file) {
+        LOG_ERROR("Failed to open file: %s", file_path);
+        return image;
+    }
+
+    DOS_HEADER dos;
+    if (fread(&dos, sizeof(dos), 1, file) != 1 || dos.e_magic != IMAGE_DOS_SIGNATURE) {
+        LOG_ERROR("Invalid DOS signature or file too small");
+        fclose(file);
+        return image;
+    }
+
+    fseek(file, dos.e_lfanew, SEEK_SET);
+    NT_HEADERS64 nt;
+    if (fread(&nt, sizeof(nt), 1, file) != 1 || nt.Signature != IMAGE_NT_SIGNATURE) {
+        LOG_ERROR("Invalid NT signature");
+        fclose(file);
+        return image;
+    }
+
+    LOG_INFO("Loading PE image: %s (SizeOfImage: 0x%X)", file_path, nt.OptionalHeader.SizeOfImage);
+
+    // Allocate memory for the entire image (mmap ensures page alignment)
+    void* base = mmap(NULL, nt.OptionalHeader.SizeOfImage,
+                      PROT_READ | PROT_WRITE | PROT_EXEC,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    if (base == MAP_FAILED) {
+        LOG_ERROR("Failed to allocate memory for image");
+        fclose(file);
+        return image;
+    }
+
+    // Map headers
+    fseek(file, 0, SEEK_SET);
+    if (fread(base, nt.OptionalHeader.SizeOfHeaders, 1, file) != 1) {
+        LOG_ERROR("Failed to read headers");
+        fclose(file);
+        return image;
+    }
+
+    // Re-locate sections based on headers in mapped memory
+    DOS_HEADER* mapped_dos = (DOS_HEADER*)base;
+    NT_HEADERS64* mapped_nt = (NT_HEADERS64*)((uint8_t*)base + mapped_dos->e_lfanew);
+    SECTION_HEADER* sections = (SECTION_HEADER*)((uint8_t*)mapped_nt + sizeof(uint32_t) +
+                               sizeof(FILE_HEADER) + mapped_nt->FileHeader.SizeOfOptionalHeader);
+
+    for (int i = 0; i < mapped_nt->FileHeader.NumberOfSections; i++) {
+        SECTION_HEADER* s = &sections[i];
+        if (s->SizeOfRawData > 0) {
+            fseek(file, s->PointerToRawData, SEEK_SET);
+            uint8_t* dest = (uint8_t*)base + s->VirtualAddress;
+
+            fseek(file, s->PointerToRawData, SEEK_SET);
+
+            if (fread(dest, s->SizeOfRawData, 1, file) != 1) {
+                LOG_ERROR("Failed to read section");
+                fclose(file);
+                return image;
+            }
+
+            if (s->VirtualSize > s->SizeOfRawData) {
+                memset(dest + s->SizeOfRawData, 0,
+                    s->VirtualSize - s->SizeOfRawData);
+            }
+            LOG_DEBUG("Mapped section %-8.8s to RVA 0x%X (Size: 0x%X)",
+                      s->Name, s->VirtualAddress, s->SizeOfRawData);
+        }
+    }
+
+    image.base_address = base;
+    image.image_size = mapped_nt->OptionalHeader.SizeOfImage;
+    image.entry_point = (uint8_t*)base + mapped_nt->OptionalHeader.AddressOfEntryPoint;
+
+    LOG_INFO("PE loaded successfully. Entry point: %p", image.entry_point);
+    
+    // Patch security cookie to avoid int 0x29 call
+    // The driver checks a value at offset 0x3000 (in .data section)
+    // If it's 0 or equals magic value 0x2b992ddfa232, it calls int 0x29
+    // We set it to a random value to satisfy the check
+    uint64_t* security_cookie = (uint64_t*)((uint8_t*)base + 0x3000);
+    uint64_t original_value = *security_cookie;
+    
+    // Set to a value that's not 0 and not the magic value
+    // Using 0x123456789ABCDEF0 as a safe value
+    uint64_t safe_value = 0x123456789ABCDEF0;
+    if (original_value == 0 || original_value == 0x2b992ddfa232) {
+        *security_cookie = safe_value;
+        LOG_DEBUG("Patched security cookie at %p: 0x%lx -> 0x%lx", 
+                  security_cookie, original_value, safe_value);
+    }
+
+    fclose(file);
+    return image;
+}
+
+int pe_map_sections(PE_IMAGE* image, const void* buffer) {
+    // Stub or specialized implementation
+    return 0;
+}
