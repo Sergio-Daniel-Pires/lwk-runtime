@@ -5,6 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "nt/ntdef.h"
+#include "driver/device.h"
+#include "driver/irp.h"
+
 // DbgPrint stub
 int DbgPrint(const char* fmt, ...) {
     va_list args;
@@ -18,16 +22,9 @@ int DbgPrint(const char* fmt, ...) {
     return 0;
 }
 
-// Minimal UNICODE_STRING
-typedef struct {
-    uint16_t Length;
-    uint16_t MaximumLength;
-    wchar_t* Buffer;
-} UNICODE_STRING;
-
 // RtlInitUnicodeString stub
 __attribute__((ms_abi))
-void RtlInitUnicodeString(UNICODE_STRING* dst, const wchar_t* src) {
+void RtlInitUnicodeString(PUNICODE_STRING dst, const wchar_t* src) {
     if (!dst) return;
 
     if (!src) {
@@ -41,7 +38,7 @@ void RtlInitUnicodeString(UNICODE_STRING* dst, const wchar_t* src) {
 
     dst->Length = (uint16_t)len;
     dst->MaximumLength = (uint16_t)(len + sizeof(wchar_t));
-    dst->Buffer = (wchar_t*)src;
+    dst->Buffer = (uint16_t*)src;
 }
 
 // IRQL stub
@@ -53,7 +50,7 @@ int KeGetCurrentIrql() {
 // Priority 1 stubs (must implement)
 
 // IoCreateDevice stub
-// Returns STATUS_SUCCESS (0) and creates a modeled DEVICE_OBJECT
+// Returns STATUS_SUCCESS (0) and creates a real DEVICE_OBJECT
 __attribute__((ms_abi))
 int IoCreateDevice(
     void* DriverObject,      // IN: Driver object
@@ -64,23 +61,35 @@ int IoCreateDevice(
     int Exclusive,           // IN: Exclusive device
     void** DeviceObject      // OUT: Created device object
 ) {
-    printf("[IoCreateDevice] Creating modeled device object\n");
+    printf("[IoCreateDevice] Creating device object (Type: 0x%lx, Char: 0x%lx)\n", 
+           DeviceType, DeviceCharacteristics);
     
-    // Allocate modeled device object
-    void* runtime_device = malloc(256); // Simple runtime allocation
-    if (!runtime_device) {
-        return -1; // STATUS_INSUFFICIENT_RESOURCES
+    // Create the device object using our device management system
+    PDEVICE_OBJECT device = device_create((PDRIVER_OBJECT)DriverObject, DeviceExtensionSize);
+    if (!device) {
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
     
-    // Zero out the memory
-    memset(runtime_device, 0, 256);
+    // Set device type and characteristics
+    device->Flags = 0;
+    device->Characteristics = DeviceCharacteristics;
+    
+    // Attach device to driver
+    NTSTATUS status = device_attach_to_driver((PDRIVER_OBJECT)DriverObject, device);
+    if (!NT_SUCCESS(status)) {
+        device_destroy(device);
+        return status;
+    }
     
     // Set output parameter
     if (DeviceObject) {
-        *DeviceObject = runtime_device;
+        *DeviceObject = device;
     }
     
-    return 0; // STATUS_SUCCESS
+    printf("[IoCreateDevice] Device created at %p (Extension: %p)\n", 
+           device, device->DeviceExtension);
+    
+    return STATUS_SUCCESS;
 }
 
 // IoCreateSymbolicLink stub
@@ -95,14 +104,21 @@ int IoCreateSymbolicLink(
 }
 
 // IofCompleteRequest stub
-// No-op implementation
+// Completes an IRP with current status
 __attribute__((ms_abi))
 void IofCompleteRequest(
     void* Irp,               // IN: I/O request packet
     unsigned char PriorityBoost // IN: Priority boost
 ) {
-    printf("[IofCompleteRequest] Completing modeled IRP\n");
-    // No-op for now
+    printf("[IofCompleteRequest] Completing IRP %p (PriorityBoost: %u)\n", 
+           Irp, PriorityBoost);
+    
+    // If we have a real IRP, mark it as completed
+    // Note: In real Windows, this would do more complex completion processing
+    // For our simple implementation, we just acknowledge the completion
+    
+    // The actual completion status should have been set by the driver
+    // before calling IofCompleteRequest
 }
 
 // IoDeleteDevice stub

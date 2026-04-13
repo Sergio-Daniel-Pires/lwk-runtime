@@ -1,8 +1,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
+#include <string.h>
 #include "pe/pe_loader.h"
 #include "driver/log.h"
+#include "nt/ntdef.h"
+#include "driver/dispatch.h"
+#include "driver/device.h"
+#include "driver/irp.h"
 
 int main(int argc, char* argv[]) {
     log_set_level(LOG_LEVEL_DEBUG);
@@ -44,47 +49,42 @@ int main(int argc, char* argv[]) {
     // Cast entry point to DriverEntry function
     DriverEntry_t driver_entry = (DriverEntry_t)image.entry_point;
     
-    // Create minimal modeled DriverObject structure
-    // In real Windows, this would be allocated by the I/O manager
-    // We'll create a minimal structure with some basic fields
-    typedef struct {
-        unsigned short Type;
-        unsigned short Size;
-        void* DeviceObject;
-        unsigned long Flags;
-        void* DriverStart;
-        unsigned long DriverSize;
-        void* DriverSection;
-        void* DriverExtension;
-        char* DriverName;
-        // ... more fields would be here in real structure
-    } RUNTIME_DRIVER_OBJECT;
+    // Create real DRIVER_OBJECT structure
+    DRIVER_OBJECT driver_obj = {0};
     
-    RUNTIME_DRIVER_OBJECT runtime_driver_obj = {0};
-    runtime_driver_obj.Type = 4; // IO_TYPE_DEVICE
-    runtime_driver_obj.Size = sizeof(RUNTIME_DRIVER_OBJECT);
+    // Initialize the dispatch table
+    dispatch_initialize(&driver_obj);
     
-    // Create minimal modeled RegistryPath (UNICODE_STRING)
-    typedef struct {
-        unsigned short Length;
-        unsigned short MaximumLength;
-        wchar_t* Buffer;
-    } RUNTIME_UNICODE_STRING;
+    // Set driver name (optional)
+    static wchar_t driver_name_buffer[] = L"TestDriver";
+    UNICODE_STRING driver_name = {
+        .Length = sizeof(driver_name_buffer) - sizeof(wchar_t),
+        .MaximumLength = sizeof(driver_name_buffer),
+        .Buffer = driver_name_buffer
+    };
+    driver_obj.DriverName = &driver_name;
     
+    // Create RegistryPath (UNICODE_STRING)
     static wchar_t registry_path_buffer[] = L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\TestDriver";
-    RUNTIME_UNICODE_STRING runtime_registry_path = {
+    UNICODE_STRING registry_path = {
         .Length = sizeof(registry_path_buffer) - sizeof(wchar_t), // Exclude null terminator
         .MaximumLength = sizeof(registry_path_buffer),
         .Buffer = registry_path_buffer
     };
     
-    LOG_DEBUG("Calling DriverEntry with modeled DriverObject=%p, RegistryPath=%p", 
-              &runtime_driver_obj, &runtime_registry_path);
+    LOG_DEBUG("Calling DriverEntry with DriverObject=%p, RegistryPath=%p", 
+              &driver_obj, &registry_path);
     
-    // Call DriverEntry with modeled parameters
-    int result = driver_entry(&runtime_driver_obj, &runtime_registry_path);
+    // Call DriverEntry with real parameters
+    int result = driver_entry(&driver_obj, &registry_path);
     
-    LOG_INFO("DriverEntry returned: %d", result);
+    LOG_INFO("DriverEntry returned: %d (0x%X)", result, result);
+    
+    // Print dispatch table to see what handlers were registered
+    dispatch_print_table(&driver_obj);
+    
+    // Print all registered devices
+    device_print_all();
 
     return 0;
 }

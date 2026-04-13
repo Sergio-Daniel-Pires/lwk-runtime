@@ -65,3 +65,6 @@ target_link_libraries(test_iat_write runtime m)
 
 add_executable(test_execution_trace tests/test_execution_trace.c)
 target_link_libraries(test_execution_trace runtime m)
+
+add_executable(test_driver_runtime tests/test_driver_runtime.c)
+target_link_libraries(test_driver_runtime runtime m)
