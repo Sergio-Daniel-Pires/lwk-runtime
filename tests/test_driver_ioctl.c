@@ -79,7 +79,7 @@ int main() {
     char output_data[256] = {0};
 
     PIRP irp = irp_create_device_control(
-        0x9C402401,
+        0x9C402408,
         input_data,
         sizeof(input_data),
         output_data,
@@ -106,7 +106,7 @@ int main() {
     int failures = 0;
 
     if (status == (NTSTATUS)0xC0000010) {
-        LOG_WARN("KNOWN ISSUE: IOCTL 0x9C402401 rejected (STATUS_INVALID_DEVICE_REQUEST)");
+        LOG_WARN("KNOWN ISSUE: IOCTL 0x9C402408 rejected (STATUS_INVALID_DEVICE_REQUEST)");
         LOG_WARN("  Handler likely compares IoControlCode at wrong stack_loc offset");
         LOG_WARN("  Expected at +0x18, but ours is at +0x0C (need to check WDK layout)");
     }

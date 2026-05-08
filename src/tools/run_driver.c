@@ -103,7 +103,7 @@ int main(int argc, char* argv[]) {
     char output_data[256] = {0};
 
     PIRP irp = irp_create_device_control(
-        0x9C402401,
+        0x9C402408,
         input_data,
         sizeof(input_data),
         output_data,
