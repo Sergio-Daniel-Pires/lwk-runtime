@@ -60,7 +60,7 @@ void dispatch_print_table(PDRIVER_OBJECT DriverObject);
  * @return NTSTATUS STATUS_SUCCESS or error code
  */
 NTSTATUS dispatch_set_unload(PDRIVER_OBJECT DriverObject, 
-                           void (*UnloadHandler)(PDRIVER_OBJECT DriverObject));
+                           PDRIVER_UNLOAD UnloadHandler);
 
 /**
  * @brief Call the driver's unload handler if registered

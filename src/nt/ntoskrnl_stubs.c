@@ -113,23 +113,22 @@ void IofCompleteRequest(
     printf("[IofCompleteRequest] Completing IRP %p (PriorityBoost: %u)\n", 
            Irp, PriorityBoost);
     
-    // If we have a real IRP, mark it as completed
-    // Note: In real Windows, this would do more complex completion processing
-    // For our simple implementation, we just acknowledge the completion
-    
-    // The actual completion status should have been set by the driver
-    // before calling IofCompleteRequest
+    // Complete the IRP using our IRP management system
+    if (Irp) {
+        PIRP real_irp = (PIRP)Irp;
+        irp_complete(real_irp, real_irp->IoStatus.Status, real_irp->IoStatus.Information);
+    }
 }
 
 // IoDeleteDevice stub
 // Returns STATUS_SUCCESS (0)
 __attribute__((ms_abi))
 int IoDeleteDevice(void* DeviceObject) {
-    printf("[IoDeleteDevice] Deleting modeled device object\n");
+    printf("[IoDeleteDevice] Deleting device object %p\n", DeviceObject);
     
-    // Free the modeled device object if it was allocated by IoCreateDevice
+    // Use device management system to properly destroy the device
     if (DeviceObject) {
-        free(DeviceObject);
+        device_destroy((PDEVICE_OBJECT)DeviceObject);
     }
     
     return 0; // STATUS_SUCCESS

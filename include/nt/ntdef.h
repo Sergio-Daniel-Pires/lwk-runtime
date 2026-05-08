@@ -51,6 +51,43 @@ typedef struct _UNICODE_STRING {
 #define IRP_MJ_MAXIMUM_FUNCTION         28
 
 // ============================================
+// I/O Status Block
+// ============================================
+typedef struct _IO_STATUS_BLOCK {
+    NTSTATUS Status;                     // +0x00 (4 bytes)
+    // 4 bytes padding
+    uint64_t Information;                // +0x08 (ULONG_PTR on x64)
+} IO_STATUS_BLOCK, *PIO_STATUS_BLOCK;
+
+// Forward declarations for mutual references
+struct _DEVICE_OBJECT;
+typedef struct _DEVICE_OBJECT DEVICE_OBJECT, *PDEVICE_OBJECT;
+struct _IRP;
+typedef struct _IRP IRP, *PIRP;
+
+// ============================================
+// I/O Stack Location
+// ============================================
+typedef struct _IO_STACK_LOCATION {
+    UCHAR  MajorFunction;                // +0x00
+    UCHAR  MinorFunction;                // +0x01
+    UCHAR  Flags;                        // +0x02
+    UCHAR  Control;                      // +0x03
+    union {
+        struct {
+            ULONG OutputBufferLength;    // +0x04
+            ULONG InputBufferLength;     // +0x08
+            ULONG IoControlCode;         // +0x0C
+            PVOID Type3InputBuffer;      // +0x10
+        } DeviceIoControl;
+    } Parameters;
+    PDEVICE_OBJECT DeviceObject;         // +0x18
+    PVOID FileObject;                    // +0x20
+    PVOID CompletionRoutine;             // +0x28
+    PVOID Context;                       // +0x30
+} IO_STACK_LOCATION, *PIO_STACK_LOCATION;
+
+// ============================================
 // Device Object Structure
 // ============================================
 struct _DEVICE_OBJECT {
@@ -68,32 +105,61 @@ struct _DEVICE_OBJECT {
 typedef struct _DEVICE_OBJECT DEVICE_OBJECT, *PDEVICE_OBJECT;
 
 // ============================================
-// IRP Structure (Minimal)
+// IRP Overlay and Tail
+// ============================================
+typedef struct _IRP_OVERLAY {
+    uint8_t _pad[64];                    // skip KDEVICE_QUEUE_ENTRY + DriverContext[4]
+    PIO_STACK_LOCATION CurrentStackLocation;
+} IRP_OVERLAY;
+
+typedef union _IRP_TAIL {
+    IRP_OVERLAY Overlay;
+} IRP_TAIL;
+
+// ============================================
+// IRP Structure (Windows x64 compatible layout)
 // ============================================
 struct _IRP {
-    short Type;
-    unsigned short Size;
-    void* MdlAddress;
-    void* UserBuffer;
-    union {
-        struct {
-            long Status;
-            unsigned long Information;
-        } IoStatus;
-    };
-    char StackCount;
-    char CurrentLocation;
-    char Cancel;
-    char CancelIrql;
-    void* Tail;
+    short Type;                          // +0x00
+    unsigned short Size;                 // +0x02
+    uint8_t _pad04[4];                   // +0x04
+    void* MdlAddress;                    // +0x08
+    ULONG Flags;                         // +0x10
+    uint8_t _pad14[4];                   // +0x14
+    union {                              // +0x18
+        void* SystemBuffer;
+    } AssociatedIrp;
+    uint8_t _pad20[16];                  // +0x20 (LIST_ENTRY ThreadListEntry)
+    IO_STATUS_BLOCK IoStatus;            // +0x30
+    char RequestorMode;                  // +0x40
+    char PendingReturned;                // +0x41
+    char StackCount;                     // +0x42
+    char CurrentLocation;                // +0x43
+    char Cancel;                         // +0x44
+    char CancelIrql;                     // +0x45
+    uint8_t _pad46[2];                   // +0x46
+    void* UserIosb;                      // +0x48
+    void* UserEvent;                     // +0x50
+    uint8_t _pad58[16];                  // +0x58 (union Overlay)
+    void* CancelRoutine;                 // +0x68
+    void* UserBuffer;                    // +0x70
+    IRP_TAIL Tail;                       // +0x78
 };
 
 typedef struct _IRP IRP, *PIRP;
 
+// Compile-time offset validation
+_Static_assert(offsetof(struct _IRP, IoStatus) == 0x30, "IRP IoStatus offset mismatch");
+_Static_assert(offsetof(struct _IRP, AssociatedIrp) == 0x18, "IRP AssociatedIrp offset mismatch");
+_Static_assert(offsetof(struct _IRP, UserBuffer) == 0x70, "IRP UserBuffer offset mismatch");
+_Static_assert(offsetof(struct _IRP, StackCount) == 0x42, "IRP StackCount offset mismatch");
+_Static_assert(offsetof(struct _IRP, CurrentLocation) == 0x43, "IRP CurrentLocation offset mismatch");
+_Static_assert(offsetof(struct _IRP, Tail.Overlay.CurrentStackLocation) == 0xB8, "IRP CurrentStackLocation offset mismatch");
+
 // ============================================
 // Driver Dispatch Function Type
 // ============================================
-typedef NTSTATUS (*PDRIVER_DISPATCH)(PDEVICE_OBJECT DeviceObject, PIRP Irp);
+typedef NTSTATUS (__attribute__((ms_abi)) *PDRIVER_DISPATCH)(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 
 // ============================================
 // Driver Object Structure
@@ -101,17 +167,24 @@ typedef NTSTATUS (*PDRIVER_DISPATCH)(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 struct _DRIVER_OBJECT {
     short Type;
     unsigned short Size;
-    PDEVICE_OBJECT DeviceObject;           // First device in driver's device chain
+    PDEVICE_OBJECT DeviceObject;
     unsigned long Flags;
     PVOID DriverStart;
     ULONG DriverSize;
     PVOID DriverSection;
     PVOID DriverExtension;
-    PUNICODE_STRING DriverName;
+    UNICODE_STRING DriverName;
+    PUNICODE_STRING HardwareDatabase;
+    PVOID FastIoDispatch;
+    NTSTATUS (__attribute__((ms_abi)) *DriverInit)(struct _DRIVER_OBJECT* DriverObject, PUNICODE_STRING RegistryPath);
+    void (__attribute__((ms_abi)) *DriverStartIo)(PDEVICE_OBJECT DeviceObject, PIRP Irp);
+    void (__attribute__((ms_abi)) *DriverUnload)(struct _DRIVER_OBJECT* DriverObject);
     PDRIVER_DISPATCH MajorFunction[IRP_MJ_MAXIMUM_FUNCTION];
-    void (*DriverUnload)(struct _DRIVER_OBJECT* DriverObject);
 };
 
 typedef struct _DRIVER_OBJECT DRIVER_OBJECT, *PDRIVER_OBJECT;
+typedef NTSTATUS (__attribute__((ms_abi)) *PDRIVER_INITIALIZE)(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath);
+typedef void (__attribute__((ms_abi)) *PDRIVER_STARTIO)(PDEVICE_OBJECT DeviceObject, PIRP Irp);
+typedef void (__attribute__((ms_abi)) *PDRIVER_UNLOAD)(PDRIVER_OBJECT DriverObject);
 
 #endif
