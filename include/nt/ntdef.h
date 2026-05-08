@@ -73,18 +73,16 @@ typedef struct _IO_STACK_LOCATION {
     UCHAR  MinorFunction;                // +0x01
     UCHAR  Flags;                        // +0x02
     UCHAR  Control;                      // +0x03
-    union {
-        struct {
-            ULONG OutputBufferLength;    // +0x04
-            ULONG InputBufferLength;     // +0x08
-            ULONG IoControlCode;         // +0x0C
-            PVOID Type3InputBuffer;      // +0x10
-        } __attribute__((packed)) DeviceIoControl;
-    } Parameters;
-    PDEVICE_OBJECT DeviceObject;         // +0x18
-    PVOID FileObject;                    // +0x20
-    PVOID CompletionRoutine;             // +0x28
-    PVOID Context;                       // +0x30
+    ULONG OutputBufferLength;            // +0x04
+    ULONG InputBufferLength;             // +0x08
+    uint8_t _pad0C[4];                   // +0x0C
+    PVOID Type3InputBuffer;              // +0x10
+    ULONG IoControlCode;                 // +0x18
+    uint8_t _pad1C[4];                   // +0x1C
+    PDEVICE_OBJECT DeviceObject;         // +0x20
+    PVOID FileObject;                    // +0x28
+    PVOID CompletionRoutine;             // +0x30
+    PVOID Context;                       // +0x38
 } IO_STACK_LOCATION, *PIO_STACK_LOCATION;
 
 // ============================================

@@ -177,26 +177,37 @@ void* IoAllocateMdl(
     int ChargeQuota,         // IN: Charge quota flag
     void* Irp                // IN: Optional IRP
 ) {
-    printf("[IoAllocateMdl] Allocating runtime MDL\n");
-    
-    // Allocate runtime MDL structure
-    void* runtime_mdl = malloc(128); // Simple runtime allocation
-    if (!runtime_mdl) {
-        return NULL;
-    }
-    
-    memset(runtime_mdl, 0, 128);
-    return runtime_mdl;
+    printf("[IoAllocateMdl] Allocating MDL for VA=%p, Length=%lu\n", VirtualAddress, Length);
+
+    // Allocate realistic MDL struct (~56 bytes minimum on x64)
+    void* mdl = malloc(256);
+    if (!mdl) return NULL;
+    memset(mdl, 0, 256);
+
+    // MDL layout (simplified):
+    // +0x00: Next (PVOID)
+    // +0x08: Size (CSHORT)
+    // +0x0A: MdlFlags (CSHORT)
+    // +0x10: Process (PVOID)
+    // +0x18: MappedSystemVa (PVOID) — set by MmMapLockedPagesSpecifyCache
+    // +0x20: StartVa (PVOID)
+    // +0x28: ByteCount (ULONG)
+    // +0x2C: ByteOffset (ULONG)
+    *(void**)((char*)mdl + 0x18) = VirtualAddress;       // Store for MmMapLockedPagesSpecifyCache
+    *(void**)((char*)mdl + 0x20) = VirtualAddress;        // StartVa
+    *(unsigned long*)((char*)mdl + 0x28) = Length;       // ByteCount
+
+    short* size = (short*)((char*)mdl + 0x08);
+    *size = 56;  // MDL size
+
+    return mdl;
 }
 
 // IoFreeMdl stub
 __attribute__((ms_abi))
 void IoFreeMdl(void* Mdl) {
-    printf("[IoFreeMdl] Freeing runtime MDL\n");
-    
-    if (Mdl) {
-        free(Mdl);
-    }
+    printf("[IoFreeMdl] Freeing MDL %p\n", Mdl);
+    if (Mdl) free(Mdl);
 }
 
 // MmProbeAndLockPages stub
@@ -206,15 +217,19 @@ int MmProbeAndLockPages(
     int AccessMode,          // IN: Access mode
     int Operation            // IN: Operation
 ) {
-    printf("[MmProbeAndLockPages] Probing and locking pages\n");
-    return 0; // STATUS_SUCCESS
+    printf("[MmProbeAndLockPages] MDL=%p, Mode=%d, Op=%d\n", Mdl, AccessMode, Operation);
+    // Set MDL_PAGES_LOCKED flag at +0x0A
+    if (Mdl) {
+        short* flags = (short*)((char*)Mdl + 0x0A);
+        *flags |= 0x01;  // MDL_PAGES_LOCKED
+    }
+    return 0;  // STATUS_SUCCESS
 }
 
 // MmUnlockPages stub
 __attribute__((ms_abi))
 void MmUnlockPages(void* Mdl) {
-    printf("[MmUnlockPages] Unlocking pages\n");
-    // No-op
+    printf("[MmUnlockPages] Unlocking MDL %p\n", Mdl);
 }
 
 // MmMapLockedPagesSpecifyCache stub
@@ -228,9 +243,14 @@ void* MmMapLockedPagesSpecifyCache(
     unsigned long BugCheckOnFailure, // IN: Bug check on failure
     unsigned long Priority   // IN: Priority
 ) {
-    printf("[MmMapLockedPagesSpecifyCache] Mapping locked pages\n");
-    
-    // Return a modeled mapped address
-    static char runtime_buffer[4096];
-    return runtime_buffer;
+    printf("[MmMapLockedPagesSpecifyCache] MDL=%p\n", Mdl);
+
+    // Return the VirtualAddress stored in the MDL at +0x18
+    if (Mdl) {
+        void* va = *(void**)((char*)Mdl + 0x18);
+        *(void**)((char*)Mdl + 0x18) = va;  // Set MappedSystemVa
+        printf("[MmMapLockedPagesSpecifyCache] Returning VA=%p\n", va);
+        return va;
+    }
+    return NULL;
 }

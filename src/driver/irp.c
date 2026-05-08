@@ -71,11 +71,13 @@ PIRP irp_create_device_control(ULONG IoControlCode,
     irp->UserBuffer = ioctl_info;
 
     // Allocate a minimal runtime MDL for METHOD_IN_DIRECT
-    // The handler checks MdlAddress for non-null; real MDL stubs are pending
-    struct { void* a; void* b; void* c; }* runtime_mdl = malloc(sizeof(*runtime_mdl));
+    // Real MDL is ~56 bytes on x64; alloc 512 for safety
+    void* runtime_mdl = malloc(512);
     if (runtime_mdl) {
-        memset(runtime_mdl, 0, sizeof(*runtime_mdl));
-        runtime_mdl->a = OutputBuffer;  // MDL->StartVa
+        memset(runtime_mdl, 0, 512);
+        // MDL->StartVa at +0x18 (approximate, works for field access up to 512 bytes)
+        ((void**)runtime_mdl)[3] = OutputBuffer;  // offset +0x18 = StartVa / MappedSystemVa area
+        ((unsigned long*)runtime_mdl)[10] = OutputBufferLength;  // offset +0x28 = ByteCount area
     }
     irp->MdlAddress = runtime_mdl;
 
@@ -84,10 +86,10 @@ PIRP irp_create_device_control(ULONG IoControlCode,
     stack->MinorFunction = 0;
     stack->Flags = 0;
     stack->Control = 0;
-    stack->Parameters.DeviceIoControl.OutputBufferLength = OutputBufferLength;
-    stack->Parameters.DeviceIoControl.InputBufferLength = InputBufferLength;
-    stack->Parameters.DeviceIoControl.IoControlCode = IoControlCode;
-    stack->Parameters.DeviceIoControl.Type3InputBuffer = InputBuffer;
+    stack->OutputBufferLength = OutputBufferLength;
+    stack->InputBufferLength = InputBufferLength;
+    stack->IoControlCode = IoControlCode;
+    stack->Type3InputBuffer = InputBuffer;
 
     irp->AssociatedIrp.SystemBuffer = InputBuffer;
 
