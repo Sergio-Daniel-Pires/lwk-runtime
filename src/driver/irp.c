@@ -70,6 +70,15 @@ PIRP irp_create_device_control(ULONG IoControlCode,
 
     irp->UserBuffer = ioctl_info;
 
+    // Allocate a minimal runtime MDL for METHOD_IN_DIRECT
+    // The handler checks MdlAddress for non-null; real MDL stubs are pending
+    struct { void* a; void* b; void* c; }* runtime_mdl = malloc(sizeof(*runtime_mdl));
+    if (runtime_mdl) {
+        memset(runtime_mdl, 0, sizeof(*runtime_mdl));
+        runtime_mdl->a = OutputBuffer;  // MDL->StartVa
+    }
+    irp->MdlAddress = runtime_mdl;
+
     PIO_STACK_LOCATION stack = irp->Tail.Overlay.CurrentStackLocation;
     stack->MajorFunction = IRP_MJ_DEVICE_CONTROL;
     stack->MinorFunction = 0;

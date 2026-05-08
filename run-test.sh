@@ -83,7 +83,7 @@ fi
 
 # Step 3: Run unit tests
 info "Running unit tests..."
-UNIT_TESTS=("test_pe_loader" "test_pe_reloc" "test_pe_imports" "test_iat_write" "test_iat_debug" "test_execution_trace")
+UNIT_TESTS=("test_pe_loader" "test_pe_reloc" "test_pe_imports" "test_iat_write" "test_iat_debug" "test_execution_trace" "test_driver_ioctl")
 FAILED=0
 PASSED=0
 

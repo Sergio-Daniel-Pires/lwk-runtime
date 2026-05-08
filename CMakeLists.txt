@@ -68,3 +68,6 @@ target_link_libraries(test_execution_trace runtime m)
 
 add_executable(test_driver_runtime tests/test_driver_runtime.c)
 target_link_libraries(test_driver_runtime runtime m)
+
+add_executable(test_driver_ioctl tests/test_driver_ioctl.c)
+target_link_libraries(test_driver_ioctl runtime m)

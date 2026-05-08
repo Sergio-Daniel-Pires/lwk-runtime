@@ -79,7 +79,7 @@ typedef struct _IO_STACK_LOCATION {
             ULONG InputBufferLength;     // +0x08
             ULONG IoControlCode;         // +0x0C
             PVOID Type3InputBuffer;      // +0x10
-        } DeviceIoControl;
+        } __attribute__((packed)) DeviceIoControl;
     } Parameters;
     PDEVICE_OBJECT DeviceObject;         // +0x18
     PVOID FileObject;                    // +0x20
