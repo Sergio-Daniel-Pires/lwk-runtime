@@ -134,3 +134,12 @@ target_link_libraries(test_import_audit_sioctl runtime m)
 
 add_executable(test_import_audit_categories tests/test_import_audit_categories.c)
 target_link_libraries(test_import_audit_categories runtime m)
+
+add_executable(test_ntcrt_stubs tests/test_ntcrt_stubs.c)
+target_link_libraries(test_ntcrt_stubs runtime m)
+
+add_executable(test_pool_stubs tests/test_pool_stubs.c)
+target_link_libraries(test_pool_stubs runtime m)
+
+add_executable(test_file_stubs tests/test_file_stubs.c)
+target_link_libraries(test_file_stubs runtime m)

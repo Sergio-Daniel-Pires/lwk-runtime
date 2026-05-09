@@ -1,4 +1,7 @@
 #include "pe/import_registry.h"
+#include "nt/ntcrt_stubs.h"
+#include "nt/pool_stubs.h"
+#include "nt/file_stubs.h"
 #include <string.h>
 #include <wchar.h>
 
@@ -45,7 +48,11 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
 
     {"ntoskrnl.exe", "strcmp", NULL, IMPORT_RESOLVED_REAL},
     {"ntoskrnl.exe", "strlen", NULL, IMPORT_RESOLVED_REAL},
-    {"ntoskrnl.exe", "wcslen", NULL, IMPORT_RESOLVED_REAL},
+    {"ntoskrnl.exe", "strnlen", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "strncpy_s", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "wcslen", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "wcscpy_s", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "wcscat_s", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "memcpy", NULL, IMPORT_RESOLVED_REAL},
     {"ntoskrnl.exe", "memset", NULL, IMPORT_RESOLVED_REAL},
     {"ntoskrnl.exe", "strchr", NULL, IMPORT_RESOLVED_REAL},
@@ -56,6 +63,12 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "ZwQuerySystemInformation", NULL, IMPORT_STUB_FAILURE},
     {"ntoskrnl.exe", "ObReferenceObjectByHandle", NULL, IMPORT_STUB_FAILURE},
     {"ntoskrnl.exe", "ExAllocatePoolWithTag", NULL, IMPORT_STUB_FAILURE},
+    {"ntoskrnl.exe", "ExFreePoolWithTag", NULL, IMPORT_STUB_IMPLEMENTED},
+
+    {"ntoskrnl.exe", "ZwClose", NULL, IMPORT_STUB_FAILURE},
+    {"ntoskrnl.exe", "ZwFlushBuffersFile", NULL, IMPORT_STUB_FAILURE},
+    {"ntoskrnl.exe", "ZwReadFile", NULL, IMPORT_STUB_FAILURE},
+    {"ntoskrnl.exe", "ZwWriteFile", NULL, IMPORT_STUB_FAILURE},
 
     {"cng.sys", "BCryptVerifySignature", NULL, IMPORT_BLOCKER},
     {"cng.sys", "BCryptImportKeyPair", NULL, IMPORT_STUB_INSTRUMENTED},
@@ -99,14 +112,32 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&strcmp;
         else if (strcmp(e->SymbolName, "strlen") == 0)
             e->Address = (void*)&strlen;
+        else if (strcmp(e->SymbolName, "strnlen") == 0)
+            e->Address = (void*)&runtime_strnlen;
+        else if (strcmp(e->SymbolName, "strncpy_s") == 0)
+            e->Address = (void*)&strncpy_s;
         else if (strcmp(e->SymbolName, "wcslen") == 0)
-            e->Address = (void*)&wcslen;
+            e->Address = (void*)&runtime_wcslen16;
+        else if (strcmp(e->SymbolName, "wcscpy_s") == 0)
+            e->Address = (void*)&wcscpy_s;
+        else if (strcmp(e->SymbolName, "wcscat_s") == 0)
+            e->Address = (void*)&wcscat_s;
         else if (strcmp(e->SymbolName, "memcpy") == 0)
             e->Address = (void*)&memcpy;
         else if (strcmp(e->SymbolName, "memset") == 0)
             e->Address = (void*)&memset;
         else if (strcmp(e->SymbolName, "strchr") == 0)
             e->Address = (void*)&strchr;
+        else if (strcmp(e->SymbolName, "ExFreePoolWithTag") == 0)
+            e->Address = (void*)&ExFreePoolWithTag;
+        else if (strcmp(e->SymbolName, "ZwClose") == 0)
+            e->Address = (void*)&ZwClose;
+        else if (strcmp(e->SymbolName, "ZwFlushBuffersFile") == 0)
+            e->Address = (void*)&ZwFlushBuffersFile;
+        else if (strcmp(e->SymbolName, "ZwReadFile") == 0)
+            e->Address = (void*)&ZwReadFile;
+        else if (strcmp(e->SymbolName, "ZwWriteFile") == 0)
+            e->Address = (void*)&ZwWriteFile;
     }
 }
 

@@ -199,6 +199,7 @@ PIRP irp_create_device_control(ULONG IoControlCode,
 
     irp->RuntimeContext = ioctl_info;
 
+    // Runtime-modeled MDL for METHOD_IN_DIRECT
     void* runtime_mdl = alloc_low32(RUNTIME_MDL_SIZE);
     if (runtime_mdl) {
         mdl_runtime_init(runtime_mdl, output_low, OutputBufferLength);
