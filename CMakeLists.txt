@@ -72,6 +72,9 @@ target_link_libraries(test_driver_runtime runtime m)
 add_executable(test_driver_ioctl tests/test_driver_ioctl.c)
 target_link_libraries(test_driver_ioctl runtime m)
 
+add_executable(test_driver_ioctl_matrix tests/test_driver_ioctl_matrix.c)
+target_link_libraries(test_driver_ioctl_matrix runtime m)
+
 # IRP unit tests
 add_executable(test_irp_create_basic tests/irp/test_irp_create_basic.c)
 target_link_libraries(test_irp_create_basic runtime m)
@@ -97,6 +100,9 @@ target_link_libraries(test_irp_device_control_layout_offsets runtime m)
 add_executable(test_irp_get_device_control_info_buffered tests/irp/test_irp_get_device_control_info_buffered.c)
 target_link_libraries(test_irp_get_device_control_info_buffered runtime m)
 
+add_executable(test_irp_direct_mdl_byte_count tests/irp/test_irp_direct_mdl_byte_count.c)
+target_link_libraries(test_irp_direct_mdl_byte_count runtime m)
+
 # Dispatch unit tests
 add_executable(test_dispatch_sets_stack_device_object tests/dispatch/test_dispatch_sets_stack_device_object.c)
 target_link_libraries(test_dispatch_sets_stack_device_object runtime m)
@@ -113,3 +119,6 @@ target_link_libraries(test_ioctl_method_decode runtime m)
 
 add_executable(test_ntstatus_decode tests/test_ntstatus_decode.c)
 target_link_libraries(test_ntstatus_decode runtime m)
+
+    runtime
+)

@@ -192,7 +192,7 @@ void* IoAllocateMdl(
     int ChargeQuota,         // IN: Charge quota flag
     void* Irp                // IN: Optional IRP
 ) {
-    printf("[IoAllocateMdl] Allocating MDL for VA=%p, Length=%lu\n", VirtualAddress, Length);
+    printf("[IoAllocateMdl] VA=%p Length=%lu MDL alloc\n", VirtualAddress, Length);
 
     // Allocate realistic MDL struct (~56 bytes minimum on x64)
     void* mdl = malloc(256);
@@ -258,13 +258,12 @@ void* MmMapLockedPagesSpecifyCache(
     unsigned long BugCheckOnFailure, // IN: Bug check on failure
     unsigned long Priority   // IN: Priority
 ) {
-    printf("[MmMapLockedPagesSpecifyCache] MDL=%p\n", Mdl);
-
-    // Return the VirtualAddress stored in the MDL at +0x18
     if (Mdl) {
         void* va = *(void**)((char*)Mdl + 0x18);
+        ULONG byte_count = *(ULONG*)((char*)Mdl + 0x28);
         *(void**)((char*)Mdl + 0x18) = va;  // Set MappedSystemVa
-        printf("[MmMapLockedPagesSpecifyCache] Returning VA=%p\n", va);
+        printf("[MmMapLockedPagesSpecifyCache] MDL=%p Returning VA=%p ByteCount=%lu\n",
+               Mdl, va, (unsigned long)byte_count);
         return va;
     }
     return NULL;
