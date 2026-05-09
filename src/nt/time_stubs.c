@@ -1,0 +1,71 @@
+#include "nt/time_stubs.h"
+#include "driver/log.h"
+#include <time.h>
+#include <string.h>
+
+#define EPOCH_OFFSET_SECONDS 11644473600ULL
+#define NS100_PER_SEC        10000000ULL
+
+__attribute__((ms_abi))
+void KeQuerySystemTimePrecise(PLARGE_INTEGER CurrentTime) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+
+    int64_t nt_time = ((int64_t)ts.tv_sec + EPOCH_OFFSET_SECONDS) * NS100_PER_SEC
+                    + ts.tv_nsec / 100;
+
+    if (CurrentTime) {
+        CurrentTime->QuadPart = nt_time;
+    }
+}
+
+__attribute__((ms_abi))
+LARGE_INTEGER KeQueryPerformanceCounter(PLARGE_INTEGER PerformanceFrequency) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+
+    int64_t counter = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+
+    if (PerformanceFrequency) {
+        PerformanceFrequency->QuadPart = 1000000000LL;
+    }
+
+    LARGE_INTEGER result;
+    result.QuadPart = counter;
+    return result;
+}
+
+__attribute__((ms_abi))
+void ExSystemTimeToLocalTime(
+    const LARGE_INTEGER* SystemTime,
+    LARGE_INTEGER* LocalTime
+) {
+    if (!SystemTime || !LocalTime) return;
+    LocalTime->QuadPart = SystemTime->QuadPart;
+}
+
+__attribute__((ms_abi))
+void RtlTimeToTimeFields(
+    const LARGE_INTEGER* Time,
+    PTIME_FIELDS TimeFields
+) {
+    if (!Time || !TimeFields) return;
+
+    memset(TimeFields, 0, sizeof(*TimeFields));
+
+    int64_t nt_time = Time->QuadPart;
+    int64_t unix_sec = nt_time / NS100_PER_SEC - (int64_t)EPOCH_OFFSET_SECONDS;
+
+    time_t t = (time_t)unix_sec;
+    struct tm gmt;
+    gmtime_r(&t, &gmt);
+
+    TimeFields->Year = gmt.tm_year + 1900;
+    TimeFields->Month = gmt.tm_mon + 1;
+    TimeFields->Day = gmt.tm_mday;
+    TimeFields->Hour = gmt.tm_hour;
+    TimeFields->Minute = gmt.tm_min;
+    TimeFields->Second = gmt.tm_sec;
+    TimeFields->Milliseconds = 0;
+    TimeFields->Weekday = gmt.tm_wday + 1;
+}

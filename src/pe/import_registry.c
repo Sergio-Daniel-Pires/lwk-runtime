@@ -2,6 +2,7 @@
 #include "nt/ntcrt_stubs.h"
 #include "nt/pool_stubs.h"
 #include "nt/file_stubs.h"
+#include "nt/time_stubs.h"
 #include <string.h>
 #include <wchar.h>
 
@@ -70,8 +71,14 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "ZwReadFile", NULL, IMPORT_STUB_FAILURE},
     {"ntoskrnl.exe", "ZwWriteFile", NULL, IMPORT_STUB_FAILURE},
 
+    {"ntoskrnl.exe", "RtlTimeToTimeFields", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ExSystemTimeToLocalTime", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeQuerySystemTimePrecise", NULL, IMPORT_STUB_IMPLEMENTED},
+
     {"cng.sys", "BCryptVerifySignature", NULL, IMPORT_BLOCKER},
     {"cng.sys", "BCryptImportKeyPair", NULL, IMPORT_STUB_INSTRUMENTED},
+
+    {"HAL.dll", "KeQueryPerformanceCounter", NULL, IMPORT_STUB_IMPLEMENTED},
 
     {NULL, NULL, NULL, IMPORT_UNRESOLVED}
 };
@@ -138,6 +145,16 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&ZwReadFile;
         else if (strcmp(e->SymbolName, "ZwWriteFile") == 0)
             e->Address = (void*)&ZwWriteFile;
+        else if (strcmp(e->SymbolName, "RtlTimeToTimeFields") == 0)
+            e->Address = (void*)&RtlTimeToTimeFields;
+        else if (strcmp(e->SymbolName, "ExSystemTimeToLocalTime") == 0)
+            e->Address = (void*)&ExSystemTimeToLocalTime;
+        else if (strcmp(e->SymbolName, "KeQuerySystemTimePrecise") == 0)
+            e->Address = (void*)&KeQuerySystemTimePrecise;
+    }
+    if (e->DllName && strcmp(e->DllName, "HAL.dll") == 0 && e->SymbolName) {
+        if (strcmp(e->SymbolName, "KeQueryPerformanceCounter") == 0)
+            e->Address = (void*)&KeQueryPerformanceCounter;
     }
 }
 

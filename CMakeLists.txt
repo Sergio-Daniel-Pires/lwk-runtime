@@ -143,3 +143,6 @@ target_link_libraries(test_pool_stubs runtime m)
 
 add_executable(test_file_stubs tests/test_file_stubs.c)
 target_link_libraries(test_file_stubs runtime m)
+
+add_executable(test_time_stubs tests/test_time_stubs.c)
+target_link_libraries(test_time_stubs runtime m)

@@ -1,0 +1,43 @@
+#ifndef TIME_STUBS_H
+#define TIME_STUBS_H
+
+#include <stdint.h>
+
+typedef union _LARGE_INTEGER {
+    struct {
+        uint32_t LowPart;
+        int32_t HighPart;
+    };
+    int64_t QuadPart;
+} LARGE_INTEGER, *PLARGE_INTEGER;
+
+typedef struct _TIME_FIELDS {
+    short Year;
+    short Month;
+    short Day;
+    short Hour;
+    short Minute;
+    short Second;
+    short Milliseconds;
+    short Weekday;
+} TIME_FIELDS, *PTIME_FIELDS;
+
+__attribute__((ms_abi))
+void KeQuerySystemTimePrecise(PLARGE_INTEGER CurrentTime);
+
+__attribute__((ms_abi))
+LARGE_INTEGER KeQueryPerformanceCounter(PLARGE_INTEGER PerformanceFrequency);
+
+__attribute__((ms_abi))
+void ExSystemTimeToLocalTime(
+    const LARGE_INTEGER* SystemTime,
+    LARGE_INTEGER* LocalTime
+);
+
+__attribute__((ms_abi))
+void RtlTimeToTimeFields(
+    const LARGE_INTEGER* Time,
+    PTIME_FIELDS TimeFields
+);
+
+#endif
