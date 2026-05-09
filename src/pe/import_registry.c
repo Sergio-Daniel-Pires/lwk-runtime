@@ -75,6 +75,12 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "ExSystemTimeToLocalTime", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "KeQuerySystemTimePrecise", NULL, IMPORT_STUB_IMPLEMENTED},
 
+    {"ntoskrnl.exe", "_snprintf_s", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "vsprintf_s", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "swprintf_s", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "vswprintf_s", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "_vsnwprintf", NULL, IMPORT_STUB_IMPLEMENTED},
+
     {"cng.sys", "BCryptVerifySignature", NULL, IMPORT_BLOCKER},
     {"cng.sys", "BCryptImportKeyPair", NULL, IMPORT_STUB_INSTRUMENTED},
 
@@ -151,6 +157,16 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&ExSystemTimeToLocalTime;
         else if (strcmp(e->SymbolName, "KeQuerySystemTimePrecise") == 0)
             e->Address = (void*)&KeQuerySystemTimePrecise;
+        else if (strcmp(e->SymbolName, "_snprintf_s") == 0)
+            e->Address = (void*)&_snprintf_s;
+        else if (strcmp(e->SymbolName, "vsprintf_s") == 0)
+            e->Address = (void*)&vsprintf_s;
+        else if (strcmp(e->SymbolName, "swprintf_s") == 0)
+            e->Address = (void*)&swprintf_s;
+        else if (strcmp(e->SymbolName, "vswprintf_s") == 0)
+            e->Address = (void*)&vswprintf_s;
+        else if (strcmp(e->SymbolName, "_vsnwprintf") == 0)
+            e->Address = (void*)&_vsnwprintf;
     }
     if (e->DllName && strcmp(e->DllName, "HAL.dll") == 0 && e->SymbolName) {
         if (strcmp(e->SymbolName, "KeQueryPerformanceCounter") == 0)

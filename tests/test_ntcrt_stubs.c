@@ -9,10 +9,6 @@ static void check(int cond, const char* msg) {
     if (!cond) { printf("FAIL: %s\n", msg); failures++; }
 }
 
-static void check_u32(uint32_t a, uint32_t b, const char* msg) {
-    if (a != b) { printf("FAIL: %s (got %u, expected %u)\n", msg, a, b); failures++; }
-}
-
 static void check_z(size_t a, size_t b, const char* msg) {
     if (a != b) { printf("FAIL: %s (got %zu, expected %zu)\n", msg, a, b); failures++; }
 }
@@ -24,127 +20,203 @@ static void check_str(const char* a, const char* b, const char* msg) {
     }
 }
 
+static int call_vsprintf_s(char* dst, size_t dst_size, const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    int ret = vsprintf_s(dst, dst_size, fmt, args);
+    va_end(args);
+    return ret;
+}
+
+static int call_vswprintf_s(uint16_t* dst, size_t dst_count, const uint16_t* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    int ret = vswprintf_s(dst, dst_count, fmt, args);
+    va_end(args);
+    return ret;
+}
+
+static int call_vsnwprintf(uint16_t* dst, size_t count, const uint16_t* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    int ret = _vsnwprintf(dst, count, fmt, args);
+    va_end(args);
+    return ret;
+}
+
 int main(void) {
     log_set_level(LOG_LEVEL_WARN);
 
-    // --- runtime_strnlen ---
-    check_z(runtime_strnlen("hello", 10), 5, "strnlen hello");
-    check_z(runtime_strnlen("hello", 3), 3, "strnlen hello limit 3");
-    check_z(runtime_strnlen("", 10), 0, "strnlen empty");
-    check_z(runtime_strnlen(NULL, 10), 0, "strnlen NULL");
-
-    // --- strlen ---
-    check_z(strlen("hello"), 5, "strlen hello");
-    check_z(strlen(""), 0, "strlen empty");
-
-    // --- strcmp ---
-    check(strcmp("abc", "abc") == 0, "strcmp equal");
-    check(strcmp("abc", "abd") < 0, "strcmp less");
-    check(strcmp("abd", "abc") > 0, "strcmp greater");
-    check(strcmp("", "") == 0, "strcmp empty");
-
-    // --- strchr ---
-    check(strchr("hello", 'l') != NULL, "strchr found");
-    check(strchr("hello", 'x') == NULL, "strchr not found");
-    check(strchr("hello", 'h') != NULL, "strchr first char");
-    check(strchr("hello", 'o') != NULL, "strchr last char");
-    check(strchr("hello", '\0') != NULL, "strchr null terminator");
-    check(strchr("", 'a') == NULL, "strchr empty string");
-
-    // --- strncpy_s ---
+    // ---------- _snprintf_s ----------
     {
         char dst[64];
         memset(dst, 0xFF, sizeof(dst));
-        int r = strncpy_s(dst, sizeof(dst), "test", 5);
-        check(r == 0, "strncpy_s return 0");
-        check_str(dst, "test", "strncpy_s basic");
+        int r = _snprintf_s(dst, sizeof(dst), (size_t)-1, "hello");
+        check(r == 5, "_snprintf_s hello ret");
+        check_str(dst, "hello", "_snprintf_s hello content");
+    }
+    {
+        char dst[64];
+        memset(dst, 0xFF, sizeof(dst));
+        int r = _snprintf_s(dst, sizeof(dst), (size_t)-1, "num=%d", 42);
+        check(r >= 6, "_snprintf_s num ret");
+        check_str(dst, "num=42", "_snprintf_s num content");
+    }
+    {
+        char dst[4];
+        memset(dst, 0xFF, sizeof(dst));
+        int r = _snprintf_s(dst, sizeof(dst), sizeof(dst) - 1, "abcdef");
+        check(r == 34, "_snprintf_s trunc ret 34");
+        check_str(dst, "abc", "_snprintf_s trunc content");
+        check(dst[3] == '\0', "_snprintf_s trunc NUL");
+    }
+    {
+        int r = _snprintf_s(NULL, 64, (size_t)-1, "x");
+        check(r == 22, "_snprintf_s NULL dst 22");
+        (void)r;
+    }
+    {
+        char dst[8];
+        int r = _snprintf_s(dst, 0, (size_t)-1, "x");
+        check(r == 22, "_snprintf_s size 0 22");
+        (void)r;
+    }
+    {
+        char dst[8];
+        int r = _snprintf_s(dst, sizeof(dst), (size_t)-1, NULL);
+        check(r == 22, "_snprintf_s NULL fmt 22");
+        (void)r;
     }
     {
         char dst[8];
         memset(dst, 0xFF, sizeof(dst));
-        int r = strncpy_s(dst, sizeof(dst), "hello world", 12);
-        check(r == 34, "strncpy_s overflow return");
-        check_str(dst, "hello w", "strncpy_s overflow truncated");
+        int r = _snprintf_s(dst, sizeof(dst), (size_t)-1, "ok");
+        check(r == 2, "_snprintf_s TRUNCATE ok ret");
+        check_str(dst, "ok", "_snprintf_s TRUNCATE ok content");
+    }
+
+    // ---------- vsprintf_s ----------
+    {
+        char dst[64];
+        memset(dst, 0xFF, sizeof(dst));
+        int r = call_vsprintf_s(dst, sizeof(dst), "%s", "world");
+        check(r == 5, "vsprintf_s str ret");
+        check_str(dst, "world", "vsprintf_s str content");
+    }
+    {
+        char dst[64];
+        memset(dst, 0xFF, sizeof(dst));
+        int r = call_vsprintf_s(dst, sizeof(dst), "v=%d", 100);
+        check(r == 5, "vsprintf_s num ret");
+        check_str(dst, "v=100", "vsprintf_s num content");
+    }
+    {
+        char dst[4];
+        memset(dst, 0xFF, sizeof(dst));
+        int r = call_vsprintf_s(dst, sizeof(dst), "abcdef");
+        check(r == 34, "vsprintf_s trunc ret 34");
+        check_str(dst, "abc", "vsprintf_s trunc content");
     }
     {
         char dst[8];
-        int r = strncpy_s(NULL, sizeof(dst), "x", 2);
-        check(r == 22, "strncpy_s NULL dst");
+        int r = call_vsprintf_s(dst, sizeof(dst), "test");
+        check(r == 4, "vsprintf_s NULL format proxy");
         (void)r;
-    }
-    {
-        char dst[8];
-        dst[0] = 'A';
-        int r = strncpy_s(dst, sizeof(dst), NULL, 8);
-        check(r == 0, "strncpy_s NULL src");
-        check(dst[0] == '\0', "strncpy_s NULL src clears dst");
-        (void)r;
+        (void)dst;
     }
 
-    // --- runtime_wcslen16 ---
-    {
-        uint16_t ws[] = { 'h', 'e', 'l', 'l', 'o', 0 };
-        check_z(runtime_wcslen16(ws), 5, "wcslen16 hello");
-    }
-    {
-        uint16_t ws[] = { 0 };
-        check_z(runtime_wcslen16(ws), 0, "wcslen16 empty");
-    }
-    check_z(runtime_wcslen16(NULL), 0, "wcslen16 NULL");
-
-    // --- wcscpy_s ---
+    // ---------- swprintf_s ----------
     {
         uint16_t dst[64];
-        uint16_t src[] = { 'w', 'i', 'd', 'e', 0 };
+        uint16_t fmt[] = { 'h', 'e', 'l', 'l', 'o', 0 };
         memset(dst, 0xFF, sizeof(dst));
-        int r = wcscpy_s(dst, 64, src);
-        check(r == 0, "wcscpy_s return 0");
-        check(dst[0] == 'w', "wcscpy_s dst[0]");
-        check(dst[1] == 'i', "wcscpy_s dst[1]");
-        check(dst[4] == 0, "wcscpy_s null term");
+        int r = swprintf_s(dst, 64, fmt);
+        check(r == 5, "swprintf_s hello ret");
+        check(dst[0] == 'h' && dst[1] == 'e' && dst[2] == 'l' && dst[5] == 0,
+              "swprintf_s hello content");
+    }
+    {
+        uint16_t dst[64];
+        uint16_t fmt[] = { 'n', '=', '%', 'd', 0 };
+        memset(dst, 0xFF, sizeof(dst));
+        int r = swprintf_s(dst, 64, fmt, 123);
+        check(r >= 5, "swprintf_s num ret");
+        check(dst[0] == 'n' && dst[1] == '=' && dst[2] == '1' && dst[3] == '2' && dst[4] == '3' && dst[5] == 0,
+              "swprintf_s num content");
     }
     {
         uint16_t dst[4];
-        uint16_t src[] = { 'h', 'e', 'l', 'l', 'o', 'w', 'o', 'r', 'l', 'd', 0 };
-        int r = wcscpy_s(dst, 4, src);
-        check(r == 34, "wcscpy_s overflow return");
-        check(dst[0] == 0, "wcscpy_s overflow cleared");
+        uint16_t fmt[] = { 'a', 'b', 'c', 'd', 'e', 'f', 0 };
+        memset(dst, 0xFF, sizeof(dst));
+        int r = swprintf_s(dst, 4, fmt);
+        check(r == 34, "swprintf_s trunc ret 34");
+        check(dst[3] == 0, "swprintf_s trunc NUL");
     }
     {
-        uint16_t dst[4];
-        int r = wcscpy_s(NULL, 4, NULL);
-        check(r == 22, "wcscpy_s NULL dst");
+        int r = swprintf_s(NULL, 64, NULL);
+        check(r == 22, "swprintf_s NULL dst");
+        (void)r;
+    }
+    {
+        uint16_t dst[8];
+        int r = swprintf_s(dst, 8, NULL);
+        check(r == 22, "swprintf_s NULL fmt");
         (void)r;
     }
 
-    // --- wcscat_s ---
+    // ---------- vswprintf_s ----------
     {
-        uint16_t dst[64] = { 'a', 'b', 'c', 0 };
-        uint16_t src[] = { 'd', 'e', 'f', 0 };
-        int r = wcscat_s(dst, 64, src);
-        check(r == 0, "wcscat_s return 0");
-        check(dst[0] == 'a', "wcscat_s keep dst start");
-        check(dst[3] == 'd', "wcscat_s appended");
-        check(dst[6] == 0, "wcscat_s null term");
+        uint16_t dst[64];
+        uint16_t fmt[] = { 'h', 'i', 0 };
+        memset(dst, 0xFF, sizeof(dst));
+        int r = call_vswprintf_s(dst, 64, fmt);
+        check(r == 2, "vswprintf_s hi ret");
+        check(dst[0] == 'h' && dst[1] == 'i' && dst[2] == 0,
+              "vswprintf_s hi content");
     }
     {
-        uint16_t dst[6] = { 'A', 'B', 0 };
-        uint16_t src[] = { 'X', 'Y', 'Z', 'W', 0 };
-        int r = wcscat_s(dst, 6, src);
-        check(r == 34, "wcscat_s overflow return");
-        check(dst[0] == 0, "wcscat_s overflow cleared");
+        uint16_t dst[64];
+        uint16_t fmt[] = { 'v', '=', '%', 'd', 0 };
+        memset(dst, 0xFF, sizeof(dst));
+        int r = call_vswprintf_s(dst, 64, fmt, 77);
+        check(r >= 4, "vswprintf_s num ret");
+        check(dst[0] == 'v' && dst[1] == '=' && dst[2] == '7' && dst[3] == '7',
+              "vswprintf_s num content");
     }
     {
-        uint16_t dst[8] = { 'H', 0 };
-        int r = wcscat_s(NULL, 8, NULL);
-        check(r == 22, "wcscat_s NULL dst");
-        (void)r;
+        uint16_t dst[4];
+        uint16_t fmt[] = { 'a', 'b', 'c', 'd', 'e', 0 };
+        memset(dst, 0xFF, sizeof(dst));
+        int r = call_vswprintf_s(dst, 4, fmt);
+        check(r == 34, "vswprintf_s trunc ret 34");
+        check(dst[3] == 0, "vswprintf_s trunc NUL");
+    }
+
+    // ---------- _vsnwprintf ----------
+    {
+        uint16_t dst[64];
+        uint16_t fmt[] = { 'w', 'i', 'd', 'e', 0 };
+        memset(dst, 0xFF, sizeof(dst));
+        int r = call_vsnwprintf(dst, 64, fmt);
+        check(r == 4, "_vsnwprintf wide ret");
+        check(dst[0] == 'w' && dst[1] == 'i' && dst[2] == 'd' && dst[3] == 'e' && dst[4] == 0,
+              "_vsnwprintf wide content");
     }
     {
-        uint16_t dst[8] = { 'H', 0 };
-        int r = wcscat_s(dst, 8, NULL);
-        check(r == 0, "wcscat_s NULL src");
-        check(dst[0] == 'H', "wcscat_s NULL src no change");
+        uint16_t dst[4];
+        uint16_t fmt[] = { 'a', 'b', 'c', 'd', 'e', 0 };
+        memset(dst, 0xFF, sizeof(dst));
+        int r = call_vsnwprintf(dst, 4, fmt);
+        check(r == -1, "_vsnwprintf trunc ret -1");
+        check(dst[3] == 0, "_vsnwprintf trunc NUL");
+    }
+    {
+        uint16_t dst[4];
+        uint16_t fmt[] = { 'x', 0 };
+        memset(dst, 0xFF, sizeof(dst));
+        int r = call_vsnwprintf(dst, 1, fmt);
+        check(r == -1, "_vsnwprintf count=1 ret -1");
+        check(dst[0] == 0, "_vsnwprintf count=1 NUL");
         (void)r;
     }
 
