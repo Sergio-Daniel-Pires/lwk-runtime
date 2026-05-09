@@ -120,5 +120,8 @@ target_link_libraries(test_ioctl_method_decode runtime m)
 add_executable(test_ntstatus_decode tests/test_ntstatus_decode.c)
 target_link_libraries(test_ntstatus_decode runtime m)
 
+add_executable(test_driver_runtime_api tests/test_driver_runtime_api.c)
+target_link_libraries(test_driver_runtime_api runtime m)
+
     runtime
 )
