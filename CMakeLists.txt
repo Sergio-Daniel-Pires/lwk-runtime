@@ -71,3 +71,45 @@ target_link_libraries(test_driver_runtime runtime m)
 
 add_executable(test_driver_ioctl tests/test_driver_ioctl.c)
 target_link_libraries(test_driver_ioctl runtime m)
+
+# IRP unit tests
+add_executable(test_irp_create_basic tests/irp/test_irp_create_basic.c)
+target_link_libraries(test_irp_create_basic runtime m)
+
+add_executable(test_irp_buffered_create tests/irp/test_irp_buffered_create.c)
+target_link_libraries(test_irp_buffered_create runtime m)
+
+add_executable(test_irp_buffered_copy_back tests/irp/test_irp_buffered_copy_back.c)
+target_link_libraries(test_irp_buffered_copy_back runtime m)
+
+add_executable(test_irp_buffered_copy_back_information tests/irp/test_irp_buffered_copy_back_information.c)
+target_link_libraries(test_irp_buffered_copy_back_information runtime m)
+
+add_executable(test_irp_buffered_copy_back_clamped tests/irp/test_irp_buffered_copy_back_clamped.c)
+target_link_libraries(test_irp_buffered_copy_back_clamped runtime m)
+
+add_executable(test_irp_buffered_input_output_same_system_buffer tests/irp/test_irp_buffered_input_output_same_system_buffer.c)
+target_link_libraries(test_irp_buffered_input_output_same_system_buffer runtime m)
+
+add_executable(test_irp_device_control_layout_offsets tests/irp/test_irp_device_control_layout_offsets.c)
+target_link_libraries(test_irp_device_control_layout_offsets runtime m)
+
+add_executable(test_irp_get_device_control_info_buffered tests/irp/test_irp_get_device_control_info_buffered.c)
+target_link_libraries(test_irp_get_device_control_info_buffered runtime m)
+
+# Dispatch unit tests
+add_executable(test_dispatch_sets_stack_device_object tests/dispatch/test_dispatch_sets_stack_device_object.c)
+target_link_libraries(test_dispatch_sets_stack_device_object runtime m)
+
+add_executable(test_dispatch_missing_handler tests/dispatch/test_dispatch_missing_handler.c)
+target_link_libraries(test_dispatch_missing_handler runtime m)
+
+add_executable(test_dispatch_calls_registered_handler tests/dispatch/test_dispatch_calls_registered_handler.c)
+target_link_libraries(test_dispatch_calls_registered_handler runtime m)
+
+# Misc unit tests
+add_executable(test_ioctl_method_decode tests/test_ioctl_method_decode.c)
+target_link_libraries(test_ioctl_method_decode runtime m)
+
+add_executable(test_ntstatus_decode tests/test_ntstatus_decode.c)
+target_link_libraries(test_ntstatus_decode runtime m)

@@ -1,4 +1,6 @@
 #include "nt/ntdef.h"
+#include "nt/ioctl_decode.h"
+#include "nt/ntstatus_decode.h"
 #include "driver/log.h"
 #include <stdlib.h>
 #include <string.h>
@@ -82,6 +84,13 @@ PIRP irp_create_device_control(ULONG IoControlCode,
     void* input_low = NULL;
     void* output_low = NULL;
     ULONG method = IOCTL_METHOD(IoControlCode);
+
+    LOG_DEBUG("IOCTL decode:");
+    LOG_DEBUG("  code        = 0x%08X", IoControlCode);
+    LOG_DEBUG("  device type = 0x%04lX", (unsigned long)IOCTL_DEVICE_TYPE(IoControlCode));
+    LOG_DEBUG("  function    = 0x%03lX", (unsigned long)IOCTL_FUNCTION(IoControlCode));
+    LOG_DEBUG("  method      = %s (%lu)", ioctl_method_to_string(method), (unsigned long)method);
+    LOG_DEBUG("  access      = %s (%lu)", ioctl_access_to_string(IOCTL_ACCESS(IoControlCode)), (unsigned long)IOCTL_ACCESS(IoControlCode));
 
     /*
      * Debug/safety allocation.
@@ -246,8 +255,11 @@ void irp_complete(PIRP Irp, NTSTATUS Status, ULONG Information) {
         return;
     }
 
-    LOG_DEBUG("Completing IRP %p (Status: 0x%08X, Information: %lu)",
-              Irp, Status, Information);
+    LOG_DEBUG("Completing IRP %p (Status: 0x%08X %s, Information: %lu)",
+              Irp,
+              Status,
+              ntstatus_to_string(Status),
+              Information);
 
     Irp->IoStatus.Status = Status;
     Irp->IoStatus.Information = Information;

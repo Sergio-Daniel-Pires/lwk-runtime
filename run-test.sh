@@ -83,7 +83,7 @@ fi
 
 # Step 3: Run unit tests
 info "Running unit tests..."
-UNIT_TESTS=("test_pe_loader" "test_pe_reloc" "test_pe_imports" "test_iat_write" "test_iat_debug" "test_execution_trace" "test_driver_ioctl")
+UNIT_TESTS=("test_pe_loader" "test_pe_reloc" "test_pe_imports" "test_iat_write" "test_iat_debug" "test_execution_trace" "test_irp_create_basic" "test_irp_buffered_create" "test_irp_buffered_copy_back" "test_irp_buffered_copy_back_information" "test_irp_buffered_copy_back_clamped" "test_irp_buffered_input_output_same_system_buffer" "test_irp_device_control_layout_offsets" "test_irp_get_device_control_info_buffered" "test_dispatch_sets_stack_device_object" "test_dispatch_missing_handler" "test_dispatch_calls_registered_handler" "test_ioctl_method_decode" "test_ntstatus_decode" "test_driver_ioctl")
 FAILED=0
 PASSED=0
 

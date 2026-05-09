@@ -1,4 +1,6 @@
 #include "nt/ntdef.h"
+#include "nt/ioctl_decode.h"
+#include "nt/ntstatus_decode.h"
 #include "driver/log.h"
 
 void dispatch_initialize(PDRIVER_OBJECT DriverObject) {
@@ -93,7 +95,16 @@ NTSTATUS dispatch_irp(PDRIVER_OBJECT DriverObject,
         printf("[DBG]   OutputBufferLen  = %u (0x%X)\n", sp->OutputBufferLength, sp->OutputBufferLength);
         printf("[DBG]   InputBufferLen   = %u (0x%X)\n", sp->InputBufferLength, sp->InputBufferLength);
         printf("[DBG]   IoControlCode    = 0x%08X\n", sp->IoControlCode);
-        // printf("[DBG]   Type3InputBuffer = %p\n", sp->Type3InputBuffer);
+        printf("[DBG]   IOCTL Method     = %s (%lu)\n",
+               ioctl_method_to_string(IOCTL_METHOD(sp->IoControlCode)),
+               (unsigned long)IOCTL_METHOD(sp->IoControlCode));
+        printf("[DBG]   IOCTL Function   = 0x%03lX\n",
+               (unsigned long)IOCTL_FUNCTION(sp->IoControlCode));
+        printf("[DBG]   IOCTL DeviceType = 0x%04lX\n",
+               (unsigned long)IOCTL_DEVICE_TYPE(sp->IoControlCode));
+        printf("[DBG]   IOCTL Access     = %s (%lu)\n",
+               ioctl_access_to_string(IOCTL_ACCESS(sp->IoControlCode)),
+               (unsigned long)IOCTL_ACCESS(sp->IoControlCode));
         printf("[DBG]   DeviceObject     = %p\n", (void*)sp->DeviceObject);
         printf("[DBG]   SystemBuffer     = %p\n", Irp->AssociatedIrp.SystemBuffer);
         printf("[DBG]   MdlAddress       = %p\n", Irp->MdlAddress);
@@ -102,7 +113,7 @@ NTSTATUS dispatch_irp(PDRIVER_OBJECT DriverObject,
 
     NTSTATUS status = handler(DeviceObject, Irp);
 
-    LOG_DEBUG("Handler returned status: 0x%08X", status);
+    LOG_DEBUG("Handler returned status: 0x%08X (%s)", status, ntstatus_to_string(status));
     return status;
 }
 
