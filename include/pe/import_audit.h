@@ -35,6 +35,15 @@ typedef struct _PE_IMPORT_AUDIT_REPORT {
 void import_audit_init(PE_IMPORT_AUDIT_REPORT* report);
 void import_audit_print(const PE_IMPORT_AUDIT_REPORT* report);
 
+const char* import_audit_suggest_category(
+    const char* dll_name,
+    const char* symbol_name
+);
+
+void import_audit_print_detailed(
+    const PE_IMPORT_AUDIT_REPORT* report
+);
+
 int pe_resolve_imports_ex(
     PE_IMAGE* image,
     PE_IMPORT_AUDIT_REPORT* report,

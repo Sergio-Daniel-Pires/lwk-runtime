@@ -41,6 +41,181 @@ void import_audit_print(const PE_IMPORT_AUDIT_REPORT* report) {
                      report->UnresolvedItems[i].SymbolName);
         }
     }
+
+    if (report->UnresolvedItemCount > 0 || report->BlockerItemCount > 0) {
+        import_audit_print_detailed(report);
+    }
+}
+
+static int starts_with(const char* s, const char* prefix) {
+    if (!s || !prefix) return 0;
+    return strncmp(s, prefix, strlen(prefix)) == 0;
+}
+
+const char* import_audit_suggest_category(
+    const char* dll_name,
+    const char* symbol_name
+) {
+    if (!dll_name || !symbol_name) {
+        return "UNKNOWN";
+    }
+
+    if (strcmp(dll_name, "cng.sys") == 0) {
+        if (starts_with(symbol_name, "BCrypt")) {
+            return "CNG";
+        }
+    }
+
+    if (strcmp(dll_name, "HAL.dll") == 0 || strcmp(dll_name, "hal.dll") == 0) {
+        return "HAL_TIME";
+    }
+
+    if (strcmp(dll_name, "ntoskrnl.exe") == 0) {
+        if (starts_with(symbol_name, "ExAllocatePool") ||
+            starts_with(symbol_name, "ExFreePool")) {
+            return "POOL";
+        }
+
+        if (starts_with(symbol_name, "Zw")) {
+            return "ZW_FILE_OBJECT";
+        }
+
+        if (starts_with(symbol_name, "Io")) {
+            return "IO_MANAGER";
+        }
+
+        if (starts_with(symbol_name, "Ob")) {
+            return "OBJECT_MANAGER";
+        }
+
+        if (starts_with(symbol_name, "KeInitializeSpinLock") ||
+            starts_with(symbol_name, "KeAcquireSpinLock") ||
+            starts_with(symbol_name, "KeReleaseSpinLock") ||
+            starts_with(symbol_name, "KeLowerIrql") ||
+            starts_with(symbol_name, "KfRaiseIrql") ||
+            starts_with(symbol_name, "KeAreAllApcsDisabled")) {
+            return "IRQL_LOCKS";
+        }
+
+        if (starts_with(symbol_name, "KeInitializeMutex") ||
+            starts_with(symbol_name, "KeReleaseMutex") ||
+            starts_with(symbol_name, "KeInitializeMutant")) {
+            return "SYNC";
+        }
+
+        if (starts_with(symbol_name, "KeInitializeApc") ||
+            starts_with(symbol_name, "KeInsertQueueApc")) {
+            return "APC";
+        }
+
+        if (starts_with(symbol_name, "KeInitializeDpc")) {
+            return "DPC";
+        }
+
+        if (starts_with(symbol_name, "KeInitializeTimer") ||
+            starts_with(symbol_name, "KeSetTimer")) {
+            return "TIMER";
+        }
+
+        if (starts_with(symbol_name, "IoAllocateWorkItem") ||
+            starts_with(symbol_name, "IoQueueWorkItem") ||
+            starts_with(symbol_name, "IoInitializeWorkItem")) {
+            return "WORK_ITEM";
+        }
+
+        if (starts_with(symbol_name, "Mm")) {
+            return "MEMORY_MANAGER";
+        }
+
+        if (starts_with(symbol_name, "Rtl")) {
+            return "RTL";
+        }
+
+        if (strstr(symbol_name, "printf") ||
+            strstr(symbol_name, "sprintf") ||
+            strstr(symbol_name, "snprintf") ||
+            starts_with(symbol_name, "str") ||
+            starts_with(symbol_name, "wcs")) {
+            return "CRT_STRING";
+        }
+
+        if (starts_with(symbol_name, "KeQuerySystemTime") ||
+            starts_with(symbol_name, "ExSystemTimeToLocalTime") ||
+            starts_with(symbol_name, "RtlTimeToTimeFields")) {
+            return "TIME";
+        }
+
+        if (starts_with(symbol_name, "KeBugCheck") ||
+            starts_with(symbol_name, "KeDeregisterBugCheck") ||
+            starts_with(symbol_name, "KeRegisterBugCheck")) {
+            return "SAFETY_TRAP";
+        }
+    }
+
+    return "UNCATEGORIZED";
+}
+
+static int same_string(const char* a, const char* b) {
+    if (!a || !b) return 0;
+    return strcmp(a, b) == 0;
+}
+
+void import_audit_print_detailed(
+    const PE_IMPORT_AUDIT_REPORT* report
+) {
+    if (!report) return;
+
+    if (report->UnresolvedItemCount > 0) {
+        LOG_INFO("=== Import Audit: unresolved by DLL ===");
+
+        for (int i = 0; i < report->UnresolvedItemCount; i++) {
+            const char* dll = report->UnresolvedItems[i].DllName;
+
+            int already_printed = 0;
+            for (int j = 0; j < i; j++) {
+                if (same_string(report->UnresolvedItems[j].DllName, dll)) {
+                    already_printed = 1;
+                    break;
+                }
+            }
+
+            if (already_printed) {
+                continue;
+            }
+
+            int count = 0;
+            for (int k = 0; k < report->UnresolvedItemCount; k++) {
+                if (same_string(report->UnresolvedItems[k].DllName, dll)) {
+                    count++;
+                }
+            }
+
+            LOG_WARN("[%s] unresolved: %d", dll, count);
+
+            for (int k = 0; k < report->UnresolvedItemCount; k++) {
+                if (!same_string(report->UnresolvedItems[k].DllName, dll)) {
+                    continue;
+                }
+
+                const char* symbol = report->UnresolvedItems[k].SymbolName;
+                const char* category = import_audit_suggest_category(dll, symbol);
+
+                LOG_WARN("  - %-45s suggested: %s", symbol, category);
+            }
+        }
+    }
+
+    if (report->BlockerItemCount > 0) {
+        LOG_WARN("=== Import Audit: blocker details ===");
+
+        for (int i = 0; i < report->BlockerItemCount; i++) {
+            const char* dll = report->BlockerItems[i].DllName;
+            const char* symbol = report->BlockerItems[i].SymbolName;
+            const char* category = import_audit_suggest_category(dll, symbol);
+
+            LOG_WARN("  - %s!%s suggested: %s", dll, symbol, category);
+        }
+    }
 }
 
 static void add_audit_item(PE_IMPORT_AUDIT_REPORT* report,

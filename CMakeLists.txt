@@ -131,3 +131,6 @@ target_link_libraries(test_import_registry runtime m)
 
 add_executable(test_import_audit_sioctl tests/test_import_audit_sioctl.c)
 target_link_libraries(test_import_audit_sioctl runtime m)
+
+add_executable(test_import_audit_categories tests/test_import_audit_categories.c)
+target_link_libraries(test_import_audit_categories runtime m)
