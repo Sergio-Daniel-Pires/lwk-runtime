@@ -51,6 +51,16 @@ typedef struct _UNICODE_STRING {
 #define IRP_MJ_MAXIMUM_FUNCTION         28
 
 // ============================================
+// IOCTL helpers
+// ============================================
+#define METHOD_BUFFERED                 0
+#define METHOD_IN_DIRECT                1
+#define METHOD_OUT_DIRECT               2
+#define METHOD_NEITHER                  3
+
+#define IOCTL_METHOD(code)              ((code) & 0x3)
+
+// ============================================
 // I/O Status Block
 // ============================================
 typedef struct _IO_STATUS_BLOCK {

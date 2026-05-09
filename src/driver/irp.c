@@ -20,12 +20,17 @@ static void free_low32(void* ptr, size_t size) {
 
 typedef struct _IOCTL_INFO {
     ULONG IoControlCode;
+    ULONG Method;
+
     void* OriginalInputBuffer;
     ULONG InputBufferLength;
+
     void* OriginalOutputBuffer;
     ULONG OutputBufferLength;
+
     void* LowInputBuffer;
     void* LowOutputBuffer;
+
     size_t LowInputAllocSize;
     size_t LowOutputAllocSize;
 } IOCTL_INFO;
@@ -76,8 +81,17 @@ PIRP irp_create_device_control(ULONG IoControlCode,
 
     void* input_low = NULL;
     void* output_low = NULL;
-    size_t input_alloc_size = 128 * 128;
-    size_t output_alloc_size = 128 * 128;
+    ULONG method = IOCTL_METHOD(IoControlCode);
+
+    /*
+     * Debug/safety allocation.
+     *
+     * Some sample drivers dump/read buffers byte-by-byte. Keep this large
+     * enough to avoid page-boundary crashes while we are still improving
+     * exact Windows memory semantics.
+     */
+    size_t input_alloc_size = 1024 * 1024;
+    size_t output_alloc_size = 1024 * 1024;
 
     IOCTL_INFO* ioctl_info = (IOCTL_INFO*)alloc_low32(sizeof(IOCTL_INFO));
     if (!ioctl_info) {
@@ -86,22 +100,83 @@ PIRP irp_create_device_control(ULONG IoControlCode,
         return NULL;
     }
 
-    if (InputBuffer && InputBufferLength > 0) {
-        input_low = alloc_low32(input_alloc_size);
+    memset(ioctl_info, 0, sizeof(IOCTL_INFO));
+
+    if (method == METHOD_BUFFERED) {
+        /*
+         * METHOD_BUFFERED uses a single system buffer for both input and output.
+         * The input is copied into AssociatedIrp.SystemBuffer; the driver may
+         * overwrite the same buffer with output before completing the IRP.
+         */
+        size_t system_alloc_size = input_alloc_size;
+
+        if (output_alloc_size > system_alloc_size) {
+            system_alloc_size = output_alloc_size;
+        }
+
+        input_low = alloc_low32(system_alloc_size);
         if (!input_low) {
             free_low32(ioctl_info, sizeof(IOCTL_INFO));
             irp_free(irp);
-            LOG_ERROR("Failed to allocate low32 input buffer");
+            LOG_ERROR("Failed to allocate low32 METHOD_BUFFERED system buffer");
             return NULL;
         }
-        memset(input_low, 0, input_alloc_size);
-        memcpy(input_low, InputBuffer, InputBufferLength);
+
+        memset(input_low, 0, system_alloc_size);
+
+        if (InputBuffer && InputBufferLength > 0) {
+            memcpy(input_low, InputBuffer, InputBufferLength);
+        }
+
+        output_low = input_low;
+        input_alloc_size = system_alloc_size;
+        output_alloc_size = system_alloc_size;
+    } else {
+        /*
+         * Temporary fallback for non-buffered methods.
+         *
+         * This keeps the old behavior for METHOD_IN_DIRECT, METHOD_OUT_DIRECT
+         * and METHOD_NEITHER until they get proper per-method semantics.
+         */
+        if (InputBuffer && InputBufferLength > 0) {
+            input_low = alloc_low32(input_alloc_size);
+            if (!input_low) {
+                free_low32(ioctl_info, sizeof(IOCTL_INFO));
+                irp_free(irp);
+                LOG_ERROR("Failed to allocate low32 input buffer");
+                return NULL;
+            }
+
+            memset(input_low, 0, input_alloc_size);
+            memcpy(input_low, InputBuffer, InputBufferLength);
+        }
+
+        if (OutputBuffer && OutputBufferLength > 0) {
+            output_low = alloc_low32(output_alloc_size);
+            if (!output_low) {
+                if (input_low) free_low32(input_low, input_alloc_size);
+                free_low32(ioctl_info, sizeof(IOCTL_INFO));
+                irp_free(irp);
+                LOG_ERROR("Failed to allocate low32 output buffer");
+                return NULL;
+            }
+
+            memset(output_low, 0, output_alloc_size);
+        }
     }
 
-    // METHOD_BUFFERED: input and output share SystemBuffer
-    output_low = input_low;
+    LOG_DEBUG("input range:  %p - %p (%zu bytes)",
+              input_low,
+              input_low ? (char*)input_low + input_alloc_size : NULL,
+              input_alloc_size);
+
+    LOG_DEBUG("output range: %p - %p (%zu bytes)",
+              output_low,
+              output_low ? (char*)output_low + output_alloc_size : NULL,
+              output_alloc_size);
 
     ioctl_info->IoControlCode = IoControlCode;
+    ioctl_info->Method = method;
     ioctl_info->OriginalInputBuffer = InputBuffer;
     ioctl_info->InputBufferLength = InputBufferLength;
     ioctl_info->OriginalOutputBuffer = OutputBuffer;
@@ -113,7 +188,7 @@ PIRP irp_create_device_control(ULONG IoControlCode,
 
     irp->RuntimeContext = ioctl_info;
 
-    // runtime MDL for METHOD_IN_DIRECT
+    // Temporary runtime MDL for direct I/O paths.
     void* runtime_mdl = alloc_low32(512);
     if (runtime_mdl) {
         memset(runtime_mdl, 0, 512);
@@ -123,7 +198,12 @@ PIRP irp_create_device_control(ULONG IoControlCode,
     irp->MdlAddress = runtime_mdl;
 
     irp->AssociatedIrp.SystemBuffer = input_low;
-    irp->UserBuffer = NULL;
+
+    if (method == METHOD_BUFFERED) {
+        irp->UserBuffer = NULL;
+    } else {
+        irp->UserBuffer = output_low;
+    }
 
     PIO_STACK_LOCATION stack = irp->Tail.Overlay.CurrentStackLocation;
     stack->MajorFunction = IRP_MJ_DEVICE_CONTROL;
@@ -133,12 +213,8 @@ PIRP irp_create_device_control(ULONG IoControlCode,
     stack->OutputBufferLength = OutputBufferLength;
     stack->InputBufferLength = InputBufferLength;
     stack->IoControlCode = IoControlCode;
-    // stack->Type3InputBuffer = input_low;
 
-    LOG_DEBUG("input range:  %p - %p (%zu bytes)",
-              input_low, (char*)input_low + input_alloc_size, input_alloc_size);
-    LOG_DEBUG("output range: %p - %p (%zu bytes)",
-              output_low, (char*)output_low + output_alloc_size, output_alloc_size);
+    LOG_DEBUG("IOCTL method=%lu", method);
     LOG_DEBUG("Device control IRP created at %p (IOCTL info at %p)", irp, ioctl_info);
     return irp;
 }
@@ -185,9 +261,17 @@ void irp_free(PIRP Irp) {
     IOCTL_INFO* info = (IOCTL_INFO*)Irp->RuntimeContext;
 
     if (info) {
-        // Copy output back to caller's buffer from shared SystemBuffer
-        if (info->OriginalOutputBuffer && info->LowInputBuffer && info->OutputBufferLength > 0) {
-            memcpy(info->OriginalOutputBuffer, info->LowInputBuffer, info->OutputBufferLength);
+        // Copy output back to caller's buffer
+        if (info->OriginalOutputBuffer && info->OutputBufferLength > 0) {
+            if (info->Method == METHOD_BUFFERED && info->LowInputBuffer) {
+                memcpy(info->OriginalOutputBuffer,
+                       info->LowInputBuffer,
+                       info->OutputBufferLength);
+            } else if (info->LowOutputBuffer) {
+                memcpy(info->OriginalOutputBuffer,
+                       info->LowOutputBuffer,
+                       info->OutputBufferLength);
+            }
         }
 
         if (info->LowInputBuffer) {
@@ -197,6 +281,7 @@ void irp_free(PIRP Irp) {
         if (info->LowOutputBuffer && info->LowOutputBuffer != info->LowInputBuffer) {
             free_low32(info->LowOutputBuffer, info->LowOutputAllocSize);
         }
+
         free_low32(info, sizeof(IOCTL_INFO));
     }
 
@@ -224,6 +309,7 @@ void irp_print(PIRP Irp) {
     if (info) {
         LOG_INFO("  IOCTL Info:");
         LOG_INFO("    Code: 0x%08X", info->IoControlCode);
+        LOG_INFO("    Method: %lu", info->Method);
         LOG_INFO("    Input: %p (%lu bytes)", info->LowInputBuffer, info->InputBufferLength);
         LOG_INFO("    Output: %p (%lu bytes)", info->LowOutputBuffer, info->OutputBufferLength);
     }
