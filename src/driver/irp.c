@@ -2,6 +2,17 @@
 #include "driver/log.h"
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+
+static void* alloc_low32(size_t size) {
+    void* ptr = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    return (ptr == MAP_FAILED) ? NULL : ptr;
+}
+
+static void free_low32(void* ptr, size_t size) {
+    if (ptr) munmap(ptr, size);
+}
 
 // ============================================
 // IRP Management Implementation
@@ -9,11 +20,15 @@
 
 typedef struct _IOCTL_INFO {
     ULONG IoControlCode;
-    void* InputBuffer;
+    void* OriginalInputBuffer;
     ULONG InputBufferLength;
-    void* OutputBuffer;
+    void* OriginalOutputBuffer;
     ULONG OutputBufferLength;
+    void* LowInputBuffer;
+    void* LowOutputBuffer;
 } IOCTL_INFO;
+
+static void irp_free_impl(PIRP Irp);
 
 PIRP irp_create(void) {
     LOG_DEBUG("Creating new IRP");
@@ -36,6 +51,8 @@ PIRP irp_create(void) {
     irp->Cancel = 0;
     irp->CancelIrql = 0;
 
+    irp->RuntimeContext = NULL;
+
     PIO_STACK_LOCATION stack = (PIO_STACK_LOCATION)((char*)irp + sizeof(IRP));
     irp->Tail.Overlay.CurrentStackLocation = stack;
 
@@ -50,36 +67,67 @@ PIRP irp_create_device_control(ULONG IoControlCode,
                                ULONG OutputBufferLength) {
     LOG_DEBUG("Creating device control IRP (IOCTL: 0x%08X)", IoControlCode);
 
+    void irp_free(PIRP Irp);
+
     PIRP irp = irp_create();
     if (!irp) {
         return NULL;
     }
 
-    IOCTL_INFO* ioctl_info = (IOCTL_INFO*)malloc(sizeof(IOCTL_INFO));
+    void* input_low = NULL;
+    void* output_low = NULL;
+
+    IOCTL_INFO* ioctl_info = (IOCTL_INFO*)alloc_low32(sizeof(IOCTL_INFO));
     if (!ioctl_info) {
         free(irp);
         LOG_ERROR("Failed to allocate IOCTL info");
         return NULL;
     }
 
+    if (InputBuffer && InputBufferLength > 0) {
+        input_low = alloc_low32(InputBufferLength);
+        if (!input_low) {
+            free_low32(ioctl_info, sizeof(IOCTL_INFO));
+            irp_free(irp);
+            LOG_ERROR("Failed to allocate low32 input buffer");
+            return NULL;
+        }
+        memcpy(input_low, InputBuffer, InputBufferLength);
+    }
+
+    if (OutputBuffer && OutputBufferLength > 0) {
+        output_low = alloc_low32(OutputBufferLength);
+        if (!output_low) {
+            if (input_low) free_low32(input_low, InputBufferLength);
+            free_low32(ioctl_info, sizeof(IOCTL_INFO));
+            irp_free(irp);
+            LOG_ERROR("Failed to allocate low32 output buffer");
+            return NULL;
+        }
+        memset(output_low, 0, OutputBufferLength);
+    }
+
     ioctl_info->IoControlCode = IoControlCode;
-    ioctl_info->InputBuffer = InputBuffer;
+    ioctl_info->OriginalInputBuffer = InputBuffer;
     ioctl_info->InputBufferLength = InputBufferLength;
-    ioctl_info->OutputBuffer = OutputBuffer;
+    ioctl_info->OriginalOutputBuffer = OutputBuffer;
     ioctl_info->OutputBufferLength = OutputBufferLength;
+    ioctl_info->LowInputBuffer = input_low;
+    ioctl_info->LowOutputBuffer = output_low;
 
-    irp->UserBuffer = ioctl_info;
+    irp->RuntimeContext = ioctl_info;
 
-    // Allocate a minimal runtime MDL for METHOD_IN_DIRECT
-    // Real MDL is ~56 bytes on x64; alloc 512 for safety
-    void* runtime_mdl = malloc(512);
+    // runtime MDL for METHOD_IN_DIRECT
+    void* runtime_mdl = alloc_low32(512);
     if (runtime_mdl) {
         memset(runtime_mdl, 0, 512);
-        // MDL->StartVa at +0x18 (approximate, works for field access up to 512 bytes)
-        ((void**)runtime_mdl)[3] = OutputBuffer;  // offset +0x18 = StartVa / MappedSystemVa area
-        ((unsigned long*)runtime_mdl)[10] = OutputBufferLength;  // offset +0x28 = ByteCount area
+        ((void**)runtime_mdl)[3] = output_low;
+        ((unsigned long*)runtime_mdl)[10] = OutputBufferLength;
     }
     irp->MdlAddress = runtime_mdl;
+
+    irp->AssociatedIrp.SystemBuffer = input_low;
+    irp->UserBuffer = output_low;
 
     PIO_STACK_LOCATION stack = irp->Tail.Overlay.CurrentStackLocation;
     stack->MajorFunction = IRP_MJ_DEVICE_CONTROL;
@@ -89,10 +137,9 @@ PIRP irp_create_device_control(ULONG IoControlCode,
     stack->OutputBufferLength = OutputBufferLength;
     stack->InputBufferLength = InputBufferLength;
     stack->IoControlCode = IoControlCode;
-    stack->Type3InputBuffer = InputBuffer;
+    stack->Type3InputBuffer = input_low;
 
-    irp->AssociatedIrp.SystemBuffer = InputBuffer;
-
+    LOG_DEBUG("input_low=%p output_low=%p", input_low, output_low);
     LOG_DEBUG("Device control IRP created at %p (IOCTL info at %p)", irp, ioctl_info);
     return irp;
 }
@@ -103,17 +150,16 @@ NTSTATUS irp_get_device_control_info(PIRP Irp,
                                      ULONG* InputBufferLength,
                                      void** OutputBuffer,
                                      ULONG* OutputBufferLength) {
-    if (!Irp || !Irp->UserBuffer) {
+    IOCTL_INFO* ioctl_info = (IOCTL_INFO*)Irp->RuntimeContext;
+    if (!Irp || !ioctl_info) {
         LOG_ERROR("Invalid IRP or no IOCTL info");
         return STATUS_INVALID_PARAMETER;
     }
 
-    IOCTL_INFO* ioctl_info = (IOCTL_INFO*)Irp->UserBuffer;
-
     if (IoControlCode) *IoControlCode = ioctl_info->IoControlCode;
-    if (InputBuffer) *InputBuffer = ioctl_info->InputBuffer;
+    if (InputBuffer) *InputBuffer = ioctl_info->LowInputBuffer;
     if (InputBufferLength) *InputBufferLength = ioctl_info->InputBufferLength;
-    if (OutputBuffer) *OutputBuffer = ioctl_info->OutputBuffer;
+    if (OutputBuffer) *OutputBuffer = ioctl_info->LowOutputBuffer;
     if (OutputBufferLength) *OutputBufferLength = ioctl_info->OutputBufferLength;
 
     return STATUS_SUCCESS;
@@ -133,15 +179,24 @@ void irp_complete(PIRP Irp, NTSTATUS Status, ULONG Information) {
 }
 
 void irp_free(PIRP Irp) {
-    if (!Irp) {
-        return;
-    }
+    if (!Irp) return;
 
     LOG_DEBUG("Freeing IRP %p", Irp);
 
-    if (Irp->UserBuffer) {
-        free(Irp->UserBuffer);
+    IOCTL_INFO* info = (IOCTL_INFO*)Irp->RuntimeContext;
+
+    if (info) {
+        // Copy output back to caller's buffer
+        if (info->OriginalOutputBuffer && info->LowOutputBuffer && info->OutputBufferLength > 0) {
+            memcpy(info->OriginalOutputBuffer, info->LowOutputBuffer, info->OutputBufferLength);
+        }
+
+        if (info->LowInputBuffer) free_low32(info->LowInputBuffer, info->InputBufferLength);
+        if (info->LowOutputBuffer) free_low32(info->LowOutputBuffer, info->OutputBufferLength);
+        free_low32(info, sizeof(IOCTL_INFO));
     }
+
+    if (Irp->MdlAddress) free_low32(Irp->MdlAddress, 512);
 
     free(Irp);
 }
@@ -161,11 +216,11 @@ void irp_print(PIRP Irp) {
     LOG_INFO("  Cancel: %d, CancelIrql: %d", Irp->Cancel, Irp->CancelIrql);
     LOG_INFO("  UserBuffer: %p, MdlAddress: %p", Irp->UserBuffer, Irp->MdlAddress);
 
-    if (Irp->UserBuffer) {
-        IOCTL_INFO* info = (IOCTL_INFO*)Irp->UserBuffer;
+    IOCTL_INFO* info = (IOCTL_INFO*)Irp->RuntimeContext;
+    if (info) {
         LOG_INFO("  IOCTL Info:");
         LOG_INFO("    Code: 0x%08X", info->IoControlCode);
-        LOG_INFO("    Input: %p (%lu bytes)", info->InputBuffer, info->InputBufferLength);
-        LOG_INFO("    Output: %p (%lu bytes)", info->OutputBuffer, info->OutputBufferLength);
+        LOG_INFO("    Input: %p (%lu bytes)", info->LowInputBuffer, info->InputBufferLength);
+        LOG_INFO("    Output: %p (%lu bytes)", info->LowOutputBuffer, info->OutputBufferLength);
     }
 }

@@ -142,6 +142,7 @@ struct _IRP {
     void* CancelRoutine;                 // +0x68
     void* UserBuffer;                    // +0x70
     IRP_TAIL Tail;                       // +0x78
+    void* RuntimeContext;                 // runtime-only metadata pointer
 };
 
 typedef struct _IRP IRP, *PIRP;

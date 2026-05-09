@@ -91,6 +91,8 @@ NTSTATUS dispatch_irp(PDRIVER_OBJECT DriverObject,
         printf("[DBG]   IoControlCode    = 0x%08X\n", sp->IoControlCode);
         printf("[DBG]   Type3InputBuffer = %p\n", sp->Type3InputBuffer);
         printf("[DBG]   DeviceObject     = %p\n", (void*)sp->DeviceObject);
+        printf("[DBG]   SystemBuffer     = %p\n", Irp->AssociatedIrp.SystemBuffer);
+        printf("[DBG]   MdlAddress       = %p\n", Irp->MdlAddress);
         fflush(stdout);
     }
 

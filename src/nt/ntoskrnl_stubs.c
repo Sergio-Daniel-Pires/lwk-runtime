@@ -10,15 +10,10 @@
 #include "driver/irp.h"
 
 // DbgPrint stub
+__attribute__((ms_abi))
 int DbgPrint(const char* fmt, ...) {
-    va_list args;
-    va_start(args, fmt);
-
-    printf("[DbgPrint] ");
-    vprintf(fmt, args);
-    printf("\n");
-
-    va_end(args);
+    if (!fmt) return 0;
+    printf("[DbgPrint] %s\n", fmt);
     return 0;
 }
 
