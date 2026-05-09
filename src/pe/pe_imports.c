@@ -7,7 +7,7 @@
 #include <string.h>
 
 // Forward declarations for ntoskrnl stubs
-int DbgPrint(const char* fmt, ...);
+int DbgPrint(const char* fmt);
 void RtlInitUnicodeString(void* dst, const wchar_t* src);
 int KeGetCurrentIrql();
 int IoCreateDevice(void* DriverObject, unsigned long DeviceExtensionSize, void* DeviceName,
@@ -18,7 +18,7 @@ void IofCompleteRequest(void* Irp, unsigned char PriorityBoost);
 int IoDeleteDevice(void* DeviceObject);
 int IoDeleteSymbolicLink(void* SymbolicLinkName);
 void ProbeForRead(const void* Address, unsigned long Length, unsigned long Alignment);
-int __C_specific_handler(void* ExceptionRecord, void* EstablisherFrame, 
+int __C_specific_handler(void* ExceptionRecord, void* EstablisherFrame,
                          void* ContextRecord, void* DispatcherContext);
 void* IoAllocateMdl(void* VirtualAddress, unsigned long Length, int SecondaryBuffer,
                     int ChargeQuota, void* Irp);

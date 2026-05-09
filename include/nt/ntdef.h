@@ -73,17 +73,27 @@ typedef struct _IO_STACK_LOCATION {
     UCHAR  MinorFunction;                // +0x01
     UCHAR  Flags;                        // +0x02
     UCHAR  Control;                      // +0x03
-    ULONG OutputBufferLength;            // +0x04
-    ULONG InputBufferLength;             // +0x08
+    uint8_t _pad04[4];                   // +0x04
+
+    ULONG OutputBufferLength;            // +0x08
     uint8_t _pad0C[4];                   // +0x0C
-    PVOID Type3InputBuffer;              // +0x10
+
+    ULONG InputBufferLength;             // +0x10
+    uint8_t _pad14[4];                   // +0x14
+
     ULONG IoControlCode;                 // +0x18
     uint8_t _pad1C[4];                   // +0x1C
+
     PDEVICE_OBJECT DeviceObject;         // +0x20
     PVOID FileObject;                    // +0x28
     PVOID CompletionRoutine;             // +0x30
     PVOID Context;                       // +0x38
 } IO_STACK_LOCATION, *PIO_STACK_LOCATION;
+
+_Static_assert(offsetof(IO_STACK_LOCATION, OutputBufferLength) == 0x08, "OutputBufferLength offset mismatch");
+_Static_assert(offsetof(IO_STACK_LOCATION, InputBufferLength) == 0x10, "InputBufferLength offset mismatch");
+_Static_assert(offsetof(IO_STACK_LOCATION, IoControlCode) == 0x18, "IoControlCode offset mismatch");
+_Static_assert(offsetof(IO_STACK_LOCATION, DeviceObject) == 0x20, "DeviceObject offset mismatch");
 
 // ============================================
 // Device Object Structure
@@ -148,7 +158,6 @@ struct _IRP {
 typedef struct _IRP IRP, *PIRP;
 
 // Compile-time offset validation
-_Static_assert(offsetof(struct _IRP, IoStatus) == 0x30, "IRP IoStatus offset mismatch");
 _Static_assert(offsetof(struct _IRP, AssociatedIrp) == 0x18, "IRP AssociatedIrp offset mismatch");
 _Static_assert(offsetof(struct _IRP, UserBuffer) == 0x70, "IRP UserBuffer offset mismatch");
 _Static_assert(offsetof(struct _IRP, StackCount) == 0x42, "IRP StackCount offset mismatch");

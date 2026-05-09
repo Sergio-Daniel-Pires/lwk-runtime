@@ -81,6 +81,10 @@ NTSTATUS dispatch_irp(PDRIVER_OBJECT DriverObject,
     LOG_INFO("Invoking driver dispatch: MajorFunction=%d Handler=%p", MajorFunction, handler);
     LOG_DEBUG("Calling handler %p for IRP %p", handler, Irp);
 
+    if (Irp->Tail.Overlay.CurrentStackLocation) {
+        Irp->Tail.Overlay.CurrentStackLocation->DeviceObject = DeviceObject;
+    }
+
     // Dump stack location for debugging
     if (Irp->Tail.Overlay.CurrentStackLocation) {
         PIO_STACK_LOCATION sp = Irp->Tail.Overlay.CurrentStackLocation;
@@ -89,7 +93,7 @@ NTSTATUS dispatch_irp(PDRIVER_OBJECT DriverObject,
         printf("[DBG]   OutputBufferLen  = %u (0x%X)\n", sp->OutputBufferLength, sp->OutputBufferLength);
         printf("[DBG]   InputBufferLen   = %u (0x%X)\n", sp->InputBufferLength, sp->InputBufferLength);
         printf("[DBG]   IoControlCode    = 0x%08X\n", sp->IoControlCode);
-        printf("[DBG]   Type3InputBuffer = %p\n", sp->Type3InputBuffer);
+        // printf("[DBG]   Type3InputBuffer = %p\n", sp->Type3InputBuffer);
         printf("[DBG]   DeviceObject     = %p\n", (void*)sp->DeviceObject);
         printf("[DBG]   SystemBuffer     = %p\n", Irp->AssociatedIrp.SystemBuffer);
         printf("[DBG]   MdlAddress       = %p\n", Irp->MdlAddress);

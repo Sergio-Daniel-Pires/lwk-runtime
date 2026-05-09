@@ -11,9 +11,29 @@
 
 // DbgPrint stub
 __attribute__((ms_abi))
-int DbgPrint(const char* fmt, ...) {
+int DbgPrint(const char* fmt) {
     if (!fmt) return 0;
-    printf("[DbgPrint] %s\n", fmt);
+
+    if ((fmt[0] == '.' && fmt[1] == '\0') ||
+        (fmt[0] == '%' && fmt[1] == 'c' && fmt[2] == '\0')) {
+        return 0;
+    }
+
+    fprintf(stderr, "[DbgPrint] fmt=%p text=\"", (void*)fmt);
+
+    for (int i = 0; i < 200; i++) {
+        unsigned char c = ((const unsigned char*)fmt)[i];
+        if (c == 0) break;
+
+        if (c >= 32 && c <= 126) {
+            fputc(c, stderr);
+        } else {
+            fprintf(stderr, "\\x%02x", c);
+        }
+    }
+
+    fprintf(stderr, "\"\n");
+    fflush(stderr);
     return 0;
 }
 
@@ -56,34 +76,34 @@ int IoCreateDevice(
     int Exclusive,           // IN: Exclusive device
     void** DeviceObject      // OUT: Created device object
 ) {
-    printf("[IoCreateDevice] Creating device object (Type: 0x%lx, Char: 0x%lx)\n", 
+    printf("[IoCreateDevice] Creating device object (Type: 0x%lx, Char: 0x%lx)\n",
            DeviceType, DeviceCharacteristics);
-    
+
     // Create the device object using our device management system
     PDEVICE_OBJECT device = device_create((PDRIVER_OBJECT)DriverObject, DeviceExtensionSize);
     if (!device) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    
+
     // Set device type and characteristics
     device->Flags = 0;
     device->Characteristics = DeviceCharacteristics;
-    
+
     // Attach device to driver
     NTSTATUS status = device_attach_to_driver((PDRIVER_OBJECT)DriverObject, device);
     if (!NT_SUCCESS(status)) {
         device_destroy(device);
         return status;
     }
-    
+
     // Set output parameter
     if (DeviceObject) {
         *DeviceObject = device;
     }
-    
-    printf("[IoCreateDevice] Device created at %p (Extension: %p)\n", 
+
+    printf("[IoCreateDevice] Device created at %p (Extension: %p)\n",
            device, device->DeviceExtension);
-    
+
     return STATUS_SUCCESS;
 }
 
@@ -105,9 +125,9 @@ void IofCompleteRequest(
     void* Irp,               // IN: I/O request packet
     unsigned char PriorityBoost // IN: Priority boost
 ) {
-    printf("[IofCompleteRequest] Completing IRP %p (PriorityBoost: %u)\n", 
+    printf("[IofCompleteRequest] Completing IRP %p (PriorityBoost: %u)\n",
            Irp, PriorityBoost);
-    
+
     // Complete the IRP using our IRP management system
     if (Irp) {
         PIRP real_irp = (PIRP)Irp;
@@ -120,12 +140,12 @@ void IofCompleteRequest(
 __attribute__((ms_abi))
 int IoDeleteDevice(void* DeviceObject) {
     printf("[IoDeleteDevice] Deleting device object %p\n", DeviceObject);
-    
+
     // Use device management system to properly destroy the device
     if (DeviceObject) {
         device_destroy((PDEVICE_OBJECT)DeviceObject);
     }
-    
+
     return 0; // STATUS_SUCCESS
 }
 

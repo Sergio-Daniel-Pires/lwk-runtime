@@ -112,7 +112,7 @@ int main() {
     }
 
     if (irp->IoStatus.Status != STATUS_SUCCESS) {
-        LOG_WARN("IoStatus.Status = 0x%08X (expected 0x%08X) -- pending IOCTL offset fix",
+        LOG_WARN("IoStatus.Status = 0x%08X (expected 0x%08X)",
                   irp->IoStatus.Status, STATUS_SUCCESS);
     } else {
         LOG_INFO("PASS: IoStatus.Status == STATUS_SUCCESS");
