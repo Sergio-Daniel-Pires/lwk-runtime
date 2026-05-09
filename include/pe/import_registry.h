@@ -1,0 +1,30 @@
+#ifndef PE_IMPORT_REGISTRY_H
+#define PE_IMPORT_REGISTRY_H
+
+#include <stddef.h>
+
+typedef enum _IMPORT_RESOLUTION_KIND {
+    IMPORT_RESOLVED_REAL,
+    IMPORT_STUB_IMPLEMENTED,
+    IMPORT_STUB_NOOP,
+    IMPORT_STUB_FAILURE,
+    IMPORT_STUB_INSTRUMENTED,
+    IMPORT_UNRESOLVED,
+    IMPORT_BLOCKER
+} IMPORT_RESOLUTION_KIND;
+
+typedef struct _IMPORT_REGISTRY_ENTRY {
+    const char* DllName;
+    const char* SymbolName;
+    void* Address;
+    IMPORT_RESOLUTION_KIND Kind;
+} IMPORT_REGISTRY_ENTRY;
+
+const IMPORT_REGISTRY_ENTRY* import_registry_lookup(
+    const char* dll_name,
+    const char* symbol_name
+);
+
+const char* import_resolution_kind_to_string(IMPORT_RESOLUTION_KIND kind);
+
+#endif

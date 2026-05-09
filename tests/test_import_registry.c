@@ -1,0 +1,48 @@
+#include "pe/import_registry.h"
+#include "driver/log.h"
+#include <stdio.h>
+
+int main(void) {
+    log_set_level(LOG_LEVEL_WARN);
+
+    const IMPORT_REGISTRY_ENTRY* e;
+
+    e = import_registry_lookup("ntoskrnl.exe", "DbgPrint");
+    if (!e) { printf("FAIL: DbgPrint not found\n"); return 1; }
+    if (!e->Address) { printf("FAIL: DbgPrint has NULL address\n"); return 1; }
+    if (e->Kind != IMPORT_STUB_IMPLEMENTED) {
+        printf("FAIL: DbgPrint kind not stub_implemented\n"); return 1;
+    }
+
+    e = import_registry_lookup("ntoskrnl.exe", "IoCreateDevice");
+    if (!e) { printf("FAIL: IoCreateDevice not found\n"); return 1; }
+    if (!e->Address) { printf("FAIL: IoCreateDevice has NULL address\n"); return 1; }
+
+    e = import_registry_lookup("ntoskrnl.exe", "MmMapLockedPagesSpecifyCache");
+    if (!e) { printf("FAIL: MmMapLockedPagesSpecifyCache not found\n"); return 1; }
+    if (!e->Address) {
+        printf("FAIL: MmMapLockedPagesSpecifyCache has NULL address\n"); return 1;
+    }
+
+    e = import_registry_lookup("ntoskrnl.exe", "strcmp");
+    if (!e) { printf("FAIL: strcmp not found\n"); return 1; }
+    if (!e->Address) { printf("FAIL: strcmp has NULL address\n"); return 1; }
+    if (e->Kind != IMPORT_RESOLVED_REAL) {
+        printf("FAIL: strcmp kind not resolved_real\n"); return 1;
+    }
+
+    e = import_registry_lookup("ntoskrnl.exe", "KeBugCheckEx");
+    if (!e) { printf("FAIL: KeBugCheckEx not found\n"); return 1; }
+    if (e->Kind != IMPORT_BLOCKER) {
+        printf("FAIL: KeBugCheckEx kind not blocker\n"); return 1;
+    }
+
+    e = import_registry_lookup("ntoskrnl.exe", "DefinitelyMissing999");
+    if (e) { printf("FAIL: missing symbol should return NULL\n"); return 1; }
+
+    e = import_registry_lookup("nonexistent.dll", "DbgPrint");
+    if (e) { printf("FAIL: wrong DLL should return NULL\n"); return 1; }
+
+    printf("PASS\n");
+    return 0;
+}

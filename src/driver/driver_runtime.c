@@ -4,6 +4,7 @@
 #include "driver/irp.h"
 #include "driver/log.h"
 #include "nt/ioctl_decode.h"
+#include "pe/import_audit.h"
 #include <string.h>
 
 NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
@@ -31,10 +32,13 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
         return STATUS_UNSUCCESSFUL;
     }
 
-    if (pe_resolve_imports(&Runtime->Image) != 0) {
+    PE_IMPORT_AUDIT_REPORT report;
+    if (pe_resolve_imports_ex(&Runtime->Image, &report, 0) != 0) {
+        import_audit_print(&report);
         LOG_ERROR("pe_resolve_imports failed");
         return STATUS_UNSUCCESSFUL;
     }
+    import_audit_print(&report);
 
     dispatch_initialize(&Runtime->DriverObject);
 

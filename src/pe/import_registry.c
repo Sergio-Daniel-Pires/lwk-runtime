@@ -1,0 +1,149 @@
+#include "pe/import_registry.h"
+#include <string.h>
+#include <wchar.h>
+
+extern int DbgPrint(const char* fmt);
+extern void RtlInitUnicodeString(void* dst, const void* src);
+extern int KeGetCurrentIrql(void);
+extern int IoCreateDevice(void* DriverObject, unsigned long DeviceExtensionSize,
+                          void* DeviceName, unsigned long DeviceType,
+                          unsigned long DeviceCharacteristics,
+                          int Exclusive, void** DeviceObject);
+extern int IoCreateSymbolicLink(void* SymbolicLinkName, void* DeviceName);
+extern void IofCompleteRequest(void* Irp, unsigned char PriorityBoost);
+extern int IoDeleteDevice(void* DeviceObject);
+extern int IoDeleteSymbolicLink(void* SymbolicLinkName);
+extern void ProbeForRead(const void* Address, unsigned long Length, unsigned long Alignment);
+extern int __C_specific_handler(void* ExceptionRecord, void* EstablisherFrame,
+                                void* ContextRecord, void* DispatcherContext);
+extern void* IoAllocateMdl(void* VirtualAddress, unsigned long Length,
+                           int SecondaryBuffer, int ChargeQuota, void* Irp);
+extern void IoFreeMdl(void* Mdl);
+extern int MmProbeAndLockPages(void* Mdl, int AccessMode, int Operation);
+extern void MmUnlockPages(void* Mdl);
+extern void* MmMapLockedPagesSpecifyCache(void* Mdl, int AccessMode, void* MemoryType,
+                                          int CacheType, void* RequestedAddress,
+                                          unsigned long BugCheckOnFailure,
+                                          unsigned long Priority);
+
+static IMPORT_REGISTRY_ENTRY g_imports[] = {
+    {"ntoskrnl.exe", "DbgPrint", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "RtlInitUnicodeString", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeGetCurrentIrql", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "IoCreateDevice", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "IoCreateSymbolicLink", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "IofCompleteRequest", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "IoDeleteDevice", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "IoDeleteSymbolicLink", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ProbeForRead", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "__C_specific_handler", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "IoAllocateMdl", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "IoFreeMdl", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "MmProbeAndLockPages", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "MmUnlockPages", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "MmMapLockedPagesSpecifyCache", NULL, IMPORT_STUB_IMPLEMENTED},
+
+    {"ntoskrnl.exe", "strcmp", NULL, IMPORT_RESOLVED_REAL},
+    {"ntoskrnl.exe", "strlen", NULL, IMPORT_RESOLVED_REAL},
+    {"ntoskrnl.exe", "wcslen", NULL, IMPORT_RESOLVED_REAL},
+    {"ntoskrnl.exe", "memcpy", NULL, IMPORT_RESOLVED_REAL},
+    {"ntoskrnl.exe", "memset", NULL, IMPORT_RESOLVED_REAL},
+    {"ntoskrnl.exe", "strchr", NULL, IMPORT_RESOLVED_REAL},
+
+    {"ntoskrnl.exe", "KeBugCheckEx", NULL, IMPORT_BLOCKER},
+    {"ntoskrnl.exe", "ZwTerminateProcess", NULL, IMPORT_BLOCKER},
+    {"ntoskrnl.exe", "IoCreateFileEx", NULL, IMPORT_STUB_FAILURE},
+    {"ntoskrnl.exe", "ZwQuerySystemInformation", NULL, IMPORT_STUB_FAILURE},
+    {"ntoskrnl.exe", "ObReferenceObjectByHandle", NULL, IMPORT_STUB_FAILURE},
+    {"ntoskrnl.exe", "ExAllocatePoolWithTag", NULL, IMPORT_STUB_FAILURE},
+
+    {"cng.sys", "BCryptVerifySignature", NULL, IMPORT_BLOCKER},
+    {"cng.sys", "BCryptImportKeyPair", NULL, IMPORT_STUB_INSTRUMENTED},
+
+    {NULL, NULL, NULL, IMPORT_UNRESOLVED}
+};
+
+static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
+    if (e->DllName && strcmp(e->DllName, "ntoskrnl.exe") == 0 && e->SymbolName) {
+        if (strcmp(e->SymbolName, "DbgPrint") == 0)
+            e->Address = (void*)&DbgPrint;
+        else if (strcmp(e->SymbolName, "RtlInitUnicodeString") == 0)
+            e->Address = (void*)&RtlInitUnicodeString;
+        else if (strcmp(e->SymbolName, "KeGetCurrentIrql") == 0)
+            e->Address = (void*)&KeGetCurrentIrql;
+        else if (strcmp(e->SymbolName, "IoCreateDevice") == 0)
+            e->Address = (void*)&IoCreateDevice;
+        else if (strcmp(e->SymbolName, "IoCreateSymbolicLink") == 0)
+            e->Address = (void*)&IoCreateSymbolicLink;
+        else if (strcmp(e->SymbolName, "IofCompleteRequest") == 0)
+            e->Address = (void*)&IofCompleteRequest;
+        else if (strcmp(e->SymbolName, "IoDeleteDevice") == 0)
+            e->Address = (void*)&IoDeleteDevice;
+        else if (strcmp(e->SymbolName, "IoDeleteSymbolicLink") == 0)
+            e->Address = (void*)&IoDeleteSymbolicLink;
+        else if (strcmp(e->SymbolName, "ProbeForRead") == 0)
+            e->Address = (void*)&ProbeForRead;
+        else if (strcmp(e->SymbolName, "__C_specific_handler") == 0)
+            e->Address = (void*)&__C_specific_handler;
+        else if (strcmp(e->SymbolName, "IoAllocateMdl") == 0)
+            e->Address = (void*)&IoAllocateMdl;
+        else if (strcmp(e->SymbolName, "IoFreeMdl") == 0)
+            e->Address = (void*)&IoFreeMdl;
+        else if (strcmp(e->SymbolName, "MmProbeAndLockPages") == 0)
+            e->Address = (void*)&MmProbeAndLockPages;
+        else if (strcmp(e->SymbolName, "MmUnlockPages") == 0)
+            e->Address = (void*)&MmUnlockPages;
+        else if (strcmp(e->SymbolName, "MmMapLockedPagesSpecifyCache") == 0)
+            e->Address = (void*)&MmMapLockedPagesSpecifyCache;
+        else if (strcmp(e->SymbolName, "strcmp") == 0)
+            e->Address = (void*)&strcmp;
+        else if (strcmp(e->SymbolName, "strlen") == 0)
+            e->Address = (void*)&strlen;
+        else if (strcmp(e->SymbolName, "wcslen") == 0)
+            e->Address = (void*)&wcslen;
+        else if (strcmp(e->SymbolName, "memcpy") == 0)
+            e->Address = (void*)&memcpy;
+        else if (strcmp(e->SymbolName, "memset") == 0)
+            e->Address = (void*)&memset;
+        else if (strcmp(e->SymbolName, "strchr") == 0)
+            e->Address = (void*)&strchr;
+    }
+}
+
+static int g_initialized = 0;
+
+const IMPORT_REGISTRY_ENTRY* import_registry_lookup(
+    const char* dll_name,
+    const char* symbol_name
+) {
+    if (!dll_name || !symbol_name) return NULL;
+
+    if (!g_initialized) {
+        for (IMPORT_REGISTRY_ENTRY* e = g_imports; e->DllName != NULL; e++) {
+            init_registry_entry(e);
+        }
+        g_initialized = 1;
+    }
+
+    for (IMPORT_REGISTRY_ENTRY* e = g_imports; e->DllName != NULL; e++) {
+        if (strcmp(e->DllName, dll_name) == 0 &&
+            strcmp(e->SymbolName, symbol_name) == 0) {
+            return e;
+        }
+    }
+
+    return NULL;
+}
+
+const char* import_resolution_kind_to_string(IMPORT_RESOLUTION_KIND kind) {
+    switch (kind) {
+        case IMPORT_RESOLVED_REAL:       return "resolved_real";
+        case IMPORT_STUB_IMPLEMENTED:    return "stub_implemented";
+        case IMPORT_STUB_NOOP:           return "stub_noop";
+        case IMPORT_STUB_FAILURE:        return "stub_failure";
+        case IMPORT_STUB_INSTRUMENTED:   return "stub_instrumented";
+        case IMPORT_UNRESOLVED:          return "unresolved";
+        case IMPORT_BLOCKER:             return "blocker";
+        default:                         return "unknown";
+    }
+}

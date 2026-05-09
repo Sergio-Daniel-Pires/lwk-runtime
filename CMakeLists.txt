@@ -126,5 +126,8 @@ target_link_libraries(test_driver_runtime_api runtime m)
 add_executable(test_runtime_mdl_helpers tests/test_runtime_mdl_helpers.c)
 target_link_libraries(test_runtime_mdl_helpers runtime m)
 
-    runtime
-)
+add_executable(test_import_registry tests/test_import_registry.c)
+target_link_libraries(test_import_registry runtime m)
+
+add_executable(test_import_audit_sioctl tests/test_import_audit_sioctl.c)
+target_link_libraries(test_import_audit_sioctl runtime m)
