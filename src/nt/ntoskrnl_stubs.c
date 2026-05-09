@@ -8,6 +8,7 @@
 #include "nt/ntdef.h"
 #include "driver/device.h"
 #include "driver/irp.h"
+#include "driver/mdl.h"
 
 // DbgPrint stub
 __attribute__((ms_abi))
@@ -192,28 +193,13 @@ void* IoAllocateMdl(
     int ChargeQuota,         // IN: Charge quota flag
     void* Irp                // IN: Optional IRP
 ) {
-    printf("[IoAllocateMdl] VA=%p Length=%lu MDL alloc\n", VirtualAddress, Length);
-
-    // Allocate realistic MDL struct (~56 bytes minimum on x64)
-    void* mdl = malloc(256);
+    void* mdl = malloc(RUNTIME_MDL_SIZE);
     if (!mdl) return NULL;
-    memset(mdl, 0, 256);
 
-    // MDL layout (simplified):
-    // +0x00: Next (PVOID)
-    // +0x08: Size (CSHORT)
-    // +0x0A: MdlFlags (CSHORT)
-    // +0x10: Process (PVOID)
-    // +0x18: MappedSystemVa (PVOID) — set by MmMapLockedPagesSpecifyCache
-    // +0x20: StartVa (PVOID)
-    // +0x28: ByteCount (ULONG)
-    // +0x2C: ByteOffset (ULONG)
-    *(void**)((char*)mdl + 0x18) = VirtualAddress;       // Store for MmMapLockedPagesSpecifyCache
-    *(void**)((char*)mdl + 0x20) = VirtualAddress;        // StartVa
-    *(unsigned long*)((char*)mdl + 0x28) = Length;       // ByteCount
+    mdl_runtime_init(mdl, VirtualAddress, Length);
 
-    short* size = (short*)((char*)mdl + 0x08);
-    *size = 56;  // MDL size
+    printf("[IoAllocateMdl] VA=%p Length=%lu MDL=%p\n",
+           VirtualAddress, Length, mdl);
 
     return mdl;
 }
@@ -233,11 +219,7 @@ int MmProbeAndLockPages(
     int Operation            // IN: Operation
 ) {
     printf("[MmProbeAndLockPages] MDL=%p, Mode=%d, Op=%d\n", Mdl, AccessMode, Operation);
-    // Set MDL_PAGES_LOCKED flag at +0x0A
-    if (Mdl) {
-        short* flags = (short*)((char*)Mdl + 0x0A);
-        *flags |= 0x01;  // MDL_PAGES_LOCKED
-    }
+    mdl_runtime_set_pages_locked(Mdl);
     return 0;  // STATUS_SUCCESS
 }
 
@@ -245,6 +227,7 @@ int MmProbeAndLockPages(
 __attribute__((ms_abi))
 void MmUnlockPages(void* Mdl) {
     printf("[MmUnlockPages] Unlocking MDL %p\n", Mdl);
+    mdl_runtime_clear_pages_locked(Mdl);
 }
 
 // MmMapLockedPagesSpecifyCache stub
@@ -259,9 +242,8 @@ void* MmMapLockedPagesSpecifyCache(
     unsigned long Priority   // IN: Priority
 ) {
     if (Mdl) {
-        void* va = *(void**)((char*)Mdl + 0x18);
-        ULONG byte_count = *(ULONG*)((char*)Mdl + 0x28);
-        *(void**)((char*)Mdl + 0x18) = va;  // Set MappedSystemVa
+        void* va = mdl_runtime_get_mapped_system_va(Mdl);
+        ULONG byte_count = mdl_runtime_get_byte_count(Mdl);
         printf("[MmMapLockedPagesSpecifyCache] MDL=%p Returning VA=%p ByteCount=%lu\n",
                Mdl, va, (unsigned long)byte_count);
         return va;

@@ -1,5 +1,6 @@
 #include "nt/ntdef.h"
 #include "driver/irp.h"
+#include "driver/mdl.h"
 #include "driver/log.h"
 #include <stdio.h>
 
@@ -30,7 +31,7 @@ int main(void) {
         return 1;
     }
 
-    ULONG mdl_byte_count = *(ULONG*)((char*)irp->MdlAddress + 0x28);
+    ULONG mdl_byte_count = mdl_runtime_get_byte_count(irp->MdlAddress);
     printf("MDL ByteCount=%lu (expected %zu)\n",
            (unsigned long)mdl_byte_count, sizeof(output));
 
@@ -41,7 +42,7 @@ int main(void) {
         return 1;
     }
 
-    void* mapped_va = *(void**)((char*)irp->MdlAddress + 0x18);
+    void* mapped_va = mdl_runtime_get_mapped_system_va(irp->MdlAddress);
     if (!mapped_va) {
         printf("FAIL: MDL MappedSystemVa is NULL\n");
         irp_free(irp);

@@ -2,6 +2,7 @@
 #include "nt/ioctl_decode.h"
 #include "nt/ntstatus_decode.h"
 #include "driver/log.h"
+#include "driver/mdl.h"
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -16,12 +17,6 @@ static void free_low32(void* ptr, size_t size) {
     if (ptr) munmap(ptr, size);
 }
 
-static void mdl_runtime_init(void* mdl, void* buffer, ULONG byte_count) {
-    memset(mdl, 0, 512);
-    *(void**)((char*)mdl + 0x18) = buffer;
-    *(void**)((char*)mdl + 0x20) = buffer;
-    *(ULONG*)((char*)mdl + 0x28) = byte_count;
-}
 
 // ============================================
 // IRP Management Implementation
@@ -204,11 +199,7 @@ PIRP irp_create_device_control(ULONG IoControlCode,
 
     irp->RuntimeContext = ioctl_info;
 
-    // Temporary runtime MDL for direct I/O paths.
-    // The MDL exposes the logical buffer size (OutputBufferLength), not the
-    // internal allocation size. The driver uses MDL->ByteCount to determine
-    // how many bytes are available for Direct I/O.
-    void* runtime_mdl = alloc_low32(512);
+    void* runtime_mdl = alloc_low32(RUNTIME_MDL_SIZE);
     if (runtime_mdl) {
         mdl_runtime_init(runtime_mdl, output_low, OutputBufferLength);
         LOG_DEBUG("runtime MDL:");
@@ -310,7 +301,7 @@ void irp_free(PIRP Irp) {
         free_low32(info, sizeof(IOCTL_INFO));
     }
 
-    if (Irp->MdlAddress) free_low32(Irp->MdlAddress, 512);
+    if (Irp->MdlAddress) free_low32(Irp->MdlAddress, RUNTIME_MDL_SIZE);
 
     free(Irp);
 }

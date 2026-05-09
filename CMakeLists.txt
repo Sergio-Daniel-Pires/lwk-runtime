@@ -123,5 +123,8 @@ target_link_libraries(test_ntstatus_decode runtime m)
 add_executable(test_driver_runtime_api tests/test_driver_runtime_api.c)
 target_link_libraries(test_driver_runtime_api runtime m)
 
+add_executable(test_runtime_mdl_helpers tests/test_runtime_mdl_helpers.c)
+target_link_libraries(test_runtime_mdl_helpers runtime m)
+
     runtime
 )
