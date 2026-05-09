@@ -9,13 +9,13 @@ lib/
 *.dll
 *.sys
 ./vscode
+*.md
 
 # VS Code specific
 .vscode/ipch/
 .vscode/.cmaketools.json
 .vscode/launch.json
 .vscode/tasks.json
-# Note: Mantemos settings.json para compartilhar a configuração do clangd
 
 # Language Server (clangd)
 .clangd/

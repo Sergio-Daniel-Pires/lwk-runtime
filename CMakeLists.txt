@@ -146,3 +146,16 @@ target_link_libraries(test_file_stubs runtime m)
 
 add_executable(test_time_stubs tests/test_time_stubs.c)
 target_link_libraries(test_time_stubs runtime m)
+
+set(TARGET_DRIVER_PATH "${CMAKE_SOURCE_DIR}/data/drivers/target_driver.sys")
+if(EXISTS "${TARGET_DRIVER_PATH}")
+    add_executable(test_import_audit_target_driver tests/test_import_audit_target_driver.c)
+
+    target_link_libraries(test_import_audit_target_driver runtime)
+
+    target_compile_definitions(test_import_audit_target_driver PRIVATE
+        TARGET_DRIVER_PATH="${TARGET_DRIVER_PATH}"
+    )
+else()
+    message(STATUS "target_driver.sys not found; skipping target driver import audit test")
+endif()
