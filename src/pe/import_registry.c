@@ -3,6 +3,7 @@
 #include "nt/pool_stubs.h"
 #include "nt/file_stubs.h"
 #include "nt/time_stubs.h"
+#include "nt/trap_stubs.h"
 #include <string.h>
 #include <wchar.h>
 
@@ -58,8 +59,8 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "memset", NULL, IMPORT_RESOLVED_REAL},
     {"ntoskrnl.exe", "strchr", NULL, IMPORT_RESOLVED_REAL},
 
-    {"ntoskrnl.exe", "KeBugCheckEx", NULL, IMPORT_BLOCKER},
-    {"ntoskrnl.exe", "ZwTerminateProcess", NULL, IMPORT_BLOCKER},
+    {"ntoskrnl.exe", "KeBugCheckEx", NULL, IMPORT_STUB_SAFETY_TRAP},
+    {"ntoskrnl.exe", "ZwTerminateProcess", NULL, IMPORT_STUB_SAFETY_TRAP},
     {"ntoskrnl.exe", "IoCreateFileEx", NULL, IMPORT_STUB_FAILURE},
     {"ntoskrnl.exe", "ZwQuerySystemInformation", NULL, IMPORT_STUB_FAILURE},
     {"ntoskrnl.exe", "ObReferenceObjectByHandle", NULL, IMPORT_STUB_FAILURE},
@@ -141,6 +142,10 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&memset;
         else if (strcmp(e->SymbolName, "strchr") == 0)
             e->Address = (void*)&strchr;
+        else if (strcmp(e->SymbolName, "KeBugCheckEx") == 0)
+            e->Address = (void*)&KeBugCheckEx;
+        else if (strcmp(e->SymbolName, "ZwTerminateProcess") == 0)
+            e->Address = (void*)&ZwTerminateProcess;
         else if (strcmp(e->SymbolName, "ExFreePoolWithTag") == 0)
             e->Address = (void*)&ExFreePoolWithTag;
         else if (strcmp(e->SymbolName, "ZwClose") == 0)
@@ -206,6 +211,7 @@ const char* import_resolution_kind_to_string(IMPORT_RESOLUTION_KIND kind) {
         case IMPORT_STUB_NOOP:           return "stub_noop";
         case IMPORT_STUB_FAILURE:        return "stub_failure";
         case IMPORT_STUB_INSTRUMENTED:   return "stub_instrumented";
+        case IMPORT_STUB_SAFETY_TRAP:    return "safety_trap";
         case IMPORT_UNRESOLVED:          return "unresolved";
         case IMPORT_BLOCKER:             return "blocker";
         default:                         return "unknown";

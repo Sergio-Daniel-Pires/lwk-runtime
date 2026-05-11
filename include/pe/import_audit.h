@@ -20,6 +20,7 @@ typedef struct _PE_IMPORT_AUDIT_REPORT {
     int StubNoop;
     int StubFailure;
     int StubInstrumented;
+    int SafetyTraps;
     int Unresolved;
     int Blockers;
 

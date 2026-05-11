@@ -33,8 +33,20 @@ int main(void) {
 
     e = import_registry_lookup("ntoskrnl.exe", "KeBugCheckEx");
     if (!e) { printf("FAIL: KeBugCheckEx not found\n"); return 1; }
-    if (e->Kind != IMPORT_BLOCKER) {
-        printf("FAIL: KeBugCheckEx kind not blocker\n"); return 1;
+    if (e->Kind != IMPORT_STUB_SAFETY_TRAP) {
+        printf("FAIL: KeBugCheckEx kind not safety_trap\n"); return 1;
+    }
+    if (!e->Address) {
+        printf("FAIL: KeBugCheckEx has NULL address\n"); return 1;
+    }
+
+    e = import_registry_lookup("ntoskrnl.exe", "ZwTerminateProcess");
+    if (!e) { printf("FAIL: ZwTerminateProcess not found\n"); return 1; }
+    if (e->Kind != IMPORT_STUB_SAFETY_TRAP) {
+        printf("FAIL: ZwTerminateProcess kind not safety_trap\n"); return 1;
+    }
+    if (!e->Address) {
+        printf("FAIL: ZwTerminateProcess has NULL address\n"); return 1;
     }
 
     e = import_registry_lookup("ntoskrnl.exe", "DefinitelyMissing999");

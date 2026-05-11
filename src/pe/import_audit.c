@@ -19,6 +19,7 @@ void import_audit_print(const PE_IMPORT_AUDIT_REPORT* report) {
     LOG_INFO("  stub_noop:         %d", report->StubNoop);
     LOG_INFO("  stub_failure:      %d", report->StubFailure);
     LOG_INFO("  stub_instrumented: %d", report->StubInstrumented);
+    LOG_INFO("  safety_traps:      %d", report->SafetyTraps);
     LOG_INFO("  blockers:          %d", report->Blockers);
     LOG_INFO("  unresolved:        %d", report->Unresolved);
     LOG_INFO("  safe_to_call_driverentry: %s",
@@ -335,6 +336,12 @@ int pe_resolve_imports_ex(
                                 break;
                             case IMPORT_STUB_INSTRUMENTED:
                                 report->StubInstrumented++;
+                                break;
+                            case IMPORT_STUB_SAFETY_TRAP:
+                                report->SafetyTraps++;
+                                has_unsafe = 1;
+                                add_audit_item(report, dll_name, import->Name,
+                                               reg->Kind, 1);
                                 break;
                             case IMPORT_BLOCKER:
                                 report->Blockers++;
