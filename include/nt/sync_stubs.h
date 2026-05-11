@@ -1,0 +1,36 @@
+#ifndef SYNC_STUBS_H
+#define SYNC_STUBS_H
+
+#include <stdint.h>
+#include <stdbool.h>
+
+#ifndef PASSIVE_LEVEL
+#define PASSIVE_LEVEL  0
+#endif
+
+#ifndef APC_LEVEL
+#define APC_LEVEL      1
+#endif
+
+#ifndef DISPATCH_LEVEL
+#define DISPATCH_LEVEL 2
+#endif
+
+typedef unsigned char KIRQL;
+typedef uintptr_t KSPIN_LOCK;
+typedef KSPIN_LOCK* PKSPIN_LOCK;
+
+__attribute__((ms_abi)) void KeInitializeSpinLock(PKSPIN_LOCK SpinLock);
+__attribute__((ms_abi)) KIRQL KfRaiseIrql(KIRQL NewIrql);
+__attribute__((ms_abi)) void KeLowerIrql(KIRQL NewIrql);
+__attribute__((ms_abi)) KIRQL KeAcquireSpinLockRaiseToDpc(PKSPIN_LOCK SpinLock);
+__attribute__((ms_abi)) void KeReleaseSpinLock(PKSPIN_LOCK SpinLock, KIRQL OldIrql);
+__attribute__((ms_abi)) void KeAcquireSpinLockAtDpcLevel(PKSPIN_LOCK SpinLock);
+__attribute__((ms_abi)) void KeReleaseSpinLockFromDpcLevel(PKSPIN_LOCK SpinLock);
+__attribute__((ms_abi)) int KeAreAllApcsDisabled(void);
+
+KIRQL runtime_get_current_irql(void);
+void runtime_set_current_irql(KIRQL Irql);
+void runtime_reset_irql(void);
+
+#endif

@@ -3,6 +3,7 @@
 #include "nt/pool_stubs.h"
 #include "nt/file_stubs.h"
 #include "nt/time_stubs.h"
+#include "nt/sync_stubs.h"
 #include <string.h>
 #include <wchar.h>
 
@@ -21,14 +22,14 @@ extern void ProbeForRead(const void* Address, unsigned long Length, unsigned lon
 extern int __C_specific_handler(void* ExceptionRecord, void* EstablisherFrame,
                                 void* ContextRecord, void* DispatcherContext);
 extern void* IoAllocateMdl(void* VirtualAddress, unsigned long Length,
-                           int SecondaryBuffer, int ChargeQuota, void* Irp);
+                            int SecondaryBuffer, int ChargeQuota, void* Irp);
 extern void IoFreeMdl(void* Mdl);
 extern int MmProbeAndLockPages(void* Mdl, int AccessMode, int Operation);
 extern void MmUnlockPages(void* Mdl);
 extern void* MmMapLockedPagesSpecifyCache(void* Mdl, int AccessMode, void* MemoryType,
-                                          int CacheType, void* RequestedAddress,
-                                          unsigned long BugCheckOnFailure,
-                                          unsigned long Priority);
+                                           int CacheType, void* RequestedAddress,
+                                           unsigned long BugCheckOnFailure,
+                                           unsigned long Priority);
 
 static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "DbgPrint", NULL, IMPORT_STUB_IMPLEMENTED},
@@ -85,6 +86,15 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"cng.sys", "BCryptImportKeyPair", NULL, IMPORT_STUB_INSTRUMENTED},
 
     {"HAL.dll", "KeQueryPerformanceCounter", NULL, IMPORT_STUB_IMPLEMENTED},
+
+    {"ntoskrnl.exe", "KeInitializeSpinLock", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeAcquireSpinLockRaiseToDpc", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeReleaseSpinLock", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeAcquireSpinLockAtDpcLevel", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeReleaseSpinLockFromDpcLevel", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeLowerIrql", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KfRaiseIrql", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeAreAllApcsDisabled", NULL, IMPORT_STUB_IMPLEMENTED},
 
     {NULL, NULL, NULL, IMPORT_UNRESOLVED}
 };
@@ -167,6 +177,22 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&vswprintf_s;
         else if (strcmp(e->SymbolName, "_vsnwprintf") == 0)
             e->Address = (void*)&_vsnwprintf;
+        else if (strcmp(e->SymbolName, "KeInitializeSpinLock") == 0)
+            e->Address = (void*)&KeInitializeSpinLock;
+        else if (strcmp(e->SymbolName, "KeAcquireSpinLockRaiseToDpc") == 0)
+            e->Address = (void*)&KeAcquireSpinLockRaiseToDpc;
+        else if (strcmp(e->SymbolName, "KeReleaseSpinLock") == 0)
+            e->Address = (void*)&KeReleaseSpinLock;
+        else if (strcmp(e->SymbolName, "KeAcquireSpinLockAtDpcLevel") == 0)
+            e->Address = (void*)&KeAcquireSpinLockAtDpcLevel;
+        else if (strcmp(e->SymbolName, "KeReleaseSpinLockFromDpcLevel") == 0)
+            e->Address = (void*)&KeReleaseSpinLockFromDpcLevel;
+        else if (strcmp(e->SymbolName, "KeLowerIrql") == 0)
+            e->Address = (void*)&KeLowerIrql;
+        else if (strcmp(e->SymbolName, "KfRaiseIrql") == 0)
+            e->Address = (void*)&KfRaiseIrql;
+        else if (strcmp(e->SymbolName, "KeAreAllApcsDisabled") == 0)
+            e->Address = (void*)&KeAreAllApcsDisabled;
     }
     if (e->DllName && strcmp(e->DllName, "HAL.dll") == 0 && e->SymbolName) {
         if (strcmp(e->SymbolName, "KeQueryPerformanceCounter") == 0)
