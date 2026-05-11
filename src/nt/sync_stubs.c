@@ -1,0 +1,93 @@
+#include "nt/sync_stubs.h"
+#include "driver/log.h"
+
+static __thread unsigned char runtime_current_irql = PASSIVE_LEVEL;
+
+__attribute__((ms_abi))
+void KeInitializeSpinLock(PKSPIN_LOCK SpinLock) {
+    if (SpinLock) {
+        *SpinLock = 0;
+    }
+}
+
+__attribute__((ms_abi))
+KIRQL KfRaiseIrql(KIRQL NewIrql) {
+    KIRQL oldIrql = runtime_current_irql;
+
+    if (NewIrql < oldIrql) {
+        LOG_WARN("KfRaiseIrql: NewIrql(%u) < current(%u)", NewIrql, oldIrql);
+    }
+
+    runtime_current_irql = NewIrql;
+    return oldIrql;
+}
+
+__attribute__((ms_abi))
+void KeLowerIrql(KIRQL NewIrql) {
+    if (NewIrql > runtime_current_irql) {
+        LOG_WARN("KeLowerIrql: NewIrql(%u) > current(%u)", NewIrql, runtime_current_irql);
+    }
+
+    runtime_current_irql = NewIrql;
+}
+
+__attribute__((ms_abi))
+KIRQL KeAcquireSpinLockRaiseToDpc(PKSPIN_LOCK SpinLock) {
+    KIRQL oldIrql = runtime_current_irql;
+
+    runtime_current_irql = DISPATCH_LEVEL;
+
+    if (SpinLock) {
+        *SpinLock = 1;
+    }
+
+    return oldIrql;
+}
+
+__attribute__((ms_abi))
+void KeReleaseSpinLock(PKSPIN_LOCK SpinLock, KIRQL OldIrql) {
+    if (SpinLock) {
+        *SpinLock = 0;
+    }
+
+    runtime_current_irql = OldIrql;
+}
+
+__attribute__((ms_abi))
+void KeAcquireSpinLockAtDpcLevel(PKSPIN_LOCK SpinLock) {
+    if (runtime_current_irql < DISPATCH_LEVEL) {
+        LOG_WARN("KeAcquireSpinLockAtDpcLevel: IRQL(%u) < DISPATCH_LEVEL", runtime_current_irql);
+    }
+
+    if (SpinLock) {
+        *SpinLock = 1;
+    }
+}
+
+__attribute__((ms_abi))
+void KeReleaseSpinLockFromDpcLevel(PKSPIN_LOCK SpinLock) {
+    if (runtime_current_irql < DISPATCH_LEVEL) {
+        LOG_WARN("KeReleaseSpinLockFromDpcLevel: IRQL(%u) < DISPATCH_LEVEL", runtime_current_irql);
+    }
+
+    if (SpinLock) {
+        *SpinLock = 0;
+    }
+}
+
+__attribute__((ms_abi))
+int KeAreAllApcsDisabled(void) {
+    return runtime_current_irql >= APC_LEVEL;
+}
+
+KIRQL runtime_get_current_irql(void) {
+    return runtime_current_irql;
+}
+
+void runtime_set_current_irql(KIRQL Irql) {
+    runtime_current_irql = Irql;
+}
+
+void runtime_reset_irql(void) {
+    runtime_current_irql = PASSIVE_LEVEL;
+}
