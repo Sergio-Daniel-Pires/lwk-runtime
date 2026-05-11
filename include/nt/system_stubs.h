@@ -1,0 +1,51 @@
+#ifndef SYSTEM_STUBS_H
+#define SYSTEM_STUBS_H
+
+#include "nt/ntdef.h"
+#include "nt/time_stubs.h"
+
+#define SystemBasicInformation           0
+#define SystemProcessorInformation       1
+#define SystemTimeOfDayInformation       3
+
+typedef struct _SYSTEM_BASIC_INFORMATION_LWK {
+    ULONG Reserved;
+    ULONG TimerResolution;
+    ULONG PageSize;
+    ULONG NumberOfPhysicalPages;
+    ULONG LowestPhysicalPageNumber;
+    ULONG HighestPhysicalPageNumber;
+    ULONG AllocationGranularity;
+    uint64_t MinimumUserModeAddress;
+    uint64_t MaximumUserModeAddress;
+    uint64_t ActiveProcessorsAffinityMask;
+    uint8_t NumberOfProcessors;
+} SYSTEM_BASIC_INFORMATION_LWK;
+
+typedef struct _SYSTEM_PROCESSOR_INFORMATION_LWK {
+    USHORT ProcessorArchitecture;
+    USHORT ProcessorLevel;
+    USHORT ProcessorRevision;
+    USHORT MaximumProcessors;
+    ULONG ProcessorFeatureBits;
+} SYSTEM_PROCESSOR_INFORMATION_LWK;
+
+typedef struct _SYSTEM_TIME_OF_DAY_INFORMATION_LWK {
+    LARGE_INTEGER BootTime;
+    LARGE_INTEGER CurrentTime;
+    LARGE_INTEGER TimeZoneBias;
+    ULONG TimeZoneId;
+    ULONG Reserved;
+    uint64_t BootTimeBias;
+    uint64_t SleepTimeBias;
+} SYSTEM_TIME_OF_DAY_INFORMATION_LWK;
+
+__attribute__((ms_abi))
+NTSTATUS ZwQuerySystemInformation(
+    ULONG SystemInformationClass,
+    void* SystemInformation,
+    ULONG SystemInformationLength,
+    ULONG* ReturnLength
+);
+
+#endif

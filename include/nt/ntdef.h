@@ -31,6 +31,8 @@ typedef uint64_t SIZE_T;
 #define STATUS_BUFFER_TOO_SMALL          0xC0000023L
 #define STATUS_ACCESS_VIOLATION          0xC0000005L
 #define STATUS_ACCESS_DENIED            0xC0000022L
+#define STATUS_INFO_LENGTH_MISMATCH     0xC0000004L
+#define STATUS_INVALID_INFO_CLASS       0xC0000003L
 #define STATUS_UNSUCCESSFUL              0xC0000001L
 
 // ============================================

@@ -1,0 +1,98 @@
+#include "nt/system_stubs.h"
+#include "driver/log.h"
+#include <string.h>
+#include <time.h>
+
+#define LWK_NT_MAJOR_VERSION 10
+#define LWK_NT_MINOR_VERSION 0
+#define LWK_NT_BUILD_NUMBER  19045
+#define LWK_PROCESSOR_COUNT  4
+#define LWK_PAGE_SIZE        4096
+
+#define EPOCH_OFFSET_SECONDS 11644473600ULL
+#define NS100_PER_SEC        10000000ULL
+
+static void fill_system_basic_information(SYSTEM_BASIC_INFORMATION_LWK* info) {
+    memset(info, 0, sizeof(*info));
+    info->PageSize = LWK_PAGE_SIZE;
+    info->NumberOfPhysicalPages = 1024 * 1024;
+    info->AllocationGranularity = 65536;
+    info->MinimumUserModeAddress = 0x10000;
+    info->MaximumUserModeAddress = 0x00007FFFFFFEFFFF;
+    info->ActiveProcessorsAffinityMask = 0xF;
+    info->NumberOfProcessors = LWK_PROCESSOR_COUNT;
+}
+
+static void fill_system_processor_information(SYSTEM_PROCESSOR_INFORMATION_LWK* info) {
+    memset(info, 0, sizeof(*info));
+    info->ProcessorArchitecture = 9;
+    info->ProcessorLevel = 6;
+    info->ProcessorRevision = 0;
+    info->MaximumProcessors = LWK_PROCESSOR_COUNT;
+    info->ProcessorFeatureBits = 0;
+}
+
+static void fill_system_time_of_day_information(SYSTEM_TIME_OF_DAY_INFORMATION_LWK* info) {
+    memset(info, 0, sizeof(*info));
+
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+
+    int64_t nt_now = ((int64_t)ts.tv_sec + (int64_t)EPOCH_OFFSET_SECONDS) * (int64_t)NS100_PER_SEC
+                   + ts.tv_nsec / 100;
+
+    info->CurrentTime.QuadPart = nt_now;
+    info->BootTime.QuadPart = nt_now - (60LL * NS100_PER_SEC);
+    info->TimeZoneBias.QuadPart = 0;
+    info->TimeZoneId = 0;
+    info->BootTimeBias = 0;
+    info->SleepTimeBias = 0;
+}
+
+__attribute__((ms_abi))
+NTSTATUS ZwQuerySystemInformation(
+    ULONG SystemInformationClass,
+    void* SystemInformation,
+    ULONG SystemInformationLength,
+    ULONG* ReturnLength
+) {
+    ULONG RequiredLength = 0;
+
+    switch (SystemInformationClass) {
+        case SystemBasicInformation:
+            RequiredLength = sizeof(SYSTEM_BASIC_INFORMATION_LWK);
+            break;
+        case SystemProcessorInformation:
+            RequiredLength = sizeof(SYSTEM_PROCESSOR_INFORMATION_LWK);
+            break;
+        case SystemTimeOfDayInformation:
+            RequiredLength = sizeof(SYSTEM_TIME_OF_DAY_INFORMATION_LWK);
+            break;
+        default:
+            LOG_WARN("[ZwQuerySystemInformation] unknown class: %lu", (unsigned long)SystemInformationClass);
+            if (ReturnLength) *ReturnLength = 0;
+            return STATUS_INVALID_INFO_CLASS;
+    }
+
+    if (ReturnLength) {
+        *ReturnLength = RequiredLength;
+    }
+
+    if (!SystemInformation || SystemInformationLength < RequiredLength) {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+
+    switch (SystemInformationClass) {
+        case SystemBasicInformation:
+            fill_system_basic_information((SYSTEM_BASIC_INFORMATION_LWK*)SystemInformation);
+            break;
+        case SystemProcessorInformation:
+            fill_system_processor_information((SYSTEM_PROCESSOR_INFORMATION_LWK*)SystemInformation);
+            break;
+        case SystemTimeOfDayInformation:
+            fill_system_time_of_day_information((SYSTEM_TIME_OF_DAY_INFORMATION_LWK*)SystemInformation);
+            break;
+    }
+
+    return STATUS_SUCCESS;
+}

@@ -153,6 +153,9 @@ target_link_libraries(test_trap_stubs runtime m)
 add_executable(test_sync_stubs tests/test_sync_stubs.c)
 target_link_libraries(test_sync_stubs runtime m)
 
+add_executable(test_system_stubs tests/test_system_stubs.c)
+target_link_libraries(test_system_stubs runtime m)
+
 set(TARGET_DRIVER_PATH "${CMAKE_SOURCE_DIR}/data/drivers/target_driver.sys")
 if(EXISTS "${TARGET_DRIVER_PATH}")
     add_executable(test_import_audit_target_driver tests/test_import_audit_target_driver.c)

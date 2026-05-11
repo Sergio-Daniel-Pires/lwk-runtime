@@ -5,6 +5,7 @@
 #include "nt/time_stubs.h"
 #include "nt/trap_stubs.h"
 #include "nt/sync_stubs.h"
+#include "nt/system_stubs.h"
 #include <string.h>
 #include <wchar.h>
 
@@ -63,7 +64,7 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "KeBugCheckEx", NULL, IMPORT_STUB_SAFETY_TRAP},
     {"ntoskrnl.exe", "ZwTerminateProcess", NULL, IMPORT_STUB_SAFETY_TRAP},
     {"ntoskrnl.exe", "IoCreateFileEx", NULL, IMPORT_STUB_FAILURE},
-    {"ntoskrnl.exe", "ZwQuerySystemInformation", NULL, IMPORT_STUB_FAILURE},
+    {"ntoskrnl.exe", "ZwQuerySystemInformation", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ObReferenceObjectByHandle", NULL, IMPORT_STUB_FAILURE},
     {"ntoskrnl.exe", "ExAllocatePoolWithTag", NULL, IMPORT_STUB_FAILURE},
     {"ntoskrnl.exe", "ExFreePoolWithTag", NULL, IMPORT_STUB_IMPLEMENTED},
@@ -158,6 +159,8 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&ZwTerminateProcess;
         else if (strcmp(e->SymbolName, "ExFreePoolWithTag") == 0)
             e->Address = (void*)&ExFreePoolWithTag;
+        else if (strcmp(e->SymbolName, "ZwQuerySystemInformation") == 0)
+            e->Address = (void*)&ZwQuerySystemInformation;
         else if (strcmp(e->SymbolName, "ZwClose") == 0)
             e->Address = (void*)&ZwClose;
         else if (strcmp(e->SymbolName, "ZwFlushBuffersFile") == 0)
