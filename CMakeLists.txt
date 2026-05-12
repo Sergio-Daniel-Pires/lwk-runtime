@@ -165,6 +165,16 @@ if(EXISTS "${TARGET_DRIVER_PATH}")
     target_compile_definitions(test_import_audit_target_driver PRIVATE
         TARGET_DRIVER_PATH="${TARGET_DRIVER_PATH}"
     )
+
+    add_executable(test_target_driver_entry_experimental
+        tests/test_target_driver_entry_experimental.c
+    )
+
+    target_link_libraries(test_target_driver_entry_experimental runtime)
+
+    target_compile_definitions(test_target_driver_entry_experimental PRIVATE
+        TARGET_DRIVER_PATH="${TARGET_DRIVER_PATH}"
+    )
 else()
-    message(STATUS "target_driver.sys not found; skipping target driver import audit test")
+    message(STATUS "target_driver.sys not found; skipping target driver tests")
 endif()
