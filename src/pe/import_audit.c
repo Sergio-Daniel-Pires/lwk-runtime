@@ -43,7 +43,17 @@ void import_audit_print(const PE_IMPORT_AUDIT_REPORT* report) {
         }
     }
 
-    if (report->UnresolvedItemCount > 0 || report->BlockerItemCount > 0) {
+    if (report->SafetyTrapItemCount > 0) {
+        LOG_WARN("Safety traps:");
+        for (int i = 0; i < report->SafetyTrapItemCount; i++) {
+            LOG_WARN("  %s!%s",
+                     report->SafetyTrapItems[i].DllName,
+                     report->SafetyTrapItems[i].SymbolName);
+        }
+    }
+
+    if (report->UnresolvedItemCount > 0 || report->BlockerItemCount > 0 ||
+        report->SafetyTrapItemCount > 0) {
         import_audit_print_detailed(report);
     }
 }
@@ -217,6 +227,37 @@ void import_audit_print_detailed(
             LOG_WARN("  - %s!%s suggested: %s", dll, symbol, category);
         }
     }
+
+    if (report->SafetyTrapItemCount > 0) {
+        LOG_WARN("=== Import Audit: safety trap details ===");
+
+        for (int i = 0; i < report->SafetyTrapItemCount; i++) {
+            const char* dll = report->SafetyTrapItems[i].DllName;
+            const char* symbol = report->SafetyTrapItems[i].SymbolName;
+            const char* category = import_audit_suggest_category(dll, symbol);
+
+            LOG_WARN("  - %s!%s suggested: %s", dll, symbol, category);
+        }
+    }
+}
+
+static void add_safety_trap_item(
+    PE_IMPORT_AUDIT_REPORT* report,
+    const char* dll,
+    const char* sym,
+    IMPORT_RESOLUTION_KIND kind
+) {
+    if (!report) return;
+    if (report->SafetyTrapItemCount >= IMPORT_AUDIT_MAX_SAFETY_TRAPS) return;
+
+    IMPORT_AUDIT_ITEM* item =
+        &report->SafetyTrapItems[report->SafetyTrapItemCount];
+
+    snprintf(item->DllName, sizeof(item->DllName), "%s", dll);
+    snprintf(item->SymbolName, sizeof(item->SymbolName), "%s", sym);
+    item->Kind = kind;
+
+    report->SafetyTrapItemCount++;
 }
 
 static void add_audit_item(PE_IMPORT_AUDIT_REPORT* report,
@@ -340,8 +381,7 @@ int pe_resolve_imports_ex(
                             case IMPORT_STUB_SAFETY_TRAP:
                                 report->SafetyTraps++;
                                 has_unsafe = 1;
-                                add_audit_item(report, dll_name, import->Name,
-                                               reg->Kind, 1);
+                                add_safety_trap_item(report, dll_name, import->Name, reg->Kind);
                                 break;
                             case IMPORT_BLOCKER:
                                 report->Blockers++;

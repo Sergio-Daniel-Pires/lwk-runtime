@@ -6,6 +6,7 @@
 
 #define IMPORT_AUDIT_MAX_UNRESOLVED 256
 #define IMPORT_AUDIT_MAX_BLOCKERS   256
+#define IMPORT_AUDIT_MAX_SAFETY_TRAPS 128
 
 typedef struct _IMPORT_AUDIT_ITEM {
     char DllName[64];
@@ -31,6 +32,9 @@ typedef struct _PE_IMPORT_AUDIT_REPORT {
 
     IMPORT_AUDIT_ITEM BlockerItems[IMPORT_AUDIT_MAX_BLOCKERS];
     int BlockerItemCount;
+
+    IMPORT_AUDIT_ITEM SafetyTrapItems[IMPORT_AUDIT_MAX_SAFETY_TRAPS];
+    int SafetyTrapItemCount;
 } PE_IMPORT_AUDIT_REPORT;
 
 void import_audit_init(PE_IMPORT_AUDIT_REPORT* report);
