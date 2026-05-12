@@ -50,16 +50,11 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "MmUnlockPages", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "MmMapLockedPagesSpecifyCache", NULL, IMPORT_STUB_IMPLEMENTED},
 
-    {"ntoskrnl.exe", "strcmp", NULL, IMPORT_RESOLVED_REAL},
-    {"ntoskrnl.exe", "strlen", NULL, IMPORT_RESOLVED_REAL},
-    {"ntoskrnl.exe", "strnlen", NULL, IMPORT_STUB_IMPLEMENTED},
-    {"ntoskrnl.exe", "strncpy_s", NULL, IMPORT_STUB_IMPLEMENTED},
-    {"ntoskrnl.exe", "wcslen", NULL, IMPORT_STUB_IMPLEMENTED},
-    {"ntoskrnl.exe", "wcscpy_s", NULL, IMPORT_STUB_IMPLEMENTED},
-    {"ntoskrnl.exe", "wcscat_s", NULL, IMPORT_STUB_IMPLEMENTED},
-    {"ntoskrnl.exe", "memcpy", NULL, IMPORT_RESOLVED_REAL},
-    {"ntoskrnl.exe", "memset", NULL, IMPORT_RESOLVED_REAL},
-    {"ntoskrnl.exe", "strchr", NULL, IMPORT_RESOLVED_REAL},
+    {"ntoskrnl.exe", "strcmp", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "strlen", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "memcpy", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "memset", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "strchr", NULL, IMPORT_STUB_IMPLEMENTED},
 
     {"ntoskrnl.exe", "KeBugCheckEx", NULL, IMPORT_STUB_SAFETY_TRAP},
     {"ntoskrnl.exe", "ZwTerminateProcess", NULL, IMPORT_STUB_SAFETY_TRAP},
@@ -136,25 +131,15 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
         else if (strcmp(e->SymbolName, "MmMapLockedPagesSpecifyCache") == 0)
             e->Address = (void*)&MmMapLockedPagesSpecifyCache;
         else if (strcmp(e->SymbolName, "strcmp") == 0)
-            e->Address = (void*)&strcmp;
+            e->Address = (void*)&runtime_strcmp;
         else if (strcmp(e->SymbolName, "strlen") == 0)
-            e->Address = (void*)&strlen;
-        else if (strcmp(e->SymbolName, "strnlen") == 0)
-            e->Address = (void*)&runtime_strnlen;
-        else if (strcmp(e->SymbolName, "strncpy_s") == 0)
-            e->Address = (void*)&strncpy_s;
-        else if (strcmp(e->SymbolName, "wcslen") == 0)
-            e->Address = (void*)&runtime_wcslen16;
-        else if (strcmp(e->SymbolName, "wcscpy_s") == 0)
-            e->Address = (void*)&wcscpy_s;
-        else if (strcmp(e->SymbolName, "wcscat_s") == 0)
-            e->Address = (void*)&wcscat_s;
+            e->Address = (void*)&runtime_strlen;
         else if (strcmp(e->SymbolName, "memcpy") == 0)
-            e->Address = (void*)&memcpy;
+            e->Address = (void*)&runtime_memcpy;
         else if (strcmp(e->SymbolName, "memset") == 0)
-            e->Address = (void*)&memset;
+            e->Address = (void*)&runtime_memset;
         else if (strcmp(e->SymbolName, "strchr") == 0)
-            e->Address = (void*)&strchr;
+            e->Address = (void*)&runtime_strchr;
         else if (strcmp(e->SymbolName, "KeBugCheckEx") == 0)
             e->Address = (void*)&KeBugCheckEx;
         else if (strcmp(e->SymbolName, "ZwTerminateProcess") == 0)

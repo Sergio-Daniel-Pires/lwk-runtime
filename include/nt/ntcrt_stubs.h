@@ -28,4 +28,19 @@ NTSTATUS RtlDuplicateUnicodeString(
     UNICODE_STRING* DestinationString
 );
 
+__attribute__((ms_abi))
+int runtime_strcmp(const char* a, const char* b);
+
+__attribute__((ms_abi))
+size_t runtime_strlen(const char* s);
+
+__attribute__((ms_abi))
+void* runtime_memcpy(void* dst, const void* src, size_t n);
+
+__attribute__((ms_abi))
+void* runtime_memset(void* dst, int c, size_t n);
+
+__attribute__((ms_abi))
+char* runtime_strchr(const char* s, int c);
+
 #endif

@@ -1,4 +1,5 @@
 #include "nt/ntcrt_stubs.h"
+#include "driver/log.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -260,4 +261,89 @@ NTSTATUS RtlDuplicateUnicodeString(
     DestinationString->Buffer = buf;
 
     return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+int runtime_strcmp(const char* a, const char* b) {
+    LOG_INFO("[strcmp] a=%p b=%p", a, b);
+
+    if (!a || !b) {
+        LOG_WARN("[strcmp] NULL argument: a=%p b=%p", a, b);
+        return 1;
+    }
+
+    if ((uintptr_t)a < 0x10000 || (uintptr_t)b < 0x10000) {
+        LOG_WARN("[strcmp] suspicious pointer: a=%p b=%p", a, b);
+        return 1;
+    }
+
+    return strcmp(a, b);
+}
+
+__attribute__((ms_abi))
+size_t runtime_strlen(const char* s) {
+    LOG_INFO("[strlen] s=%p", s);
+
+    if (!s) {
+        LOG_WARN("[strlen] NULL argument");
+        return 0;
+    }
+
+    if ((uintptr_t)s < 0x10000) {
+        LOG_WARN("[strlen] suspicious pointer: s=%p", s);
+        return 0;
+    }
+
+    return strlen(s);
+}
+
+__attribute__((ms_abi))
+void* runtime_memcpy(void* dst, const void* src, size_t n) {
+    LOG_INFO("[memcpy] dst=%p src=%p n=%zu", dst, src, n);
+
+    if (!dst || !src) {
+        LOG_WARN("[memcpy] NULL argument: dst=%p src=%p", dst, src);
+        return dst;
+    }
+
+    if ((uintptr_t)src < 0x10000) {
+        LOG_WARN("[memcpy] suspicious src pointer: %p", src);
+        return dst;
+    }
+
+    return memcpy(dst, src, n);
+}
+
+__attribute__((ms_abi))
+void* runtime_memset(void* dst, int c, size_t n) {
+    LOG_INFO("[memset] dst=%p c=%d n=%zu", dst, c, n);
+
+    if (!dst) {
+        LOG_WARN("[memset] NULL dst");
+        return NULL;
+    }
+
+    if ((uintptr_t)dst < 0x10000) {
+        LOG_WARN("[memset] suspicious dst pointer: %p", dst);
+        return NULL;
+    }
+
+    return memset(dst, c, n);
+}
+
+__attribute__((ms_abi))
+char* runtime_strchr(const char* s, int c) {
+    LOG_INFO("[strchr] s=%p c=%d", s, c);
+
+    if (!s) {
+        LOG_WARN("[strchr] NULL argument");
+        return NULL;
+    }
+
+    if ((uintptr_t)s < 0x10000) {
+        LOG_WARN("[strchr] suspicious pointer: s=%p", s);
+        return NULL;
+    }
+
+    return strchr(s, c);
 }
