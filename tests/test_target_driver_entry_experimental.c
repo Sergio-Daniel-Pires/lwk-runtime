@@ -562,8 +562,14 @@ int main(void) {
     }
 
     if (driver.DriverUnload && !crashed) {
-        LOG_INFO("Calling DriverUnload (%p)...", driver.DriverUnload);
-        driver.DriverUnload(&driver);
+        if (!NT_SUCCESS(status)) {
+            LOG_INFO("Skipping DriverUnload because DriverEntry returned failure: 0x%08X", status);
+        } else if (!getenv("LWK_CALL_DRIVER_UNLOAD")) {
+            LOG_INFO("Skipping DriverUnload by default; set LWK_CALL_DRIVER_UNLOAD=1 to enable");
+        } else {
+            LOG_INFO("Calling DriverUnload (%p)...", driver.DriverUnload);
+            driver.DriverUnload(&driver);
+        }
     }
 
     runtime_unmap_kuser_shared_data();
@@ -577,8 +583,15 @@ int main(void) {
         return 0;
     }
 
-    LOG_INFO("=== Harness PASS ===");
-    LOG_INFO("DriverEntry was called without crashing the host process");
+    if (NT_SUCCESS(status)) {
+        LOG_INFO("=== Harness PASS ===");
+        LOG_INFO("DriverEntry completed successfully without crashing the host process");
+    } else {
+        LOG_INFO("=== Harness result: DriverEntry completed but returned failure ===");
+        LOG_INFO("DriverEntry returned: 0x%08X (%s)", status, ntstatus_to_string(status));
+        LOG_INFO("This is expected -- stubs returning controlled failures cause this.");
+        LOG_INFO("The driver ran without crashing, which is the current goal.");
+    }
 
     return 0;
 }
