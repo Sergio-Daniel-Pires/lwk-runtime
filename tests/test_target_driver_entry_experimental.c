@@ -234,6 +234,51 @@ static void dump_bytes_around_rip(uintptr_t base, size_t image_size, uintptr_t r
 
 static sigjmp_buf g_sigjmp;
 static CRASH_INFO g_crash_info;
+static volatile int g_kuser_redirects = 0;
+
+static int kuser_try_redirect_fault(siginfo_t* info, ucontext_t* ctx) {
+    if (!info || !ctx) return 0;
+    if (!runtime_kuser_shared_data_is_mapped()) return 0;
+
+    uintptr_t fault = (uintptr_t)info->si_addr;
+    uint64_t kuser_base = KUSER_SHARED_DATA_ADDRESS;
+    uint64_t kuser_end  = KUSER_SHARED_DATA_ADDRESS + KUSER_SHARED_DATA_SIZE;
+
+    if (fault < kuser_base || fault >= kuser_end) return 0;
+
+    uint64_t offset = fault - kuser_base;
+    uintptr_t new_addr = (uintptr_t)runtime_kuser_shared_data_address() + offset;
+
+    greg_t* regs = ctx->uc_mcontext.gregs;
+    int fixed = 0;
+
+    int reg_names[] = {
+        REG_RAX, REG_RBX, REG_RCX, REG_RDX,
+        REG_RSI, REG_RDI, REG_RBP, REG_RSP,
+        REG_R8,  REG_R9,  REG_R10, REG_R11,
+        REG_R12, REG_R13, REG_R14, REG_R15,
+        -1
+    };
+
+    for (int i = 0; reg_names[i] != -1; i++) {
+        uintptr_t rval = (uintptr_t)regs[reg_names[i]];
+        if (rval >= kuser_base && rval < kuser_end) {
+            uint64_t reg_offset = rval - kuser_base;
+            regs[reg_names[i]] = new_addr - offset + reg_offset;
+            fixed++;
+        }
+    }
+
+    if (fixed > 0) {
+        g_kuser_redirects++;
+        LOG_INFO("KUSER fault redirect: fault=0x%lx offset=0x%lx -> 0x%lx (fixed %d reg(s))",
+                 (unsigned long)fault, (unsigned long)offset,
+                 (unsigned long)new_addr, fixed);
+        return 1;
+    }
+
+    return 0;
+}
 
 static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
     g_crash_info.Signal = sig;
@@ -246,6 +291,10 @@ static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
         ucontext_t* ctx = (ucontext_t*)ucontext;
         g_crash_info.Rip = (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP];
         g_crash_info.Rsp = (uintptr_t)ctx->uc_mcontext.gregs[REG_RSP];
+
+        if (kuser_try_redirect_fault(info, ctx)) {
+            return;
+        }
     }
 #endif
 
