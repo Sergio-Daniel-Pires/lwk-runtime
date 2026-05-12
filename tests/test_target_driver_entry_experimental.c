@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "pe/pe_loader.h"
+#include "pe/pe_format.h"
 #include "pe/import_audit.h"
 #include "driver/driver_runtime.h"
 #include "driver/dispatch.h"
@@ -14,6 +15,7 @@
 #include <signal.h>
 #include <setjmp.h>
 #include <ucontext.h>
+#include <inttypes.h>
 
 #ifndef TARGET_DRIVER_PATH
 #define TARGET_DRIVER_PATH "data/drivers/target_driver.sys"
@@ -76,6 +78,129 @@ typedef struct _CRASH_INFO {
     uintptr_t Rsp;
 } CRASH_INFO;
 
+typedef struct _IAT_ENTRY_INFO {
+    const char* DllName;
+    const char* SymbolName;
+    uintptr_t Address;
+} IAT_ENTRY_INFO;
+
+#define IAT_DIAG_MAX 64
+
+static uintptr_t iat_diag_addresses[IAT_DIAG_MAX];
+static const char* iat_diag_dlls[IAT_DIAG_MAX];
+static const char* iat_diag_symbols[IAT_DIAG_MAX];
+static int iat_diag_count = 0;
+static int iat_diag_null_count = 0;
+
+static void collect_iat_entries(PE_IMAGE* image) {
+    uint8_t* base = (uint8_t*)image->base_address;
+    DOS_HEADER* dos = (DOS_HEADER*)base;
+
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+
+    NT_HEADERS64* nt = (NT_HEADERS64*)(base + dos->e_lfanew);
+    IMAGE_DATA_DIRECTORY import_dir =
+        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+
+    if (import_dir.VirtualAddress == 0 || import_dir.Size == 0) return;
+
+    IMAGE_IMPORT_DESCRIPTOR* desc =
+        (IMAGE_IMPORT_DESCRIPTOR*)(base + import_dir.VirtualAddress);
+
+    while (desc->Name != 0 && iat_diag_count < IAT_DIAG_MAX) {
+        const char* dll_name = (const char*)(base + desc->Name);
+
+        uint64_t* thunk;
+        if (desc->OriginalFirstThunk) {
+            thunk = (uint64_t*)(base + desc->OriginalFirstThunk);
+        } else {
+            thunk = (uint64_t*)(base + desc->FirstThunk);
+        }
+
+        uint64_t* iat = (uint64_t*)(base + desc->FirstThunk);
+
+        if (!thunk) { desc++; continue; }
+
+        while (*thunk && iat_diag_count < IAT_DIAG_MAX) {
+            uint64_t entry = *thunk;
+            if (!(entry & (1ULL << 63))) {
+                IMAGE_IMPORT_BY_NAME* import =
+                    (IMAGE_IMPORT_BY_NAME*)(base + entry);
+
+                if ((uint8_t*)import >= base &&
+                    (uint8_t*)import < base + image->image_size) {
+
+                    iat_diag_addresses[iat_diag_count] = *iat;
+                    iat_diag_dlls[iat_diag_count] = dll_name;
+                    iat_diag_symbols[iat_diag_count] = import->Name;
+
+                    if (*iat == 0) {
+                        iat_diag_null_count++;
+                    }
+
+                    iat_diag_count++;
+                }
+            }
+            thunk++;
+            iat++;
+        }
+        desc++;
+    }
+}
+
+static void print_iat_first_entries(int max_entries) {
+    LOG_INFO("=== First %d IAT entries ===", max_entries);
+    for (int i = 0; i < iat_diag_count && i < max_entries; i++) {
+        LOG_INFO("  [%d] %s!%-40s = %s",
+                 i,
+                 iat_diag_dlls[i],
+                 iat_diag_symbols[i],
+                 iat_diag_addresses[i] == 0
+                     ? "NULL"
+                     : "resolved");
+    }
+}
+
+static void print_nearest_iat_to_rip(uintptr_t rip) {
+    if (iat_diag_count == 0) return;
+    if (rip == 0) return;
+
+    uintptr_t nearest_addr = 0;
+    intptr_t min_diff = INTPTR_MAX;
+    int nearest_idx = -1;
+
+    for (int i = 0; i < iat_diag_count; i++) {
+        uintptr_t addr = iat_diag_addresses[i];
+        if (addr == 0) continue;
+
+        intptr_t diff;
+        if ((uintptr_t)rip > addr) {
+            diff = (intptr_t)(rip - addr);
+        } else {
+            diff = (intptr_t)(addr - rip);
+        }
+
+        if (diff < min_diff) {
+            min_diff = diff;
+            nearest_addr = addr;
+            nearest_idx = i;
+        }
+    }
+
+    if (nearest_idx >= 0) {
+        LOG_ERROR("  nearest_iat: %s!%s @ 0x%016lx",
+                  iat_diag_dlls[nearest_idx],
+                  iat_diag_symbols[nearest_idx],
+                  (unsigned long)nearest_addr);
+    } else {
+        LOG_ERROR("  nearest_iat: <none with non-NULL address>");
+    }
+
+    if (iat_diag_null_count > 0) {
+        LOG_WARN("  iat_null:     %d NULL IAT entries detected", iat_diag_null_count);
+    }
+}
+
 static sigjmp_buf g_sigjmp;
 static CRASH_INFO g_crash_info;
 
@@ -137,6 +262,8 @@ int main(void) {
 
     import_audit_print(&report);
 
+    collect_iat_entries(&img);
+
     if (!report.SafeToCallDriverEntry) {
         LOG_WARN("audit says SafeToCallDriverEntry == false");
         LOG_WARN("continuing in EXPERIMENTAL MODE -- outcome is not guaranteed");
@@ -172,24 +299,30 @@ int main(void) {
                  status, ntstatus_to_string(status));
     } else {
         uintptr_t base = (uintptr_t)img.base_address;
+        uintptr_t end = base + img.image_size;
+        uintptr_t rip = g_crash_info.Rip;
         uintptr_t offset = 0;
+        int rip_inside = (rip >= base && rip < end);
 
-        if (g_crash_info.Rip >= base &&
-            g_crash_info.Rip < base + img.image_size) {
-            offset = g_crash_info.Rip - base;
+        if (rip_inside) {
+            offset = rip - base;
         }
 
         LOG_ERROR("DriverEntry caused signal %d during init", g_crash_info.Signal);
         LOG_ERROR("  fault_addr:  %p", g_crash_info.FaultAddress);
-        LOG_ERROR("  rip:         0x%016lx", (unsigned long)g_crash_info.Rip);
-        LOG_ERROR("  rsp:         0x%016lx", (unsigned long)g_crash_info.Rsp);
+        LOG_ERROR("  rip:         %p", (void*)rip);
+        LOG_ERROR("  rsp:         %p", (void*)g_crash_info.Rsp);
         LOG_ERROR("  image_base:  %p", img.base_address);
+        LOG_ERROR("  image_range: [%p, %p)", img.base_address, (void*)end);
+        LOG_ERROR("  entrypoint:  %p", img.entry_point);
+        LOG_ERROR("  rip_in_image: %s", rip_inside ? "yes" : "no");
 
-        if (offset) {
+        if (rip_inside) {
             LOG_ERROR("  image_off:   0x%lx", (unsigned long)offset);
-        } else {
-            LOG_ERROR("  image_off:   <outside image or unavailable>");
         }
+
+        print_nearest_iat_to_rip(rip);
+        print_iat_first_entries(5);
 
         status = STATUS_ACCESS_VIOLATION;
         crashed = 1;
