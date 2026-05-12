@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "pe/pe_loader.h"
 #include "pe/import_audit.h"
 #include "driver/driver_runtime.h"
@@ -12,6 +13,7 @@
 #include <string.h>
 #include <signal.h>
 #include <setjmp.h>
+#include <ucontext.h>
 
 #ifndef TARGET_DRIVER_PATH
 #define TARGET_DRIVER_PATH "data/drivers/target_driver.sys"
@@ -67,15 +69,45 @@ static void print_driver_object_summary(PDRIVER_OBJECT driver) {
     }
 }
 
-static sigjmp_buf g_sigjmp;
+typedef struct _CRASH_INFO {
+    int Signal;
+    void* FaultAddress;
+    uintptr_t Rip;
+    uintptr_t Rsp;
+} CRASH_INFO;
 
-static void signal_handler(int sig) {
-    (void)sig;
+static sigjmp_buf g_sigjmp;
+static CRASH_INFO g_crash_info;
+
+static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
+    g_crash_info.Signal = sig;
+    g_crash_info.FaultAddress = info ? info->si_addr : NULL;
+    g_crash_info.Rip = 0;
+    g_crash_info.Rsp = 0;
+
+#if defined(__x86_64__)
+    if (ucontext) {
+        ucontext_t* ctx = (ucontext_t*)ucontext;
+        g_crash_info.Rip = (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP];
+        g_crash_info.Rsp = (uintptr_t)ctx->uc_mcontext.gregs[REG_RSP];
+    }
+#endif
+
     siglongjmp(g_sigjmp, 1);
 }
 
 int main(void) {
-    signal(SIGSEGV, signal_handler);
+    struct sigaction sa;
+    struct sigaction old_sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO;
+
+    if (sigaction(SIGSEGV, &sa, &old_sa) != 0) {
+        LOG_ERROR("Failed to install SIGSEGV handler");
+        return 1;
+    }
 
     log_set_level(LOG_LEVEL_INFO);
 
@@ -126,6 +158,7 @@ int main(void) {
     };
 
     runtime_trap_reset();
+    memset(&g_crash_info, 0, sizeof(g_crash_info));
 
     PDRIVER_INITIALIZE driver_entry = (PDRIVER_INITIALIZE)img.entry_point;
 
@@ -138,12 +171,31 @@ int main(void) {
         LOG_INFO("DriverEntry returned: 0x%08X (%s)",
                  status, ntstatus_to_string(status));
     } else {
-        LOG_ERROR("DriverEntry caused SIGSEGV -- driver crashed during init");
+        uintptr_t base = (uintptr_t)img.base_address;
+        uintptr_t offset = 0;
+
+        if (g_crash_info.Rip >= base &&
+            g_crash_info.Rip < base + img.image_size) {
+            offset = g_crash_info.Rip - base;
+        }
+
+        LOG_ERROR("DriverEntry caused signal %d during init", g_crash_info.Signal);
+        LOG_ERROR("  fault_addr:  %p", g_crash_info.FaultAddress);
+        LOG_ERROR("  rip:         0x%016lx", (unsigned long)g_crash_info.Rip);
+        LOG_ERROR("  rsp:         0x%016lx", (unsigned long)g_crash_info.Rsp);
+        LOG_ERROR("  image_base:  %p", img.base_address);
+
+        if (offset) {
+            LOG_ERROR("  image_off:   0x%lx", (unsigned long)offset);
+        } else {
+            LOG_ERROR("  image_off:   <outside image or unavailable>");
+        }
+
         status = STATUS_ACCESS_VIOLATION;
         crashed = 1;
     }
 
-    signal(SIGSEGV, SIG_DFL);
+    sigaction(SIGSEGV, &old_sa, NULL);
 
     if (runtime_trap_was_hit()) {
         const RUNTIME_TRAP_STATE* trap = runtime_trap_get_state();
