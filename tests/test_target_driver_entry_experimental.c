@@ -9,6 +9,7 @@
 #include "nt/trap_stubs.h"
 #include "nt/ntstatus_decode.h"
 #include "nt/ntdef.h"
+#include "nt/kuser_shared_data.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -287,6 +288,19 @@ int main(void) {
     runtime_trap_reset();
     memset(&g_crash_info, 0, sizeof(g_crash_info));
 
+    int kuser_map_result = runtime_map_kuser_shared_data();
+
+    if (kuser_map_result == KUSER_SHARED_DATA_MAP_UNSUPPORTED) {
+        LOG_WARN("KUSER_SHARED_DATA fixed-address mapping is unsupported on this host");
+        LOG_WARN("continuing anyway; crash at 0xfffff78000000014 may remain expected");
+    } else if (kuser_map_result < 0) {
+        LOG_WARN("KUSER_SHARED_DATA mapping failed with code %d", kuser_map_result);
+        LOG_WARN("continuing anyway; crash at 0xfffff78000000014 may remain expected");
+    } else {
+        LOG_INFO("KUSER_SHARED_DATA model is available at %p",
+                 runtime_kuser_shared_data_address());
+    }
+
     PDRIVER_INITIALIZE driver_entry = (PDRIVER_INITIALIZE)img.entry_point;
 
     LOG_INFO("Calling experimental DriverEntry (%p)...", driver_entry);
@@ -349,6 +363,8 @@ int main(void) {
         LOG_INFO("Calling DriverUnload (%p)...", driver.DriverUnload);
         driver.DriverUnload(&driver);
     }
+
+    runtime_unmap_kuser_shared_data();
 
     print_driver_object_summary(&driver);
 
