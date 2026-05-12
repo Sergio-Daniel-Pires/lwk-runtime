@@ -275,19 +275,25 @@ static void print_proc_self_maps_for_addr(uintptr_t addr) {
     fclose(f);
 }
 
+#define BT_MAX 64
+static void* g_bt_frames[BT_MAX];
+static int g_bt_count = 0;
+
 static void print_host_backtrace(void) {
-    void* frames[32];
-    int n = backtrace(frames, 32);
+    if (g_bt_count <= 0) {
+        LOG_WARN("no backtrace frames captured");
+        return;
+    }
 
     LOG_ERROR("=== Host backtrace ===");
 
-    char** symbols = backtrace_symbols(frames, n);
+    char** symbols = backtrace_symbols(g_bt_frames, g_bt_count);
     if (!symbols) {
         LOG_WARN("backtrace_symbols failed");
         return;
     }
 
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < g_bt_count; i++) {
         LOG_ERROR("  bt[%02d]: %s", i, symbols[i]);
     }
 
@@ -346,6 +352,8 @@ static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
     g_crash_info.Signal = sig;
     g_crash_info.FaultAddress = info ? info->si_addr : NULL;
     memset(&g_crash_info.Rip, 0, sizeof(g_crash_info) - offsetof(CRASH_INFO, Rip));
+
+    g_bt_count = backtrace(g_bt_frames, BT_MAX);
 
 #if defined(__x86_64__)
     if (ucontext) {

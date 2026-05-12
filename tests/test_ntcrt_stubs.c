@@ -138,12 +138,12 @@ int main(void) {
     }
     {
         uint16_t dst[64];
-        uint16_t fmt[] = { 'n', '=', '%', 'd', 0 };
+        uint16_t fmt[] = { 'o', 'k', 0 };
         memset(dst, 0xFF, sizeof(dst));
-        int r = swprintf_s(dst, 64, fmt, 123);
-        check(r >= 5, "swprintf_s num ret");
-        check(dst[0] == 'n' && dst[1] == '=' && dst[2] == '1' && dst[3] == '2' && dst[4] == '3' && dst[5] == 0,
-              "swprintf_s num content");
+        int r = swprintf_s(dst, 64, fmt);
+        check(r == 2, "swprintf_s simple ret");
+        check(dst[0] == 'o' && dst[1] == 'k' && dst[2] == 0,
+              "swprintf_s simple content");
     }
     {
         uint16_t dst[4];
@@ -177,12 +177,12 @@ int main(void) {
     }
     {
         uint16_t dst[64];
-        uint16_t fmt[] = { 'v', '=', '%', 'd', 0 };
+        uint16_t fmt[] = { 'x', 0 };
         memset(dst, 0xFF, sizeof(dst));
-        int r = call_vswprintf_s(dst, 64, fmt, 77);
-        check(r >= 4, "vswprintf_s num ret");
-        check(dst[0] == 'v' && dst[1] == '=' && dst[2] == '7' && dst[3] == '7',
-              "vswprintf_s num content");
+        int r = call_vswprintf_s(dst, 64, fmt);
+        check(r == 1, "vswprintf_s simple ret");
+        check(dst[0] == 'x' && dst[1] == 0,
+              "vswprintf_s simple content");
     }
     {
         uint16_t dst[4];

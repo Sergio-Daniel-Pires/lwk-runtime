@@ -167,11 +167,6 @@ int runtime_patch_kuser_shared_data_references(void* image_base, size_t image_si
             uint64_t delta = value - old_base;
             uint64_t replacement = new_base + delta;
 
-            LOG_INFO("Patching plain KUSER_SHARED_DATA reference at image+0x%lx: 0x%016lx -> 0x%016lx",
-                     (unsigned long)off,
-                     (unsigned long)value,
-                     (unsigned long)replacement);
-
             *slot = replacement;
             patched++;
             patched_plain++;
@@ -184,11 +179,6 @@ int runtime_patch_kuser_shared_data_references(void* image_base, size_t image_si
             uint64_t delta = decoded - old_base;
             uint64_t replacement_decoded = new_base + delta;
             uint64_t replacement_encoded = ~replacement_decoded;
-
-            LOG_INFO("Patching NOT-encoded KUSER_SHARED_DATA reference at image+0x%lx: ~0x%016lx -> ~0x%016lx",
-                     (unsigned long)off,
-                     (unsigned long)decoded,
-                     (unsigned long)replacement_decoded);
 
             *slot = replacement_encoded;
             patched++;

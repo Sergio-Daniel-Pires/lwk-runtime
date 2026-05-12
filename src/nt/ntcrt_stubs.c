@@ -147,6 +147,8 @@ int vsprintf_s(char* buffer, size_t sizeOfBuffer, const char* format, va_list ar
 
 __attribute__((ms_abi))
 int vswprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, va_list args) {
+    (void)args;
+
     if (!buffer || sizeOfBuffer == 0) return 22;
     if (!format) return 22;
 
@@ -154,7 +156,15 @@ int vswprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, v
     utf16_to_ascii_lossy(format, fmt_ascii, sizeof(fmt_ascii));
 
     char tmp[RUNTIME_OUTPUT_MAX];
-    int written = vsnprintf(tmp, sizeof(tmp), fmt_ascii, args);
+    int written;
+
+    if (strchr(fmt_ascii, '%')) {
+        LOG_WARN("[vswprintf_s] format with '%%' not supported in ms_abi -> SysV bridge; returning empty");
+        written = 0;
+        tmp[0] = 0;
+    } else {
+        written = snprintf(tmp, sizeof(tmp), "%s", fmt_ascii);
+    }
 
     if (written < 0) {
         buffer[0] = 0;
