@@ -18,6 +18,7 @@
 #include <ucontext.h>
 #include <inttypes.h>
 #include <dlfcn.h>
+#include <execinfo.h>
 
 #ifndef TARGET_DRIVER_PATH
 #define TARGET_DRIVER_PATH "data/drivers/target_driver.sys"
@@ -248,6 +249,51 @@ static void dump_bytes_around_rip(uintptr_t base, size_t image_size, uintptr_t r
     fflush(stdout);
 }
 
+static void print_proc_self_maps_for_addr(uintptr_t addr) {
+    FILE* f = fopen("/proc/self/maps", "r");
+    if (!f) {
+        LOG_WARN("failed to open /proc/self/maps");
+        return;
+    }
+
+    char line[512];
+    LOG_INFO("=== /proc/self/maps entry for %p ===", (void*)addr);
+
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long start = 0;
+        unsigned long end = 0;
+
+        if (sscanf(line, "%lx-%lx", &start, &end) == 2) {
+            if (addr >= start && addr < end) {
+                LOG_ERROR("  maps: %s", line);
+                LOG_ERROR("  map_off: 0x%lx", (unsigned long)(addr - start));
+                break;
+            }
+        }
+    }
+
+    fclose(f);
+}
+
+static void print_host_backtrace(void) {
+    void* frames[32];
+    int n = backtrace(frames, 32);
+
+    LOG_ERROR("=== Host backtrace ===");
+
+    char** symbols = backtrace_symbols(frames, n);
+    if (!symbols) {
+        LOG_WARN("backtrace_symbols failed");
+        return;
+    }
+
+    for (int i = 0; i < n; i++) {
+        LOG_ERROR("  bt[%02d]: %s", i, symbols[i]);
+    }
+
+    free(symbols);
+}
+
 static sigjmp_buf g_sigjmp;
 static CRASH_INFO g_crash_info;
 static volatile int g_kuser_redirects = 0;
@@ -464,6 +510,9 @@ int main(void) {
             } else {
                 LOG_ERROR("  host_symbol:  <dladdr failed>");
             }
+
+            print_proc_self_maps_for_addr(rip);
+            print_host_backtrace();
         }
 
         LOG_ERROR("  rax: %p  rbx: %p  rcx: %p", (void*)g_crash_info.Rax, (void*)g_crash_info.Rbx, (void*)g_crash_info.Rcx);

@@ -55,6 +55,11 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "memcpy", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "memset", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "strchr", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "wcslen", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "wcscpy_s", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "wcscat_s", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "strncpy_s", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "strnlen", NULL, IMPORT_STUB_IMPLEMENTED},
 
     {"ntoskrnl.exe", "KeBugCheckEx", NULL, IMPORT_STUB_SAFETY_TRAP},
     {"ntoskrnl.exe", "ZwTerminateProcess", NULL, IMPORT_STUB_SAFETY_TRAP},
@@ -140,6 +145,16 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&runtime_memset;
         else if (strcmp(e->SymbolName, "strchr") == 0)
             e->Address = (void*)&runtime_strchr;
+        else if (strcmp(e->SymbolName, "wcslen") == 0)
+            e->Address = (void*)&runtime_wcslen16;
+        else if (strcmp(e->SymbolName, "wcscpy_s") == 0)
+            e->Address = (void*)&wcscpy_s;
+        else if (strcmp(e->SymbolName, "wcscat_s") == 0)
+            e->Address = (void*)&wcscat_s;
+        else if (strcmp(e->SymbolName, "strncpy_s") == 0)
+            e->Address = (void*)&strncpy_s;
+        else if (strcmp(e->SymbolName, "strnlen") == 0)
+            e->Address = (void*)&runtime_strnlen;
         else if (strcmp(e->SymbolName, "KeBugCheckEx") == 0)
             e->Address = (void*)&KeBugCheckEx;
         else if (strcmp(e->SymbolName, "ZwTerminateProcess") == 0)

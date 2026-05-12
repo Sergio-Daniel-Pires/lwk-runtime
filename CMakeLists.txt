@@ -181,6 +181,8 @@ if(EXISTS "${TARGET_DRIVER_PATH}")
     target_compile_definitions(test_target_driver_entry_experimental PRIVATE
         TARGET_DRIVER_PATH="${TARGET_DRIVER_PATH}"
     )
+
+    target_link_options(test_target_driver_entry_experimental PRIVATE -rdynamic)
 else()
     message(STATUS "target_driver.sys not found; skipping target driver tests")
 endif()
