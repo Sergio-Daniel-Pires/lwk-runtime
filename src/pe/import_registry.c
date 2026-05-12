@@ -78,6 +78,8 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "ExSystemTimeToLocalTime", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "KeQuerySystemTimePrecise", NULL, IMPORT_STUB_IMPLEMENTED},
 
+    {"ntoskrnl.exe", "RtlDuplicateUnicodeString", NULL, IMPORT_STUB_IMPLEMENTED},
+
     {"ntoskrnl.exe", "_snprintf_s", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "vsprintf_s", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "swprintf_s", NULL, IMPORT_STUB_IMPLEMENTED},
@@ -175,6 +177,8 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&ExSystemTimeToLocalTime;
         else if (strcmp(e->SymbolName, "KeQuerySystemTimePrecise") == 0)
             e->Address = (void*)&KeQuerySystemTimePrecise;
+        else if (strcmp(e->SymbolName, "RtlDuplicateUnicodeString") == 0)
+            e->Address = (void*)&RtlDuplicateUnicodeString;
         else if (strcmp(e->SymbolName, "_snprintf_s") == 0)
             e->Address = (void*)&_snprintf_s;
         else if (strcmp(e->SymbolName, "vsprintf_s") == 0)

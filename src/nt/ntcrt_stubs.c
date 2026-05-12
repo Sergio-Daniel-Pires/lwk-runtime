@@ -1,6 +1,7 @@
 #include "nt/ntcrt_stubs.h"
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 #define RUNTIME_FORMAT_MAX 4096
 #define RUNTIME_OUTPUT_MAX 8192
@@ -209,4 +210,54 @@ int _vsnwprintf(uint16_t* buffer, size_t count, const uint16_t* format, va_list 
     if (count > 0) buffer[count - 1] = 0;
 
     return truncated ? -1 : wchars;
+}
+
+__attribute__((ms_abi))
+NTSTATUS RtlDuplicateUnicodeString(
+    ULONG Flags,
+    const UNICODE_STRING* SourceString,
+    UNICODE_STRING* DestinationString
+) {
+    if (!SourceString || !DestinationString) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    memset(DestinationString, 0, sizeof(*DestinationString));
+
+    if (SourceString->Length == 0) {
+        if (Flags & RTL_DUPLICATE_UNICODE_STRING_ALLOCATE_NULL_STRING) {
+            DestinationString->Buffer = (uint16_t*)malloc(sizeof(uint16_t));
+            if (!DestinationString->Buffer) {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            DestinationString->Buffer[0] = 0;
+            DestinationString->MaximumLength = sizeof(uint16_t);
+        }
+        DestinationString->Length = 0;
+        return STATUS_SUCCESS;
+    }
+
+    USHORT byteLength = SourceString->Length;
+    USHORT copyLength = byteLength;
+
+    if (Flags & RTL_DUPLICATE_UNICODE_STRING_NULL_TERMINATE) {
+        copyLength += sizeof(uint16_t);
+    }
+
+    uint16_t* buf = (uint16_t*)malloc(copyLength);
+    if (!buf) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    memcpy(buf, SourceString->Buffer, byteLength);
+
+    if (Flags & RTL_DUPLICATE_UNICODE_STRING_NULL_TERMINATE) {
+        buf[byteLength / sizeof(uint16_t)] = 0;
+    }
+
+    DestinationString->Length = byteLength;
+    DestinationString->MaximumLength = copyLength;
+    DestinationString->Buffer = buf;
+
+    return STATUS_SUCCESS;
 }

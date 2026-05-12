@@ -2,6 +2,7 @@
 #include "driver/log.h"
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 static int failures = 0;
 
@@ -218,6 +219,67 @@ int main(void) {
         check(r == -1, "_vsnwprintf count=1 ret -1");
         check(dst[0] == 0, "_vsnwprintf count=1 NUL");
         (void)r;
+    }
+
+    // ---------- RtlDuplicateUnicodeString ----------
+    {
+        static uint16_t src_buf[] = { 't', 'e', 's', 't' };
+        UNICODE_STRING src = { .Length = sizeof(src_buf), .MaximumLength = sizeof(src_buf), .Buffer = src_buf };
+        UNICODE_STRING dst;
+        NTSTATUS s = RtlDuplicateUnicodeString(0, &src, &dst);
+        check(s == STATUS_SUCCESS, "RtlDupUStr normal ret");
+        check(dst.Length == src.Length, "RtlDupUStr Length preserved");
+        check(dst.Buffer != NULL, "RtlDupUStr Buffer not NULL");
+        check(dst.Buffer != src.Buffer, "RtlDupUStr Buffer is copy, not same");
+        check(dst.Buffer[0] == 't' && dst.Buffer[1] == 'e' && dst.Buffer[2] == 's' && dst.Buffer[3] == 't',
+              "RtlDupUStr content matches");
+        free(dst.Buffer);
+    }
+    {
+        static uint16_t src_buf[] = { 'a', 'b' };
+        UNICODE_STRING src = { .Length = sizeof(src_buf), .MaximumLength = sizeof(src_buf), .Buffer = src_buf };
+        UNICODE_STRING dst;
+        RtlDuplicateUnicodeString(RTL_DUPLICATE_UNICODE_STRING_NULL_TERMINATE, &src, &dst);
+        check(dst.MaximumLength == src.Length + sizeof(uint16_t), "RtlDupUStr NUL_TERM maxlen");
+        check(dst.Buffer[2] == 0, "RtlDupUStr NUL_TERM char");
+        free(dst.Buffer);
+    }
+    {
+        UNICODE_STRING dst;
+        NTSTATUS s = RtlDuplicateUnicodeString(0, NULL, &dst);
+        check(s == (NTSTATUS)STATUS_INVALID_PARAMETER, "RtlDupUStr NULL src error");
+    }
+    {
+        static uint16_t src_buf[] = { 'x' };
+        UNICODE_STRING src = { .Length = sizeof(src_buf), .MaximumLength = sizeof(src_buf), .Buffer = src_buf };
+        NTSTATUS s = RtlDuplicateUnicodeString(0, &src, NULL);
+        check(s == (NTSTATUS)STATUS_INVALID_PARAMETER, "RtlDupUStr NULL dst error");
+    }
+    {
+        UNICODE_STRING src = { .Length = 0, .MaximumLength = 0, .Buffer = NULL };
+        UNICODE_STRING dst;
+        NTSTATUS s = RtlDuplicateUnicodeString(0, &src, &dst);
+        check(s == STATUS_SUCCESS, "RtlDupUStr empty string no crash");
+        check(dst.Length == 0, "RtlDupUStr empty string Length 0");
+        check(dst.Buffer == NULL, "RtlDupUStr empty string Buffer NULL");
+    }
+    {
+        UNICODE_STRING src = { .Length = 0, .MaximumLength = 0, .Buffer = NULL };
+        UNICODE_STRING dst;
+        NTSTATUS s = RtlDuplicateUnicodeString(RTL_DUPLICATE_UNICODE_STRING_ALLOCATE_NULL_STRING, &src, &dst);
+        check(s == STATUS_SUCCESS, "RtlDupUStr empty ALLOC_NULL");
+        check(dst.Length == 0, "RtlDupUStr empty ALLOC_NULL Length 0");
+        check(dst.Buffer != NULL, "RtlDupUStr empty ALLOC_NULL Buffer not NULL");
+        check(dst.Buffer[0] == 0, "RtlDupUStr empty ALLOC_NULL NUL char");
+        free(dst.Buffer);
+    }
+    {
+        static uint16_t src_buf[] = { 'h', 'e', 'l', 'l', 'o' };
+        UNICODE_STRING src = { .Length = sizeof(src_buf), .MaximumLength = sizeof(src_buf), .Buffer = src_buf };
+        UNICODE_STRING dst;
+        RtlDuplicateUnicodeString(RTL_DUPLICATE_UNICODE_STRING_NULL_TERMINATE, &src, &dst);
+        check(dst.Length == src.Length, "RtlDupUStr NUL_TERM Length unchanged");
+        free(dst.Buffer);
     }
 
     if (failures > 0) {
