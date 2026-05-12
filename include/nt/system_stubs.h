@@ -51,4 +51,17 @@ NTSTATUS ZwQuerySystemInformation(
 __attribute__((ms_abi))
 NTSTATUS ObReferenceObjectByHandle(void);
 
+__attribute__((ms_abi))
+unsigned KeRegisterBugCheckReasonCallback(
+    void* CallbackRecord,
+    void* CallbackRoutine,
+    unsigned long Reason,
+    const unsigned char* Component
+);
+
+__attribute__((ms_abi))
+unsigned KeDeregisterBugCheckReasonCallback(
+    void* CallbackRecord
+);
+
 #endif

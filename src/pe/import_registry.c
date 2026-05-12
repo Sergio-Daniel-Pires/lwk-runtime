@@ -62,6 +62,8 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "strnlen", NULL, IMPORT_STUB_IMPLEMENTED},
 
     {"ntoskrnl.exe", "KeBugCheckEx", NULL, IMPORT_STUB_SAFETY_TRAP},
+    {"ntoskrnl.exe", "KeRegisterBugCheckReasonCallback", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeDeregisterBugCheckReasonCallback", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ZwTerminateProcess", NULL, IMPORT_STUB_SAFETY_TRAP},
     {"ntoskrnl.exe", "IoCreateFileEx", NULL, IMPORT_STUB_FAILURE},
     {"ntoskrnl.exe", "ZwQuerySystemInformation", NULL, IMPORT_STUB_IMPLEMENTED},
@@ -159,6 +161,10 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&runtime_strnlen;
         else if (strcmp(e->SymbolName, "KeBugCheckEx") == 0)
             e->Address = (void*)&KeBugCheckEx;
+        else if (strcmp(e->SymbolName, "KeRegisterBugCheckReasonCallback") == 0)
+            e->Address = (void*)&KeRegisterBugCheckReasonCallback;
+        else if (strcmp(e->SymbolName, "KeDeregisterBugCheckReasonCallback") == 0)
+            e->Address = (void*)&KeDeregisterBugCheckReasonCallback;
         else if (strcmp(e->SymbolName, "ZwTerminateProcess") == 0)
             e->Address = (void*)&ZwTerminateProcess;
         else if (strcmp(e->SymbolName, "ExFreePoolWithTag") == 0)

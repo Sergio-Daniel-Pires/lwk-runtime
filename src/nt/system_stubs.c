@@ -1,4 +1,5 @@
 #include "nt/system_stubs.h"
+#include "nt/runtime_trace.h"
 #include "driver/log.h"
 #include <string.h>
 #include <time.h>
@@ -99,5 +100,33 @@ NTSTATUS ZwQuerySystemInformation(
 
 __attribute__((ms_abi))
 NTSTATUS ObReferenceObjectByHandle(void) {
+    runtime_trace_stub_call("ObReferenceObjectByHandle");
+    runtime_trace_stub_failure("ObReferenceObjectByHandle", STATUS_OBJECT_NAME_NOT_FOUND);
     return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+__attribute__((ms_abi))
+unsigned KeRegisterBugCheckReasonCallback(
+    void* CallbackRecord,
+    void* CallbackRoutine,
+    unsigned long Reason,
+    const unsigned char* Component
+) {
+    runtime_trace_stub_call("KeRegisterBugCheckReasonCallback");
+    (void)CallbackRecord;
+    (void)CallbackRoutine;
+    (void)Reason;
+    (void)Component;
+
+    return 1;
+}
+
+__attribute__((ms_abi))
+unsigned KeDeregisterBugCheckReasonCallback(
+    void* CallbackRecord
+) {
+    runtime_trace_stub_call("KeDeregisterBugCheckReasonCallback");
+    (void)CallbackRecord;
+
+    return 1;
 }

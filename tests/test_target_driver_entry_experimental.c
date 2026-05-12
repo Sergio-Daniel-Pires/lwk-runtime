@@ -4,12 +4,10 @@
 #include "pe/import_audit.h"
 #include "driver/driver_runtime.h"
 #include "driver/dispatch.h"
-#include "driver/device.h"
 #include "driver/log.h"
-#include "nt/trap_stubs.h"
-#include "nt/ntstatus_decode.h"
-#include "nt/ntdef.h"
 #include "nt/kuser_shared_data.h"
+#include "nt/runtime_trace.h"
+#include "nt/trap_stubs.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -490,6 +488,9 @@ int main(void) {
         status = driver_entry(&driver, &registry_path);
         LOG_INFO("DriverEntry returned: 0x%08X (%s)",
                  status, ntstatus_to_string(status));
+        LOG_INFO("  last stub called:   %s", runtime_trace_last_stub());
+        LOG_INFO("  last failure stub:  %s", runtime_trace_last_failure_stub());
+        LOG_INFO("  last failure status: 0x%08X", runtime_trace_last_failure_status());
     } else {
         g_bt_count = backtrace(g_bt_frames, BT_MAX);
         uintptr_t base = (uintptr_t)img.base_address;
@@ -545,6 +546,11 @@ int main(void) {
     }
 
     sigaction(SIGSEGV, &old_sa, NULL);
+
+    LOG_INFO("  runtime trace -- last stub: %s  failure: %s  status: 0x%08X",
+             runtime_trace_last_stub(),
+             runtime_trace_last_failure_stub(),
+             runtime_trace_last_failure_status());
 
     if (runtime_trap_was_hit()) {
         const RUNTIME_TRAP_STATE* trap = runtime_trap_get_state();
