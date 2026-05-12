@@ -49,7 +49,14 @@ NTSTATUS ZwQuerySystemInformation(
 );
 
 __attribute__((ms_abi))
-NTSTATUS ObReferenceObjectByHandle(void);
+NTSTATUS ObReferenceObjectByHandle(
+    void* Handle,
+    uint32_t DesiredAccess,
+    void* ObjectType,
+    uint32_t AccessMode,
+    void** Object,
+    void* HandleInformation
+);
 
 __attribute__((ms_abi))
 unsigned KeRegisterBugCheckReasonCallback(

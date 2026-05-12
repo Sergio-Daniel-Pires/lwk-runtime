@@ -1,0 +1,35 @@
+#ifndef OBJECT_MANAGER_H
+#define OBJECT_MANAGER_H
+
+#include "nt/ntdef.h"
+
+#define LWK_OBJECT_TYPE_FILE    1
+#define LWK_MAX_HANDLES         256
+
+typedef struct _FILE_OBJECT {
+    uint16_t Type;
+    uint16_t Size;
+    void* DeviceObject;
+    void* FsContext;
+    void* FsContext2;
+    uint32_t Flags;
+    void* SectionObjectPointer;
+    void* PrivateCacheMap;
+    NTSTATUS FinalStatus;
+    void* RelatedFileObject;
+    uint8_t _padding[128];
+} FILE_OBJECT;
+
+typedef struct _LWK_HANDLE_ENTRY {
+    uint64_t HandleValue;
+    void* Object;
+    uint32_t ObjectType;
+    bool InUse;
+} LWK_HANDLE_ENTRY;
+
+void lwk_object_manager_init(void);
+void* lwk_object_table_create_handle(void* object, uint32_t object_type, uint64_t* out_handle_value);
+NTSTATUS lwk_object_table_reference_by_handle(uint64_t handle, uint32_t expected_type, void** out_object);
+void lwk_object_table_close_handle(uint64_t handle);
+
+#endif

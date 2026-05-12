@@ -1,5 +1,6 @@
 #include "nt/system_stubs.h"
 #include "nt/runtime_trace.h"
+#include "nt/object_manager.h"
 #include "driver/log.h"
 #include <string.h>
 #include <time.h>
@@ -99,10 +100,37 @@ NTSTATUS ZwQuerySystemInformation(
 }
 
 __attribute__((ms_abi))
-NTSTATUS ObReferenceObjectByHandle(void) {
+NTSTATUS ObReferenceObjectByHandle(
+    void* Handle,
+    uint32_t DesiredAccess,
+    void* ObjectType,
+    uint32_t AccessMode,
+    void** Object,
+    void* HandleInformation
+) {
     runtime_trace_stub_call("ObReferenceObjectByHandle");
-    runtime_trace_stub_failure("ObReferenceObjectByHandle", STATUS_OBJECT_NAME_NOT_FOUND);
-    return STATUS_OBJECT_NAME_NOT_FOUND;
+
+    (void)DesiredAccess;
+    (void)ObjectType;
+    (void)AccessMode;
+    (void)HandleInformation;
+
+    if (!Handle || !Object) {
+        runtime_trace_stub_failure("ObReferenceObjectByHandle", STATUS_INVALID_PARAMETER);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    void* obj = NULL;
+    NTSTATUS st = lwk_object_table_reference_by_handle(
+        (uint64_t)Handle, LWK_OBJECT_TYPE_FILE, &obj);
+
+    if (!NT_SUCCESS(st)) {
+        runtime_trace_stub_failure("ObReferenceObjectByHandle", st);
+        return st;
+    }
+
+    *Object = obj;
+    return STATUS_SUCCESS;
 }
 
 __attribute__((ms_abi))

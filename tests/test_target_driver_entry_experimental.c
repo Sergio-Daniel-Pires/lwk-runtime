@@ -8,6 +8,7 @@
 #include "nt/kuser_shared_data.h"
 #include "nt/runtime_trace.h"
 #include "nt/trap_stubs.h"
+#include "nt/object_manager.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -456,6 +457,7 @@ int main(void) {
     };
 
     runtime_trap_reset();
+    lwk_object_manager_init();
     memset(&g_crash_info, 0, sizeof(g_crash_info));
 
     int kuser_map_result = runtime_map_kuser_shared_data_low();

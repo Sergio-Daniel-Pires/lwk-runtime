@@ -34,6 +34,8 @@ typedef uint64_t SIZE_T;
 #define STATUS_INFO_LENGTH_MISMATCH     0xC0000004L
 #define STATUS_INVALID_INFO_CLASS       0xC0000003L
 #define STATUS_UNSUCCESSFUL              0xC0000001L
+#define STATUS_INVALID_HANDLE            0xC0000008L
+#define STATUS_OBJECT_TYPE_MISMATCH      0xC0000024L
 
 // ============================================
 // NT Strings (UTF-16)
