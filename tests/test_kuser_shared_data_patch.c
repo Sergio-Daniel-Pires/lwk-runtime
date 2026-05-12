@@ -15,10 +15,12 @@ int main(void) {
     uint64_t* ref1 = (uint64_t*)(image + 16);
     uint64_t* ref2 = (uint64_t*)(image + 40);
     uint64_t* unrelated = (uint64_t*)(image + 72);
+    uint64_t* ref_not_encoded = (uint64_t*)(image + 96);
 
     *ref1 = KUSER_SHARED_DATA_ADDRESS;
     *ref2 = KUSER_SHARED_DATA_ADDRESS + 0x14;
     *unrelated = 0x123456789abcdef0ULL;
+    *ref_not_encoded = ~(KUSER_SHARED_DATA_ADDRESS + 0x14);
 
     int rc = runtime_map_kuser_shared_data_low();
     if (rc < 0) {
@@ -29,8 +31,8 @@ int main(void) {
     void* model = runtime_kuser_shared_data_address();
 
     int patched = runtime_patch_kuser_shared_data_references(image, sizeof(image));
-    if (patched != 2) {
-        LOG_ERROR("expected 2 patched references, got %d", patched);
+    if (patched != 3) {
+        LOG_ERROR("expected 3 patched references, got %d", patched);
         runtime_unmap_kuser_shared_data();
         return 1;
     }
@@ -51,6 +53,17 @@ int main(void) {
         LOG_ERROR("unrelated value was modified");
         runtime_unmap_kuser_shared_data();
         return 1;
+    }
+
+    {
+        uint64_t expected_not_encoded =
+            ~((uint64_t)(uintptr_t)model + 0x14);
+
+        if (*ref_not_encoded != expected_not_encoded) {
+            LOG_ERROR("NOT-encoded reference was not patched correctly");
+            runtime_unmap_kuser_shared_data();
+            return 1;
+        }
     }
 
     runtime_unmap_kuser_shared_data();

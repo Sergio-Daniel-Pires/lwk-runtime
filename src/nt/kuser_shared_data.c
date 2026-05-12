@@ -150,11 +150,14 @@ int runtime_patch_kuser_shared_data_references(void* image_base, size_t image_si
     }
 
     uint8_t* base = (uint8_t*)image_base;
+
     uint64_t old_base = KUSER_SHARED_DATA_ADDRESS;
-    uint64_t old_end = KUSER_SHARED_DATA_ADDRESS + KUSER_SHARED_DATA_SIZE;
+    uint64_t old_end  = KUSER_SHARED_DATA_ADDRESS + KUSER_SHARED_DATA_SIZE;
     uint64_t new_base = (uint64_t)(uintptr_t)g_kuser_page;
 
     int patched = 0;
+    int patched_plain = 0;
+    int patched_not_encoded = 0;
 
     for (size_t off = 0; off + sizeof(uint64_t) <= image_size; off++) {
         uint64_t* slot = (uint64_t*)(base + off);
@@ -164,17 +167,40 @@ int runtime_patch_kuser_shared_data_references(void* image_base, size_t image_si
             uint64_t delta = value - old_base;
             uint64_t replacement = new_base + delta;
 
-            LOG_INFO("Patching KUSER_SHARED_DATA reference at image+0x%lx: 0x%016lx -> 0x%016lx",
+            LOG_INFO("Patching plain KUSER_SHARED_DATA reference at image+0x%lx: 0x%016lx -> 0x%016lx",
                      (unsigned long)off,
                      (unsigned long)value,
                      (unsigned long)replacement);
 
             *slot = replacement;
             patched++;
+            patched_plain++;
+            continue;
+        }
+
+        uint64_t decoded = ~value;
+
+        if (decoded >= old_base && decoded < old_end) {
+            uint64_t delta = decoded - old_base;
+            uint64_t replacement_decoded = new_base + delta;
+            uint64_t replacement_encoded = ~replacement_decoded;
+
+            LOG_INFO("Patching NOT-encoded KUSER_SHARED_DATA reference at image+0x%lx: ~0x%016lx -> ~0x%016lx",
+                     (unsigned long)off,
+                     (unsigned long)decoded,
+                     (unsigned long)replacement_decoded);
+
+            *slot = replacement_encoded;
+            patched++;
+            patched_not_encoded++;
+            continue;
         }
     }
 
-    LOG_INFO("Patched %d KUSER_SHARED_DATA reference(s)", patched);
+    LOG_INFO("Patched %d KUSER_SHARED_DATA reference(s): %d plain, %d NOT-encoded",
+             patched,
+             patched_plain,
+             patched_not_encoded);
 
     return patched;
 }
