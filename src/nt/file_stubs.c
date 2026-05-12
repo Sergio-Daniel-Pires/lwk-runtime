@@ -30,3 +30,8 @@ NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
     LOG_DEBUG("ZwWriteFile(Handle=%p, Length=%lu)", Handle, (unsigned long)Length);
     return STATUS_NOT_IMPLEMENTED;
 }
+
+__attribute__((ms_abi))
+NTSTATUS IoCreateFileEx(void) {
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}

@@ -96,3 +96,8 @@ NTSTATUS ZwQuerySystemInformation(
 
     return STATUS_SUCCESS;
 }
+
+__attribute__((ms_abi))
+NTSTATUS ObReferenceObjectByHandle(void) {
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}

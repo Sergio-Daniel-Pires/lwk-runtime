@@ -147,41 +147,12 @@ int vsprintf_s(char* buffer, size_t sizeOfBuffer, const char* format, va_list ar
 
 __attribute__((ms_abi))
 int vswprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, va_list args) {
+    (void)format;
     (void)args;
 
     if (!buffer || sizeOfBuffer == 0) return 22;
-    if (!format) return 22;
-
-    char fmt_ascii[RUNTIME_FORMAT_MAX];
-    utf16_to_ascii_lossy(format, fmt_ascii, sizeof(fmt_ascii));
-
-    char tmp[RUNTIME_OUTPUT_MAX];
-    int written;
-
-    if (strchr(fmt_ascii, '%')) {
-        LOG_WARN("[vswprintf_s] format with '%%' not supported in ms_abi -> SysV bridge; returning empty");
-        written = 0;
-        tmp[0] = 0;
-    } else {
-        written = snprintf(tmp, sizeof(tmp), "%s", fmt_ascii);
-    }
-
-    if (written < 0) {
-        buffer[0] = 0;
-        return 34;
-    }
-
-    size_t wchars = (size_t)written;
-    int truncated = 0;
-    if (wchars + 1 > sizeOfBuffer) {
-        wchars = sizeOfBuffer - 1;
-        truncated = 1;
-    }
-
-    ascii_to_utf16(tmp, buffer, wchars + 1);
-    if (sizeOfBuffer > 0) buffer[sizeOfBuffer - 1] = 0;
-
-    return truncated ? 34 : written;
+    buffer[0] = 0;
+    return 0;
 }
 
 int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ...) {
@@ -194,33 +165,12 @@ int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ..
 
 __attribute__((ms_abi))
 int _vsnwprintf(uint16_t* buffer, size_t count, const uint16_t* format, va_list args) {
+    (void)format;
+    (void)args;
+
     if (!buffer || count == 0) return -1;
-    if (!format) return -1;
-
-    char fmt_ascii[RUNTIME_FORMAT_MAX];
-    utf16_to_ascii_lossy(format, fmt_ascii, sizeof(fmt_ascii));
-
-    char tmp[RUNTIME_OUTPUT_MAX];
-    int written = vsnprintf(tmp, sizeof(tmp), fmt_ascii, args);
-
-    if (written < 0) {
-        if (count > 0) buffer[0] = 0;
-        return -1;
-    }
-
-    size_t wchars = (size_t)written;
-    int truncated = 0;
-    if (wchars >= count && count > 0) {
-        wchars = count - 1;
-        truncated = 1;
-    } else if (wchars >= count) {
-        wchars = 0;
-    }
-
-    ascii_to_utf16(tmp, buffer, count);
-    if (count > 0) buffer[count - 1] = 0;
-
-    return truncated ? -1 : wchars;
+    buffer[0] = 0;
+    return 0;
 }
 
 __attribute__((ms_abi))

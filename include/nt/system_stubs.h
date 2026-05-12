@@ -48,4 +48,7 @@ NTSTATUS ZwQuerySystemInformation(
     ULONG* ReturnLength
 );
 
+__attribute__((ms_abi))
+NTSTATUS ObReferenceObjectByHandle(void);
+
 #endif

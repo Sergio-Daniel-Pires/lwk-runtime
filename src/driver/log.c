@@ -23,12 +23,13 @@ void log_internal(log_level_t level, const char* file, int line, const char* fmt
     char time_buf[20];
     strftime(time_buf, sizeof(time_buf), "%H:%M:%S", tm_info);
 
-    printf("[%s] [%s] [%s:%d] ", time_buf, level_strings[level], file, line);
+    fprintf(stderr, "[%s] [%s] [%s:%d] ", time_buf, level_strings[level], file, line);
 
     va_list args;
     va_start(args, fmt);
-    vprintf(fmt, args);
+    vfprintf(stderr, fmt, args);
     va_end(args);
 
-    printf("\n");
+    fprintf(stderr, "\n");
+    fflush(stderr);
 }

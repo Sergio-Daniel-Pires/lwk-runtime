@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <unistd.h>
 #include <setjmp.h>
 #include <ucontext.h>
 #include <inttypes.h>
@@ -349,14 +350,17 @@ static int kuser_try_redirect_fault(siginfo_t* info, ucontext_t* ctx) {
 }
 
 static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
+    write(STDERR_FILENO, "SIG\n", 4);
     g_crash_info.Signal = sig;
     g_crash_info.FaultAddress = info ? info->si_addr : NULL;
     memset(&g_crash_info.Rip, 0, sizeof(g_crash_info) - offsetof(CRASH_INFO, Rip));
 
-    g_bt_count = backtrace(g_bt_frames, BT_MAX);
+    write(STDERR_FILENO, "BT\n", 3);
+    g_bt_count = 0;
 
 #if defined(__x86_64__)
     if (ucontext) {
+        write(STDERR_FILENO, "CTX\n", 4);
         ucontext_t* ctx = (ucontext_t*)ucontext;
         greg_t* r = ctx->uc_mcontext.gregs;
 
@@ -379,11 +383,14 @@ static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
         g_crash_info.R15 = (uintptr_t)r[REG_R15];
 
         if (kuser_try_redirect_fault(info, ctx)) {
+            write(STDERR_FILENO, "REDIR\n", 6);
             return;
         }
+        write(STDERR_FILENO, "NOREDIR\n", 8);
     }
 #endif
 
+    write(STDERR_FILENO, "SIGLONGJMP\n", 11);
     siglongjmp(g_sigjmp, 1);
 }
 
@@ -484,6 +491,7 @@ int main(void) {
         LOG_INFO("DriverEntry returned: 0x%08X (%s)",
                  status, ntstatus_to_string(status));
     } else {
+        g_bt_count = backtrace(g_bt_frames, BT_MAX);
         uintptr_t base = (uintptr_t)img.base_address;
         uintptr_t end = base + img.image_size;
         uintptr_t rip = g_crash_info.Rip;

@@ -66,8 +66,10 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "IoCreateFileEx", NULL, IMPORT_STUB_FAILURE},
     {"ntoskrnl.exe", "ZwQuerySystemInformation", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ObReferenceObjectByHandle", NULL, IMPORT_STUB_FAILURE},
-    {"ntoskrnl.exe", "ExAllocatePoolWithTag", NULL, IMPORT_STUB_FAILURE},
+    {"ntoskrnl.exe", "ExAllocatePoolWithTag", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ExAllocatePool", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ExFreePoolWithTag", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ExFreePool", NULL, IMPORT_STUB_IMPLEMENTED},
 
     {"ntoskrnl.exe", "ZwClose", NULL, IMPORT_STUB_FAILURE},
     {"ntoskrnl.exe", "ZwFlushBuffersFile", NULL, IMPORT_STUB_FAILURE},
@@ -161,6 +163,12 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&ZwTerminateProcess;
         else if (strcmp(e->SymbolName, "ExFreePoolWithTag") == 0)
             e->Address = (void*)&ExFreePoolWithTag;
+        else if (strcmp(e->SymbolName, "ExAllocatePoolWithTag") == 0)
+            e->Address = (void*)&ExAllocatePoolWithTag;
+        else if (strcmp(e->SymbolName, "ExAllocatePool") == 0)
+            e->Address = (void*)&ExAllocatePool;
+        else if (strcmp(e->SymbolName, "ExFreePool") == 0)
+            e->Address = (void*)&ExFreePool;
         else if (strcmp(e->SymbolName, "ZwQuerySystemInformation") == 0)
             e->Address = (void*)&ZwQuerySystemInformation;
         else if (strcmp(e->SymbolName, "ZwClose") == 0)
@@ -171,6 +179,10 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&ZwReadFile;
         else if (strcmp(e->SymbolName, "ZwWriteFile") == 0)
             e->Address = (void*)&ZwWriteFile;
+        else if (strcmp(e->SymbolName, "IoCreateFileEx") == 0)
+            e->Address = (void*)&IoCreateFileEx;
+        else if (strcmp(e->SymbolName, "ObReferenceObjectByHandle") == 0)
+            e->Address = (void*)&ObReferenceObjectByHandle;
         else if (strcmp(e->SymbolName, "RtlTimeToTimeFields") == 0)
             e->Address = (void*)&RtlTimeToTimeFields;
         else if (strcmp(e->SymbolName, "ExSystemTimeToLocalTime") == 0)

@@ -13,5 +13,6 @@ __attribute__((ms_abi)) NTSTATUS ZwWriteFile(void* Handle, void* Event, void* Ap
                                               void* ApcContext, void* IoStatusBlock,
                                               void* Buffer, unsigned long Length,
                                               void* ByteOffset, void* Key);
+__attribute__((ms_abi)) NTSTATUS IoCreateFileEx(void);
 
 #endif
