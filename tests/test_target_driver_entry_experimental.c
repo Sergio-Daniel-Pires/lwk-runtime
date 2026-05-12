@@ -17,6 +17,7 @@
 #include <setjmp.h>
 #include <ucontext.h>
 #include <inttypes.h>
+#include <dlfcn.h>
 
 #ifndef TARGET_DRIVER_PATH
 #define TARGET_DRIVER_PATH "data/drivers/target_driver.sys"
@@ -77,6 +78,21 @@ typedef struct _CRASH_INFO {
     void* FaultAddress;
     uintptr_t Rip;
     uintptr_t Rsp;
+    uintptr_t Rax;
+    uintptr_t Rbx;
+    uintptr_t Rcx;
+    uintptr_t Rdx;
+    uintptr_t Rsi;
+    uintptr_t Rdi;
+    uintptr_t Rbp;
+    uintptr_t R8;
+    uintptr_t R9;
+    uintptr_t R10;
+    uintptr_t R11;
+    uintptr_t R12;
+    uintptr_t R13;
+    uintptr_t R14;
+    uintptr_t R15;
 } CRASH_INFO;
 
 typedef struct _IAT_ENTRY_INFO {
@@ -283,14 +299,30 @@ static int kuser_try_redirect_fault(siginfo_t* info, ucontext_t* ctx) {
 static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
     g_crash_info.Signal = sig;
     g_crash_info.FaultAddress = info ? info->si_addr : NULL;
-    g_crash_info.Rip = 0;
-    g_crash_info.Rsp = 0;
+    memset(&g_crash_info.Rip, 0, sizeof(g_crash_info) - offsetof(CRASH_INFO, Rip));
 
 #if defined(__x86_64__)
     if (ucontext) {
         ucontext_t* ctx = (ucontext_t*)ucontext;
-        g_crash_info.Rip = (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP];
-        g_crash_info.Rsp = (uintptr_t)ctx->uc_mcontext.gregs[REG_RSP];
+        greg_t* r = ctx->uc_mcontext.gregs;
+
+        g_crash_info.Rip = (uintptr_t)r[REG_RIP];
+        g_crash_info.Rsp = (uintptr_t)r[REG_RSP];
+        g_crash_info.Rax = (uintptr_t)r[REG_RAX];
+        g_crash_info.Rbx = (uintptr_t)r[REG_RBX];
+        g_crash_info.Rcx = (uintptr_t)r[REG_RCX];
+        g_crash_info.Rdx = (uintptr_t)r[REG_RDX];
+        g_crash_info.Rsi = (uintptr_t)r[REG_RSI];
+        g_crash_info.Rdi = (uintptr_t)r[REG_RDI];
+        g_crash_info.Rbp = (uintptr_t)r[REG_RBP];
+        g_crash_info.R8  = (uintptr_t)r[REG_R8];
+        g_crash_info.R9  = (uintptr_t)r[REG_R9];
+        g_crash_info.R10 = (uintptr_t)r[REG_R10];
+        g_crash_info.R11 = (uintptr_t)r[REG_R11];
+        g_crash_info.R12 = (uintptr_t)r[REG_R12];
+        g_crash_info.R13 = (uintptr_t)r[REG_R13];
+        g_crash_info.R14 = (uintptr_t)r[REG_R14];
+        g_crash_info.R15 = (uintptr_t)r[REG_R15];
 
         if (kuser_try_redirect_fault(info, ctx)) {
             return;
@@ -420,7 +452,25 @@ int main(void) {
         if (rip_inside) {
             LOG_ERROR("  image_off:   0x%lx", (unsigned long)offset);
             dump_bytes_around_rip(base, img.image_size, rip);
+        } else {
+            Dl_info dli;
+            if (dladdr((void*)rip, &dli)) {
+                LOG_ERROR("  host_object:  %s", dli.dli_fname ? dli.dli_fname : "<unknown>");
+                LOG_ERROR("  host_symbol:  %s", dli.dli_sname ? dli.dli_sname : "<unknown>");
+                if (dli.dli_saddr) {
+                    LOG_ERROR("  symbol_off:   0x%lx",
+                             (unsigned long)(rip - (uintptr_t)dli.dli_saddr));
+                }
+            } else {
+                LOG_ERROR("  host_symbol:  <dladdr failed>");
+            }
         }
+
+        LOG_ERROR("  rax: %p  rbx: %p  rcx: %p", (void*)g_crash_info.Rax, (void*)g_crash_info.Rbx, (void*)g_crash_info.Rcx);
+        LOG_ERROR("  rdx: %p  rsi: %p  rdi: %p", (void*)g_crash_info.Rdx, (void*)g_crash_info.Rsi, (void*)g_crash_info.Rdi);
+        LOG_ERROR("  rbp: %p  r8:  %p  r9:  %p", (void*)g_crash_info.Rbp, (void*)g_crash_info.R8, (void*)g_crash_info.R9);
+        LOG_ERROR("  r10: %p  r11: %p  r12: %p", (void*)g_crash_info.R10, (void*)g_crash_info.R11, (void*)g_crash_info.R12);
+        LOG_ERROR("  r13: %p  r14: %p  r15: %p", (void*)g_crash_info.R13, (void*)g_crash_info.R14, (void*)g_crash_info.R15);
 
         print_nearest_iat_to_rip(rip);
         print_iat_first_entries(5);

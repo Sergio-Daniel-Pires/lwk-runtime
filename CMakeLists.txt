@@ -176,7 +176,7 @@ if(EXISTS "${TARGET_DRIVER_PATH}")
         tests/test_target_driver_entry_experimental.c
     )
 
-    target_link_libraries(test_target_driver_entry_experimental runtime)
+    target_link_libraries(test_target_driver_entry_experimental runtime dl)
 
     target_compile_definitions(test_target_driver_entry_experimental PRIVATE
         TARGET_DRIVER_PATH="${TARGET_DRIVER_PATH}"
