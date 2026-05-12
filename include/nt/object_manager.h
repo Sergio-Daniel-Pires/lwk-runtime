@@ -31,5 +31,6 @@ void lwk_object_manager_init(void);
 void* lwk_object_table_create_handle(void* object, uint32_t object_type, uint64_t* out_handle_value);
 NTSTATUS lwk_object_table_reference_by_handle(uint64_t handle, uint32_t expected_type, void** out_object);
 void lwk_object_table_close_handle(uint64_t handle);
+const char* lwk_object_manager_describe_pointer(const void* ptr);
 
 #endif

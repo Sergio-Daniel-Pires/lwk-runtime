@@ -28,4 +28,6 @@ int pe_apply_relocations(PE_IMAGE* image);
  */
 int pe_resolve_imports(PE_IMAGE* image);
 
+void pe_scan_and_remap_absolute_refs(PE_IMAGE* image);
+
 #endif

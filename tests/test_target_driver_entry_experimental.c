@@ -9,6 +9,7 @@
 #include "nt/runtime_trace.h"
 #include "nt/trap_stubs.h"
 #include "nt/object_manager.h"
+#include "nt/runtime_event_trace.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -339,6 +340,12 @@ static int kuser_try_redirect_fault(siginfo_t* info, ucontext_t* ctx) {
 
     if (fixed > 0) {
         g_kuser_redirects++;
+        char txt[64];
+        snprintf(txt, sizeof(txt), "offset=0x%lx -> 0x%lx",
+                 (unsigned long)offset, (unsigned long)new_addr);
+        runtime_trace_event("KUSER_REDIR",
+            (uintptr_t)fault, (uintptr_t)new_addr, (uintptr_t)offset, 0,
+            0, 0, txt);
         LOG_INFO("KUSER fault redirect: fault=0x%lx offset=0x%lx -> 0x%lx (fixed %d reg(s))",
                  (unsigned long)fault, (unsigned long)offset,
                  (unsigned long)new_addr, fixed);
@@ -434,6 +441,9 @@ int main(void) {
 
     import_audit_print(&report);
 
+    LOG_INFO("Scanning and remapping absolute kernel references...");
+    pe_scan_and_remap_absolute_refs(&img);
+
     collect_iat_entries(&img);
 
     if (!report.SafeToCallDriverEntry) {
@@ -458,6 +468,7 @@ int main(void) {
 
     runtime_trap_reset();
     lwk_object_manager_init();
+    runtime_trace_init();
     memset(&g_crash_info, 0, sizeof(g_crash_info));
 
     int kuser_map_result = runtime_map_kuser_shared_data_low();
@@ -539,6 +550,41 @@ int main(void) {
         LOG_ERROR("  rbp: %p  r8:  %p  r9:  %p", (void*)g_crash_info.Rbp, (void*)g_crash_info.R8, (void*)g_crash_info.R9);
         LOG_ERROR("  r10: %p  r11: %p  r12: %p", (void*)g_crash_info.R10, (void*)g_crash_info.R11, (void*)g_crash_info.R12);
         LOG_ERROR("  r13: %p  r14: %p  r15: %p", (void*)g_crash_info.R13, (void*)g_crash_info.R14, (void*)g_crash_info.R15);
+
+        runtime_trace_dump_recent(100);
+
+        {
+            void* kuser_addr = runtime_kuser_shared_data_address();
+            LOG_ERROR("  KNOWN REGIONS:");
+            LOG_ERROR("    image:       [%p, %p)", img.base_address, (void*)(base + img.image_size));
+            LOG_ERROR("    KUSER model: [%p, %p)", kuser_addr, (uint8_t*)kuser_addr + 0x1000);
+            LOG_ERROR("  POINTER DIAG:");
+            LOG_ERROR("    fault_addr %p: %s", g_crash_info.FaultAddress,
+                     lwk_object_manager_describe_pointer(g_crash_info.FaultAddress));
+            LOG_ERROR("    rbx        %p: %s", (void*)g_crash_info.Rbx,
+                     lwk_object_manager_describe_pointer((void*)g_crash_info.Rbx));
+            LOG_ERROR("    rdx        %p: %s", (void*)g_crash_info.Rdx,
+                     lwk_object_manager_describe_pointer((void*)g_crash_info.Rdx));
+            LOG_ERROR("    rdi        %p: %s", (void*)g_crash_info.Rdi,
+                     lwk_object_manager_describe_pointer((void*)g_crash_info.Rdi));
+
+            {
+                uintptr_t fa = (uintptr_t)g_crash_info.FaultAddress;
+                uintptr_t mb = (uintptr_t)img.base_address;
+                uintptr_t me = mb + img.image_size;
+                void* ks = runtime_kuser_shared_data_address();
+
+                if (fa >= mb && fa < me)
+                    LOG_ERROR("    fault_addr is INSIDE loaded PE image (offset 0x%lx)", fa - mb);
+                else if (fa > me && fa < me + 0x400000)
+                    LOG_ERROR("    fault_addr is past PE image end (+0x%lx)", fa - me);
+                else if (fa >= (uintptr_t)ks && fa < (uintptr_t)ks + 0x1000)
+                    LOG_ERROR("    fault_addr is INSIDE KUSER model page (offset 0x%lx)", fa - (uintptr_t)ks);
+                else if ((fa & 0xFFFF000000000000) == 0 && fa > 0x10000)
+                    LOG_ERROR("    fault_addr looks like unrelocated kernel/user addr (Windows VA 0x%08lx?)",
+                             (unsigned long)(fa & 0xFFFFFFFF));
+            }
+        }
 
         print_nearest_iat_to_rip(rip);
         print_iat_first_entries(5);

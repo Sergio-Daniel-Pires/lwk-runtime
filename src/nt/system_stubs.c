@@ -1,5 +1,6 @@
 #include "nt/system_stubs.h"
 #include "nt/runtime_trace.h"
+#include "nt/runtime_event_trace.h"
 #include "nt/object_manager.h"
 #include "driver/log.h"
 #include <string.h>
@@ -124,6 +125,10 @@ NTSTATUS ObReferenceObjectByHandle(
     NTSTATUS st = lwk_object_table_reference_by_handle(
         (uint64_t)Handle, LWK_OBJECT_TYPE_FILE, &obj);
 
+    runtime_trace_event("ObRefByHandle",
+        (uintptr_t)Handle, (uintptr_t)obj, 0, 0,
+        (uintptr_t)obj, st, NULL);
+
     if (!NT_SUCCESS(st)) {
         runtime_trace_stub_failure("ObReferenceObjectByHandle", st);
         return st;
@@ -141,6 +146,10 @@ unsigned KeRegisterBugCheckReasonCallback(
     const unsigned char* Component
 ) {
     runtime_trace_stub_call("KeRegisterBugCheckReasonCallback");
+    runtime_trace_event("KeRegBugChkCB",
+        (uintptr_t)CallbackRecord, (uintptr_t)CallbackRoutine,
+        (uintptr_t)Reason, (uintptr_t)Component,
+        1, 0, NULL);
     (void)CallbackRecord;
     (void)CallbackRoutine;
     (void)Reason;
@@ -154,6 +163,9 @@ unsigned KeDeregisterBugCheckReasonCallback(
     void* CallbackRecord
 ) {
     runtime_trace_stub_call("KeDeregisterBugCheckReasonCallback");
+    runtime_trace_event("KeDeregBugChkCB",
+        (uintptr_t)CallbackRecord, 0, 0, 0,
+        1, 0, NULL);
     (void)CallbackRecord;
 
     return 1;
