@@ -288,17 +288,24 @@ int main(void) {
     runtime_trap_reset();
     memset(&g_crash_info, 0, sizeof(g_crash_info));
 
-    int kuser_map_result = runtime_map_kuser_shared_data();
+    int kuser_map_result = runtime_map_kuser_shared_data_low();
 
-    if (kuser_map_result == KUSER_SHARED_DATA_MAP_UNSUPPORTED) {
-        LOG_WARN("KUSER_SHARED_DATA fixed-address mapping is unsupported on this host");
-        LOG_WARN("continuing anyway; crash at 0xfffff78000000014 may remain expected");
-    } else if (kuser_map_result < 0) {
-        LOG_WARN("KUSER_SHARED_DATA mapping failed with code %d", kuser_map_result);
+    if (kuser_map_result < 0) {
+        LOG_WARN("low KUSER_SHARED_DATA mapping failed with code %d", kuser_map_result);
         LOG_WARN("continuing anyway; crash at 0xfffff78000000014 may remain expected");
     } else {
-        LOG_INFO("KUSER_SHARED_DATA model is available at %p",
+        LOG_INFO("KUSER_SHARED_DATA low model is available at %p",
                  runtime_kuser_shared_data_address());
+
+        int patched_kuser_refs =
+            runtime_patch_kuser_shared_data_references(img.base_address, img.image_size);
+
+        if (patched_kuser_refs < 0) {
+            LOG_WARN("KUSER_SHARED_DATA reference patching failed");
+        } else if (patched_kuser_refs == 0) {
+            LOG_WARN("No absolute KUSER_SHARED_DATA references were patched");
+            LOG_WARN("driver may use RIP-relative code or computed constants");
+        }
     }
 
     PDRIVER_INITIALIZE driver_entry = (PDRIVER_INITIALIZE)img.entry_point;

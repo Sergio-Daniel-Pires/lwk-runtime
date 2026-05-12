@@ -15,8 +15,13 @@ typedef enum _KUSER_SHARED_DATA_MAP_RESULT {
 } KUSER_SHARED_DATA_MAP_RESULT;
 
 int runtime_map_kuser_shared_data(void);
+int runtime_map_kuser_shared_data_low(void);
+
 void runtime_unmap_kuser_shared_data(void);
+
 int runtime_kuser_shared_data_is_mapped(void);
 void* runtime_kuser_shared_data_address(void);
+
+int runtime_patch_kuser_shared_data_references(void* image_base, size_t image_size);
 
 #endif

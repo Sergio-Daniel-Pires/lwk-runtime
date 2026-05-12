@@ -159,6 +159,9 @@ target_link_libraries(test_system_stubs runtime m)
 add_executable(test_kuser_shared_data_mapping tests/test_kuser_shared_data_mapping.c)
 target_link_libraries(test_kuser_shared_data_mapping runtime m)
 
+add_executable(test_kuser_shared_data_patch tests/test_kuser_shared_data_patch.c)
+target_link_libraries(test_kuser_shared_data_patch runtime m)
+
 set(TARGET_DRIVER_PATH "${CMAKE_SOURCE_DIR}/data/drivers/target_driver.sys")
 if(EXISTS "${TARGET_DRIVER_PATH}")
     add_executable(test_import_audit_target_driver tests/test_import_audit_target_driver.c)
