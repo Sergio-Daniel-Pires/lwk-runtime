@@ -202,6 +202,36 @@ static void print_nearest_iat_to_rip(uintptr_t rip) {
     }
 }
 
+static void dump_bytes_around_rip(uintptr_t base, size_t image_size, uintptr_t rip) {
+    uintptr_t end = base + image_size;
+
+    if (rip < base || rip >= end) {
+        LOG_WARN("Cannot dump bytes: RIP is outside image");
+        return;
+    }
+
+    uintptr_t start = rip >= 32 ? rip - 32 : rip;
+    uintptr_t stop = rip + 64;
+
+    if (start < base) start = base;
+    if (stop > end) stop = end;
+
+    LOG_INFO("=== Bytes around RIP ===");
+    LOG_INFO("rip image offset: 0x%lx", (unsigned long)(rip - base));
+
+    for (uintptr_t p = start; p < stop; p += 16) {
+        fprintf(stdout, "  image+0x%06lx: ", (unsigned long)(p - base));
+
+        for (int i = 0; i < 16 && p + i < stop; i++) {
+            fprintf(stdout, "%02x ", *(unsigned char*)(p + i));
+        }
+
+        fprintf(stdout, "\n");
+    }
+
+    fflush(stdout);
+}
+
 static sigjmp_buf g_sigjmp;
 static CRASH_INFO g_crash_info;
 
@@ -340,6 +370,7 @@ int main(void) {
 
         if (rip_inside) {
             LOG_ERROR("  image_off:   0x%lx", (unsigned long)offset);
+            dump_bytes_around_rip(base, img.image_size, rip);
         }
 
         print_nearest_iat_to_rip(rip);
