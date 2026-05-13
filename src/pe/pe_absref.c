@@ -251,3 +251,77 @@ void pe_absref_diag_scan_text(PE_IMAGE* image, uintptr_t crash_fault_addr, uintp
     LOG_ERROR("  total .text candidates: %d (near_fault=%d near_rip=%d)",
              candidates, near_fault, near_rip);
 }
+
+void pe_scan_external_branches(PE_IMAGE* image, uintptr_t focus_offset) {
+    if (!image || !image->base_address) return;
+    uint8_t* base = (uint8_t*)image->base_address;
+    size_t sz = image->image_size;
+
+    LOG_ERROR("=== BRANCH SCAN: E8/E9 relative branches ===");
+    LOG_ERROR("  image:      [%p, %p+0x%zx)", base, base, sz);
+    LOG_ERROR("  focus:      image+0x%lx", (unsigned long)focus_offset);
+
+    int total_e8 = 0, total_e9 = 0;
+    int in_img = 0, before_img = 0, after_img = 0;
+
+    #define MAX_EXTERNAL 200
+    uintptr_t ext_offsets[MAX_EXTERNAL];
+    int64_t   ext_deltas[MAX_EXTERNAL];
+    char      ext_ops[MAX_EXTERNAL];
+    int ext_count = 0;
+
+    int64_t largest_neg = 0, largest_pos = 0;
+
+    for (size_t i = 0; i + 5 <= sz; i++) {
+        uint8_t b = base[i];
+        if (b != 0xE8 && b != 0xE9) continue;
+
+        int32_t rel32;
+        memcpy(&rel32, base + i + 1, 4);
+        int64_t target = (int64_t)(uintptr_t)(base + i + 5) + rel32;
+        int64_t toff = target - (int64_t)(uintptr_t)base;
+
+        if (b == 0xE8) total_e8++; else total_e9++;
+
+        if (toff >= 0 && (uint64_t)toff < (int64_t)sz) {
+            in_img++;
+        } else {
+            if (toff < 0) { before_img++; if (toff < largest_neg) largest_neg = toff; }
+            else { after_img++; if (toff > largest_pos) largest_pos = toff; }
+
+            if (ext_count < MAX_EXTERNAL) {
+                ext_offsets[ext_count] = i;
+                ext_deltas[ext_count] = toff;
+                ext_ops[ext_count] = (b == 0xE8) ? 'C' : 'J';
+                ext_count++;
+            }
+        }
+    }
+
+    LOG_ERROR("  total E8: %d  total E9: %d", total_e8, total_e9);
+    LOG_ERROR("  IN_IMAGE: %d  BEFORE: %d  AFTER: %d", in_img, before_img, after_img);
+    LOG_ERROR("  largest_neg: %ld (0x%lx)  largest_pos: %ld (0x%lx)",
+             (long)largest_neg, (unsigned long)largest_neg,
+             (long)largest_pos, (unsigned long)largest_pos);
+
+    LOG_ERROR("  === Top 30 external branches (by abs distance) ===");
+    for (int n = 0; n < ext_count && n < 30; n++) {
+        int best = -1;
+        int64_t best_dist = -1;
+        for (int j = 0; j < ext_count; j++) {
+            int64_t d = ext_deltas[j] < 0 ? -ext_deltas[j] : ext_deltas[j];
+            if (d > best_dist) { best_dist = d; best = j; }
+        }
+        if (best < 0) break;
+        uint32_t rel32;
+        memcpy(&rel32, base + ext_offsets[best] + 1, 4);
+        LOG_ERROR("    image+0x%06lx  %s  rel32=%+d (0x%08x)  off=%+ld  %s",
+                 (unsigned long)ext_offsets[best],
+                 ext_ops[best] == 'C' ? "E8" : "E9",
+                 (int)rel32, rel32,
+                 (long)ext_deltas[best],
+                 ext_deltas[best] < 0 ? "BEFORE" : "AFTER");
+        ext_deltas[best] = 0;
+    }
+}
+

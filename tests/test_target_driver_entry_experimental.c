@@ -948,6 +948,7 @@ int main(void) {
         print_iat_first_entries(5);
 
         pe_absref_diag_scan_text(&img, (uintptr_t)g_crash_info.FaultAddress, rip);
+        pe_scan_external_branches(&img, g_last_in_image_rip ? (g_last_in_image_rip - (uintptr_t)img.base_address) : 0);
 
         status = STATUS_ACCESS_VIOLATION;
         crashed = 1;
