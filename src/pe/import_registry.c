@@ -7,6 +7,7 @@
 #include "nt/sync_stubs.h"
 #include "nt/system_stubs.h"
 #include "nt/data_exports.h"
+#include "nt/timer_stubs.h"
 #include <string.h>
 #include <wchar.h>
 
@@ -82,6 +83,22 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "KeNumberProcessors", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "MmHighestUserAddress", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "IoFileObjectType", NULL, IMPORT_STUB_IMPLEMENTED},
+
+    {"ntoskrnl.exe", "RtlPrefixUnicodeString", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "RtlMultiByteToUnicodeN", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ObfDereferenceObject", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "IoGetCurrentProcess", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "IoQueryFileInformation", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "IoAllocateWorkItem", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "IoInitializeWorkItem", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "IoQueueWorkItem", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeInitializeMutex", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeReleaseMutex", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeInitializeMutant", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeInitializeDpc", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeInsertQueueDpc", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeInitializeTimer", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeSetTimer", NULL, IMPORT_STUB_IMPLEMENTED},
 
     {"ntoskrnl.exe", "RtlTimeToTimeFields", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ExSystemTimeToLocalTime", NULL, IMPORT_STUB_IMPLEMENTED},
@@ -200,6 +217,36 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&MmHighestUserAddress;
         else if (strcmp(e->SymbolName, "IoFileObjectType") == 0)
             e->Address = (void*)&IoFileObjectType;
+        else if (strcmp(e->SymbolName, "RtlPrefixUnicodeString") == 0)
+            e->Address = (void*)&RtlPrefixUnicodeString;
+        else if (strcmp(e->SymbolName, "RtlMultiByteToUnicodeN") == 0)
+            e->Address = (void*)&RtlMultiByteToUnicodeN;
+        else if (strcmp(e->SymbolName, "ObfDereferenceObject") == 0)
+            e->Address = (void*)&ObfDereferenceObject;
+        else if (strcmp(e->SymbolName, "IoGetCurrentProcess") == 0)
+            e->Address = (void*)&IoGetCurrentProcess;
+        else if (strcmp(e->SymbolName, "IoQueryFileInformation") == 0)
+            e->Address = (void*)&IoQueryFileInformation;
+        else if (strcmp(e->SymbolName, "IoAllocateWorkItem") == 0)
+            e->Address = (void*)&IoAllocateWorkItem;
+        else if (strcmp(e->SymbolName, "IoInitializeWorkItem") == 0)
+            e->Address = (void*)&IoInitializeWorkItem;
+        else if (strcmp(e->SymbolName, "IoQueueWorkItem") == 0)
+            e->Address = (void*)&IoQueueWorkItem;
+        else if (strcmp(e->SymbolName, "KeInitializeMutex") == 0)
+            e->Address = (void*)&KeInitializeMutex;
+        else if (strcmp(e->SymbolName, "KeReleaseMutex") == 0)
+            e->Address = (void*)&KeReleaseMutex;
+        else if (strcmp(e->SymbolName, "KeInitializeMutant") == 0)
+            e->Address = (void*)&KeInitializeMutant;
+        else if (strcmp(e->SymbolName, "KeInitializeDpc") == 0)
+            e->Address = (void*)&KeInitializeDpc;
+        else if (strcmp(e->SymbolName, "KeInsertQueueDpc") == 0)
+            e->Address = (void*)&KeInsertQueueDpc;
+        else if (strcmp(e->SymbolName, "KeInitializeTimer") == 0)
+            e->Address = (void*)&KeInitializeTimer;
+        else if (strcmp(e->SymbolName, "KeSetTimer") == 0)
+            e->Address = (void*)&KeSetTimer;
         else if (strcmp(e->SymbolName, "RtlTimeToTimeFields") == 0)
             e->Address = (void*)&RtlTimeToTimeFields;
         else if (strcmp(e->SymbolName, "ExSystemTimeToLocalTime") == 0)

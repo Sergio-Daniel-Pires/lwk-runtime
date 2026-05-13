@@ -170,3 +170,44 @@ unsigned KeDeregisterBugCheckReasonCallback(
 
     return 1;
 }
+
+__attribute__((ms_abi))
+void ObfDereferenceObject(void* Object) {
+    (void)Object;
+}
+
+__attribute__((ms_abi))
+void* IoGetCurrentProcess(void) {
+    return (void*)0xFFFFF80000001000ULL;
+}
+
+__attribute__((ms_abi))
+NTSTATUS IoQueryFileInformation(void* FileObject, unsigned long FileInformationClass, void* FileInformation, unsigned long Length, unsigned long* ReturnedLength) {
+    (void)FileObject;
+    (void)FileInformationClass;
+    (void)FileInformation;
+    (void)Length;
+    if (ReturnedLength) *ReturnedLength = 0;
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+__attribute__((ms_abi))
+void* IoAllocateWorkItem(void* DeviceObject) {
+    (void)DeviceObject;
+    static char fake_work_item[256] = {0};
+    return fake_work_item;
+}
+
+__attribute__((ms_abi))
+void IoInitializeWorkItem(void* DeviceObject, void* IoWorkItem) {
+    (void)DeviceObject;
+    (void)IoWorkItem;
+}
+
+__attribute__((ms_abi))
+void IoQueueWorkItem(void* IoWorkItem, void* WorkerRoutine, unsigned long QueueType, void* Context) {
+    (void)IoWorkItem;
+    (void)WorkerRoutine;
+    (void)QueueType;
+    (void)Context;
+}

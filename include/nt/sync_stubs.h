@@ -33,4 +33,8 @@ KIRQL runtime_get_current_irql(void);
 void runtime_set_current_irql(KIRQL Irql);
 void runtime_reset_irql(void);
 
+__attribute__((ms_abi)) void KeInitializeMutex(void* Mutex, unsigned long Level);
+__attribute__((ms_abi)) unsigned long KeReleaseMutex(void* Mutex, int Wait);
+__attribute__((ms_abi)) void KeInitializeMutant(void* Mutant, int InitialOwner);
+
 #endif

@@ -71,4 +71,11 @@ unsigned KeDeregisterBugCheckReasonCallback(
     void* CallbackRecord
 );
 
+__attribute__((ms_abi)) void ObfDereferenceObject(void* Object);
+__attribute__((ms_abi)) void* IoGetCurrentProcess(void);
+__attribute__((ms_abi)) NTSTATUS IoQueryFileInformation(void* FileObject, unsigned long FileInformationClass, void* FileInformation, unsigned long Length, unsigned long* ReturnedLength);
+__attribute__((ms_abi)) void* IoAllocateWorkItem(void* DeviceObject);
+__attribute__((ms_abi)) void IoInitializeWorkItem(void* DeviceObject, void* IoWorkItem);
+__attribute__((ms_abi)) void IoQueueWorkItem(void* IoWorkItem, void* WorkerRoutine, unsigned long QueueType, void* Context);
+
 #endif

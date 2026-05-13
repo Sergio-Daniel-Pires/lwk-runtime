@@ -307,3 +307,20 @@ char* runtime_strchr(const char* s, int c) {
 
     return strchr(s, c);
 }
+
+__attribute__((ms_abi))
+int RtlPrefixUnicodeString(const void* String1, const void* String2, int CaseInSensitive) {
+    if (!String1 || !String2) return 0;
+    (void)CaseInSensitive;
+    return 0;
+}
+
+__attribute__((ms_abi))
+NTSTATUS RtlMultiByteToUnicodeN(void* UnicodeString, unsigned long MaxBytesInUnicodeString, unsigned long* BytesInUnicodeString, const char* MultiByteString, unsigned long BytesInMultiByteString) {
+    (void)UnicodeString;
+    (void)MaxBytesInUnicodeString;
+    (void)MultiByteString;
+    (void)BytesInMultiByteString;
+    if (BytesInUnicodeString) *BytesInUnicodeString = 0;
+    return STATUS_SUCCESS;
+}
