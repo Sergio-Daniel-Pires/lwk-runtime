@@ -181,6 +181,94 @@ static void print_iat_first_entries(int max_entries) {
     }
 }
 
+static void print_libc_escape_diagnostic(PE_IMAGE* img, uintptr_t rip, uintptr_t fault_addr) {
+    if (!img || !img->base_address) return;
+
+    Dl_info dli;
+    int resolved = dladdr((void*)rip, &dli);
+
+    LOG_ERROR("=== LIBC ESCAPE DIAGNOSTIC ===");
+    if (resolved) {
+        LOG_ERROR("  dladdr: %s!%s + 0x%lx",
+                 dli.dli_fname ? dli.dli_fname : "?",
+                 dli.dli_sname ? dli.dli_sname : "?",
+                 dli.dli_saddr ? (unsigned long)(rip - (uintptr_t)dli.dli_saddr) : 0UL);
+    }
+
+    int iat_libc_hits = 0;
+    for (int i = 0; i < iat_diag_count; i++) {
+        uintptr_t val = iat_diag_addresses[i];
+        if (val == 0) continue;
+        Dl_info d;
+        if (dladdr((void*)val, &d) && d.dli_fname && strstr(d.dli_fname, "libc")) {
+            if (iat_libc_hits < 20) {
+                LOG_ERROR("  IAT->libc: %s!%-30s slot[%d]=%p (%s!%s)",
+                         iat_diag_dlls[i], iat_diag_symbols[i], i,
+                         (void*)val,
+                         d.dli_fname, d.dli_sname ? d.dli_sname : "?");
+            }
+            iat_libc_hits++;
+        }
+    }
+    LOG_ERROR("  IAT entries pointing to libc: %d", iat_libc_hits);
+
+    int crt_count = 0;
+    const char* crt_symbols[] = {
+        "strlen","strcmp","strchr","strnlen","memcpy","memset",
+        "_snprintf_s","vsprintf_s","swprintf_s","vswprintf_s","_vsnwprintf",
+        "wcscpy_s","wcscat_s","wcslen", NULL
+    };
+    for (int i = 0; i < iat_diag_count; i++) {
+        for (int s = 0; crt_symbols[s]; s++) {
+            if (iat_diag_symbols[i] && strcmp(iat_diag_symbols[i], crt_symbols[s]) == 0) {
+                Dl_info d;
+                int libc = (dladdr((void*)iat_diag_addresses[i], &d) && d.dli_fname && strstr(d.dli_fname, "libc"));
+                LOG_ERROR("  CRT: %-15s slot=%p val=%p libc=%s",
+                         crt_symbols[s],
+                         (void*)&iat_diag_addresses[i],
+                         (void*)iat_diag_addresses[i],
+                         libc ? "YES (BAD!)" : "no");
+                crt_count++;
+            }
+        }
+    }
+    if (crt_count == 0) LOG_ERROR("  CRT string stubs in IAT: 0");
+
+    uint8_t* base = (uint8_t*)img->base_address;
+    uintptr_t image_end = (uintptr_t)base + img->image_size;
+
+    int data_libc = 0;
+    for (uint8_t* p = base; p < (uint8_t*)image_end && data_libc < 30; p += 8) {
+        uint64_t val;
+        memcpy(&val, p, sizeof(val));
+        if (val == 0) continue;
+        Dl_info d;
+        if (dladdr((void*)val, &d) && d.dli_fname && strstr(d.dli_fname, "libc")) {
+            if (data_libc < 30) {
+                LOG_ERROR("  DATA->libc: image+0x%06lx val=%p (%s!%s)",
+                         (unsigned long)(p - base), (void*)val,
+                         d.dli_fname, d.dli_sname ? d.dli_sname : "?");
+            }
+            data_libc++;
+        }
+    }
+    LOG_ERROR("  image data pointers to libc: %d", data_libc);
+
+    int found_fault = 0;
+    uint64_t needle1 = fault_addr;
+    uint64_t needle2 = fault_addr + 0xc;
+    for (uint8_t* p = base; p < (uint8_t*)image_end && found_fault < 20; p += 8) {
+        uint64_t val;
+        memcpy(&val, p, sizeof(val));
+        if (val == needle1 || val == needle2) {
+            LOG_ERROR("  WINDOWS_VA: image+0x%06lx val=0x%012lx",
+                     (unsigned long)(p - base), val);
+            found_fault++;
+        }
+    }
+    LOG_ERROR("  fault_addr(s) found in image: %d matches", found_fault);
+}
+
 static void print_nearest_iat_to_rip(uintptr_t rip) {
     if (iat_diag_count == 0) return;
     if (rip == 0) return;
@@ -731,6 +819,7 @@ int main(void) {
             }
         }
 
+        print_libc_escape_diagnostic(&img, rip, (uintptr_t)g_crash_info.FaultAddress);
         print_nearest_iat_to_rip(rip);
         print_iat_first_entries(5);
 
