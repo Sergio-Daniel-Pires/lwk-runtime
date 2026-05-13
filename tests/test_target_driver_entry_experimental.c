@@ -114,6 +114,7 @@ static int iat_diag_null_count = 0;
 
 #define SINGLESTEP_MAX 25000
 static uintptr_t g_singlestep_rips[SINGLESTEP_MAX];
+static uintptr_t g_singlestep_rbx[SINGLESTEP_MAX];
 static uintptr_t g_singlestep_rax[SINGLESTEP_MAX];
 static uintptr_t g_singlestep_rcx[SINGLESTEP_MAX];
 static uintptr_t g_singlestep_rdx[SINGLESTEP_MAX];
@@ -156,6 +157,7 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
 
     if (g_singlestep_count < SINGLESTEP_MAX) {
         g_singlestep_rips[g_singlestep_count] = rip;
+        g_singlestep_rbx[g_singlestep_count] = r[REG_RBX];
         g_singlestep_rax[g_singlestep_count] = r[REG_RAX];
         g_singlestep_rcx[g_singlestep_count] = r[REG_RCX];
         g_singlestep_rdx[g_singlestep_count] = r[REG_RDX];
@@ -363,9 +365,10 @@ static void print_singlestep_results(void) {
             uint64_t bytes = 0;
             if (g_singlestep_rips[i] >= g_ss_image_base && g_singlestep_rips[i] < g_ss_image_end)
                 memcpy(&bytes, (void*)g_singlestep_rips[i], sizeof(bytes));
-            LOG_ERROR("  [%d] image+0x%06lx rip=%p bytes=%016lx rax=%lx rcx=%lx rdx=%lx rdi=%lx r8=%lx r9=%lx r10=%lx r11=%lx",
+            LOG_ERROR("  [%d] image+0x%06lx rip=%p bytes=%016lx rax=%lx rbx=%lx rcx=%lx rdx=%lx rdi=%lx r8=%lx r9=%lx r10=%lx r11=%lx",
                      i, (unsigned long)off, (void*)g_singlestep_rips[i], bytes,
                      (unsigned long)g_singlestep_rax[i],
+                     (unsigned long)g_singlestep_rbx[i],
                      (unsigned long)g_singlestep_rcx[i],
                      (unsigned long)g_singlestep_rdx[i],
                      (unsigned long)g_singlestep_rdi[i],
@@ -399,16 +402,69 @@ static void dump_pool_and_caller_context(void) {
     LOG_ERROR("=== POOL DIAG: ptr=0x%016lx (step %d, image+0x05c4c0 call target) ===",
              (unsigned long)pool_ptr, pool_step);
 
-    LOG_ERROR("  Memory dump (first 256 bytes):");
-    for (int o = 0; o < 256; o += 16) {
-        char line[128]; int pos = 0;
-        pos += snprintf(line + pos, sizeof(line) - pos, "  +0x%03x: ", o);
-        for (int j = 0; j < 16 && o + j < 256; j++) {
+    LOG_ERROR("  Pool memory from -0x80 to +0x100:");
+    for (int o = -0x80; o <= 0x100; o += 16) {
+        char line[192]; int pos = 0;
+        pos += snprintf(line + pos, sizeof(line) - pos, "  %+4d: ", o);
+        char ascii[17] = {0};
+        for (int j = 0; j < 16 && o + j <= 0x100; j++) {
             unsigned char b; memcpy(&b, (void*)(pool_ptr + o + j), 1);
             pos += snprintf(line + pos, sizeof(line) - pos, "%02x ", b);
+            ascii[j] = (b >= 32 && b < 127) ? b : '.';
         }
+        pos += snprintf(line + pos, sizeof(line) - pos, " %s", ascii);
         LOG_ERROR("%s", line);
     }
+
+    LOG_ERROR("  Pool header analysis (-0x80 to -0x01):");
+    int non_zero = 0;
+    for (int o = -0x80; o < 0; o += 8) {
+        uint64_t val; memcpy(&val, (void*)(pool_ptr + o), 8);
+        if (val != 0) {
+            const char* cls = "UNKNOWN";
+            if (val == 0x656E6F4E) cls = "tag='None'";
+            else if ((val & 0xFFFF) == 0x6F4E) cls = "tag-like";
+            else if (val < 0x1000) cls = "size or small";
+            else if (val >= g_ss_image_base && val < g_ss_image_end) cls = "IN_IMAGE";
+            else if ((val >> 48) == 0x7f) cls = "heap/user ptr";
+            LOG_ERROR("    -0x%02x: 0x%016lx  [%s]", -o, (unsigned long)val, cls);
+            non_zero++;
+        }
+    }
+    if (non_zero == 0) LOG_ERROR("    (all zero — no glibc malloc header visible)");
+
+    LOG_ERROR("  Pool usage analysis (steps inside 0x05c4c0..0xda260):");
+    int in_function = 0;
+    int reads = 0, writes = 0;
+    for (int i = 0; i < g_singlestep_count; i++) {
+        if (g_singlestep_rips[i] >= g_ss_image_base && g_singlestep_rips[i] < g_ss_image_end) {
+            uintptr_t off = g_singlestep_rips[i] - g_ss_image_base;
+            if (off == 0x05c4c0) in_function = 1;
+            if (off > 0xda260) in_function = 0;
+            if (!in_function) continue;
+
+            uintptr_t rdi = g_singlestep_rdi[i];
+            uintptr_t rax = g_singlestep_rax[i];
+            uintptr_t rbx = g_singlestep_rbx[i];
+            
+            // Check if any register points into the pool range
+            uintptr_t regs[] = {rdi, rax, rbx, g_singlestep_rdx[i], g_singlestep_rcx[i]};
+            const char* names[] = {"RDI", "RAX", "RBX", "RDX", "RCX"};
+            for (int r = 0; r < 4; r++) {
+                uintptr_t reg = regs[r];
+                if (reg >= pool_ptr - 0x80 && reg < pool_ptr + 0x100) {
+                    reads++;
+                    if (reads <= 10) {
+                        uint64_t mem_val; memcpy(&mem_val, (void*)reg, 8);
+                        LOG_ERROR("    step %d: image+0x%06lx  %s=0x%lx (pool%+ld)  *ptr=0x%016lx",
+                                 i, (unsigned long)off, names[r], (unsigned long)reg,
+                                 (long)(reg - pool_ptr), (unsigned long)mem_val);
+                    }
+                }
+            }
+        }
+    }
+    LOG_ERROR("  Pool access summary: reads=%d writes=%d", reads, writes);
 
     LOG_ERROR("  Qword classification (first 32):");
     int image_hits = 0, runtime_hits = 0, pool_hits = 0, windows_hits = 0, nulls = 0, smalls = 0;
