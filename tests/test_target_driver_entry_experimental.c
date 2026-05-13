@@ -578,6 +578,39 @@ int main(void) {
         dump_bytes_around_rip(base, img.image_size, rip);
 
         {
+            uintptr_t guard_before_start = (uintptr_t)img.guard_before;
+            uintptr_t guard_before_end   = (uintptr_t)img.base_address;
+            uintptr_t image_end          = (uintptr_t)img.base_address + img.image_size;
+            uintptr_t guard_after_start  = (uintptr_t)img.guard_after;
+            uintptr_t guard_after_end    = guard_after_start + img.guard_size;
+
+            LOG_ERROR("  === PE mapping ranges ===");
+            LOG_ERROR("    guard_before:  [%p, %p)", (void*)guard_before_start, (void*)guard_before_end);
+            LOG_ERROR("    image:         [%p, %p)", img.base_address, (void*)image_end);
+            LOG_ERROR("    guard_after:   [%p, %p)", (void*)guard_after_start, (void*)guard_after_end);
+
+            if (rip >= guard_after_start && rip < guard_after_end) {
+                LOG_ERROR("  *** RIP is INSIDE guard_after (PROT_NONE page) ***");
+                LOG_ERROR("  *** escape caught: driver tried to execute past image ***");
+                uintptr_t off_from_end = rip - image_end;
+                LOG_ERROR("  rip - image_end: 0x%lx (%lu bytes)", (unsigned long)off_from_end, (unsigned long)off_from_end);
+
+                LOG_ERROR("  === Last code bytes before image_end (likely jump point) ===");
+                uintptr_t dump_start = image_end >= 64 ? image_end - 64 : image_end;
+                for (uintptr_t p = dump_start; p < image_end; p += 16) {
+                    char line[128];
+                    int pos = 0;
+                    pos += snprintf(line + pos, sizeof(line) - pos,
+                                    "  image+0x%06lx: ", (unsigned long)(p - (uintptr_t)img.base_address));
+                    for (int j = 0; j < 16 && p + j < image_end; j++) {
+                        unsigned char byte;
+                        memcpy(&byte, (void*)(p + j), 1);
+                        pos += snprintf(line + pos, sizeof(line) - pos, "%02x ", byte);
+                    }
+                    LOG_ERROR("%s", line);
+                }
+            }
+
             const char* rip_region;
 
             if (rip_inside) {
