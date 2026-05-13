@@ -112,6 +112,59 @@ static const char* iat_diag_symbols[IAT_DIAG_MAX];
 static int iat_diag_count = 0;
 static int iat_diag_null_count = 0;
 
+#define SINGLESTEP_MAX 5000
+static uintptr_t g_singlestep_rips[SINGLESTEP_MAX];
+static uintptr_t g_singlestep_rax[SINGLESTEP_MAX];
+static uintptr_t g_singlestep_rcx[SINGLESTEP_MAX];
+static uintptr_t g_singlestep_rdx[SINGLESTEP_MAX];
+static uintptr_t g_singlestep_rdi[SINGLESTEP_MAX];
+static uintptr_t g_singlestep_r8[SINGLESTEP_MAX];
+static uintptr_t g_singlestep_r9[SINGLESTEP_MAX];
+static uintptr_t g_singlestep_r10[SINGLESTEP_MAX];
+static uintptr_t g_singlestep_r11[SINGLESTEP_MAX];
+static int g_singlestep_count = 0;
+static int g_singlestep_active = 0;
+static int g_singlestep_skip_first = 1;
+static uintptr_t g_last_in_image_rip = 0;
+static uintptr_t g_first_outside_rip = 0;
+static uintptr_t g_ss_image_base = 0;
+static uintptr_t g_ss_image_end = 0;
+
+static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
+    if (!g_singlestep_active) return;
+
+    ucontext_t* ctx = (ucontext_t*)ucontext;
+    greg_t* r = ctx->uc_mcontext.gregs;
+    uintptr_t rip = (uintptr_t)r[REG_RIP];
+
+    if (g_singlestep_skip_first) {
+        g_singlestep_skip_first = 0;
+        r[REG_EFL] |= 0x100;
+        return;
+    }
+
+    if (g_singlestep_count < SINGLESTEP_MAX) {
+        g_singlestep_rips[g_singlestep_count] = rip;
+        g_singlestep_rax[g_singlestep_count] = r[REG_RAX];
+        g_singlestep_rcx[g_singlestep_count] = r[REG_RCX];
+        g_singlestep_rdx[g_singlestep_count] = r[REG_RDX];
+        g_singlestep_rdi[g_singlestep_count] = r[REG_RDI];
+        g_singlestep_r8[g_singlestep_count]  = r[REG_R8];
+        g_singlestep_r9[g_singlestep_count]  = r[REG_R9];
+        g_singlestep_r10[g_singlestep_count] = r[REG_R10];
+        g_singlestep_r11[g_singlestep_count] = r[REG_R11];
+        g_singlestep_count++;
+    }
+
+    if (rip < g_ss_image_base || rip >= g_ss_image_end) {
+        g_first_outside_rip = rip;
+        g_singlestep_active = 0;
+    } else {
+        g_last_in_image_rip = rip;
+        r[REG_EFL] |= 0x100;
+    }
+}
+
 static void collect_iat_entries(PE_IMAGE* image) {
     uint8_t* base = (uint8_t*)image->base_address;
     DOS_HEADER* dos = (DOS_HEADER*)base;
@@ -267,6 +320,47 @@ static void print_libc_escape_diagnostic(PE_IMAGE* img, uintptr_t rip, uintptr_t
         }
     }
     LOG_ERROR("  fault_addr(s) found in image: %d matches", found_fault);
+}
+
+static void print_singlestep_results(void) {
+    LOG_ERROR("=== SINGLE-STEP RESULTS ===");
+    LOG_ERROR("  single_step_enabled: yes");
+    LOG_ERROR("  steps_captured: %d", g_singlestep_count);
+
+    if (g_last_in_image_rip) {
+        uintptr_t off = g_last_in_image_rip - g_ss_image_base;
+        LOG_ERROR("  last_in_image_rip:    %p (image+0x%lx)", (void*)g_last_in_image_rip, (unsigned long)off);
+    } else {
+        LOG_ERROR("  last_in_image_rip:    (none)");
+    }
+
+    if (g_first_outside_rip) {
+        uintptr_t off = g_first_outside_rip - g_ss_image_base;
+        LOG_ERROR("  first_outside_rip:    %p (image+0x%lx)", (void*)g_first_outside_rip, (unsigned long)off);
+    } else {
+        LOG_ERROR("  first_outside_rip:    (none)");
+    }
+
+    if (g_singlestep_count > 0) {
+        int start = g_singlestep_count > 30 ? g_singlestep_count - 30 : 0;
+        LOG_ERROR("  === Last %d single-step instructions ===", g_singlestep_count - start);
+        for (int i = start; i < g_singlestep_count; i++) {
+            uintptr_t off = g_singlestep_rips[i] - g_ss_image_base;
+            uint64_t bytes = 0;
+            if (g_singlestep_rips[i] >= g_ss_image_base && g_singlestep_rips[i] < g_ss_image_end)
+                memcpy(&bytes, (void*)g_singlestep_rips[i], sizeof(bytes));
+            LOG_ERROR("  [%d] image+0x%06lx rip=%p bytes=%016lx rax=%lx rcx=%lx rdx=%lx rdi=%lx r8=%lx r9=%lx r10=%lx r11=%lx",
+                     i, (unsigned long)off, (void*)g_singlestep_rips[i], bytes,
+                     (unsigned long)g_singlestep_rax[i],
+                     (unsigned long)g_singlestep_rcx[i],
+                     (unsigned long)g_singlestep_rdx[i],
+                     (unsigned long)g_singlestep_rdi[i],
+                     (unsigned long)g_singlestep_r8[i],
+                     (unsigned long)g_singlestep_r9[i],
+                     (unsigned long)g_singlestep_r10[i],
+                     (unsigned long)g_singlestep_r11[i]);
+        }
+    }
 }
 
 static void print_nearest_iat_to_rip(uintptr_t rip) {
@@ -502,6 +596,13 @@ int main(void) {
         return 1;
     }
 
+    struct sigaction sa_trap;
+    memset(&sa_trap, 0, sizeof(sa_trap));
+    sa_trap.sa_sigaction = singlestep_trap_handler;
+    sigemptyset(&sa_trap.sa_mask);
+    sa_trap.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigaction(SIGTRAP, &sa_trap, NULL);
+
     log_set_level(LOG_LEVEL_INFO);
 
     LOG_INFO("=== Experimental Target Driver Entry Harness ===");
@@ -603,6 +704,12 @@ int main(void) {
     PDRIVER_INITIALIZE driver_entry = (PDRIVER_INITIALIZE)img.entry_point;
 
     LOG_INFO("Calling experimental DriverEntry (%p)...", driver_entry);
+
+    g_ss_image_base = (uintptr_t)img.base_address;
+    g_ss_image_end   = (uintptr_t)img.base_address + img.image_size;
+    g_singlestep_active = 1;
+    g_singlestep_skip_first = 1;
+    g_singlestep_count = 0;
 
     NTSTATUS status;
     int crashed = 0;
@@ -820,6 +927,7 @@ int main(void) {
         }
 
         print_libc_escape_diagnostic(&img, rip, (uintptr_t)g_crash_info.FaultAddress);
+        print_singlestep_results();
         print_nearest_iat_to_rip(rip);
         print_iat_first_entries(5);
 

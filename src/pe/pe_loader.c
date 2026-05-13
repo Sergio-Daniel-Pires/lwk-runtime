@@ -33,7 +33,7 @@ PE_IMAGE pe_load(const char* file_path) {
     LOG_INFO("Loading PE image: %s (SizeOfImage: 0x%X)", file_path, nt.OptionalHeader.SizeOfImage);
 
     size_t page_size = 0x1000;
-    size_t guard_pages = 4096;
+    size_t guard_pages = 8192;
     size_t total_size = nt.OptionalHeader.SizeOfImage + (2 * guard_pages * page_size);
 
     void* raw = mmap(NULL, total_size,
