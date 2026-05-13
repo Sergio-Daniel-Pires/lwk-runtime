@@ -578,18 +578,22 @@ int main(void) {
         dump_bytes_around_rip(base, img.image_size, rip);
 
         {
-            const char* rip_region = "unknown";
-            Dl_info dli;
+            const char* rip_region;
+
             if (rip_inside) {
                 rip_region = "driver image";
-            } else if (dladdr((void*)rip, &dli)) {
-                rip_region = dli.dli_fname ? dli.dli_fname : "host library";
+            } else {
+                Dl_info dli;
+                if (dladdr((void*)rip, &dli))
+                    rip_region = dli.dli_fname ? dli.dli_fname : "host library";
+                else
+                    rip_region = "unknown";
             }
             LOG_ERROR("  rip_region: %s", rip_region);
-        }
 
-        if (!rip_inside) {
-            LOG_ERROR("  *** CONTROL_FLOW_ESCAPE: driver jumped outside its image ***");
+            if (!rip_inside) {
+                LOG_ERROR("  *** CONTROL_FLOW_ESCAPE: driver execution escaped the PE image ***");
+                LOG_ERROR("  *** and reached: %s", rip_region);
 
             Dl_info dli;
             if (dladdr((void*)rip, &dli)) {
@@ -622,6 +626,7 @@ int main(void) {
                     LOG_ERROR("    RSP+0x%02lx: 0x%016lx%s", (unsigned long)(i*8), val, tag);
                 }
             }
+        }
         }
 
         LOG_ERROR("  rax: %p  rbx: %p  rcx: %p", (void*)g_crash_info.Rax, (void*)g_crash_info.Rbx, (void*)g_crash_info.Rcx);
