@@ -377,6 +377,78 @@ static void print_singlestep_results(void) {
     }
 }
 
+static void dump_pool_and_caller_context(void) {
+    uintptr_t pool_ptr = 0;
+    int pool_step = -1;
+    for (int i = 0; i < g_singlestep_count; i++) {
+        if (g_singlestep_rips[i] >= g_ss_image_base && g_singlestep_rips[i] < g_ss_image_end) {
+            uintptr_t off = g_singlestep_rips[i] - g_ss_image_base;
+            if (off == 0x05c4c0) {
+                pool_ptr = g_singlestep_rcx[i];
+                pool_step = i;
+                break;
+            }
+        }
+    }
+
+    if (!pool_ptr) {
+        LOG_ERROR("=== POOL DIAG: pool ptr not captured ===");
+        return;
+    }
+
+    LOG_ERROR("=== POOL DIAG: ptr=0x%016lx (step %d, image+0x05c4c0 call target) ===",
+             (unsigned long)pool_ptr, pool_step);
+
+    LOG_ERROR("  Memory dump (first 256 bytes):");
+    for (int o = 0; o < 256; o += 16) {
+        char line[128]; int pos = 0;
+        pos += snprintf(line + pos, sizeof(line) - pos, "  +0x%03x: ", o);
+        for (int j = 0; j < 16 && o + j < 256; j++) {
+            unsigned char b; memcpy(&b, (void*)(pool_ptr + o + j), 1);
+            pos += snprintf(line + pos, sizeof(line) - pos, "%02x ", b);
+        }
+        LOG_ERROR("%s", line);
+    }
+
+    LOG_ERROR("  Qword classification (first 32):");
+    int image_hits = 0, runtime_hits = 0, pool_hits = 0, windows_hits = 0, nulls = 0, smalls = 0;
+    for (int i = 0; i < 32; i++) {
+        uint64_t val; memcpy(&val, (void*)(pool_ptr + i*8), 8);
+        const char* cls = "UNKNOWN";
+        if (val == 0) { cls = "NULL"; nulls++; }
+        else if (val < 0x10000) { cls = "SMALL_INT"; smalls++; }
+        else if (val >= g_ss_image_base && val < g_ss_image_end) { cls = "IN_IMAGE"; image_hits++; }
+        else if (val > 0x10000 && (val >> 48) == 0) { cls = "WINDOWS_VA_LOW"; windows_hits++; }
+        else if ((val >> 48) == 0xFFFF) { cls = "WINDOWS_KERNEL_VA"; windows_hits++; }
+        LOG_ERROR("    +0x%02lx: 0x%016lx [%s]", (unsigned long)(i*8), (unsigned long)val, cls);
+    }
+    LOG_ERROR("  Summary: IN_IMAGE=%d IN_RUNTIME=%d WINDOWS_VA=%d NULL=%d SMALL=%d",
+             image_hits, runtime_hits, windows_hits, nulls, smalls);
+
+    LOG_ERROR("  Caller context (steps around image+0x20620b):");
+    int show_start = -1;
+    for (int i = 0; i < g_singlestep_count; i++) {
+        if (g_singlestep_rips[i] >= g_ss_image_base && g_singlestep_rips[i] < g_ss_image_end) {
+            uintptr_t off = g_singlestep_rips[i] - g_ss_image_base;
+            if (off >= 0x2061c0 && off <= 0x206220) {
+                if (show_start < 0) show_start = i;
+                uint64_t bytes_val; memcpy(&bytes_val, (void*)g_singlestep_rips[i], 8);
+                LOG_ERROR("  [%d] image+0x%06lx bytes=%016lx RAX=%lx RCX=%lx RDX=%lx RDI=%lx R8=%lx R9=%lx R10=%lx R11=%lx",
+                         i, (unsigned long)off, (unsigned long)bytes_val,
+                         (unsigned long)g_singlestep_rax[i],
+                         (unsigned long)g_singlestep_rcx[i],
+                         (unsigned long)g_singlestep_rdx[i],
+                         (unsigned long)g_singlestep_rdi[i],
+                         (unsigned long)g_singlestep_r8[i],
+                         (unsigned long)g_singlestep_r9[i],
+                         (unsigned long)g_singlestep_r10[i],
+                         (unsigned long)g_singlestep_r11[i]);
+            }
+        }
+    }
+    if (show_start < 0) LOG_ERROR("  (caller context steps not found in trace)");
+}
+
 static void print_nearest_iat_to_rip(uintptr_t rip) {
     if (iat_diag_count == 0) return;
     if (rip == 0) return;
@@ -944,6 +1016,7 @@ int main(void) {
 
         print_libc_escape_diagnostic(&img, rip, (uintptr_t)g_crash_info.FaultAddress);
         print_singlestep_results();
+        dump_pool_and_caller_context();
         print_nearest_iat_to_rip(rip);
         print_iat_first_entries(5);
 
