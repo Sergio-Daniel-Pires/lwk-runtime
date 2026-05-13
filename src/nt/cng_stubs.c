@@ -1,0 +1,280 @@
+#include "nt/cng_stubs.h"
+#include "nt/runtime_trace.h"
+#include "nt/runtime_event_trace.h"
+#include "driver/log.h"
+#include <stdlib.h>
+#include <string.h>
+
+#define LWK_CNG_ALG_MAGIC   0x434E4741u
+#define LWK_CNG_HASH_MAGIC  0x434E4748u
+
+typedef enum {
+    LWK_CNG_ALG_UNKNOWN = 0,
+    LWK_CNG_ALG_SHA1,
+    LWK_CNG_ALG_SHA256,
+    LWK_CNG_ALG_SHA384,
+    LWK_CNG_ALG_SHA512
+} LWK_CNG_ALG_ID;
+
+typedef struct _LWK_CNG_ALG {
+    uint32_t Magic;
+    LWK_CNG_ALG_ID AlgId;
+    ULONG HashLength;
+    ULONG ObjectLength;
+} LWK_CNG_ALG;
+
+typedef struct _LWK_CNG_HASH {
+    uint32_t Magic;
+    LWK_CNG_ALG_ID AlgId;
+    ULONG HashLength;
+    uint64_t State;
+    uint64_t TotalBytes;
+} LWK_CNG_HASH;
+
+static int u16eq_ascii(const uint16_t* s, const char* ascii) {
+    if (!s || !ascii) return 0;
+    while (*s && *ascii) {
+        if ((char)(*s) != *ascii) return 0;
+        s++;
+        ascii++;
+    }
+    return *s == 0 && *ascii == 0;
+}
+
+static LWK_CNG_ALG_ID alg_from_name(const uint16_t* name, ULONG* hash_len) {
+    if (u16eq_ascii(name, "SHA1"))   { *hash_len = 20; return LWK_CNG_ALG_SHA1; }
+    if (u16eq_ascii(name, "SHA256")) { *hash_len = 32; return LWK_CNG_ALG_SHA256; }
+    if (u16eq_ascii(name, "SHA384")) { *hash_len = 48; return LWK_CNG_ALG_SHA384; }
+    if (u16eq_ascii(name, "SHA512")) { *hash_len = 64; return LWK_CNG_ALG_SHA512; }
+    *hash_len = 32;
+    return LWK_CNG_ALG_UNKNOWN;
+}
+
+static int prop_is(const uint16_t* prop, const char* ascii) {
+    return u16eq_ascii(prop, ascii);
+}
+
+static NTSTATUS write_ulong_property(
+    unsigned char* out, ULONG out_len, ULONG* result, ULONG value)
+{
+    if (result) *result = sizeof(ULONG);
+    if (!out || out_len < sizeof(ULONG))
+        return STATUS_BUFFER_TOO_SMALL;
+    memcpy(out, &value, sizeof(value));
+    return STATUS_SUCCESS;
+}
+
+static void fake_hash_mix(LWK_CNG_HASH* h, const unsigned char* data, ULONG len) {
+    uint64_t x = h->State;
+    for (ULONG i = 0; i < len; i++) {
+        x ^= (uint64_t)data[i];
+        x *= 1099511628211ULL;
+        x ^= x >> 32;
+    }
+    h->State = x;
+    h->TotalBytes += len;
+}
+
+__attribute__((ms_abi))
+NTSTATUS BCryptOpenAlgorithmProvider(
+    BCRYPT_ALG_HANDLE* phAlgorithm,
+    const uint16_t* pszAlgId,
+    const uint16_t* pszImplementation,
+    ULONG dwFlags)
+{
+    runtime_trace_stub_call("BCryptOpenAlgorithmProvider");
+    runtime_trace_event("CNG_OpenAlg",
+        (uintptr_t)phAlgorithm, (uintptr_t)pszAlgId,
+        (uintptr_t)pszImplementation, (uintptr_t)dwFlags,
+        0, 0, NULL);
+
+    if (!phAlgorithm || !pszAlgId) {
+        runtime_trace_stub_failure("BCryptOpenAlgorithmProvider", STATUS_INVALID_PARAMETER);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    ULONG hash_len = 0;
+    LWK_CNG_ALG_ID alg_id = alg_from_name(pszAlgId, &hash_len);
+
+    if (alg_id == LWK_CNG_ALG_UNKNOWN) {
+        LOG_WARN("[CNG] unsupported algorithm requested");
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    LWK_CNG_ALG* alg = calloc(1, sizeof(*alg));
+    if (!alg) return STATUS_INSUFFICIENT_RESOURCES;
+
+    alg->Magic = LWK_CNG_ALG_MAGIC;
+    alg->AlgId = alg_id;
+    alg->HashLength = hash_len;
+    alg->ObjectLength = 128;
+
+    *phAlgorithm = alg;
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS BCryptCloseAlgorithmProvider(
+    BCRYPT_ALG_HANDLE hAlgorithm,
+    ULONG dwFlags)
+{
+    runtime_trace_stub_call("BCryptCloseAlgorithmProvider");
+    runtime_trace_event("CNG_CloseAlg",
+        (uintptr_t)hAlgorithm, (uintptr_t)dwFlags, 0, 0, 0, 0, NULL);
+
+    if (!hAlgorithm) return STATUS_INVALID_PARAMETER;
+
+    LWK_CNG_ALG* alg = (LWK_CNG_ALG*)hAlgorithm;
+    if (alg->Magic != LWK_CNG_ALG_MAGIC) return STATUS_INVALID_PARAMETER;
+
+    alg->Magic = 0;
+    free(alg);
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS BCryptGetProperty(
+    BCRYPT_HANDLE hObject,
+    const uint16_t* pszProperty,
+    unsigned char* pbOutput,
+    ULONG cbOutput,
+    ULONG* pcbResult,
+    ULONG dwFlags)
+{
+    runtime_trace_stub_call("BCryptGetProperty");
+    runtime_trace_event("CNG_GetProp",
+        (uintptr_t)hObject, (uintptr_t)pszProperty,
+        (uintptr_t)pbOutput, (uintptr_t)cbOutput, 0, 0, NULL);
+
+    (void)dwFlags;
+
+    if (!hObject || !pszProperty) return STATUS_INVALID_PARAMETER;
+
+    uint32_t magic = *(uint32_t*)hObject;
+    ULONG hash_len = 32;
+    ULONG object_len = 128;
+
+    if (magic == LWK_CNG_ALG_MAGIC) {
+        LWK_CNG_ALG* alg = (LWK_CNG_ALG*)hObject;
+        hash_len = alg->HashLength;
+        object_len = alg->ObjectLength;
+    } else if (magic == LWK_CNG_HASH_MAGIC) {
+        LWK_CNG_HASH* hash = (LWK_CNG_HASH*)hObject;
+        hash_len = hash->HashLength;
+        object_len = sizeof(*hash);
+    } else {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (prop_is(pszProperty, "ObjectLength"))
+        return write_ulong_property(pbOutput, cbOutput, pcbResult, object_len);
+    if (prop_is(pszProperty, "HashDigestLength"))
+        return write_ulong_property(pbOutput, cbOutput, pcbResult, hash_len);
+
+    LOG_WARN("[CNG] unsupported property requested");
+    if (pcbResult) *pcbResult = 0;
+    return STATUS_NOT_SUPPORTED;
+}
+
+__attribute__((ms_abi))
+NTSTATUS BCryptCreateHash(
+    BCRYPT_ALG_HANDLE hAlgorithm,
+    BCRYPT_HASH_HANDLE* phHash,
+    unsigned char* pbHashObject,
+    ULONG cbHashObject,
+    unsigned char* pbSecret,
+    ULONG cbSecret,
+    ULONG dwFlags)
+{
+    runtime_trace_stub_call("BCryptCreateHash");
+    runtime_trace_event("CNG_CreateHash",
+        (uintptr_t)hAlgorithm, (uintptr_t)phHash,
+        (uintptr_t)pbHashObject, (uintptr_t)cbHashObject, 0, 0, NULL);
+
+    (void)pbSecret; (void)cbSecret; (void)dwFlags; (void)pbHashObject; (void)cbHashObject;
+
+    if (!hAlgorithm || !phHash) return STATUS_INVALID_PARAMETER;
+
+    LWK_CNG_ALG* alg = (LWK_CNG_ALG*)hAlgorithm;
+    if (alg->Magic != LWK_CNG_ALG_MAGIC) return STATUS_INVALID_PARAMETER;
+
+    LWK_CNG_HASH* hash = calloc(1, sizeof(*hash));
+    if (!hash) return STATUS_INSUFFICIENT_RESOURCES;
+
+    hash->Magic = LWK_CNG_HASH_MAGIC;
+    hash->AlgId = alg->AlgId;
+    hash->HashLength = alg->HashLength;
+    hash->State = 1469598103934665603ULL ^ (uint64_t)alg->AlgId;
+    hash->TotalBytes = 0;
+
+    *phHash = hash;
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS BCryptHashData(
+    BCRYPT_HASH_HANDLE hHash,
+    unsigned char* pbInput,
+    ULONG cbInput,
+    ULONG dwFlags)
+{
+    runtime_trace_stub_call("BCryptHashData");
+    runtime_trace_event("CNG_HashData",
+        (uintptr_t)hHash, (uintptr_t)pbInput,
+        (uintptr_t)cbInput, (uintptr_t)dwFlags, 0, 0, NULL);
+
+    if (!hHash) return STATUS_INVALID_PARAMETER;
+
+    LWK_CNG_HASH* hash = (LWK_CNG_HASH*)hHash;
+    if (hash->Magic != LWK_CNG_HASH_MAGIC) return STATUS_INVALID_PARAMETER;
+    if (cbInput > 0 && !pbInput) return STATUS_INVALID_PARAMETER;
+
+    fake_hash_mix(hash, pbInput, cbInput);
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS BCryptFinishHash(
+    BCRYPT_HASH_HANDLE hHash,
+    unsigned char* pbOutput,
+    ULONG cbOutput,
+    ULONG dwFlags)
+{
+    runtime_trace_stub_call("BCryptFinishHash");
+    runtime_trace_event("CNG_FinishHash",
+        (uintptr_t)hHash, (uintptr_t)pbOutput,
+        (uintptr_t)cbOutput, (uintptr_t)dwFlags, 0, 0, NULL);
+
+    if (!hHash || !pbOutput) return STATUS_INVALID_PARAMETER;
+
+    LWK_CNG_HASH* hash = (LWK_CNG_HASH*)hHash;
+    if (hash->Magic != LWK_CNG_HASH_MAGIC) return STATUS_INVALID_PARAMETER;
+    if (cbOutput < hash->HashLength) return STATUS_BUFFER_TOO_SMALL;
+
+    uint64_t x = hash->State ^ hash->TotalBytes;
+    for (ULONG i = 0; i < hash->HashLength; i++) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        pbOutput[i] = (unsigned char)(x & 0xFF);
+    }
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS BCryptDestroyHash(
+    BCRYPT_HASH_HANDLE hHash)
+{
+    runtime_trace_stub_call("BCryptDestroyHash");
+    runtime_trace_event("CNG_DestroyHash",
+        (uintptr_t)hHash, 0, 0, 0, 0, 0, NULL);
+
+    if (!hHash) return STATUS_INVALID_PARAMETER;
+
+    LWK_CNG_HASH* hash = (LWK_CNG_HASH*)hHash;
+    if (hash->Magic != LWK_CNG_HASH_MAGIC) return STATUS_INVALID_PARAMETER;
+
+    hash->Magic = 0;
+    free(hash);
+    return STATUS_SUCCESS;
+}

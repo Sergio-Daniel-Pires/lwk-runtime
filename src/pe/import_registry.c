@@ -8,6 +8,7 @@
 #include "nt/system_stubs.h"
 #include "nt/data_exports.h"
 #include "nt/timer_stubs.h"
+#include "nt/cng_stubs.h"
 #include <string.h>
 #include <wchar.h>
 
@@ -111,6 +112,14 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "swprintf_s", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "vswprintf_s", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "_vsnwprintf", NULL, IMPORT_STUB_IMPLEMENTED},
+
+    {"cng.sys", "BCryptOpenAlgorithmProvider", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"cng.sys", "BCryptGetProperty", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"cng.sys", "BCryptCreateHash", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"cng.sys", "BCryptHashData", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"cng.sys", "BCryptFinishHash", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"cng.sys", "BCryptDestroyHash", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"cng.sys", "BCryptCloseAlgorithmProvider", NULL, IMPORT_STUB_IMPLEMENTED},
 
     {"cng.sys", "BCryptVerifySignature", NULL, IMPORT_BLOCKER},
     {"cng.sys", "BCryptImportKeyPair", NULL, IMPORT_STUB_INSTRUMENTED},
@@ -285,6 +294,22 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
     if (e->DllName && strcmp(e->DllName, "HAL.dll") == 0 && e->SymbolName) {
         if (strcmp(e->SymbolName, "KeQueryPerformanceCounter") == 0)
             e->Address = (void*)&KeQueryPerformanceCounter;
+    }
+    if (e->DllName && strcmp(e->DllName, "cng.sys") == 0 && e->SymbolName) {
+        if (strcmp(e->SymbolName, "BCryptOpenAlgorithmProvider") == 0)
+            e->Address = (void*)&BCryptOpenAlgorithmProvider;
+        else if (strcmp(e->SymbolName, "BCryptGetProperty") == 0)
+            e->Address = (void*)&BCryptGetProperty;
+        else if (strcmp(e->SymbolName, "BCryptCreateHash") == 0)
+            e->Address = (void*)&BCryptCreateHash;
+        else if (strcmp(e->SymbolName, "BCryptHashData") == 0)
+            e->Address = (void*)&BCryptHashData;
+        else if (strcmp(e->SymbolName, "BCryptFinishHash") == 0)
+            e->Address = (void*)&BCryptFinishHash;
+        else if (strcmp(e->SymbolName, "BCryptDestroyHash") == 0)
+            e->Address = (void*)&BCryptDestroyHash;
+        else if (strcmp(e->SymbolName, "BCryptCloseAlgorithmProvider") == 0)
+            e->Address = (void*)&BCryptCloseAlgorithmProvider;
     }
 }
 
