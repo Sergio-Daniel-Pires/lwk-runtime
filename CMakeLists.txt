@@ -156,6 +156,9 @@ target_link_libraries(test_sync_stubs runtime m)
 add_executable(test_system_stubs tests/test_system_stubs.c)
 target_link_libraries(test_system_stubs runtime m)
 
+add_executable(test_runtime_callback_pipeline tests/test_runtime_callback_pipeline.c)
+target_link_libraries(test_runtime_callback_pipeline runtime m)
+
 add_executable(test_kuser_shared_data_mapping tests/test_kuser_shared_data_mapping.c)
 target_link_libraries(test_kuser_shared_data_mapping runtime m)
 

@@ -1,17 +1,14 @@
 #include "nt/runtime_event_trace.h"
 #include "driver/log.h"
 #include <string.h>
-#include <time.h>
-#include <stdio.h>
 
 static RUNTIME_EVENT g_events[RUNTIME_TRACE_MAX];
 static volatile uint64_t g_trace_index = 0;
 static volatile uint64_t g_trace_timestamp = 0;
 
 void runtime_trace_init(void) {
-    fprintf(stderr, "[TRACE_INIT]\n");
     memset(g_events, 0, sizeof(g_events));
-    g_trace_index = 1;  /* start at 1 so we can tell if events were recorded */
+    g_trace_index = 1;
     g_trace_timestamp = 0;
 }
 
@@ -22,8 +19,6 @@ void runtime_trace_event(
 {
     uint64_t idx = __atomic_fetch_add(&g_trace_index, 1, __ATOMIC_RELAXED);
     uint64_t ts = __atomic_fetch_add(&g_trace_timestamp, 1, __ATOMIC_RELAXED);
-
-    fprintf(stderr, "[TRACE_EVT #%lu] %s a1=%p\n", (unsigned long)idx, type, (void*)a1);
 
     RUNTIME_EVENT* e = &g_events[idx % RUNTIME_TRACE_MAX];
 
@@ -52,7 +47,6 @@ void runtime_trace_event(
 
 void runtime_trace_dump_recent(size_t count) {
     uint64_t current_idx = g_trace_index;
-    fprintf(stderr, "[TRACE_DUMP] current_idx=%lu\n", (unsigned long)current_idx);
 
     if (count > RUNTIME_TRACE_MAX) count = RUNTIME_TRACE_MAX;
     if (count > current_idx) count = (size_t)current_idx;

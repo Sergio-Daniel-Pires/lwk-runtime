@@ -99,11 +99,7 @@ static int should_scan_section(const char* name) {
 }
 
 void pe_scan_and_remap_absolute_refs(PE_IMAGE* image) {
-    fprintf(stderr, "[ABSREF] starting scan...\n");
-    if (!image || !image->base_address) {
-        fprintf(stderr, "[ABSREF] invalid image\n");
-        return;
-    }
+    if (!image || !image->base_address) return;
 
     g_absref_aggressive = (getenv("LWK_ABSREF_AGGRESSIVE") != NULL);
 
@@ -175,8 +171,6 @@ void pe_scan_and_remap_absolute_refs(PE_IMAGE* image) {
 
     LOG_INFO("[ABSREF] scanned %d sections: %d refs found, %d remapped to fake pages (aggressive=%d)",
              sections_scanned, total_found, total_remapped, g_absref_aggressive);
-    fprintf(stderr, "[ABSREF] done: %d refs found, %d remapped (aggressive=%d)\n",
-            total_found, total_remapped, g_absref_aggressive);
 }
 
 void pe_absref_diag_scan_text(PE_IMAGE* image, uintptr_t crash_fault_addr, uintptr_t crash_rip) {
