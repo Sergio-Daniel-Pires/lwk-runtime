@@ -6,6 +6,7 @@
 #include "nt/trap_stubs.h"
 #include "nt/sync_stubs.h"
 #include "nt/system_stubs.h"
+#include "nt/data_exports.h"
 #include <string.h>
 #include <wchar.h>
 
@@ -65,18 +66,22 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "KeRegisterBugCheckReasonCallback", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "KeDeregisterBugCheckReasonCallback", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ZwTerminateProcess", NULL, IMPORT_STUB_SAFETY_TRAP},
-    {"ntoskrnl.exe", "IoCreateFileEx", NULL, IMPORT_STUB_FAILURE},
+    {"ntoskrnl.exe", "IoCreateFileEx", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ZwQuerySystemInformation", NULL, IMPORT_STUB_IMPLEMENTED},
-    {"ntoskrnl.exe", "ObReferenceObjectByHandle", NULL, IMPORT_STUB_FAILURE},
+    {"ntoskrnl.exe", "ObReferenceObjectByHandle", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ExAllocatePoolWithTag", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ExAllocatePool", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ExFreePoolWithTag", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ExFreePool", NULL, IMPORT_STUB_IMPLEMENTED},
 
-    {"ntoskrnl.exe", "ZwClose", NULL, IMPORT_STUB_FAILURE},
-    {"ntoskrnl.exe", "ZwFlushBuffersFile", NULL, IMPORT_STUB_FAILURE},
-    {"ntoskrnl.exe", "ZwReadFile", NULL, IMPORT_STUB_FAILURE},
-    {"ntoskrnl.exe", "ZwWriteFile", NULL, IMPORT_STUB_FAILURE},
+    {"ntoskrnl.exe", "ZwClose", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ZwFlushBuffersFile", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ZwReadFile", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ZwWriteFile", NULL, IMPORT_STUB_IMPLEMENTED},
+
+    {"ntoskrnl.exe", "KeNumberProcessors", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "MmHighestUserAddress", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "IoFileObjectType", NULL, IMPORT_STUB_IMPLEMENTED},
 
     {"ntoskrnl.exe", "RtlTimeToTimeFields", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ExSystemTimeToLocalTime", NULL, IMPORT_STUB_IMPLEMENTED},
@@ -189,6 +194,12 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&IoCreateFileEx;
         else if (strcmp(e->SymbolName, "ObReferenceObjectByHandle") == 0)
             e->Address = (void*)&ObReferenceObjectByHandle;
+        else if (strcmp(e->SymbolName, "KeNumberProcessors") == 0)
+            e->Address = (void*)&KeNumberProcessors;
+        else if (strcmp(e->SymbolName, "MmHighestUserAddress") == 0)
+            e->Address = (void*)&MmHighestUserAddress;
+        else if (strcmp(e->SymbolName, "IoFileObjectType") == 0)
+            e->Address = (void*)&IoFileObjectType;
         else if (strcmp(e->SymbolName, "RtlTimeToTimeFields") == 0)
             e->Address = (void*)&RtlTimeToTimeFields;
         else if (strcmp(e->SymbolName, "ExSystemTimeToLocalTime") == 0)

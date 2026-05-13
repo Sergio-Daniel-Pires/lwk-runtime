@@ -2,6 +2,7 @@
 #include "pe/pe_format.h"
 #include "driver/log.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -16,6 +17,7 @@ typedef struct {
 
 static ABSREF_MAPPING g_absref_mappings[ABSREF_MAX_PAGES];
 static int g_absref_count = 0;
+static int g_absref_aggressive = 0;
 
 static void* alloc_fake_page(void) {
     void* p = mmap(NULL, ABSREF_PAGE_SIZE,
@@ -35,9 +37,8 @@ static void* get_or_create_fake_page(uint64_t original_addr) {
             return g_absref_mappings[i].fake_page;
     }
 
-    if (g_absref_count >= ABSREF_MAX_PAGES) {
+    if (g_absref_count >= ABSREF_MAX_PAGES)
         return NULL;
-    }
 
     void* fake = alloc_fake_page();
     if (!fake) return NULL;
@@ -52,27 +53,49 @@ static void* get_or_create_fake_page(uint64_t original_addr) {
     return fake;
 }
 
-static int looks_like_windows_kernel_va(uint64_t val) {
+static int is_kuser_range(uint64_t val) {
+    return val >= 0xFFFFF78000000000ULL && val < 0xFFFFF78000001000ULL;
+}
+
+static int is_canonical_kernel_va(uint64_t val) {
     if (val < 0x10000) return 0;
 
-    uint16_t top = (uint16_t)(val >> 48);
+    if ((val >> 48) != 0xFFFF)
+        return 0;
 
-    if (top == 0xFFFF && (val & 0xFFFF000000000000) == 0xFFFF000000000000) {
-        uint64_t low48 = val & 0x0000FFFFFFFFFFFF;
-        if (low48 >= 0xFFFFF80000000000) return 1;
-        return 1;
-    }
+    return 1;
+}
 
-    if ((val >> 48) == 0 && val > 0x10000) {
-        if (val >= 0x40000000 && val <= 0xBFFFFFFF)
-            return 1;
-    }
-
-    return 0;
+static int is_plausible_user_va(uint64_t val) {
+    if (val < 0x00010000) return 0;
+    if ((val >> 48) != 0) return 0;
+    if (val > 0x00007FFFFFFFFFFFULL) return 0;
+    return 1;
 }
 
 static int looks_like_image_relative(uint64_t val, uint64_t image_base, uint64_t image_size) {
     return (val >= image_base && val < image_base + image_size);
+}
+
+static int should_scan_section(const char* name) {
+    if (!g_absref_aggressive) {
+        if (strncmp(name, ".text", 5) == 0) return 0;
+        if (strncmp(name, "PAGE", 4) == 0) return 0;
+        if (strncmp(name, "INIT", 4) == 0) return 0;
+    }
+
+    int match = 0;
+    match |= (strncmp(name, ".data", 5) == 0);
+    match |= (strncmp(name, ".rdata", 6) == 0);
+    match |= (strncmp(name, ".pdata", 6) == 0);
+
+    if (g_absref_aggressive) {
+        match |= (strncmp(name, ".text", 5) == 0);
+        match |= (strncmp(name, "PAGE", 4) == 0);
+        match |= (strncmp(name, "INIT", 4) == 0);
+    }
+
+    return match;
 }
 
 void pe_scan_and_remap_absolute_refs(PE_IMAGE* image) {
@@ -81,6 +104,8 @@ void pe_scan_and_remap_absolute_refs(PE_IMAGE* image) {
         fprintf(stderr, "[ABSREF] invalid image\n");
         return;
     }
+
+    g_absref_aggressive = (getenv("LWK_ABSREF_AGGRESSIVE") != NULL);
 
     uint8_t* base = (uint8_t*)image->base_address;
     DOS_HEADER* dos = (DOS_HEADER*)base;
@@ -93,13 +118,25 @@ void pe_scan_and_remap_absolute_refs(PE_IMAGE* image) {
 
     int total_found = 0;
     int total_remapped = 0;
+    int sections_scanned = 0;
 
     for (int s = 0; s < fh->NumberOfSections; s++) {
         SECTION_HEADER* sec = &sections[s];
+
+        char sec_name[9] = {0};
+        memcpy(sec_name, sec->Name, 8);
+
+        if (!should_scan_section(sec_name)) {
+            LOG_INFO("[ABSREF] skipping section %s", sec_name);
+            continue;
+        }
+
         uint32_t sec_size = sec->VirtualSize > 0 ? sec->VirtualSize : sec->SizeOfRawData;
         uint32_t scan_start = sec->VirtualAddress;
 
         if (sec_size == 0 || scan_start + sec_size > image->image_size) continue;
+
+        sections_scanned++;
 
         uint8_t* scan_ptr = base + scan_start;
         uint8_t* scan_end = scan_ptr + (sec_size & ~7ULL);
@@ -110,6 +147,12 @@ void pe_scan_and_remap_absolute_refs(PE_IMAGE* image) {
 
             if (val == 0) continue;
 
+            if (is_kuser_range(val)) {
+                LOG_INFO("[ABSREF] skipping KUSER ref at %s+0x%lx (delegated to kuser module)",
+                         sec_name, (unsigned long)(p - (base + scan_start)));
+                continue;
+            }
+
             if (looks_like_image_relative(val, orig_image_base, nt->OptionalHeader.SizeOfImage)) {
                 val += delta;
                 memcpy(p, &val, sizeof(val));
@@ -117,7 +160,7 @@ void pe_scan_and_remap_absolute_refs(PE_IMAGE* image) {
                 continue;
             }
 
-            if (looks_like_windows_kernel_va(val)) {
+            if (is_canonical_kernel_va(val)) {
                 void* fake = get_or_create_fake_page(val);
                 if (fake) {
                     uint64_t offset_in_page = val & (ABSREF_PAGE_SIZE - 1);
@@ -130,7 +173,8 @@ void pe_scan_and_remap_absolute_refs(PE_IMAGE* image) {
         }
     }
 
-    LOG_INFO("[ABSREF] scanned %d sections: %d refs found, %d remapped to fake pages",
-             fh->NumberOfSections, total_found, total_remapped);
-    fprintf(stderr, "[ABSREF] done: %d refs found, %d remapped\n", total_found, total_remapped);
+    LOG_INFO("[ABSREF] scanned %d sections: %d refs found, %d remapped to fake pages (aggressive=%d)",
+             sections_scanned, total_found, total_remapped, g_absref_aggressive);
+    fprintf(stderr, "[ABSREF] done: %d refs found, %d remapped (aggressive=%d)\n",
+            total_found, total_remapped, g_absref_aggressive);
 }
