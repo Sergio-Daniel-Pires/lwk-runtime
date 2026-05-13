@@ -32,16 +32,42 @@ PE_IMAGE pe_load(const char* file_path) {
 
     LOG_INFO("Loading PE image: %s (SizeOfImage: 0x%X)", file_path, nt.OptionalHeader.SizeOfImage);
 
-    // Allocate memory for the entire image (mmap ensures page alignment)
-    void* base = mmap(NULL, nt.OptionalHeader.SizeOfImage,
-                      PROT_READ | PROT_WRITE | PROT_EXEC,
-                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    size_t page_size = 0x1000;
+    size_t guard_pages = 512;
+    size_t total_size = nt.OptionalHeader.SizeOfImage + (2 * guard_pages * page_size);
 
-    if (base == MAP_FAILED) {
-        LOG_ERROR("Failed to allocate memory for image");
+    void* raw = mmap(NULL, total_size,
+                     PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    if (raw == MAP_FAILED) {
+        LOG_ERROR("Failed to allocate memory for image+guards");
         fclose(file);
         return image;
     }
+
+    void* guard_before = raw;
+    void* image_start = (uint8_t*)raw + guard_pages * page_size;
+    void* guard_after = (uint8_t*)image_start + nt.OptionalHeader.SizeOfImage;
+
+    mprotect(guard_before, guard_pages * page_size, PROT_NONE);
+    mprotect(guard_after, guard_pages * page_size, PROT_NONE);
+
+    void* base = mmap(image_start, nt.OptionalHeader.SizeOfImage,
+                      PROT_READ | PROT_WRITE | PROT_EXEC,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+
+    if (base == MAP_FAILED) {
+        LOG_ERROR("Failed to map image region");
+        munmap(raw, total_size);
+        fclose(file);
+        return image;
+    }
+
+    LOG_INFO("PE mapped with guards: image=%p size=0x%X guards=%zupages [%p-%p] [%p-%p]",
+             base, nt.OptionalHeader.SizeOfImage, guard_pages,
+             guard_before, image_start, guard_after,
+             (uint8_t*)guard_after + guard_pages * page_size);
 
     // Map headers
     fseek(file, 0, SEEK_SET);
@@ -82,6 +108,7 @@ PE_IMAGE pe_load(const char* file_path) {
 
     image.base_address = base;
     image.image_size = mapped_nt->OptionalHeader.SizeOfImage;
+    image.total_allocation = total_size;
     image.entry_point = (uint8_t*)base + mapped_nt->OptionalHeader.AddressOfEntryPoint;
 
     LOG_INFO("PE loaded successfully. Entry point: %p", image.entry_point);

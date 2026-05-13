@@ -7,6 +7,7 @@
 typedef struct _PE_IMAGE {
     void* base_address;
     size_t image_size;
+    size_t total_allocation;
     void* entry_point;
 } PE_IMAGE;
 
