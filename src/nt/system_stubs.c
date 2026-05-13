@@ -2,6 +2,7 @@
 #include "nt/runtime_trace.h"
 #include "nt/runtime_event_trace.h"
 #include "nt/object_manager.h"
+#include "nt/data_exports.h"
 #include "driver/log.h"
 #include <string.h>
 #include <time.h>
@@ -112,9 +113,14 @@ NTSTATUS ObReferenceObjectByHandle(
     runtime_trace_stub_call("ObReferenceObjectByHandle");
 
     (void)DesiredAccess;
-    (void)ObjectType;
     (void)AccessMode;
     (void)HandleInformation;
+
+    if (ObjectType && ObjectType != &g_lwk_file_object_type) {
+        runtime_trace_event("ObRefTypeMismatch",
+            (uintptr_t)ObjectType, (uintptr_t)&g_lwk_file_object_type, 0, 0,
+            0, STATUS_OBJECT_TYPE_MISMATCH, NULL);
+    }
 
     if (!Handle || !Object) {
         runtime_trace_stub_failure("ObReferenceObjectByHandle", STATUS_INVALID_PARAMETER);

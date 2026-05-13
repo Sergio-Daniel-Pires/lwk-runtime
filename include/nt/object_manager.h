@@ -6,6 +6,13 @@
 #define LWK_OBJECT_TYPE_FILE    1
 #define LWK_MAX_HANDLES         256
 
+typedef struct _LWK_OBJECT_TYPE {
+    const char* Name;
+    uint32_t TypeId;
+} LWK_OBJECT_TYPE;
+
+extern LWK_OBJECT_TYPE g_lwk_file_object_type;
+
 typedef struct _FILE_OBJECT {
     uint16_t Type;
     uint16_t Size;

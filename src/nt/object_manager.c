@@ -5,6 +5,8 @@
 static LWK_HANDLE_ENTRY g_handle_table[LWK_MAX_HANDLES];
 static uint64_t g_next_handle = 0x1000;
 
+LWK_OBJECT_TYPE g_lwk_file_object_type = { "File", LWK_OBJECT_TYPE_FILE };
+
 void lwk_object_manager_init(void) {
     memset(g_handle_table, 0, sizeof(g_handle_table));
 }
