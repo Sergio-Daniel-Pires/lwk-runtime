@@ -108,7 +108,9 @@ PE_IMAGE pe_load(const char* file_path) {
 
     image.base_address = base;
     image.image_size = mapped_nt->OptionalHeader.SizeOfImage;
-    image.total_allocation = total_size;
+    image.guard_before = guard_before;
+    image.guard_after  = guard_after;
+    image.guard_size   = guard_pages * page_size;
     image.entry_point = (uint8_t*)base + mapped_nt->OptionalHeader.AddressOfEntryPoint;
 
     LOG_INFO("PE loaded successfully. Entry point: %p", image.entry_point);

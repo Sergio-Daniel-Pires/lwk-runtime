@@ -611,20 +611,48 @@ int main(void) {
             print_host_backtrace();
 
             {
+                uintptr_t guard_before_start = (uintptr_t)img.guard_before;
+                uintptr_t guard_before_end   = (uintptr_t)img.base_address;
+                uintptr_t image_end          = (uintptr_t)img.base_address + img.image_size;
+                uintptr_t guard_after_start  = (uintptr_t)img.guard_after;
+                uintptr_t guard_after_end    = guard_after_start + img.guard_size;
+
+                LOG_ERROR("  === PE mapping ranges ===");
+                LOG_ERROR("    guard_before:  [%p, %p)", (void*)guard_before_start, (void*)guard_before_end);
+                LOG_ERROR("    image:         [%p, %p)", img.base_address, (void*)image_end);
+                LOG_ERROR("    guard_after:   [%p, %p)", (void*)guard_after_start, (void*)guard_after_end);
+
                 uintptr_t rsp_val = g_crash_info.Rsp;
-                LOG_ERROR("  === Stack dump (top 16 qwords at RSP %p) ===", (void*)rsp_val);
-                for (int i = 0; i < 16; i++) {
+                LOG_ERROR("  === Stack dump (top 32 qwords at RSP %p) ===", (void*)rsp_val);
+                for (int i = 0; i < 32; i++) {
                     uint64_t val;
                     memcpy(&val, (void*)(rsp_val + i*8), 8);
                     const char* tag = "";
-                    if (val >= base && val < base + img.image_size)
+                    if (val >= (uintptr_t)img.base_address && val < image_end)
                         tag = " [IN IMAGE]";
-                    else if (val > base && val < base + img.total_allocation)
-                        tag = " [IN GUARD]";
-                    else if (val >= (uintptr_t)&img && val < (uintptr_t)&img + sizeof(img))
-                        tag = " [HARNESS]";
+                    else if (val >= guard_before_start && val < guard_before_end)
+                        tag = " [GUARD_BEFORE]";
+                    else if (val >= guard_after_start && val < guard_after_end)
+                        tag = " [GUARD_AFTER]";
+                    else if (val > image_end && val < guard_after_start)
+                        tag = " [BETWEEN_IMAGE_AND_GUARD]";
                     LOG_ERROR("    RSP+0x%02lx: 0x%016lx%s", (unsigned long)(i*8), val, tag);
                 }
+
+                LOG_ERROR("  === Searching stack for IN_IMAGE frames (caller sites) ===");
+                int in_image_found = 0;
+                for (int i = 0; i < 128; i++) {
+                    uint64_t val;
+                    memcpy(&val, (void*)(rsp_val + i*8), 8);
+                    if (val >= (uintptr_t)img.base_address && val < image_end) {
+                        uintptr_t off = (uintptr_t)(val - (uintptr_t)img.base_address);
+                        LOG_ERROR("    RSP+0x%02lx: image+0x%06lx — possible driver callsite", (unsigned long)(i*8), (unsigned long)off);
+                        in_image_found++;
+                    }
+                    if (val == 0 && in_image_found > 0) break;
+                }
+                if (in_image_found == 0)
+                    LOG_ERROR("    (none found — likely indirect/tail-call jump out of image)");
             }
         }
         }
