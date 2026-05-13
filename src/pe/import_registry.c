@@ -80,9 +80,9 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "ZwReadFile", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ZwWriteFile", NULL, IMPORT_STUB_IMPLEMENTED},
 
-    {"ntoskrnl.exe", "KeNumberProcessors", NULL, IMPORT_STUB_IMPLEMENTED},
-    {"ntoskrnl.exe", "MmHighestUserAddress", NULL, IMPORT_STUB_IMPLEMENTED},
-    {"ntoskrnl.exe", "IoFileObjectType", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeNumberProcessors", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
+    {"ntoskrnl.exe", "MmHighestUserAddress", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
+    {"ntoskrnl.exe", "IoFileObjectType", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
 
     {"ntoskrnl.exe", "RtlPrefixUnicodeString", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "RtlMultiByteToUnicodeN", NULL, IMPORT_STUB_IMPLEMENTED},

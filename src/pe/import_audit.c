@@ -358,6 +358,12 @@ int pe_resolve_imports_ex(
 
                 if (reg && reg->Address) {
                     *iat = (uint64_t)reg->Address;
+                    if (reg->SymbolKind == IMPORT_SYMBOL_DATA) {
+                        LOG_INFO("[IAT-DATA] %s!%s: IAT slot=%p value=%p (data ptr val=%p)",
+                                 dll_name, import->Name,
+                                 (void*)iat, (void*)*iat,
+                                 *(void**)reg->Address);
+                    }
                 }
 
                 if (report) {

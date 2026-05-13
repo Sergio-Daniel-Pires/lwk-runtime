@@ -10,6 +10,7 @@
 #include "nt/trap_stubs.h"
 #include "nt/object_manager.h"
 #include "nt/runtime_event_trace.h"
+#include "nt/data_exports.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -445,6 +446,26 @@ int main(void) {
     pe_scan_and_remap_absolute_refs(&img);
 
     collect_iat_entries(&img);
+
+    LOG_INFO("=== IAT slot dump for IoFileObjectType ===");
+    for (int i = 0; i < iat_diag_count; i++) {
+        if (iat_diag_symbols[i] && strcmp(iat_diag_symbols[i], "IoFileObjectType") == 0) {
+            uint64_t slot_value = iat_diag_addresses[i];
+            LOG_INFO("  IAT slot addr:   %p", (void*)&iat_diag_addresses[i]);
+            LOG_INFO("  IAT slot value:  %p", (void*)slot_value);
+            LOG_INFO("  &IoFileObjectType: %p", (void*)&IoFileObjectType);
+            LOG_INFO("  IoFileObjectType:  %p", IoFileObjectType);
+            LOG_INFO("  &g_lwk_file_object_type: %p", (void*)&g_lwk_file_object_type);
+
+            if (slot_value == (uint64_t)&IoFileObjectType)
+                LOG_INFO("  -> slot == &IoFileObjectType (CORRECT for function-style)");
+            else if (slot_value == (uint64_t)IoFileObjectType)
+                LOG_INFO("  -> slot == IoFileObjectType VALUE (data-style)");
+            else
+                LOG_WARN("  -> slot MISMATCH: expected %p or %p",
+                         (void*)&IoFileObjectType, IoFileObjectType);
+        }
+    }
 
     if (!report.SafeToCallDriverEntry) {
         LOG_WARN("audit says SafeToCallDriverEntry == false");

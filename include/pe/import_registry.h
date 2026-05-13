@@ -14,11 +14,17 @@ typedef enum _IMPORT_RESOLUTION_KIND {
     IMPORT_BLOCKER
 } IMPORT_RESOLUTION_KIND;
 
+typedef enum _IMPORT_SYMBOL_KIND {
+    IMPORT_SYMBOL_FUNCTION,
+    IMPORT_SYMBOL_DATA
+} IMPORT_SYMBOL_KIND;
+
 typedef struct _IMPORT_REGISTRY_ENTRY {
     const char* DllName;
     const char* SymbolName;
     void* Address;
     IMPORT_RESOLUTION_KIND Kind;
+    IMPORT_SYMBOL_KIND SymbolKind;
 } IMPORT_REGISTRY_ENTRY;
 
 const IMPORT_REGISTRY_ENTRY* import_registry_lookup(
