@@ -356,7 +356,7 @@ static void print_singlestep_results(void) {
     }
 
     if (g_singlestep_count > 0) {
-        int start = g_singlestep_count > 30 ? g_singlestep_count - 30 : 0;
+        int start = g_singlestep_count > 200 ? g_singlestep_count - 200 : 0;
         LOG_ERROR("  === Last %d single-step instructions ===", g_singlestep_count - start);
         for (int i = start; i < g_singlestep_count; i++) {
             uintptr_t off = g_singlestep_rips[i] - g_ss_image_base;
@@ -1022,6 +1022,10 @@ int main(void) {
 
         pe_absref_diag_scan_text(&img, (uintptr_t)g_crash_info.FaultAddress, rip);
         pe_scan_external_branches(&img, g_last_in_image_rip ? (g_last_in_image_rip - (uintptr_t)img.base_address) : 0);
+        {
+            uintptr_t targs[] = {0x05c4c0, 0x0da20f, 0x0da260};
+            pe_scan_callers_of(&img, targs, 3);
+        }
 
         status = STATUS_ACCESS_VIOLATION;
         crashed = 1;

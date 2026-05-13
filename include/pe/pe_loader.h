@@ -34,5 +34,6 @@ int pe_resolve_imports(PE_IMAGE* image);
 void pe_scan_and_remap_absolute_refs(PE_IMAGE* image);
 void pe_absref_diag_scan_text(PE_IMAGE* image, uintptr_t crash_fault_addr, uintptr_t crash_rip);
 void pe_scan_external_branches(PE_IMAGE* image, uintptr_t focus_offset);
+void pe_scan_callers_of(PE_IMAGE* image, const uintptr_t* targets, int ntargets);
 
 #endif

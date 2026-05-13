@@ -325,3 +325,54 @@ void pe_scan_external_branches(PE_IMAGE* image, uintptr_t focus_offset) {
     }
 }
 
+void pe_scan_callers_of(PE_IMAGE* image, const uintptr_t* targets, int ntargets) {
+    if (!image || !image->base_address || !targets || ntargets <= 0) return;
+    uint8_t* base = (uint8_t*)image->base_address;
+    size_t sz = image->image_size;
+
+    LOG_ERROR("=== CALLER SCAN: direct branches to %d target(s) ===", ntargets);
+    for (int t = 0; t < ntargets; t++)
+        LOG_ERROR("  target: image+0x%lx", (unsigned long)targets[t]);
+
+    int found = 0;
+    for (size_t i = 0; i + 2 <= sz; i++) {
+        uint8_t b = base[i];
+        int insn_len = 0;
+        int32_t rel32 = 0;
+        const char* kind = "?";
+
+        if (b == 0xE8) { if (i+5>sz) continue; rel32 = *(int32_t*)(base+i+1); insn_len = 5; kind = "CALL"; }
+        else if (b == 0xE9) { if (i+5>sz) continue; rel32 = *(int32_t*)(base+i+1); insn_len = 5; kind = "JMP"; }
+        else if (b == 0xEB) { if (i+2>sz) continue; rel32 = (int8_t)base[i+1]; insn_len = 2; kind = "JMP8"; }
+        else if (0x70 <= b && b <= 0x7F) { if (i+2>sz) continue; rel32 = (int8_t)base[i+1]; insn_len = 2; kind = "Jcc8"; }
+        else if (b == 0x0F && i+1 < sz) {
+            uint8_t b2 = base[i+1];
+            if (0x80 <= b2 && b2 <= 0x8F) { if (i+6>sz) continue; rel32 = *(int32_t*)(base+i+2); insn_len = 6; kind = "Jcc32"; }
+        }
+        if (!insn_len) continue;
+
+        uintptr_t target_va = (uintptr_t)(base + i) + insn_len + (intptr_t)rel32;
+        uintptr_t target_off = target_va - (uintptr_t)base;
+
+        for (int t = 0; t < ntargets; t++) {
+            if (target_off == targets[t]) {
+                found++;
+                LOG_ERROR("  [%s] image+0x%06lx -> image+0x%06lx  rel=%+d",
+                         kind, (unsigned long)i, (unsigned long)target_off, (int)rel32);
+                // dump before bytes
+                char hex[80]; int p = 0;
+                size_t s0 = i >= 16 ? i - 16 : 0;
+                for (size_t j = s0; j < i; j++)
+                    p += snprintf(hex+p, sizeof(hex)-p, "%02x ", base[j]);
+                LOG_ERROR("    before: %s", hex);
+                p = 0;
+                for (size_t j = i + insn_len; j < i + insn_len + 16 && j < sz; j++)
+                    p += snprintf(hex+p, sizeof(hex)-p, "%02x ", base[j]);
+                LOG_ERROR("    after:  %s", hex);
+                break;
+            }
+        }
+    }
+    LOG_ERROR("  total callers found: %d", found);
+}
+
