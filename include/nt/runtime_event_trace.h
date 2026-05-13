@@ -26,4 +26,11 @@ void runtime_trace_event(
 void runtime_trace_dump_recent(size_t count);
 const char* runtime_trace_describe_pointer(const void* ptr);
 
+extern uintptr_t g_bp_image_base;
+extern uintptr_t g_bp_image_end;
+extern uintptr_t g_bp_return_addr;
+extern uint8_t  g_bp_original_byte;
+extern int      g_bp_installed;
+void runtime_bp_install_at_return(void);
+
 #endif

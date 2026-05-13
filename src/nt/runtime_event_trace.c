@@ -89,3 +89,26 @@ const char* runtime_trace_describe_pointer(const void* ptr) {
 
     return "unknown";
 }
+
+uintptr_t g_bp_image_base = 0;
+uintptr_t g_bp_image_end = 0;
+uintptr_t g_bp_return_addr = 0;
+uint8_t  g_bp_original_byte = 0;
+int      g_bp_installed = 0;
+
+void runtime_bp_install_at_return(void) {
+    void* ret = __builtin_return_address(0);
+    if (!ret) return;
+
+    uintptr_t addr = (uintptr_t)ret;
+    if (g_bp_image_base == 0 || g_bp_image_end == 0) return;
+    if (addr < g_bp_image_base || addr >= g_bp_image_end) return;
+
+    g_bp_return_addr = addr;
+    g_bp_original_byte = *(uint8_t*)addr;
+    *(uint8_t*)addr = 0xCC;
+    g_bp_installed = 1;
+
+    LOG_INFO("[BP] installed at driver image+0x%lx (original=0x%02x)",
+             (unsigned long)(addr - g_bp_image_base), g_bp_original_byte);
+}

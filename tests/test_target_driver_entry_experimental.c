@@ -112,7 +112,7 @@ static const char* iat_diag_symbols[IAT_DIAG_MAX];
 static int iat_diag_count = 0;
 static int iat_diag_null_count = 0;
 
-#define SINGLESTEP_MAX 5000
+#define SINGLESTEP_MAX 25000
 static uintptr_t g_singlestep_rips[SINGLESTEP_MAX];
 static uintptr_t g_singlestep_rax[SINGLESTEP_MAX];
 static uintptr_t g_singlestep_rcx[SINGLESTEP_MAX];
@@ -136,6 +136,17 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
     ucontext_t* ctx = (ucontext_t*)ucontext;
     greg_t* r = ctx->uc_mcontext.gregs;
     uintptr_t rip = (uintptr_t)r[REG_RIP];
+
+    if (g_bp_installed) {
+        *(uint8_t*)g_bp_return_addr = g_bp_original_byte;
+        g_bp_installed = 0;
+        g_singlestep_skip_first = 1;
+        r[REG_RIP] = g_bp_return_addr;
+        r[REG_EFL] |= 0x100;
+        LOG_ERROR("[BP] SIGTRAP hit at bp return_addr; restored byte, RIP set to image+0x%lx",
+                 (unsigned long)(g_bp_return_addr - g_ss_image_base));
+        return;
+    }
 
     if (g_singlestep_skip_first) {
         g_singlestep_skip_first = 0;
@@ -324,6 +335,9 @@ static void print_libc_escape_diagnostic(PE_IMAGE* img, uintptr_t rip, uintptr_t
 
 static void print_singlestep_results(void) {
     LOG_ERROR("=== SINGLE-STEP RESULTS ===");
+    LOG_ERROR("  breakpoint_installed: %s", g_bp_installed || g_bp_return_addr ? "yes" : "no");
+    if (g_bp_return_addr)
+        LOG_ERROR("  breakpoint_address:   image+0x%lx", (unsigned long)(g_bp_return_addr - g_ss_image_base));
     LOG_ERROR("  single_step_enabled: yes");
     LOG_ERROR("  steps_captured: %d", g_singlestep_count);
 
@@ -707,6 +721,8 @@ int main(void) {
 
     g_ss_image_base = (uintptr_t)img.base_address;
     g_ss_image_end   = (uintptr_t)img.base_address + img.image_size;
+    g_bp_image_base  = (uintptr_t)img.base_address;
+    g_bp_image_end    = (uintptr_t)img.base_address + img.image_size;
     g_singlestep_active = 1;
     g_singlestep_skip_first = 1;
     g_singlestep_count = 0;

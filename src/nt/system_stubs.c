@@ -174,6 +174,19 @@ unsigned KeDeregisterBugCheckReasonCallback(
         1, 0, NULL);
     (void)CallbackRecord;
 
+    {
+        void* ret = __builtin_return_address(0);
+        uintptr_t addr = (uintptr_t)ret;
+        if (ret && g_bp_image_base && addr >= g_bp_image_base && addr < g_bp_image_end) {
+            g_bp_return_addr = addr;
+            g_bp_original_byte = *(uint8_t*)addr;
+            *(uint8_t*)addr = 0xCC;
+            g_bp_installed = 1;
+            LOG_INFO("[BP] installed at image+0x%lx (orig=0x%02x)",
+                     (unsigned long)(addr - g_bp_image_base), g_bp_original_byte);
+        }
+    }
+
     return 1;
 }
 
