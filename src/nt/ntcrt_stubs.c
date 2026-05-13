@@ -1,6 +1,6 @@
 #include "nt/ntcrt_stubs.h"
+#include "nt/runtime_event_trace.h"
 #include "driver/log.h"
-#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -237,6 +237,7 @@ int runtime_strcmp(const char* a, const char* b) {
         return 1;
     }
 
+    runtime_trace_event("strcmp", (uintptr_t)a, (uintptr_t)b, 0, 0, 0, 0, NULL);
     return strcmp(a, b);
 }
 
@@ -254,6 +255,7 @@ size_t runtime_strlen(const char* s) {
         return 0;
     }
 
+    runtime_trace_event("strlen", (uintptr_t)s, 0, 0, 0, 0, 0, NULL);
     return strlen(s);
 }
 
@@ -271,6 +273,7 @@ void* runtime_memcpy(void* dst, const void* src, size_t n) {
         return dst;
     }
 
+    runtime_trace_event("memcpy", (uintptr_t)dst, (uintptr_t)src, n, 0, 0, 0, NULL);
     return memcpy(dst, src, n);
 }
 
@@ -288,6 +291,7 @@ void* runtime_memset(void* dst, int c, size_t n) {
         return NULL;
     }
 
+    runtime_trace_event("memset", (uintptr_t)dst, c, n, 0, 0, 0, NULL);
     return memset(dst, c, n);
 }
 
@@ -305,6 +309,7 @@ char* runtime_strchr(const char* s, int c) {
         return NULL;
     }
 
+    runtime_trace_event("strchr", (uintptr_t)s, c, 0, 0, 0, 0, NULL);
     return strchr(s, c);
 }
 

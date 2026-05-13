@@ -178,3 +178,82 @@ void pe_scan_and_remap_absolute_refs(PE_IMAGE* image) {
     fprintf(stderr, "[ABSREF] done: %d refs found, %d remapped (aggressive=%d)\n",
             total_found, total_remapped, g_absref_aggressive);
 }
+
+void pe_absref_diag_scan_text(PE_IMAGE* image, uintptr_t crash_fault_addr, uintptr_t crash_rip) {
+    if (!image || !image->base_address) return;
+
+    uint8_t* base = (uint8_t*)image->base_address;
+    DOS_HEADER* dos = (DOS_HEADER*)base;
+    NT_HEADERS64* nt = (NT_HEADERS64*)(base + dos->e_lfanew);
+
+    FILE_HEADER* fh = &nt->FileHeader;
+    SECTION_HEADER* sections = (SECTION_HEADER*)((uint8_t*)&nt->OptionalHeader + fh->SizeOfOptionalHeader);
+
+    LOG_ERROR("=== ABSREF DIAG: scanning .text for Windows kernel VAs (no patching) ===");
+    LOG_ERROR("  crash fault_addr:  0x%016lx", crash_fault_addr);
+    LOG_ERROR("  crash rip:         0x%016lx", crash_rip);
+
+    uint64_t orig_image_base = nt->OptionalHeader.ImageBase;
+    uintptr_t delta = (uintptr_t)base - orig_image_base;
+    int candidates = 0;
+    int near_fault = 0;
+    int near_rip = 0;
+
+    for (int s = 0; s < fh->NumberOfSections; s++) {
+        SECTION_HEADER* sec = &sections[s];
+        char sec_name[9] = {0};
+        memcpy(sec_name, sec->Name, 8);
+
+        int is_text = (strncmp(sec_name, ".text", 5) == 0);
+        int is_page = (strncmp(sec_name, "PAGE", 4) == 0);
+
+        if (!is_text && !is_page) continue;
+
+        uint32_t sec_size = sec->VirtualSize > 0 ? sec->VirtualSize : sec->SizeOfRawData;
+        uint32_t scan_start = sec->VirtualAddress;
+        if (sec_size == 0 || scan_start + sec_size > image->image_size) continue;
+
+        uint8_t* scan_ptr = base + scan_start;
+        uint8_t* scan_end = scan_ptr + (sec_size & ~7ULL);
+
+        for (uint8_t* p = scan_ptr; p < scan_end; p += 8) {
+            uint64_t val;
+            memcpy(&val, p, sizeof(val));
+
+            if (val == 0) continue;
+            if (is_kuser_range(val)) continue;
+            if (looks_like_image_relative(val, orig_image_base, nt->OptionalHeader.SizeOfImage)) continue;
+
+            if (!is_canonical_kernel_va(val) && !is_plausible_user_va(val)) continue;
+
+            candidates++;
+            uintptr_t pos = (uintptr_t)(p - base);
+
+            uintptr_t relocated = val + delta;
+
+            int near_f = 0, near_r = 0;
+            if (crash_fault_addr > 0) {
+                ptrdiff_t diff = (ptrdiff_t)(relocated - crash_fault_addr);
+                if (llabs(diff) < 0x100000) near_f = 1;
+            }
+            if (crash_rip > 0) {
+                ptrdiff_t diff = (ptrdiff_t)(pos - (crash_rip - (uintptr_t)base));
+                if (llabs(diff) < 0x1000) near_r = 1;
+            }
+
+            if (near_f) near_fault++;
+            if (near_r) near_rip++;
+
+            if (candidates <= 20 || near_f || near_r) {
+                LOG_ERROR("  [%s] image+0x%06lx val=0x%012lx relocated=%p %s%s",
+                         sec_name, (unsigned long)pos, val,
+                         (void*)relocated,
+                         near_f ? "[NEAR FAULT]" : "",
+                         near_r ? "[NEAR RIP]" : "");
+            }
+        }
+    }
+
+    LOG_ERROR("  total .text candidates: %d (near_fault=%d near_rip=%d)",
+             candidates, near_fault, near_rip);
+}

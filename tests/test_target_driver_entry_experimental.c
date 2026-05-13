@@ -223,32 +223,32 @@ static void print_nearest_iat_to_rip(uintptr_t rip) {
 
 static void dump_bytes_around_rip(uintptr_t base, size_t image_size, uintptr_t rip) {
     uintptr_t end = base + image_size;
+    size_t off = (rip >= base) ? (rip - base) : 0;
 
-    if (rip < base || rip >= end) {
-        LOG_WARN("Cannot dump bytes: RIP is outside image");
-        return;
-    }
+    LOG_ERROR("=== Bytes around RIP (image+0x%lx) ===", (unsigned long)off);
 
     uintptr_t start = rip >= 32 ? rip - 32 : rip;
-    uintptr_t stop = rip + 64;
+    uintptr_t stop  = rip + 64;
 
     if (start < base) start = base;
-    if (stop > end) stop = end;
-
-    LOG_INFO("=== Bytes around RIP ===");
-    LOG_INFO("rip image offset: 0x%lx", (unsigned long)(rip - base));
 
     for (uintptr_t p = start; p < stop; p += 16) {
-        fprintf(stdout, "  image+0x%06lx: ", (unsigned long)(p - base));
+        char line[128];
+        int pos = 0;
+
+        const char* tag = (p >= end) ? " (past image)" : "";
+
+        pos += snprintf(line + pos, sizeof(line) - pos,
+                        "  image+0x%06lx%s: ", (unsigned long)(p - base), tag);
 
         for (int i = 0; i < 16 && p + i < stop; i++) {
-            fprintf(stdout, "%02x ", *(unsigned char*)(p + i));
+            unsigned char byte;
+            memcpy(&byte, (void*)(p + i), 1);
+            pos += snprintf(line + pos, sizeof(line) - pos, "%02x ", byte);
         }
 
-        fprintf(stdout, "\n");
+        LOG_ERROR("%s", line);
     }
-
-    fflush(stdout);
 }
 
 static void print_proc_self_maps_for_addr(uintptr_t addr) {
@@ -546,10 +546,38 @@ int main(void) {
         LOG_ERROR("  entrypoint:  %p", img.entry_point);
         LOG_ERROR("  rip_in_image: %s", rip_inside ? "yes" : "no");
 
+        {
+            uintptr_t off = rip - base;
+            LOG_ERROR("  rip - image_base: 0x%lx", (unsigned long)off);
+
+            uint8_t* bb = (uint8_t*)base;
+            DOS_HEADER* dd = (DOS_HEADER*)bb;
+            NT_HEADERS64* nn = (NT_HEADERS64*)(bb + dd->e_lfanew);
+            SECTION_HEADER* ss = (SECTION_HEADER*)((uint8_t*)&nn->OptionalHeader + nn->FileHeader.SizeOfOptionalHeader);
+
+            const char* sec_name = "outside image";
+            if (rip_inside) {
+                for (int si = 0; si < nn->FileHeader.NumberOfSections; si++) {
+                    uint32_t va = ss[si].VirtualAddress;
+                    uint32_t vs = ss[si].VirtualSize > 0 ? ss[si].VirtualSize : ss[si].SizeOfRawData;
+                    if (off >= va && off < va + vs) {
+                        char sn[9] = {0};
+                        memcpy(sn, ss[si].Name, 8);
+                        sec_name = strdup(sn);
+                        break;
+                    }
+                }
+            }
+            LOG_ERROR("  rip_section: %s", sec_name);
+        }
+
         if (rip_inside) {
             LOG_ERROR("  image_off:   0x%lx", (unsigned long)offset);
-            dump_bytes_around_rip(base, img.image_size, rip);
-        } else {
+        }
+
+        dump_bytes_around_rip(base, img.image_size, rip);
+
+        if (!rip_inside) {
             Dl_info dli;
             if (dladdr((void*)rip, &dli)) {
                 LOG_ERROR("  host_object:  %s", dli.dli_fname ? dli.dli_fname : "<unknown>");
@@ -609,6 +637,8 @@ int main(void) {
 
         print_nearest_iat_to_rip(rip);
         print_iat_first_entries(5);
+
+        pe_absref_diag_scan_text(&img, (uintptr_t)g_crash_info.FaultAddress, rip);
 
         status = STATUS_ACCESS_VIOLATION;
         crashed = 1;
