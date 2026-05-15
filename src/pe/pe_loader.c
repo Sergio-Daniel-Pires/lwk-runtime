@@ -7,135 +7,124 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+static int map_pe_sections(FILE* file, void* base) {
+    DOS_HEADER* mdos = (DOS_HEADER*)base;
+    NT_HEADERS64* mnt = (NT_HEADERS64*)((uint8_t*)base + mdos->e_lfanew);
+    SECTION_HEADER* secs = (SECTION_HEADER*)((uint8_t*)mnt + sizeof(uint32_t) +
+                            sizeof(FILE_HEADER) + mnt->FileHeader.SizeOfOptionalHeader);
+
+    for (int i = 0; i < mnt->FileHeader.NumberOfSections; i++) {
+        SECTION_HEADER* s = &secs[i];
+        if (s->SizeOfRawData > 0) {
+            uint8_t* dest = (uint8_t*)base + s->VirtualAddress;
+            fseek(file, s->PointerToRawData, SEEK_SET);
+            if (fread(dest, s->SizeOfRawData, 1, file) != 1) {
+                LOG_ERROR("Failed to read section %d", i);
+                return -1;
+            }
+            if (s->VirtualSize > s->SizeOfRawData)
+                memset(dest + s->SizeOfRawData, 0, s->VirtualSize - s->SizeOfRawData);
+        }
+    }
+    return 0;
+}
+
+static void patch_security_cookie(void* base) {
+    uint64_t* cookie = (uint64_t*)((uint8_t*)base + 0x3000);
+    if (*cookie == 0 || *cookie == 0x2b992ddfa232)
+        *cookie = 0x123456789ABCDEF0;
+}
+
 PE_IMAGE pe_load(const char* file_path) {
     PE_IMAGE image = {0};
     FILE* file = fopen(file_path, "rb");
-    if (!file) {
-        LOG_ERROR("Failed to open file: %s", file_path);
-        return image;
-    }
+    if (!file) { LOG_ERROR("Failed to open file: %s", file_path); return image; }
 
     DOS_HEADER dos;
     if (fread(&dos, sizeof(dos), 1, file) != 1 || dos.e_magic != IMAGE_DOS_SIGNATURE) {
-        LOG_ERROR("Invalid DOS signature or file too small");
-        fclose(file);
-        return image;
+        LOG_ERROR("Invalid DOS signature"); fclose(file); return image;
     }
 
     fseek(file, dos.e_lfanew, SEEK_SET);
     NT_HEADERS64 nt;
     if (fread(&nt, sizeof(nt), 1, file) != 1 || nt.Signature != IMAGE_NT_SIGNATURE) {
-        LOG_ERROR("Invalid NT signature");
-        fclose(file);
-        return image;
+        LOG_ERROR("Invalid NT signature"); fclose(file); return image;
     }
 
-    LOG_INFO("Loading PE image: %s (SizeOfImage: 0x%X)", file_path, nt.OptionalHeader.SizeOfImage);
+    size_t img_size = nt.OptionalHeader.SizeOfImage;
+    uint64_t preferred_base = nt.OptionalHeader.ImageBase;
+    LOG_INFO("Loading PE: %s SizeOfImage=0x%X ImageBase=0x%lx", file_path, img_size, (unsigned long)preferred_base);
 
-    size_t page_size = 0x1000;
-    size_t guard_pages = 8192;
-    size_t total_size = nt.OptionalHeader.SizeOfImage + (2 * guard_pages * page_size);
-
-    void* raw = mmap(NULL, total_size,
-                     PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-
-    if (raw == MAP_FAILED) {
-        LOG_ERROR("Failed to allocate memory for image+guards");
-        fclose(file);
-        return image;
-    }
-
-    void* guard_before = raw;
-    void* image_start = (uint8_t*)raw + guard_pages * page_size;
-    void* guard_after = (uint8_t*)image_start + nt.OptionalHeader.SizeOfImage;
-
-    mprotect(guard_before, guard_pages * page_size, PROT_NONE);
-    mprotect(guard_after, guard_pages * page_size, PROT_NONE);
-
-    void* base = mmap(image_start, nt.OptionalHeader.SizeOfImage,
+    // Try loading at preferred ImageBase
+    void* base = mmap((void*)(uintptr_t)preferred_base, img_size,
                       PROT_READ | PROT_WRITE | PROT_EXEC,
-                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
 
     if (base == MAP_FAILED) {
-        LOG_ERROR("Failed to map image region");
-        munmap(raw, total_size);
-        fclose(file);
-        return image;
+        base = mmap((void*)(uintptr_t)preferred_base, img_size,
+                    PROT_READ | PROT_WRITE | PROT_EXEC,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     }
 
-    LOG_INFO("PE mapped with guards: image=%p size=0x%X guards=%zupages [%p-%p] [%p-%p]",
-             base, nt.OptionalHeader.SizeOfImage, guard_pages,
-             guard_before, image_start, guard_after,
-             (uint8_t*)guard_after + guard_pages * page_size);
+    if (base != MAP_FAILED && (uintptr_t)base == preferred_base) {
+        LOG_INFO("Loaded at preferred ImageBase 0x%lx (delta=0)", (unsigned long)preferred_base);
+        image.fixed_base = 1;
+    } else {
+        if (base != MAP_FAILED) munmap(base, img_size);
+        LOG_INFO("Preferred base 0x%lx unavailable, loading at random address", (unsigned long)preferred_base);
 
-    // Map headers
+        // Fallback: randomized base with guard pages
+        size_t page_size = 0x1000, guard_pages = 8192;
+        size_t total = img_size + 2 * guard_pages * page_size;
+        void* raw = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw == MAP_FAILED) { LOG_ERROR("Failed to allocate image+guards"); fclose(file); return image; }
+
+        void* gb = raw;
+        void* is = (uint8_t*)raw + guard_pages * page_size;
+        void* ga = (uint8_t*)is + img_size;
+        mprotect(gb, guard_pages * page_size, PROT_NONE);
+        mprotect(ga, guard_pages * page_size, PROT_NONE);
+
+        base = mmap(is, img_size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (base == MAP_FAILED) { LOG_ERROR("Failed to map image region"); munmap(raw, total); fclose(file); return image; }
+
+        image.guard_before = gb;
+        image.guard_after = ga;
+        image.guard_size = guard_pages * page_size;
+        image.fixed_base = 0;
+        LOG_INFO("PE mapped with guards at %p (size 0x%X)", base, img_size);
+    }
+
+    // Read headers
     fseek(file, 0, SEEK_SET);
     if (fread(base, nt.OptionalHeader.SizeOfHeaders, 1, file) != 1) {
-        LOG_ERROR("Failed to read headers");
-        fclose(file);
-        return image;
+        LOG_ERROR("Failed to read headers"); fclose(file); return image;
     }
 
-    // Re-locate sections based on headers in mapped memory
-    DOS_HEADER* mapped_dos = (DOS_HEADER*)base;
-    NT_HEADERS64* mapped_nt = (NT_HEADERS64*)((uint8_t*)base + mapped_dos->e_lfanew);
-    SECTION_HEADER* sections = (SECTION_HEADER*)((uint8_t*)mapped_nt + sizeof(uint32_t) +
-                               sizeof(FILE_HEADER) + mapped_nt->FileHeader.SizeOfOptionalHeader);
+    if (map_pe_sections(file, base) != 0) { fclose(file); return image; }
 
-    for (int i = 0; i < mapped_nt->FileHeader.NumberOfSections; i++) {
-        SECTION_HEADER* s = &sections[i];
-        if (s->SizeOfRawData > 0) {
-            fseek(file, s->PointerToRawData, SEEK_SET);
-            uint8_t* dest = (uint8_t*)base + s->VirtualAddress;
-
-            fseek(file, s->PointerToRawData, SEEK_SET);
-
-            if (fread(dest, s->SizeOfRawData, 1, file) != 1) {
-                LOG_ERROR("Failed to read section");
-                fclose(file);
-                return image;
-            }
-
-            if (s->VirtualSize > s->SizeOfRawData) {
-                memset(dest + s->SizeOfRawData, 0,
-                    s->VirtualSize - s->SizeOfRawData);
-            }
-            LOG_DEBUG("Mapped section %-8.8s to RVA 0x%X (Size: 0x%X)",
-                      s->Name, s->VirtualAddress, s->SizeOfRawData);
-        }
-    }
+    DOS_HEADER* mdos = (DOS_HEADER*)base;
+    NT_HEADERS64* mnt = (NT_HEADERS64*)((uint8_t*)base + mdos->e_lfanew);
 
     image.base_address = base;
-    image.image_size = mapped_nt->OptionalHeader.SizeOfImage;
-    image.guard_before = guard_before;
-    image.guard_after  = guard_after;
-    image.guard_size   = guard_pages * page_size;
-    image.entry_point = (uint8_t*)base + mapped_nt->OptionalHeader.AddressOfEntryPoint;
+    image.image_size = img_size;
+    image.entry_point = (uint8_t*)base + mnt->OptionalHeader.AddressOfEntryPoint;
 
-    LOG_INFO("PE loaded successfully. Entry point: %p", image.entry_point);
-    
-    // Patch security cookie to avoid int 0x29 call
-    // The driver checks a value at offset 0x3000 (in .data section)
-    // If it's 0 or equals magic value 0x2b992ddfa232, it calls int 0x29
-    // We set it to a random value to satisfy the check
-    uint64_t* security_cookie = (uint64_t*)((uint8_t*)base + 0x3000);
-    uint64_t original_value = *security_cookie;
-    
-    // Set to a value that's not 0 and not the magic value
-    // Using 0x123456789ABCDEF0 as a safe value
-    uint64_t safe_value = 0x123456789ABCDEF0;
-    if (original_value == 0 || original_value == 0x2b992ddfa232) {
-        *security_cookie = safe_value;
-        LOG_DEBUG("Patched security cookie at %p: 0x%lx -> 0x%lx", 
-                  security_cookie, original_value, safe_value);
-    }
+    patch_security_cookie(base);
 
+    LOG_INFO("PE load complete. Entry: %p fixed_base=%d", image.entry_point, image.fixed_base);
     fclose(file);
     return image;
 }
 
+// Deprecated thin wrapper — kept for compatibility
+PE_IMAGE pe_load_fixed(const char* file_path, uintptr_t target_base) {
+    (void)target_base; // pe_load now tries preferred base automatically
+    return pe_load(file_path);
+}
+
 int pe_map_sections(PE_IMAGE* image, const void* buffer) {
-    // Stub or specialized implementation
+    (void)image; (void)buffer;
     return 0;
 }

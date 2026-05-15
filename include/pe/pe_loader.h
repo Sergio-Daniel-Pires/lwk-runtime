@@ -11,6 +11,7 @@ typedef struct _PE_IMAGE {
     void* guard_after;
     size_t guard_size;
     void* entry_point;
+    int fixed_base;
 } PE_IMAGE;
 
 /**
@@ -20,6 +21,7 @@ typedef struct _PE_IMAGE {
  * @return PE_IMAGE Estrutura populada ou com base_address = NULL em caso de erro.
  */
 PE_IMAGE pe_load(const char* file_path);
+PE_IMAGE pe_load_fixed(const char* file_path, uintptr_t target_base);
 
 /**
  * @brief Aplica as realocações baseando-se no base_address real vs ImageBase do cabeçalho.

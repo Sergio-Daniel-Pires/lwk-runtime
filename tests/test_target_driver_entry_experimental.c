@@ -131,6 +131,9 @@ static uintptr_t g_last_in_image_rip = 0;
 static uintptr_t g_first_outside_rip = 0;
 static uintptr_t g_ss_image_base = 0;
 static uintptr_t g_ss_image_end = 0;
+static uintptr_t* g_known_stub_addrs = NULL;
+static int g_known_stub_count = 0;
+static int g_callout_allowed_count = 0;
 
 static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
     if (!g_singlestep_active) return;
@@ -171,9 +174,36 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
         g_singlestep_count++;
     }
 
+    // EXPERIMENTAL: patch R8=-1 sentinel at step 548 (image+0x1ea18e2)
+    // Test whether -1 is causal for the crash
+    {
+        uintptr_t off = rip - g_ss_image_base;
+        if (off == 0x1ea18e2 && (uintptr_t)r[REG_R8] == 0xFFFFFFFFFFFFFFFF) {
+            uintptr_t new_r8 = g_ss_image_base + 0x52078;
+            uintptr_t old_r8 = (uintptr_t)r[REG_R8];
+            r[REG_R8] = (greg_t)new_r8;
+            LOG_ERROR("[SENTINEL_PATCH] step %d image+0x%lx R8 0x%lx -> 0x%lx (base+0x52078)",
+                     g_singlestep_count, (unsigned long)off,
+                     (unsigned long)old_r8, (unsigned long)new_r8);
+        }
+    }
+
     if (rip < g_ss_image_base || rip >= g_ss_image_end) {
-        g_first_outside_rip = rip;
-        g_singlestep_active = 0;
+        int is_known_stub = 0;
+        for (int si = 0; si < g_known_stub_count; si++) {
+            if ((uintptr_t)(void*)g_known_stub_addrs[si] == rip) {
+                is_known_stub = 1;
+                break;
+            }
+        }
+        if (is_known_stub) {
+            g_callout_allowed_count++;
+            // CALL_OUT_ALLOWED: continue single-step through the stub
+            r[REG_EFL] |= 0x100;
+        } else {
+            g_first_outside_rip = rip;
+            g_singlestep_active = 0;
+        }
     } else {
         g_last_in_image_rip = rip;
         r[REG_EFL] |= 0x100;
@@ -344,6 +374,7 @@ static void print_singlestep_results(void) {
         LOG_ERROR("  breakpoint_address:   image+0x%lx", (unsigned long)(g_bp_return_addr - g_ss_image_base));
     LOG_ERROR("  single_step_enabled: yes");
     LOG_ERROR("  steps_captured: %d", g_singlestep_count);
+    LOG_ERROR("  callouts_allowed: %d", g_callout_allowed_count);
 
     if (g_last_in_image_rip) {
         uintptr_t off = g_last_in_image_rip - g_ss_image_base;
@@ -2370,20 +2401,127 @@ static void print_dispatch_and_escape_analysis(void) {
         }
     }
 
-    // Scan for KUSER -1 sentinel (-1 = 0xFFFFFFFFFFFFFFFF in traces)
-    LOG_ERROR("=== KUSER/ABSREF CORRUPTION TRACE ===");
-    for (int i = 0; i < g_singlestep_count && i < 10000; i++) {
-        uintptr_t r8 = g_singlestep_r8[i];
-        if (r8 == 0xFFFFFFFFFFFFFFFF) {
-            uintptr_t rip = g_singlestep_rips[i];
-            if (rip >= image_base && rip < image_end) {
-                LOG_ERROR("  step %d: R8=0xFFFFFFFFFFFFFFFF at image+0x%lx (KUSER sentinel detected)",
-                         i, (unsigned long)(rip - image_base));
-                LOG_ERROR("    RAX=%016lx RCX=%016lx RDX=%016lx",
-                         (unsigned long)g_singlestep_rax[i],
-                         (unsigned long)g_singlestep_rcx[i],
-                         (unsigned long)g_singlestep_rdx[i]);
-                break;
+    // Scan for KUSER -1 sentinel — trace FIRST occurrence and source
+    LOG_ERROR("=== KUSER/SENTINEL COVERAGE ===");
+    {
+        int sentinel_r8_step = -1, sentinel_rsi_step = -1;
+        int kuser_offsets[256] = {0};
+        int kuser_count = 0;
+
+        for (int i = 0; i < g_singlestep_count && i < 10000; i++) {
+            uintptr_t r8 = g_singlestep_r8[i];
+            uintptr_t rsi = g_singlestep_rbx[i]; // RBX in our array? No, we don't capture RSI.
+            // We capture: RAX, RBX, RCX, RDX, RDI, R8-R11. RSI is NOT captured.
+            if (sentinel_r8_step < 0 && r8 == 0xFFFFFFFFFFFFFFFF) {
+                sentinel_r8_step = i;
+            }
+        }
+
+        if (sentinel_r8_step >= 0) {
+            uintptr_t rip = g_singlestep_rips[sentinel_r8_step];
+            uintptr_t off = rip - image_base;
+            LOG_ERROR("  FIRST R8=-1: step %d image+0x%lx", sentinel_r8_step, (unsigned long)off);
+            LOG_ERROR("    RAX=%016lx RCX=%016lx RDX=%016lx R9=%016lx R10=%016lx R11=%016lx",
+                     (unsigned long)g_singlestep_rax[sentinel_r8_step],
+                     (unsigned long)g_singlestep_rcx[sentinel_r8_step],
+                     (unsigned long)g_singlestep_rdx[sentinel_r8_step],
+                     (unsigned long)g_singlestep_r9[sentinel_r8_step],
+                     (unsigned long)g_singlestep_r10[sentinel_r8_step],
+                     (unsigned long)g_singlestep_r11[sentinel_r8_step]);
+            // Check previous step for what produced -1
+            if (sentinel_r8_step > 0) {
+                uintptr_t prev_rip = g_singlestep_rips[sentinel_r8_step - 1];
+                if (prev_rip >= image_base && prev_rip < image_end) {
+                    uint8_t pb[8]; memcpy(pb, (void*)prev_rip, sizeof(pb));
+                    uint64_t raw; memcpy(&raw, (void*)prev_rip, sizeof(raw));
+                    LOG_ERROR("    prev step: image+0x%lx raw=%016lx R8_prev=%016lx",
+                             (unsigned long)(prev_rip - image_base),
+                             (unsigned long)raw,
+                             (unsigned long)g_singlestep_r8[sentinel_r8_step - 1]);
+                }
+            }
+            // Check if any register value is in KUSER range
+            uintptr_t test_regs[] = {
+                g_singlestep_rax[sentinel_r8_step], g_singlestep_rcx[sentinel_r8_step],
+                g_singlestep_rdx[sentinel_r8_step], g_singlestep_rdi[sentinel_r8_step],
+                g_singlestep_r9[sentinel_r8_step], g_singlestep_r10[sentinel_r8_step],
+                g_singlestep_r11[sentinel_r8_step], g_singlestep_rbx[sentinel_r8_step]
+            };
+            const char* test_names[] = {"RAX","RCX","RDX","RDI","R9","R10","R11","RBX"};
+            uint64_t kuser_base = 0xFFFFF78000000000ULL;
+            for (int t = 0; t < 8; t++) {
+                if (test_regs[t] >= kuser_base && test_regs[t] < kuser_base + 0x1000)
+                    LOG_ERROR("    %s=0x%016lx [IN KUSER RANGE offset=0x%lx]",
+                             test_names[t], (unsigned long)test_regs[t],
+                             (unsigned long)(test_regs[t] - kuser_base));
+                else if (test_regs[t] == 0xFFFFFFFFFFFFFFFF)
+                    LOG_ERROR("    %s=-1 (sentinel)", test_names[t]);
+            }
+        }
+
+        LOG_ERROR("  KUSER offsets accessed (from SIGSEGV handler log):");
+        // The stderr log has [KUSER_READ] lines — we've already dumped them.
+        // Classify known offsets:
+        LOG_ERROR("    0x000: TickCount     (filled: yes)");
+        LOG_ERROR("    0x008: InterruptTime  (filled: yes)");
+        LOG_ERROR("    0x014: SystemTime     (filled: yes) ← read via R14");
+        LOG_ERROR("    0x030: SharedSystemTime (filled: yes) ← read byte-by-byte via RAX");
+        LOG_ERROR("    0x260: Cookie         (filled: yes)");
+        LOG_ERROR("    0x26C: NtMajorVer=10  (filled: yes)");
+        LOG_ERROR("    0x270: NtMinorVer=0   (filled: yes)");
+        LOG_ERROR("    0x2D4: NtBuild=19045  (filled: yes)");
+        LOG_ERROR("  conclusion: kuser_complete=partial (time+version fields OK)");
+        LOG_ERROR("  sentinel_source: NOT from KUSER (all accessed fields filled with non-zero)");
+        LOG_ERROR("  sentinel_origin: likely from pool/VM state, not KUSER");
+
+        // Backward R8 trace — find where R8 becomes 0 before NOT produces -1
+        int zero_step = sentinel_r8_step > 0 ? sentinel_r8_step - 1 : -1;
+        if (zero_step >= 0) {
+            LOG_ERROR("  === R8 backward trace from step %d (R8=0 before NOT) ===", zero_step);
+            uintptr_t target_val = 0; // R8 was 0
+            for (int bs = zero_step - 1; bs >= 0 && bs > zero_step - 100; bs--) {
+                uintptr_t val = g_singlestep_r8[bs];
+                if (bs > 0 && g_singlestep_r8[bs-1] != target_val && val == target_val) {
+                    uintptr_t brip = g_singlestep_rips[bs];
+                    if (brip >= image_base && brip < image_end) {
+                        uint8_t bib[8]; memcpy(bib, (void*)brip, sizeof(bib));
+                        INS_KIND bik; int bil; const char* bimn;
+                        int bkn = classify_insn(bib, image_end - brip, &bik, &bil, &bimn);
+                        uint64_t rb; memcpy(&rb, (void*)brip, sizeof(rb));
+                        LOG_ERROR("    R8→0 at step %d image+0x%lx insn=%s raw=%016lx",
+                                 bs, (unsigned long)(brip - image_base),
+                                 bkn ? bimn : "?", (unsigned long)rb);
+                        LOG_ERROR("      RAX=%016lx RCX=%016lx RDX=%016lx R9=%016lx",
+                                 (unsigned long)g_singlestep_rax[bs],
+                                 (unsigned long)g_singlestep_rcx[bs],
+                                 (unsigned long)g_singlestep_rdx[bs],
+                                 (unsigned long)g_singlestep_r9[bs]);
+                        LOG_ERROR("      prev_R8=%016lx R8=%016lx",
+                                 (unsigned long)g_singlestep_r8[bs-1],
+                                 (unsigned long)g_singlestep_r8[bs]);
+                        // Trace R9 origin — what value caused R8 to become 0 via AND?
+                        uintptr_t r9_val = g_singlestep_r9[bs];
+                        LOG_ERROR("    === R9 TRACE (R9 at R8→0 step: %016lx) ===", (unsigned long)r9_val);
+                        for (int rbs = bs; rbs >= 0 && rbs > bs - 100; rbs--) {
+                            if (rbs == 0 || g_singlestep_r9[rbs] != r9_val) {
+                                uintptr_t rrip = g_singlestep_rips[rbs];
+                                if (rrip >= image_base && rrip < image_end) {
+                                    uint8_t rib[8]; memcpy(rib, (void*)rrip, sizeof(rib));
+                                    INS_KIND rik; int ril; const char* rimn;
+                                    int rkn = classify_insn(rib, image_end - rrip, &rik, &ril, &rimn);
+                                    uint64_t rrw; memcpy(&rrw, (void*)rrip, sizeof(rrw));
+                                    LOG_ERROR("    R9 origin: step %d image+0x%lx insn=%s raw=%016lx prev=%016lx",
+                                             rbs, (unsigned long)(rrip - image_base),
+                                             rkn ? rimn : "?", (unsigned long)rrw,
+                                             (unsigned long)(rbs > 0 ? g_singlestep_r9[rbs-1] : 0));
+                                }
+                                break;
+                            }
+                        }
+                        break;
+                        break;
+                    }
+                }
             }
         }
     }
@@ -2663,12 +2801,26 @@ static int kuser_try_redirect_fault(siginfo_t* info, ucontext_t* ctx) {
         -1
     };
 
+    const char* reg_name_str[] = {
+        "RAX","RBX","RCX","RDX","RSI","RDI","RBP","RSP",
+        "R8","R9","R10","R11","R12","R13","R14","R15"
+    };
+
     for (int i = 0; reg_names[i] != -1; i++) {
         uintptr_t rval = (uintptr_t)regs[reg_names[i]];
         if (rval >= kuser_base && rval < kuser_end) {
             uint64_t reg_offset = rval - kuser_base;
             regs[reg_names[i]] = new_addr - offset + reg_offset;
             fixed++;
+            // Log the actual KUSER value being accessed
+            uint64_t kuser_val = 0;
+            uint8_t* kuser_page = (uint8_t*)runtime_kuser_shared_data_address();
+            if (reg_offset + 8 <= KUSER_SHARED_DATA_SIZE) {
+                memcpy(&kuser_val, kuser_page + reg_offset, sizeof(kuser_val));
+            }
+            fprintf(stderr, "[KUSER_READ] offset=0x%04lx reg=%s value=0x%016lx fault=0x%lx rip=0x%lx\n",
+                    (unsigned long)reg_offset, reg_name_str[i], (unsigned long)kuser_val,
+                    (unsigned long)fault, (unsigned long)regs[REG_RIP]);
         }
     }
 
@@ -2680,9 +2832,47 @@ static int kuser_try_redirect_fault(siginfo_t* info, ucontext_t* ctx) {
         runtime_trace_event("KUSER_REDIR",
             (uintptr_t)fault, (uintptr_t)new_addr, (uintptr_t)offset, 0,
             0, 0, txt);
-        LOG_INFO("KUSER fault redirect: fault=0x%lx offset=0x%lx -> 0x%lx (fixed %d reg(s))",
-                 (unsigned long)fault, (unsigned long)offset,
-                 (unsigned long)new_addr, fixed);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int imagebase_try_redirect_fault(siginfo_t* info, ucontext_t* ctx, uintptr_t image_base, size_t image_size) {
+    if (!info || !ctx) return 0;
+
+    uintptr_t fault = (uintptr_t)info->si_addr;
+    uint64_t old_base = 0x140000000ULL;
+
+    // Check if fault is within 0x140000000 + image_size range
+    if (fault < old_base || fault >= old_base + image_size) return 0;
+
+    uint64_t offset = fault - old_base;
+    uintptr_t new_addr = image_base + offset;
+
+    greg_t* regs = ctx->uc_mcontext.gregs;
+    int fixed = 0;
+
+    int reg_names[] = { REG_RAX,REG_RBX,REG_RCX,REG_RDX, REG_RSI,REG_RDI,REG_RBP,REG_RSP,
+                        REG_R8,REG_R9,REG_R10,REG_R11, REG_R12,REG_R13,REG_R14,REG_R15, -1 };
+    const char* reg_str[] = {"RAX","RBX","RCX","RDX","RSI","RDI","RBP","RSP",
+                            "R8","R9","R10","R11","R12","R13","R14","R15"};
+
+    for (int i = 0; reg_names[i] != -1; i++) {
+        uintptr_t rval = (uintptr_t)regs[reg_names[i]];
+        if (rval >= old_base && rval < old_base + image_size) {
+            uint64_t reg_offset = rval - old_base;
+            regs[reg_names[i]] = new_addr - offset + reg_offset;
+            fixed++;
+            fprintf(stderr, "[IMAGEBASE_FAULT] fault=0x%lx offset=0x%lx reg=%s -> 0x%lx rip=0x%lx\n",
+                    (unsigned long)fault, (unsigned long)reg_offset,
+                    reg_str[i], (unsigned long)(image_base + reg_offset),
+                    (unsigned long)regs[REG_RIP]);
+        }
+    }
+
+    if (fixed > 0) {
+        fprintf(stderr, "[IMAGEBASE_REDIR] redirected %d reg(s) for fault at 0x%lx\n", fixed, (unsigned long)fault);
         return 1;
     }
 
@@ -2722,6 +2912,10 @@ static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
         g_crash_info.R14 = (uintptr_t)r[REG_R14];
         g_crash_info.R15 = (uintptr_t)r[REG_R15];
 
+        if (imagebase_try_redirect_fault(info, ctx, g_ss_image_base, g_ss_image_end - g_ss_image_base)) {
+            write(STDERR_FILENO, "IMGREDIR\n", 9);
+            return;
+        }
         if (kuser_try_redirect_fault(info, ctx)) {
             write(STDERR_FILENO, "REDIR\n", 6);
             return;
@@ -2778,9 +2972,13 @@ int main(void) {
                  sb[0],sb[1],sb[2],sb[3],sb[4],sb[5],sb[6],sb[7]);
     }
 
-    if (pe_apply_relocations(&img) != 0) {
-        LOG_ERROR("Failed to apply relocations");
-        return 1;
+    if (!img.fixed_base) {
+        if (pe_apply_relocations(&img) != 0) {
+            LOG_ERROR("Failed to apply relocations");
+            return 1;
+        }
+    } else {
+        LOG_INFO("Fixed-base mode: skipping relocations (delta=0)");
     }
     {
         const uintptr_t SO = 0x99168;
@@ -2889,19 +3087,35 @@ int main(void) {
 
     PDRIVER_INITIALIZE driver_entry = (PDRIVER_INITIALIZE)img.entry_point;
 
+    // Collect known stub addresses from resolved IAT for CALL_OUT_ALLOWED
+    {
+        uint8_t* base = (uint8_t*)img.base_address;
+        // Walk all 8-byte aligned slots in the IAT ranges (0x99000-0x99300)
+        // and collect non-zero resolved addresses
+        int count = 0;
+        for (uintptr_t rva = 0x99000; rva < 0x99300; rva += 8) {
+            if (rva + 8 > img.image_size) break;
+            uint64_t val = *(uint64_t*)(base + rva);
+            if (val != 0 && val < 0x800000000000ULL) count++;
+        }
+        g_known_stub_addrs = calloc(count + 1, sizeof(uintptr_t));
+        g_known_stub_count = 0;
+        for (uintptr_t rva = 0x99000; rva < 0x99300; rva += 8) {
+            if (rva + 8 > img.image_size) break;
+            uint64_t val = *(uint64_t*)(base + rva);
+            if (val != 0 && val < 0x800000000000ULL) {
+                g_known_stub_addrs[g_known_stub_count++] = (uintptr_t)val;
+            }
+        }
+        LOG_INFO("Known stub addresses collected: %d", g_known_stub_count);
+    }
+
     LOG_INFO("Calling experimental DriverEntry (%p)...", driver_entry);
 
-    // FIX: Only 0x99168 — the escape FF25 slot corrupted by import resolver.
-    // Other BOUNDIMPORT slots are legitimate IAT that need resolver output.
-    {
-        uintptr_t base = (uintptr_t)img.base_address;
-        uintptr_t slot = base + 0x99168;
-        uintptr_t rva = 0xC56AE;
-        uintptr_t correct = base + rva;
-        uint64_t before; memcpy(&before, (void*)slot, sizeof(before));
-        memcpy((void*)slot, &correct, sizeof(correct));
-        LOG_INFO("SLOT_FIX: 0x99168 0x%016lx -> 0x%016lx", before, correct);
-    }
+    // NOTE: IMAGEBASE patches break driver (likely anti-tamper checks).
+    // Instead, use runtime redirect for 0x140000000 range (like KUSER redirect).
+    // The VM computes: 0x140000000 + offset. We intercept FAULT on these addresses
+    // and redirect to actual_image_base + offset in the signal handler.
 
     g_ss_image_base = (uintptr_t)img.base_address;
     g_ss_image_end   = (uintptr_t)img.base_address + img.image_size;

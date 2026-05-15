@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef MAP_FIXED_NOREPLACE
@@ -19,14 +20,53 @@ static size_t g_kuser_page_size = KUSER_SHARED_DATA_SIZE;
 static void runtime_fill_kuser_shared_data(uint8_t* page) {
     memset(page, 0, KUSER_SHARED_DATA_SIZE);
 
-    *(uint32_t*)(page + 0x000) = 0;
-    *(uint32_t*)(page + 0x004) = 0;
-    *(uint64_t*)(page + 0x008) = 0;
-    *(uint64_t*)(page + 0x014) = 0;
+    // Get real timestamps
+    struct timespec ts_real, ts_mono;
+    clock_gettime(CLOCK_REALTIME, &ts_real);
+    clock_gettime(CLOCK_MONOTONIC, &ts_mono);
 
+    // Windows FILETIME: 100ns intervals since 1601-01-01
+    #define EPOCH_OFFSET_SEC 11644473600ULL
+    #define NS100_PER_SEC   10000000ULL
+    int64_t system_time = ((int64_t)ts_real.tv_sec + EPOCH_OFFSET_SEC) * NS100_PER_SEC
+                         + ts_real.tv_nsec / 100;
+    int64_t interrupt_time = (int64_t)ts_mono.tv_sec * NS100_PER_SEC
+                            + ts_mono.tv_nsec / 100;
+
+    // 0x000: TickCount (ULONG) — milliseconds since boot
+    *(uint32_t*)(page + 0x000) = (uint32_t)(ts_mono.tv_sec * 1000 + ts_mono.tv_nsec / 1000000);
+
+    // 0x008: InterruptTime (KSYSTEM_TIME = ULONGLONG)
+    *(uint64_t*)(page + 0x008) = (uint64_t)interrupt_time;
+
+    // 0x014: SystemTime (ULONGLONG)
+    *(uint64_t*)(page + 0x014) = (uint64_t)system_time;
+
+    // 0x030: SharedSystemTime / alternate SystemTime (ULONGLONG)
+    *(uint64_t*)(page + 0x030) = (uint64_t)system_time;
+
+    // 0x01C: TimeZoneBias — leave 0 for now (UTC)
+
+    // 0x032: TimeZoneBias effective?
+
+    // 0x260: Cookie (security cookie)
+    *(uint64_t*)(page + 0x260) = (uint64_t)system_time ^ 0x0123456789ABCDEFULL;
+
+    // 0x26C: NtMajorVersion (Windows 10 = 10)
     *(uint32_t*)(page + 0x026C) = 10;
+
+    // 0x270: NtMinorVersion (Windows 10 = 0)
     *(uint32_t*)(page + 0x0270) = 0;
+
+    // 0x2D4: NtBuildNumber (Win10 22H2 = 19045)
     *(uint32_t*)(page + 0x02D4) = 19045;
+
+    LOG_INFO("KUSER fill: SystemTime=%016lx SharedTime=%016lx Interrupt=%016lx Tick=%u Build=%u",
+             (unsigned long)*(uint64_t*)(page + 0x014),
+             (unsigned long)*(uint64_t*)(page + 0x030),
+             (unsigned long)*(uint64_t*)(page + 0x008),
+             *(uint32_t*)(page + 0x000),
+             *(uint32_t*)(page + 0x02D4));
 }
 
 int runtime_map_kuser_shared_data(void) {
