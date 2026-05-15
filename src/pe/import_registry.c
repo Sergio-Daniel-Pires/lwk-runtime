@@ -77,6 +77,8 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "ExFreePool", NULL, IMPORT_STUB_IMPLEMENTED},
 
     {"ntoskrnl.exe", "ZwClose", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ZwOpenFile", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ZwQueryInformationFile", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ZwFlushBuffersFile", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ZwReadFile", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ZwWriteFile", NULL, IMPORT_STUB_IMPLEMENTED},
@@ -210,6 +212,10 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&ZwQuerySystemInformation;
         else if (strcmp(e->SymbolName, "ZwClose") == 0)
             e->Address = (void*)&ZwClose;
+        else if (strcmp(e->SymbolName, "ZwOpenFile") == 0)
+            e->Address = (void*)&ZwOpenFile;
+        else if (strcmp(e->SymbolName, "ZwQueryInformationFile") == 0)
+            e->Address = (void*)&ZwQueryInformationFile;
         else if (strcmp(e->SymbolName, "ZwFlushBuffersFile") == 0)
             e->Address = (void*)&ZwFlushBuffersFile;
         else if (strcmp(e->SymbolName, "ZwReadFile") == 0)

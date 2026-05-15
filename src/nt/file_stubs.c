@@ -220,3 +220,94 @@ NTSTATUS IoCreateFileEx(
 
     return STATUS_SUCCESS;
 }
+
+// ---- ZwOpenFile / ZwQueryInformationFile ----
+
+__attribute__((ms_abi))
+NTSTATUS ZwOpenFile(
+    void** FileHandle,
+    unsigned long DesiredAccess,
+    void* ObjectAttributes,
+    void* IoStatusBlock,
+    unsigned long ShareAccess,
+    unsigned long OpenOptions)
+{
+    runtime_trace_stub_call("ZwOpenFile");
+    char path[256] = "?";
+    if (ObjectAttributes) {
+        void* obj_name = *(void**)((uint8_t*)ObjectAttributes + 0x10);
+        if (obj_name) {
+            uint16_t us_len = *(uint16_t*)((uint8_t*)obj_name + 0);
+            void* us_buf = *(void**)((uint8_t*)obj_name + 8);
+            if (us_buf && us_len > 0 && us_len < 512) {
+                int pi = 0;
+                const uint16_t* wbuf = (const uint16_t*)us_buf;
+                for (int i = 0; i < (int)(us_len/2) && pi < 250; i++)
+                    path[pi++] = (wbuf[i] >= 32 && wbuf[i] < 127) ? (char)wbuf[i] : '?';
+                path[pi] = 0;
+            }
+        }
+    }
+    fprintf(stderr, "[ZwOpenFile] path='%s' Handle=%p\n", path, FileHandle);
+    if (IoStatusBlock) {
+        uintptr_t* iob = (uintptr_t*)IoStatusBlock;
+        fprintf(stderr, "[ZwOpenFile] IO_STATUS: S=%016lx I=%016lx\n", (unsigned long)iob[0], (unsigned long)iob[1]);
+    }
+
+    FILE_OBJECT* file = calloc(1, sizeof(FILE_OBJECT));
+    if (!file) { if (IoStatusBlock) { uintptr_t* iob = (uintptr_t*)IoStatusBlock; iob[0] = STATUS_INSUFFICIENT_RESOURCES; iob[1] = 0; } return STATUS_INSUFFICIENT_RESOURCES; }
+    file->Type = 5; file->Size = sizeof(FILE_OBJECT);
+    uint64_t hv = 0;
+    lwk_object_table_create_handle(file, LWK_OBJECT_TYPE_FILE, &hv);
+    *FileHandle = (void*)hv;
+    if (IoStatusBlock) { uintptr_t* iob = (uintptr_t*)IoStatusBlock; iob[0] = 0; iob[1] = 1; }
+    fprintf(stderr, "[ZwOpenFile] success handle=0x%lx\n", hv);
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS ZwQueryInformationFile(
+    void* FileHandle, void* IoStatusBlock, void* FileInformation,
+    unsigned long Length, unsigned long FileInformationClass)
+{
+    fprintf(stderr, "[ZwQueryInformationFile] handle=%p buf=%p len=%lu class=%lu\n",
+            FileHandle, FileInformation, Length, FileInformationClass);
+    if (IoStatusBlock) {
+        uintptr_t* iob = (uintptr_t*)IoStatusBlock;
+        fprintf(stderr, "[ZwQueryInformationFile] IO_STATUS before: S=%016lx I=%016lx\n", (unsigned long)iob[0], (unsigned long)iob[1]);
+    }
+
+    unsigned long info_sz = 0;
+    const char* cn = "?";
+    switch (FileInformationClass) {
+        case 4:  // FileBasicInformation 40b
+            if (Length >= 40 && FileInformation) memset(FileInformation, 0, 40);
+            info_sz = 40; cn = "Basic"; break;
+        case 5:  // FileStandardInformation 24b
+            if (Length >= 24 && FileInformation) {
+                struct { int64_t Alloc; int64_t End; uint32_t Links; uint8_t Del; uint8_t Dir; } *si = FileInformation;
+                memset(si, 0, sizeof(*si)); si->Links = 1;
+            }
+            info_sz = 24; cn = "Standard"; break;
+        case 9:  // FileNameInformation
+            if (Length >= 6 && FileInformation) {
+                uint32_t* fl = (uint32_t*)FileInformation;
+                *fl = 2; ((uint16_t*)(fl+1))[0] = '?';
+            }
+            info_sz = 6; cn = "Name"; break;
+        case 14: // FilePositionInformation 8b
+            if (Length >= 8 && FileInformation) *(uint64_t*)FileInformation = 0;
+            info_sz = 8; cn = "Position"; break;
+        case 34: // FileNetworkOpenInformation 56b
+            if (Length >= 56 && FileInformation) memset(FileInformation, 0, 56);
+            info_sz = 56; cn = "NetOpen"; break;
+        default:
+            fprintf(stderr, "[ZwQueryInformationFile] UNKNOWN class=%lu\n", FileInformationClass);
+            if (IoStatusBlock) { uintptr_t* iob = (uintptr_t*)IoStatusBlock; iob[0] = 0xC0000365; iob[1] = 0; }
+            return 0xC0000365;
+    }
+
+    if (IoStatusBlock) { uintptr_t* iob = (uintptr_t*)IoStatusBlock; iob[0] = 0; iob[1] = info_sz; }
+    fprintf(stderr, "[ZwQueryInformationFile] success class=%s sz=%lu\n", cn, info_sz);
+    return STATUS_SUCCESS;
+}

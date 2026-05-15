@@ -5,6 +5,8 @@
 #include "nt/object_manager.h"
 
 __attribute__((ms_abi)) NTSTATUS ZwClose(void* Handle);
+__attribute__((ms_abi)) NTSTATUS ZwOpenFile(void** FileHandle, unsigned long DesiredAccess, void* ObjectAttributes, void* IoStatusBlock, unsigned long ShareAccess, unsigned long OpenOptions);
+__attribute__((ms_abi)) NTSTATUS ZwQueryInformationFile(void* FileHandle, void* IoStatusBlock, void* FileInformation, unsigned long Length, unsigned long FileInformationClass);
 __attribute__((ms_abi)) NTSTATUS ZwFlushBuffersFile(void* Handle);
 __attribute__((ms_abi)) NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
                                              void* ApcContext, void* IoStatusBlock,
