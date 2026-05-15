@@ -14,6 +14,10 @@
 
 extern int DbgPrint(const char* fmt);
 extern void RtlInitUnicodeString(void* dst, const void* src);
+extern unsigned int RtlCopyUnicodeString(void* dest, const void* src);
+extern unsigned int RtlAppendUnicodeStringToString(void* dest, const void* src);
+extern void RtlFreeUnicodeString(void* us);
+extern unsigned int RtlAnsiStringToUnicodeString(void* dest, const void* src, int allocate);
 extern int KeGetCurrentIrql(void);
 extern int IoCreateDevice(void* DriverObject, unsigned long DeviceExtensionSize,
                           void* DeviceName, unsigned long DeviceType,
@@ -39,6 +43,10 @@ extern void* MmMapLockedPagesSpecifyCache(void* Mdl, int AccessMode, void* Memor
 static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "DbgPrint", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "RtlInitUnicodeString", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "RtlCopyUnicodeString", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "RtlAppendUnicodeStringToString", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "RtlFreeUnicodeString", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "RtlAnsiStringToUnicodeString", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "KeGetCurrentIrql", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "IoCreateDevice", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "IoCreateSymbolicLink", NULL, IMPORT_STUB_IMPLEMENTED},
@@ -146,6 +154,14 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&DbgPrint;
         else if (strcmp(e->SymbolName, "RtlInitUnicodeString") == 0)
             e->Address = (void*)&RtlInitUnicodeString;
+        else if (strcmp(e->SymbolName, "RtlCopyUnicodeString") == 0)
+            e->Address = (void*)&RtlCopyUnicodeString;
+        else if (strcmp(e->SymbolName, "RtlAppendUnicodeStringToString") == 0)
+            e->Address = (void*)&RtlAppendUnicodeStringToString;
+        else if (strcmp(e->SymbolName, "RtlFreeUnicodeString") == 0)
+            e->Address = (void*)&RtlFreeUnicodeString;
+        else if (strcmp(e->SymbolName, "RtlAnsiStringToUnicodeString") == 0)
+            e->Address = (void*)&RtlAnsiStringToUnicodeString;
         else if (strcmp(e->SymbolName, "KeGetCurrentIrql") == 0)
             e->Address = (void*)&KeGetCurrentIrql;
         else if (strcmp(e->SymbolName, "IoCreateDevice") == 0)
