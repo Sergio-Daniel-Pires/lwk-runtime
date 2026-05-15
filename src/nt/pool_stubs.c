@@ -1,9 +1,81 @@
 #include "nt/pool_stubs.h"
 #include "nt/runtime_event_trace.h"
+#include "trace/trace_dfg.h"
 #include "driver/log.h"
+#include "runtime/memory_region.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+int g_dfg_enabled = 0;
+
+// Kernel pool simulation with fake 0xFFFF8000... addresses
+#define KERNEL_POOL_SIZE (64 * 1024 * 1024)  // 64MB
+#define KERNEL_POOL_BASE 0xFFFF800001000000ULL
+static void* g_kernel_pool_backing = NULL;
+static uint64_t g_kernel_pool_next = KERNEL_POOL_BASE;
+static int g_kernel_pool_inited = 0;
+
+static void kernel_pool_init(void) {
+    if (g_kernel_pool_inited) return;
+    g_kernel_pool_backing = mmap(NULL, KERNEL_POOL_SIZE, PROT_READ|PROT_WRITE,
+                                  MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    if (g_kernel_pool_backing != MAP_FAILED) {
+        g_kernel_pool_inited = 1;
+        LOG_INFO("[KERNEL_POOL] backing=%p size=%dMB base=0x%lx",
+                 g_kernel_pool_backing, KERNEL_POOL_SIZE/(1024*1024),
+                 (unsigned long)KERNEL_POOL_BASE);
+        // Register with memory region system
+        lwk_memory_region_t reg = {
+            .guest_base = KERNEL_POOL_BASE,
+            .size = KERNEL_POOL_SIZE,
+            .host_base = g_kernel_pool_backing,
+            .perms = MEM_PERM_READ | MEM_PERM_WRITE,
+            .kind = MEM_POOL,
+            .name = "kernel_pool"
+        };
+        lwk_mem_region_add(&reg);
+    }
+}
+
+static void* kernel_pool_alloc(size_t size) {
+    if (!g_kernel_pool_inited) kernel_pool_init();
+    if (!g_kernel_pool_inited) return NULL;
+    
+    size = (size + 15) & ~15ULL; // align to 16
+    uint64_t ret = g_kernel_pool_next;
+    g_kernel_pool_next += size;
+    
+    if (g_kernel_pool_next - KERNEL_POOL_BASE > KERNEL_POOL_SIZE) {
+        LOG_ERROR("[KERNEL_POOL] OOM");
+        return NULL;
+    }
+    
+    return (void*)(uintptr_t)ret;
+}
+
+// Convert fake kernel address to real backing address
+void* kernel_pool_translate(void* addr) {
+    if (!g_kernel_pool_inited || !g_kernel_pool_backing) return addr;
+    uintptr_t ua = (uintptr_t)addr;
+    if (ua >= KERNEL_POOL_BASE && ua < KERNEL_POOL_BASE + KERNEL_POOL_SIZE) {
+        uintptr_t offset = ua - KERNEL_POOL_BASE;
+        return (void*)((uintptr_t)g_kernel_pool_backing + offset);
+    }
+    return addr;
+}
+
+// Translate from signal handler (in test file)
+void* pool_kernel_translate(void* addr) {
+    return kernel_pool_translate(addr);
+}
+
+void* g_failsink_pool_ptr = NULL;
+size_t g_failsink_pool_size = 0;
+uint64_t g_failsink_pool_tag = 0;
+void* g_failsink_pool_caller = NULL;
 
 __attribute__((ms_abi))
 void* ExAllocatePoolWithTag(int PoolType, size_t NumberOfBytes, unsigned long Tag) {
@@ -19,6 +91,15 @@ void* ExAllocatePoolWithTag(int PoolType, size_t NumberOfBytes, unsigned long Ta
         (uintptr_t)NumberOfBytes, (uintptr_t)Tag, 0, 0,
         (uintptr_t)p, 0, txt);
 
+    if (g_dfg_enabled) {
+        char label[96], details[200];
+        snprintf(label, sizeof(label), "ExAllocatePoolWithTag tag=0x%08lX", (unsigned long)Tag);
+        snprintf(details, sizeof(details), "bytes=%zu ptr=%p", NumberOfBytes, p);
+        uint64_t n = dfg_add_node(DFG_NODE_POOL_ALLOC, 0, 0, label, (uint64_t)(uintptr_t)p, details);
+        (void)n;
+        dfg_track_semantic_node(n);
+    }
+
     static int pool_bp_done = 0;
     if (!pool_bp_done) {
         void* ret = __builtin_return_address(0);
@@ -33,6 +114,30 @@ void* ExAllocatePoolWithTag(int PoolType, size_t NumberOfBytes, unsigned long Ta
                      NumberOfBytes, (unsigned long)Tag);
         }
         pool_bp_done = 1;
+    }
+
+    // Track FAILSINK pool: tag 0x656E6F4E ("None") at 104 bytes
+    if (Tag == 0x656E6F4E && NumberOfBytes == 104 && !g_failsink_pool_ptr) {
+        g_failsink_pool_ptr = p;
+        g_failsink_pool_size = NumberOfBytes;
+        g_failsink_pool_tag = Tag;
+        g_failsink_pool_caller = __builtin_return_address(0);
+        fprintf(stderr, "[FAILSINK_POOL_TRACK] ptr=%p size=%zu tag=0x%lx caller=%p\n",
+                p, (size_t)NumberOfBytes, (unsigned long)Tag, g_failsink_pool_caller);
+    }
+
+    // KERNEL POOL MODE: return fake kernel address instead of host address
+    const char* kp_env = getenv("LWK_POOL_KERNEL_ADDR");
+    if (kp_env && atoi(kp_env) && p) {
+        void* kaddr = kernel_pool_alloc(NumberOfBytes);
+        if (kaddr) {
+            memcpy(kernel_pool_translate(kaddr), p, NumberOfBytes);
+            free(p);
+            if (g_failsink_pool_ptr == p) g_failsink_pool_ptr = kaddr;
+            LOG_INFO("[KERNEL_POOL] tag=0x%lx bytes=%zu host=%p kernel=0x%lx",
+                     (unsigned long)Tag, NumberOfBytes, p, (unsigned long)(uintptr_t)kaddr);
+            return kaddr;
+        }
     }
 
     return p;

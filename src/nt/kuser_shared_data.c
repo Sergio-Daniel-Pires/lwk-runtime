@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -20,7 +21,11 @@ static size_t g_kuser_page_size = KUSER_SHARED_DATA_SIZE;
 static void runtime_fill_kuser_shared_data(uint8_t* page) {
     memset(page, 0, KUSER_SHARED_DATA_SIZE);
 
-    // Get real timestamps
+    const char* profile = getenv("LWK_KUSER_PROFILE");
+    int realistic = (profile && strcmp(profile, "realistic") == 0);
+    int fixed_cookie = getenv("LWK_KUSER_FIXED_COOKIE") && atoi(getenv("LWK_KUSER_FIXED_COOKIE"));
+    int fixed_time = getenv("LWK_KUSER_FIXED_TIME") && atoi(getenv("LWK_KUSER_FIXED_TIME"));
+
     struct timespec ts_real, ts_mono;
     clock_gettime(CLOCK_REALTIME, &ts_real);
     clock_gettime(CLOCK_MONOTONIC, &ts_mono);
@@ -28,13 +33,25 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
     // Windows FILETIME: 100ns intervals since 1601-01-01
     #define EPOCH_OFFSET_SEC 11644473600ULL
     #define NS100_PER_SEC   10000000ULL
-    int64_t system_time = ((int64_t)ts_real.tv_sec + EPOCH_OFFSET_SEC) * NS100_PER_SEC
-                         + ts_real.tv_nsec / 100;
-    int64_t interrupt_time = (int64_t)ts_mono.tv_sec * NS100_PER_SEC
-                            + ts_mono.tv_nsec / 100;
+
+    int64_t system_time, interrupt_time;
+    uint32_t tick_count;
+
+    if (fixed_time) {
+        // Fixed Windows 10 era timestamp: 2026-01-01 00:00:00 UTC
+        system_time = ((int64_t)(1973289600 + EPOCH_OFFSET_SEC)) * NS100_PER_SEC;
+        interrupt_time = (int64_t)3600 * NS100_PER_SEC; // 1 hour uptime
+        tick_count = 3600000; // 1 hour in ms
+    } else {
+        system_time = ((int64_t)ts_real.tv_sec + EPOCH_OFFSET_SEC) * NS100_PER_SEC
+                     + ts_real.tv_nsec / 100;
+        interrupt_time = (int64_t)ts_mono.tv_sec * NS100_PER_SEC
+                        + ts_mono.tv_nsec / 100;
+        tick_count = (uint32_t)(ts_mono.tv_sec * 1000 + ts_mono.tv_nsec / 1000000);
+    }
 
     // 0x000: TickCount (ULONG) — milliseconds since boot
-    *(uint32_t*)(page + 0x000) = (uint32_t)(ts_mono.tv_sec * 1000 + ts_mono.tv_nsec / 1000000);
+    *(uint32_t*)(page + 0x000) = tick_count;
 
     // 0x008: InterruptTime (KSYSTEM_TIME = ULONGLONG)
     *(uint64_t*)(page + 0x008) = (uint64_t)interrupt_time;
@@ -45,12 +62,13 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
     // 0x030: SharedSystemTime / alternate SystemTime (ULONGLONG)
     *(uint64_t*)(page + 0x030) = (uint64_t)system_time;
 
-    // 0x01C: TimeZoneBias — leave 0 for now (UTC)
-
-    // 0x032: TimeZoneBias effective?
-
     // 0x260: Cookie (security cookie)
-    *(uint64_t*)(page + 0x260) = (uint64_t)system_time ^ 0x0123456789ABCDEFULL;
+    // Use fixed value if requested, otherwise coherent with SystemTime
+    if (fixed_cookie) {
+        *(uint64_t*)(page + 0x260) = 0x123456789ABCDEF0ULL;
+    } else {
+        *(uint64_t*)(page + 0x260) = (uint64_t)system_time ^ 0x0123456789ABCDEFULL;
+    }
 
     // 0x26C: NtMajorVersion (Windows 10 = 10)
     *(uint32_t*)(page + 0x026C) = 10;

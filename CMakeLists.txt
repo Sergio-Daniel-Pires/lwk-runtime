@@ -26,6 +26,8 @@ add_compile_options(
 file(GLOB_RECURSE PE_SRC "src/pe/*.c")
 file(GLOB_RECURSE NT_SRC "src/nt/*.c")
 file(GLOB_RECURSE DRIVER_SRC "src/driver/*.c")
+file(GLOB_RECURSE TRACE_SRC "src/trace/*.c")
+file(GLOB_RECURSE RUNTIME_SRC "src/runtime/*.c")
 
 # ========================
 # Library: core runtime
@@ -34,6 +36,8 @@ add_library(runtime
     ${PE_SRC}
     ${NT_SRC}
     ${DRIVER_SRC}
+    ${TRACE_SRC}
+    ${RUNTIME_SRC}
 )
 
 # ========================
@@ -164,6 +168,15 @@ target_link_libraries(test_kuser_shared_data_mapping runtime m)
 
 add_executable(test_kuser_shared_data_patch tests/test_kuser_shared_data_patch.c)
 target_link_libraries(test_kuser_shared_data_patch runtime m)
+
+add_executable(test_pe_delay_imports_resolve_basic tests/test_pe_delay_imports_resolve_basic.c)
+target_link_libraries(test_pe_delay_imports_resolve_basic runtime m)
+
+add_executable(test_pe_delay_imports_fallback_scan tests/test_pe_delay_imports_fallback_scan.c)
+target_link_libraries(test_pe_delay_imports_fallback_scan runtime m)
+
+add_executable(test_delay_import_diag tests/test_delay_import_diag.c)
+target_link_libraries(test_delay_import_diag runtime m)
 
 set(TARGET_DRIVER_PATH "${CMAKE_SOURCE_DIR}/data/drivers/target_driver.sys")
 if(EXISTS "${TARGET_DRIVER_PATH}")

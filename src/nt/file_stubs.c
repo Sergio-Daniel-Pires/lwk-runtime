@@ -3,9 +3,15 @@
 #include "nt/runtime_event_trace.h"
 #include "nt/object_manager.h"
 #include "driver/log.h"
+#include "trace/trace_dfg.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+
+extern int g_dfg_enabled;
+
+int g_call_count_ZwOpenDirectoryObject = 0;
+int g_call_count_ZwQueryDirectoryObject = 0;
 
 // === MINIMAL IN-MEMORY FILESYSTEM ===
 
@@ -162,6 +168,14 @@ NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
                     void* Buffer, unsigned long Length,
                     void* ByteOffset, void* Key) {
     runtime_trace_stub_call("ZwReadFile");
+
+    if (g_dfg_enabled) {
+        char dlbl[128]; snprintf(dlbl, sizeof(dlbl), "ZwReadFile handle=0x%llx", (unsigned long long)(uintptr_t)Handle);
+        char dd[256]; snprintf(dd, sizeof(dd), "offset=0x%llx length=%lu", (unsigned long long)ByteOffset, (unsigned long)Length);
+        uint64_t n = dfg_add_node(DFG_NODE_FILE_READ, 0, 0, dlbl, (uint64_t)(uintptr_t)Handle, dd);
+        (void)n;
+        dfg_track_semantic_node(n);
+    }
     runtime_trace_event("ZwReadFile", (uintptr_t)Handle, (uintptr_t)Buffer, Length, 0, 0, 0, NULL);
     (void)Event; (void)ApcRoutine;
     (void)ApcContext; (void)ByteOffset; (void)Key;
@@ -177,6 +191,12 @@ NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
         if (log_fh && log_fh->file && log_fh->file->size > 0) {
             fh = log_fh;  // read from log file as if it's bootstatus
             fprintf(stderr, "[FS:BOOTSTATUS] echoing log file content (%zu bytes)\n", log_fh->file->size);
+            // DUMP full hex for cross-run comparison
+            fprintf(stderr, "[BOOTSTATUS_DUMP] size=%zu sha256=", log_fh->file->size);
+            // Simple hex dump of first 64 bytes
+            for (size_t i = 0; i < log_fh->file->size && i < 128; i++)
+                fprintf(stderr, "%02x", log_fh->file->data[i]);
+            fprintf(stderr, "\n");
         }
     }
     if (fh && fh->file && fh->file->exists && fh->file->size > 0) {
@@ -217,6 +237,14 @@ NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
                      void* Buffer, unsigned long Length,
                      void* ByteOffset, void* Key) {
     runtime_trace_stub_call("ZwWriteFile");
+
+    if (g_dfg_enabled) {
+        char dlbl[128]; snprintf(dlbl, sizeof(dlbl), "ZwWriteFile handle=0x%llx", (unsigned long long)(uintptr_t)Handle);
+        char dd[256]; snprintf(dd, sizeof(dd), "offset=0x%llx length=%lu", (unsigned long long)ByteOffset, (unsigned long)Length);
+        uint64_t n = dfg_add_node(DFG_NODE_FILE_WRITE, 0, 0, dlbl, (uint64_t)(uintptr_t)Handle, dd);
+        (void)n;
+        dfg_track_semantic_node(n);
+    }
     runtime_trace_event("ZwWriteFile", (uintptr_t)Handle, (uintptr_t)Buffer, Length, 0, 0, 0, NULL);
     (void)Event; (void)ApcRoutine;
     (void)ApcContext; (void)ByteOffset; (void)Key;
@@ -343,6 +371,15 @@ NTSTATUS IoCreateFileEx(
         FS_FILE* ff = fs_open_or_create(path, &created);
         if (ff) fs_register_handle(handle_val, ff, path);
         fprintf(stderr, "[FS] open path='%s' handle=0x%lx created=%d\n", path, handle_val, created);
+
+        if (g_dfg_enabled) {
+            char dlbl[128]; snprintf(dlbl, sizeof(dlbl), "IoCreateFileEx '%s'", path);
+            char dd[256]; snprintf(dd, sizeof(dd), "handle=0x%lx disp=%lu access=0x%lx created=%d",
+                                   handle_val, Disposition, DesiredAccess, created);
+            uint64_t n = dfg_add_node(DFG_NODE_FILE_WRITE, 0, 0, dlbl, handle_val, dd);
+            (void)n;
+            dfg_track_semantic_node(n);
+        }
     }
 
     if (IoStatusBlock) {
@@ -449,12 +486,90 @@ NTSTATUS ZwQueryInformationFile(
             if (Length >= 56 && FileInformation) memset(FileInformation, 0, 56);
             info_sz = 56; cn = "NetOpen"; break;
         default:
-            fprintf(stderr, "[ZwQueryInformationFile] UNKNOWN class=%lu\n", FileInformationClass);
+            fprintf(stderr, "[ZwQueryInformationFile] UNKNOWN class=%lu  caller_detect=active\n", FileInformationClass);
             if (IoStatusBlock) { uintptr_t* iob = (uintptr_t*)IoStatusBlock; iob[0] = 0xC0000365; iob[1] = 0; }
+            LOG_ERROR("[C0000365_SOURCE] ZwQueryInformationFile class=%lu FileHandle=%p FileInformation=%p Length=%lu",
+                      FileInformationClass, FileHandle, FileInformation, Length);
             return 0xC0000365;
     }
 
     if (IoStatusBlock) { uintptr_t* iob = (uintptr_t*)IoStatusBlock; iob[0] = 0; iob[1] = info_sz; }
     fprintf(stderr, "[ZwQueryInformationFile] success class=%s sz=%lu\n", cn, info_sz);
     return STATUS_SUCCESS;
+}
+
+// === ZwOpenDirectoryObject / ZwQueryDirectoryObject ===
+
+static uint64_t g_next_dir_handle = 0x1010;
+
+__attribute__((ms_abi))
+NTSTATUS ZwOpenDirectoryObject(
+    void** DirectoryHandle,
+    unsigned long DesiredAccess,
+    void* ObjectAttributes)
+{
+    runtime_trace_stub_call("ZwOpenDirectoryObject");
+    g_call_count_ZwOpenDirectoryObject++;
+
+    char path[256] = "?";
+    if (ObjectAttributes) {
+        void* obj_name = *(void**)((uint8_t*)ObjectAttributes + 0x10);
+        if (obj_name) {
+            uint16_t us_len = *(uint16_t*)((uint8_t*)obj_name + 0);
+            void* us_buf = *(void**)((uint8_t*)obj_name + 8);
+            if (us_buf && us_len > 0 && us_len < 512) {
+                int pi = 0;
+                const uint16_t* wbuf = (const uint16_t*)us_buf;
+                for (int i = 0; i < (int)(us_len/2) && pi < 250; i++)
+                    path[pi++] = (wbuf[i] >= 32 && wbuf[i] < 127) ? (char)wbuf[i] : '?';
+                path[pi] = 0;
+            }
+        }
+    }
+
+    (void)DesiredAccess;
+
+    uint64_t handle = g_next_dir_handle++;
+    *DirectoryHandle = (void*)handle;
+
+    fprintf(stderr, "[ZwOpenDirectoryObject] path='%s' handle=0x%lx\n", path, (unsigned long)handle);
+
+    runtime_trace_event("ZwOpenDirObj",
+        (uintptr_t)*DirectoryHandle, handle, 0, 0,
+        handle, STATUS_SUCCESS, path);
+
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS ZwQueryDirectoryObject(
+    void* DirectoryHandle,
+    void* Buffer,
+    unsigned long Length,
+    int ReturnSingleEntry,
+    int RestartScan,
+    unsigned long* Context,
+    unsigned long* ReturnLength)
+{
+    runtime_trace_stub_call("ZwQueryDirectoryObject");
+    g_call_count_ZwQueryDirectoryObject++;
+
+    (void)DirectoryHandle;
+    (void)Buffer;
+    (void)Length;
+    (void)ReturnSingleEntry;
+    (void)RestartScan;
+    (void)Context;
+
+    if (ReturnLength) *ReturnLength = 0;
+
+    fprintf(stderr, "[ZwQueryDirectoryObject] handle=0x%lx -> STATUS_NO_MORE_ENTRIES\n",
+            (unsigned long)(uintptr_t)DirectoryHandle);
+
+    runtime_trace_event("ZwQueryDirObj",
+        (uintptr_t)DirectoryHandle, (uintptr_t)Buffer,
+        (uintptr_t)Length, 0,
+        0, 0x8000001A, NULL);
+
+    return 0x8000001A; // STATUS_NO_MORE_ENTRIES
 }

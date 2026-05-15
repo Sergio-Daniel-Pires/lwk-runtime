@@ -5,6 +5,7 @@
 #include "driver/log.h"
 #include "nt/ioctl_decode.h"
 #include "pe/import_audit.h"
+#include "pe/pe_delay_import.h"
 #include <string.h>
 
 NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
@@ -39,6 +40,14 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
         return STATUS_UNSUCCESSFUL;
     }
     import_audit_print(&report);
+
+    PE_IMPORT_AUDIT_REPORT delay_report;
+    if (pe_resolve_delay_imports_ex(&Runtime->Image, &delay_report) != 0) {
+        import_audit_print(&delay_report);
+        LOG_ERROR("pe_resolve_delay_imports failed");
+        return STATUS_UNSUCCESSFUL;
+    }
+    import_audit_print(&delay_report);
 
     dispatch_initialize(&Runtime->DriverObject);
 

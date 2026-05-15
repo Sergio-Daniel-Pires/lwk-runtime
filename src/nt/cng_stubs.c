@@ -4,6 +4,12 @@
 #include "driver/log.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
+
+int g_lwk_cng_assume_valid_signature = 0;
+
+int g_call_count_BCryptVerifySignature = 0;
+int g_call_count_BCryptImportKeyPair = 0;
 
 #define LWK_CNG_ALG_MAGIC   0x434E4741u
 #define LWK_CNG_HASH_MAGIC  0x434E4748u
@@ -322,4 +328,93 @@ NTSTATUS BCryptDestroyHash(
     hash->Magic = 0;
     free(hash);
     return STATUS_SUCCESS;
+}
+
+#define LWK_CNG_KEY_MAGIC 0x4B4E4743u
+
+typedef struct _LWK_CNG_KEY {
+    uint32_t Magic;
+    int alg_present;
+    int key_imported;
+    uint64_t blob_size;
+} LWK_CNG_KEY;
+
+__attribute__((ms_abi))
+NTSTATUS BCryptImportKeyPair(
+    BCRYPT_ALG_HANDLE hAlgorithm,
+    BCRYPT_HANDLE hImportKey,
+    const uint16_t* pszBlobType,
+    BCRYPT_KEY_HANDLE* phKey,
+    unsigned char* pbInput,
+    ULONG cbInput,
+    ULONG dwFlags)
+{
+    runtime_trace_stub_call("BCryptImportKeyPair");
+    g_call_count_BCryptImportKeyPair++;
+    runtime_trace_event("CNG_ImportKeyPair",
+        (uintptr_t)hAlgorithm, (uintptr_t)hImportKey,
+        (uintptr_t)pszBlobType, (uintptr_t)cbInput,
+        0, 0, NULL);
+
+    (void)hAlgorithm;
+    (void)hImportKey;
+    (void)dwFlags;
+
+    if (!phKey) return STATUS_INVALID_PARAMETER;
+
+    LWK_CNG_KEY* key = calloc(1, sizeof(*key));
+    if (!key) return STATUS_INSUFFICIENT_RESOURCES;
+
+    key->Magic = LWK_CNG_KEY_MAGIC;
+    key->alg_present = (hAlgorithm != NULL);
+    key->key_imported = (pbInput != NULL && cbInput > 0);
+    key->blob_size = cbInput;
+
+    char blob_type_ascii[64] = "?";
+    if (pszBlobType) {
+        int bi = 0;
+        while (*pszBlobType && bi < 60) {
+            blob_type_ascii[bi++] = (char)*pszBlobType;
+            pszBlobType++;
+        }
+        blob_type_ascii[bi] = 0;
+    }
+
+    fprintf(stderr, "[BCryptImportKeyPair] alg=%p blobType=%s blobSize=%lu -> key=%p\n",
+            hAlgorithm, blob_type_ascii, (unsigned long)cbInput, (void*)key);
+
+    *phKey = key;
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS BCryptVerifySignature(
+    BCRYPT_KEY_HANDLE hKey,
+    void* pPaddingInfo,
+    unsigned char* pbHash,
+    ULONG cbHash,
+    unsigned char* pbSignature,
+    ULONG cbSignature,
+    ULONG dwFlags)
+{
+    runtime_trace_stub_call("BCryptVerifySignature");
+    g_call_count_BCryptVerifySignature++;
+    runtime_trace_event("CNG_VerifySig",
+        (uintptr_t)hKey, (uintptr_t)pbHash,
+        (uintptr_t)cbHash, (uintptr_t)cbSignature,
+        0, 0, NULL);
+
+    (void)pPaddingInfo;
+    (void)pbSignature;
+    (void)dwFlags;
+
+    if (g_lwk_cng_assume_valid_signature) {
+        LOG_WARN("[CNG_FAKE_VERIFY_SUCCESS] hKey=%p hash_len=%lu sig_len=%lu",
+                 hKey, (unsigned long)cbHash, (unsigned long)cbSignature);
+        return STATUS_SUCCESS;
+    }
+
+    LOG_WARN("[CNG] BCryptVerifySignature: not supported"
+             " (set LWK_CNG_ASSUME_VALID_SIGNATURE=1 to bypass)");
+    return STATUS_NOT_SUPPORTED;
 }

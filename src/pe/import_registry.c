@@ -131,8 +131,8 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"cng.sys", "BCryptDestroyHash", NULL, IMPORT_STUB_IMPLEMENTED},
     {"cng.sys", "BCryptCloseAlgorithmProvider", NULL, IMPORT_STUB_IMPLEMENTED},
 
-    {"cng.sys", "BCryptVerifySignature", NULL, IMPORT_BLOCKER},
-    {"cng.sys", "BCryptImportKeyPair", NULL, IMPORT_STUB_INSTRUMENTED},
+    {"cng.sys", "BCryptVerifySignature", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"cng.sys", "BCryptImportKeyPair", NULL, IMPORT_STUB_IMPLEMENTED},
 
     {"HAL.dll", "KeQueryPerformanceCounter", NULL, IMPORT_STUB_IMPLEMENTED},
 
@@ -144,6 +144,12 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "KeLowerIrql", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "KfRaiseIrql", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "KeAreAllApcsDisabled", NULL, IMPORT_STUB_IMPLEMENTED},
+
+    {"ntoskrnl.exe", "KeInitializeApc", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeInsertQueueApc", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ZwOpenDirectoryObject", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ZwQueryDirectoryObject", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeIpiGenericCall", NULL, IMPORT_STUB_IMPLEMENTED},
 
     {NULL, NULL, NULL, IMPORT_UNRESOLVED}
 };
@@ -312,6 +318,16 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&KfRaiseIrql;
         else if (strcmp(e->SymbolName, "KeAreAllApcsDisabled") == 0)
             e->Address = (void*)&KeAreAllApcsDisabled;
+        else if (strcmp(e->SymbolName, "KeInitializeApc") == 0)
+            e->Address = (void*)&KeInitializeApc;
+        else if (strcmp(e->SymbolName, "KeInsertQueueApc") == 0)
+            e->Address = (void*)&KeInsertQueueApc;
+        else if (strcmp(e->SymbolName, "ZwOpenDirectoryObject") == 0)
+            e->Address = (void*)&ZwOpenDirectoryObject;
+        else if (strcmp(e->SymbolName, "ZwQueryDirectoryObject") == 0)
+            e->Address = (void*)&ZwQueryDirectoryObject;
+        else if (strcmp(e->SymbolName, "KeIpiGenericCall") == 0)
+            e->Address = (void*)&KeIpiGenericCall;
     }
     if (e->DllName && strcmp(e->DllName, "HAL.dll") == 0 && e->SymbolName) {
         if (strcmp(e->SymbolName, "KeQueryPerformanceCounter") == 0)
@@ -332,6 +348,10 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&BCryptDestroyHash;
         else if (strcmp(e->SymbolName, "BCryptCloseAlgorithmProvider") == 0)
             e->Address = (void*)&BCryptCloseAlgorithmProvider;
+        else if (strcmp(e->SymbolName, "BCryptImportKeyPair") == 0)
+            e->Address = (void*)&BCryptImportKeyPair;
+        else if (strcmp(e->SymbolName, "BCryptVerifySignature") == 0)
+            e->Address = (void*)&BCryptVerifySignature;
     }
 }
 

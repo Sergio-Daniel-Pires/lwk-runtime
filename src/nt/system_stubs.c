@@ -3,9 +3,13 @@
 #include "nt/runtime_event_trace.h"
 #include "nt/object_manager.h"
 #include "nt/data_exports.h"
+#include "trace/trace_dfg.h"
 #include "driver/log.h"
+
+extern int g_dfg_enabled;
 #include <string.h>
 #include <time.h>
+#include <stdio.h>
 
 #define LWK_NT_MAJOR_VERSION 10
 #define LWK_NT_MINOR_VERSION 0
@@ -15,6 +19,8 @@
 
 #define EPOCH_OFFSET_SECONDS 11644473600ULL
 #define NS100_PER_SEC        10000000ULL
+
+static int g_zqsi_call_count = 0;
 
 static void fill_system_basic_information(SYSTEM_BASIC_INFORMATION_LWK* info) {
     memset(info, 0, sizeof(*info));
@@ -60,29 +66,73 @@ NTSTATUS ZwQuerySystemInformation(
     ULONG SystemInformationLength,
     ULONG* ReturnLength
 ) {
+    void* caller = __builtin_return_address(0);
+
+    g_zqsi_call_count++;
+
+    const char* class_name = "?";
+    switch (SystemInformationClass) {
+        case SystemBasicInformation:      class_name = "SystemBasicInformation(0)"; break;
+        case SystemProcessorInformation:   class_name = "SystemProcessorInformation(1)"; break;
+        case SystemTimeOfDayInformation:   class_name = "SystemTimeOfDayInformation(3)"; break;
+        case SystemModuleInformation:      class_name = "SystemModuleInformation(77)"; break;
+        case SystemProcessInformation:     class_name = "SystemProcessInformation(5)"; break;
+        default:                           class_name = "UNKNOWN"; break;
+    }
+
+    LOG_ERROR("=== ZwQuerySystemInformation TRACE ===");
+    LOG_ERROR("  call=%d class=0x%lx name=%s caller=%p",
+              g_zqsi_call_count, (unsigned long)SystemInformationClass,
+              class_name, caller);
+    LOG_ERROR("  buffer=%p buffer_length=%lu ReturnLength=%p",
+              SystemInformation, (unsigned long)SystemInformationLength, (void*)ReturnLength);
+
     ULONG RequiredLength = 0;
+    int known_class = 0;
 
     switch (SystemInformationClass) {
         case SystemBasicInformation:
             RequiredLength = sizeof(SYSTEM_BASIC_INFORMATION_LWK);
+            known_class = 1;
             break;
         case SystemProcessorInformation:
             RequiredLength = sizeof(SYSTEM_PROCESSOR_INFORMATION_LWK);
+            known_class = 1;
             break;
         case SystemTimeOfDayInformation:
             RequiredLength = sizeof(SYSTEM_TIME_OF_DAY_INFORMATION_LWK);
+            known_class = 1;
             break;
+        case SystemModuleInformation: {
+            // Standard 2-call flow: ntoskrnl.exe + HAL.dll
+            int num_modules = 3;
+            RequiredLength = sizeof(uint32_t) + num_modules * sizeof(RTL_PROCESS_MODULE_INFORMATION_LWK);
+            known_class = 1;
+            break;
+        }
+        case SystemProcessInformation: {
+            // Return minimal: just process count
+            RequiredLength = 8;
+            known_class = 1;
+            break;
+        }
         default:
             LOG_WARN("[ZwQuerySystemInformation] unknown class: %lu", (unsigned long)SystemInformationClass);
             if (ReturnLength) *ReturnLength = 0;
+            LOG_ERROR("  status=STATUS_INVALID_INFO_CLASS");
             return STATUS_INVALID_INFO_CLASS;
     }
 
     if (ReturnLength) {
         *ReturnLength = RequiredLength;
+        LOG_ERROR("  RequiredLength=%lu", (unsigned long)RequiredLength);
+    } else {
+        LOG_ERROR("  RequiredLength=%lu (ReturnLength=NULL)", (unsigned long)RequiredLength);
     }
 
     if (!SystemInformation || SystemInformationLength < RequiredLength) {
+        LOG_ERROR("  status=STATUS_INFO_LENGTH_MISMATCH (need %lu, got %lu)",
+                  (unsigned long)RequiredLength, (unsigned long)SystemInformationLength);
         return STATUS_INFO_LENGTH_MISMATCH;
     }
 
@@ -96,8 +146,48 @@ NTSTATUS ZwQuerySystemInformation(
         case SystemTimeOfDayInformation:
             fill_system_time_of_day_information((SYSTEM_TIME_OF_DAY_INFORMATION_LWK*)SystemInformation);
             break;
+        case SystemModuleInformation: {
+            memset(SystemInformation, 0, RequiredLength);
+            uint32_t* num_ptr = (uint32_t*)SystemInformation;
+            *num_ptr = 3;
+            RTL_PROCESS_MODULE_INFORMATION_LWK* mod = (RTL_PROCESS_MODULE_INFORMATION_LWK*)(num_ptr + 1);
+
+            // Module 0: ntoskrnl.exe
+            mod[0].ImageBase = (void*)0xFFFFF80000000000ULL;
+            mod[0].ImageSize = 0x00A00000;
+            mod[0].LoadOrderIndex = 0;
+            mod[0].Flags = 0;
+            strcpy((char*)mod[0].FullPathName, "\\SystemRoot\\system32\\ntoskrnl.exe");
+            mod[0].OffsetToFileName = 24;
+
+            // Module 1: HAL.dll
+            mod[1].ImageBase = (void*)0xFFFFF80000A00000ULL;
+            mod[1].ImageSize = 0x00080000;
+            mod[1].LoadOrderIndex = 1;
+            mod[1].Flags = 0;
+            strcpy((char*)mod[1].FullPathName, "\\SystemRoot\\system32\\HAL.dll");
+            mod[1].OffsetToFileName = 24;
+
+            // Module 2: vgk.sys itself
+            mod[2].ImageBase = (void*)0xFFFFF80000C00000ULL;
+            mod[2].ImageSize = 0x00200000;
+            mod[2].LoadOrderIndex = 2;
+            mod[2].Flags = 0;
+            strcpy((char*)mod[2].FullPathName, "\\SystemRoot\\system32\\drivers\\vgk.sys");
+            mod[2].OffsetToFileName = 34;
+
+            LOG_ERROR("  dumped: modules=%d kernel_base=0xFFFFF80000000000", *num_ptr);
+            break;
+        }
+        case SystemProcessInformation: {
+            memset(SystemInformation, 0, RequiredLength);
+            // Minimal: just zero out (process enumeration not needed for init)
+            LOG_ERROR("  dumped: process_info (empty/zeroed)");
+            break;
+        }
     }
 
+    LOG_ERROR("  status=STATUS_SUCCESS");
     return STATUS_SUCCESS;
 }
 
@@ -169,6 +259,15 @@ unsigned KeDeregisterBugCheckReasonCallback(
     void* CallbackRecord
 ) {
     runtime_trace_stub_call("KeDeregisterBugCheckReasonCallback");
+
+    if (g_dfg_enabled) {
+        uint64_t n = dfg_add_node(DFG_NODE_CLEANUP, 0, 0,
+                                  "KeDeregisterBugCheckReasonCallback",
+                                  (uint64_t)(uintptr_t)CallbackRecord,
+                                  "cleanup path");
+        (void)n;
+        dfg_track_semantic_node(n);
+    }
     runtime_trace_event("KeDeregBugChkCB",
         (uintptr_t)CallbackRecord, 0, 0, 0,
         1, 0, NULL);
@@ -229,4 +328,11 @@ void IoQueueWorkItem(void* IoWorkItem, void* WorkerRoutine, unsigned long QueueT
     (void)WorkerRoutine;
     (void)QueueType;
     (void)Context;
+}
+
+__attribute__((ms_abi))
+unsigned long KeIpiGenericCall(void* BroadcastFunction, unsigned long Context) {
+    (void)BroadcastFunction;
+    (void)Context;
+    return 0;
 }

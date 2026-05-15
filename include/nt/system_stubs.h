@@ -7,6 +7,8 @@
 #define SystemBasicInformation           0
 #define SystemProcessorInformation       1
 #define SystemTimeOfDayInformation       3
+#define SystemModuleInformation          77
+#define SystemProcessInformation         5
 
 typedef struct _SYSTEM_BASIC_INFORMATION_LWK {
     ULONG Reserved;
@@ -39,6 +41,24 @@ typedef struct _SYSTEM_TIME_OF_DAY_INFORMATION_LWK {
     uint64_t BootTimeBias;
     uint64_t SleepTimeBias;
 } SYSTEM_TIME_OF_DAY_INFORMATION_LWK;
+
+typedef struct _RTL_PROCESS_MODULE_INFORMATION_LWK {
+    void* Section;
+    void* MappedBase;
+    void* ImageBase;
+    uint32_t ImageSize;
+    uint32_t Flags;
+    uint16_t LoadOrderIndex;
+    uint16_t InitOrderIndex;
+    uint16_t LoadCount;
+    uint16_t OffsetToFileName;
+    uint8_t FullPathName[256];
+} RTL_PROCESS_MODULE_INFORMATION_LWK;
+
+typedef struct _RTL_PROCESS_MODULES_LWK {
+    uint32_t NumberOfModules;
+    RTL_PROCESS_MODULE_INFORMATION_LWK Modules[1];
+} RTL_PROCESS_MODULES_LWK;
 
 __attribute__((ms_abi))
 NTSTATUS ZwQuerySystemInformation(
@@ -77,5 +97,7 @@ __attribute__((ms_abi)) NTSTATUS IoQueryFileInformation(void* FileObject, unsign
 __attribute__((ms_abi)) void* IoAllocateWorkItem(void* DeviceObject);
 __attribute__((ms_abi)) void IoInitializeWorkItem(void* DeviceObject, void* IoWorkItem);
 __attribute__((ms_abi)) void IoQueueWorkItem(void* IoWorkItem, void* WorkerRoutine, unsigned long QueueType, void* Context);
+
+__attribute__((ms_abi)) unsigned long KeIpiGenericCall(void* BroadcastFunction, unsigned long Context);
 
 #endif

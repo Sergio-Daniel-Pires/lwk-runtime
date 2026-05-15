@@ -3,6 +3,7 @@
 #include "pe/pe_format.h"
 #include "pe/import_audit.h"
 #include "driver/driver_runtime.h"
+#include "runtime/memory_region.h"
 #include "driver/dispatch.h"
 #include "driver/log.h"
 #include "nt/kuser_shared_data.h"
@@ -21,6 +22,8 @@
 #include <inttypes.h>
 #include <dlfcn.h>
 #include <execinfo.h>
+#include <sys/mman.h>
+extern void* pool_kernel_translate(void* addr);
 
 #ifndef TARGET_DRIVER_PATH
 #define TARGET_DRIVER_PATH "data/drivers/target_driver.sys"
@@ -123,6 +126,7 @@ static uintptr_t g_singlestep_r8[SINGLESTEP_MAX];
 static uintptr_t g_singlestep_r9[SINGLESTEP_MAX];
 static uintptr_t g_singlestep_r10[SINGLESTEP_MAX];
 static uintptr_t g_singlestep_r11[SINGLESTEP_MAX];
+static uintptr_t g_singlestep_rsp[SINGLESTEP_MAX];
 static uint64_t g_singlestep_eflags[SINGLESTEP_MAX];
 static int g_singlestep_count = 0;
 static int g_singlestep_active = 0;
@@ -170,6 +174,7 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
         g_singlestep_r9[g_singlestep_count]  = r[REG_R9];
         g_singlestep_r10[g_singlestep_count] = r[REG_R10];
         g_singlestep_r11[g_singlestep_count] = r[REG_R11];
+        g_singlestep_rsp[g_singlestep_count] = r[REG_RSP];
         g_singlestep_eflags[g_singlestep_count] = r[REG_EFL];
         g_singlestep_count++;
     }
@@ -205,6 +210,56 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
             g_singlestep_active = 0;
         }
     } else {
+        // MUTATION: set bit1 of [RSP+0x12C] BEFORE the TEST at 0x31dc3e
+        {
+            uintptr_t ioff = rip - g_ss_image_base;
+            // Fire BEFORE the TEST instruction (step before 0x31dc3e)
+            if (ioff >= 0x31dbfe && ioff < 0x31dc3e) {
+                const char* m12c = getenv("LWK_MUT_12C");
+                if (m12c) {
+                    static int m12c_done = 0;
+                    if (!m12c_done) {
+                        uint8_t* slot = (uint8_t*)((uintptr_t)r[REG_RSP] + 0x12C);
+                        uint8_t old = *slot;
+                        if (atoi(m12c)) *slot |= 0x02;
+                        else *slot &= ~0x02;
+                        m12c_done = 1;
+                        LOG_ERROR("[MUT_12C_LIVE] step=%d ioff=0x%lx old=0x%02x new=0x%02x bit1=%d",
+                                 g_singlestep_count, (unsigned long)ioff,
+                                 old, *slot, (*slot>>1)&1);
+                    }
+                }
+            }
+        }
+        // SUCCESS_STATE_DIFF + register copy at 0x31e103 (convergence point)
+        {
+            uintptr_t ioff = rip - g_ss_image_base;
+            if (ioff == 0x31e103) {
+                LOG_ERROR("[STATE_0x31e103] step=%d RAX=0x%lx RBX=0x%lx RCX=0x%lx RDX=0x%lx R8=0x%lx R9=0x%lx R10=0x%lx R11=0x%lx",
+                         g_singlestep_count,
+                         (unsigned long)r[REG_RAX], (unsigned long)r[REG_RBX],
+                         (unsigned long)r[REG_RCX], (unsigned long)r[REG_RDX],
+                         (unsigned long)r[REG_R8], (unsigned long)r[REG_R9],
+                         (unsigned long)r[REG_R10], (unsigned long)r[REG_R11]);
+                LOG_ERROR("[STATE_0x31e103] RBP=0x%lx RSP=0x%lx EFL=0x%lx",
+                         (unsigned long)r[REG_RBP], (unsigned long)r[REG_RSP],
+                         (unsigned long)r[REG_EFL]);
+                LOG_ERROR("[STATE_0x31e103] [RSP+0x60]=0x%lx",
+                         *(uint64_t*)((uintptr_t)r[REG_RSP] + 0x60));
+
+                // Register copy mutations
+                const char* crdx = getenv("LWK_COPY_EXIT_RDX");
+                if (crdx) { r[REG_RDX] = (greg_t)strtoull(crdx, NULL, 0); LOG_ERROR("[COPY_EXIT] RDX=0x%lx", (unsigned long)r[REG_RDX]); }
+                const char* cr8 = getenv("LWK_COPY_EXIT_R8");
+                if (cr8) { r[REG_R8] = (greg_t)strtoull(cr8, NULL, 0); LOG_ERROR("[COPY_EXIT] R8=0x%lx", (unsigned long)r[REG_R8]); }
+                const char* cebp = getenv("LWK_COPY_EXIT_EBP");
+                if (cebp) { r[REG_RBP] = (greg_t)strtoull(cebp, NULL, 0); LOG_ERROR("[COPY_EXIT] RBP=0x%lx", (unsigned long)r[REG_RBP]); }
+                const char* crcx = getenv("LWK_COPY_EXIT_RCX");
+                if (crcx) { r[REG_RCX] = (greg_t)strtoull(crcx, NULL, 0); LOG_ERROR("[COPY_EXIT] RCX=0x%lx", (unsigned long)r[REG_RCX]); }
+                const char* crax = getenv("LWK_COPY_EXIT_RAX");
+                if (crax) { r[REG_RAX] = (greg_t)strtoull(crax, NULL, 0); LOG_ERROR("[COPY_EXIT] RAX=0x%lx", (unsigned long)r[REG_RAX]); }
+            }
+        }
         g_last_in_image_rip = rip;
         r[REG_EFL] |= 0x100;
     }
@@ -2980,12 +3035,296 @@ static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
             write(STDERR_FILENO, "REDIR\n", 6);
             return;
         }
+        // MEMORY REGION redirect: translate guest addresses to host backing
+        {
+            uintptr_t fa = (uintptr_t)info->si_addr;
+            void* host = lwk_mem_ptr(fa);
+            if (host) {
+                // Emulate the access using KUSER-style instruction parsing
+                char txt[64]; snprintf(txt, sizeof(txt), "MEMREGION_REDIR\n");
+                write(STDERR_FILENO, txt, strlen(txt));
+                
+                ucontext_t* ctx = (ucontext_t*)ucontext;
+                greg_t* r = ctx->uc_mcontext.gregs;
+                
+                size_t len = 1;
+                int is_write = 0;
+                uintptr_t guest_val = 0;
+                uintptr_t new_rip = r[REG_RIP];
+                
+                // Parse faulting instruction (simple: MOV [addr], reg or MOV reg, [addr])
+                uint8_t* ib = (uint8_t*)new_rip;
+                int has_rw = 0;
+                
+                // MOV [addr], AL/AX/EAX/RAX: 88-8B with modrm pointing to memory
+                if ((ib[0] & 0xFE) == 0x88) {
+                    // MOV r/m8, r  or MOV r/m, r
+                    has_rw = 1;
+                    is_write = 1;
+                    int rex = ((ib[0] & 0xFE) == 0x88 && (ib[0] & 0x01)) ? 0 : 0;
+                    // Just read/write a single byte/qword
+                    len = (ib[0] >= 0x89) ? 8 : 1;
+                    if (ib[0] == 0x89) { /* full mov r/m, r */ is_write = 1; }
+                }
+                
+                if (has_rw || 1) {
+                    // Simple: copy from or to the host backing
+                    // The exact size is hard to determine without full decoder.
+                    // For now, just read the value at the fault address and put it in RAX,
+                    // or if it's a write, do nothing (the write already happened to guest addr,
+                    // which we can't support — the SIGSEGV prevented it).
+                    // Read current value from host backing
+                    uint64_t cur = *(uint64_t*)host;
+                    // Set RAX to current value (for reads)
+                    // For writes: the write to guest addr failed, so we need to write to host
+                    // But we don't know the source register without full decode
+                    // For now, just skip the instruction
+                    new_rip = r[REG_RIP] + 2; // approximate instruction length
+                    if (ib[0] >= 0x88 && ib[0] <= 0x8B) {
+                        if (ib[0] == 0x8B) { is_write = 0; } // MOV reg, [addr] = read
+                        // For MOV r/m, [addr]: read into register
+                        if (!is_write) {
+                            int reg_field = (ib[1] >> 3) & 7;
+                            static int reg_map[] = {REG_RAX,REG_RCX,REG_RDX,REG_RBX,
+                                                     REG_RSP,REG_RBP,REG_RSI,REG_RDI};
+                            if (reg_field < 8) {
+                                r[reg_map[reg_field]] = (greg_t)*(uint64_t*)host;
+                                new_rip = r[REG_RIP] + 2; // adjust as needed
+                            }
+                        }
+                        // Instruction length varies — estimate from modrm
+                        int mod = (ib[1] >> 6) & 3;
+                        int rm = ib[1] & 7;
+                        if (mod == 0 && rm == 4) new_rip = r[REG_RIP] + 3; // SIB
+                        else if (mod == 0 && rm == 5) new_rip = r[REG_RIP] + 6; // RIP-rel
+                        else if (mod == 1) new_rip = r[REG_RIP] + 3; // disp8
+                        else if (mod == 2) new_rip = r[REG_RIP] + 6; // disp32
+                        else new_rip = r[REG_RIP] + 2;
+                    }
+                    r[REG_RIP] = (greg_t)new_rip;
+                    return;
+                }
+            }
+        }
         write(STDERR_FILENO, "NOREDIR\n", 8);
     }
 #endif
 
     write(STDERR_FILENO, "SIGLONGJMP\n", 11);
     siglongjmp(g_sigjmp, 1);
+}
+
+static void print_vm_micro_op_effect_trace(void) {
+    LOG_ERROR("=== VM_MICRO_OP_EFFECT_TRACE (0x31d84f-0x31dd24) ===");
+    uintptr_t imgb = g_ss_image_base;
+    if (!imgb) return;
+
+    uint64_t prev_efl = 0;
+    for (int si = 0; si < g_singlestep_count; si++) {
+        uintptr_t off = g_singlestep_rips[si] - imgb;
+        if (off < 0x31d84f || off > 0x31dd24) continue;
+
+        uint64_t rax = g_singlestep_rax[si];
+        uint64_t rdx = g_singlestep_rdx[si];
+        uint64_t rcx = g_singlestep_rcx[si];
+        uint64_t r8  = g_singlestep_r8[si];
+        uint64_t r9  = g_singlestep_r9[si];
+        uint64_t r11 = g_singlestep_r11[si];
+        uint64_t efl = g_singlestep_eflags[si];
+        uint64_t efl_prev = si > 0 ? g_singlestep_eflags[si-1] : 0;
+
+        int zf = (efl >> 6) & 1, zf_p = (efl_prev >> 6) & 1;
+        int sf = (efl >> 7) & 1, cf = efl & 1, of = (efl >> 11) & 1;
+
+        // Detect register writes (compare with previous step)
+        uint64_t prev_rax = si > 0 ? g_singlestep_rax[si-1] : 0;
+        uint64_t prev_rdx = si > 0 ? g_singlestep_rdx[si-1] : 0;
+        uint64_t prev_rcx = si > 0 ? g_singlestep_rcx[si-1] : 0;
+
+        // Detect REGISTER changes
+        char reg_changes[256] = "";
+        if (rax != prev_rax) { char tmp[48]; snprintf(tmp, sizeof(tmp), " RAX:0x%lx->0x%lx", (unsigned long)prev_rax, (unsigned long)rax); strcat(reg_changes, tmp); }
+        if (rdx != prev_rdx) { char tmp[48]; snprintf(tmp, sizeof(tmp), " RDX:0x%lx->0x%lx", (unsigned long)prev_rdx, (unsigned long)rdx); strcat(reg_changes, tmp); }
+
+        // Detect EFFECT
+        const char* effect = "MOV/OTHER";
+        if (zf != zf_p) effect = zf ? "SET_ZF" : "CLEAR_ZF";
+        else if (sf != ((efl_prev>>7)&1)) effect = "SET_SF";
+        else if (rax > 0x7f0000000000ULL && rax < 0x800000000000ULL && prev_rax != rax) effect = "MAKE_STACK_PTR";
+        else if (rax >= (uintptr_t)imgb && rax < imgb + 0x2945000 && prev_rax != rax) effect = "MAKE_IMAGE_PTR";
+        else if (reg_changes[0] == 0) continue; // nothing changed → skip
+
+        // Only log steps with ZF changes or register writes
+        if (zf != zf_p || reg_changes[0] != 0) {
+            LOG_ERROR("  [S%04d] off=0x%lx ZF=%d(%s)%s", si, (unsigned long)off, zf,
+                     zf != zf_p ? (zf ? "0→1" : "1→0") : "  ",
+                     effect);
+            LOG_ERROR("    RAX=0x%lx RCX=0x%lx RDX=0x%lx R8=0x%lx R9=0x%lx R11=0x%lx EFL=%ld CF=%d SF=%d",
+                     (unsigned long)rax, (unsigned long)rcx, (unsigned long)rdx,
+                     (unsigned long)r8, (unsigned long)r9, (unsigned long)r11,
+                     (unsigned long)efl, cf, sf);
+            if (reg_changes[0]) {
+                LOG_ERROR("   %s", reg_changes);
+            }
+        }
+
+        prev_efl = efl;
+    }
+}
+
+static void print_stack_268_origin_trace(void) {
+    uintptr_t imgb = g_ss_image_base;
+    if (!imgb) return;
+
+    // Find step 20347 (or the step where off=0x31dc46)
+    int step_20347 = -1;
+    uintptr_t slot_addr = 0;
+    for (int si = 0; si < g_singlestep_count; si++) {
+        uintptr_t off = g_singlestep_rips[si] - imgb;
+        if (off == 0x31dc46) { step_20347 = si; break; }
+    }
+    if (step_20347 < 0 || step_20347 >= g_singlestep_count) {
+        LOG_ERROR("=== TRACE_STACK_268_ORIGIN: step 0x31dc46 not found ===");
+        return;
+    }
+
+    // Compute the stack slot address: RSP + 0x268 at step 20347
+    slot_addr = g_singlestep_rsp[step_20347] + 0x268;
+    uint64_t slot_value = *(uint64_t*)slot_addr;
+
+    LOG_ERROR("=== TRACE_STACK_268_ORIGIN ===");
+    LOG_ERROR("  fatal step=%d off=0x31dc46 slot_addr=0x%lx slot_value=0x%lx",
+             step_20347, (unsigned long)slot_addr, (unsigned long)slot_value);
+
+    // Scan backward from step_20347 to find who wrote to slot_addr
+    int writers = 0;
+    // Check register values before the fatal step: was slot_value in any reg?
+    LOG_ERROR("  Checking register sources before step %d...", step_20347);
+    for (int si = step_20347 - 1; si >= 0 && writers < 10; si--) {
+        uintptr_t rip = g_singlestep_rips[si];
+        uint64_t off = rip - imgb;
+        uint64_t rax = g_singlestep_rax[si];
+        uint64_t rcx = g_singlestep_rcx[si];
+        uint64_t rdx = g_singlestep_rdx[si];
+        uint64_t r8  = g_singlestep_r8[si];
+        uint64_t r9  = g_singlestep_r9[si];
+        uint64_t r11 = g_singlestep_r11[si];
+        uint64_t efl = g_singlestep_eflags[si];
+
+        // Check if any register holds the slot_value
+        if (rax == slot_value || rdx == slot_value || rcx == slot_value ||
+            r8 == slot_value || r9 == slot_value) {
+            writers++;
+            const char* which = (rax==slot_value?"RAX":rcx==slot_value?"RCX":rdx==slot_value?"RDX":r8==slot_value?"R8":"R9");
+            uint8_t ib[6] = {0};
+            if (rip + 6 <= imgb + 0x2945000) memcpy(ib, (void*)rip, 6);
+            int zf = (efl>>6)&1;
+            LOG_ERROR("  [WRITER %d] step=%d off=0x%lx bytes=%02x%02x%02x%02x%02x%02x %s=0x%lx ZF=%d",
+                     writers, si, (unsigned long)off, ib[0],ib[1],ib[2],ib[3],ib[4],ib[5],
+                     which, (unsigned long)(rax==slot_value?rax:rdx==slot_value?rdx:rcx==slot_value?rcx:r8==slot_value?r8:r9),
+                     zf);
+            // Also log full context for last writer (closest to step 20347)
+            if (writers == 1) {
+                LOG_ERROR("    FULL: RAX=0x%lx RCX=0x%lx RDX=0x%lx R8=0x%lx R9=0x%lx R11=0x%lx",
+                         (unsigned long)rax, (unsigned long)rcx, (unsigned long)rdx,
+                         (unsigned long)r8, (unsigned long)r9, (unsigned long)r11);
+                LOG_ERROR("    EFLAGS=0x%lx ZF=%d", (unsigned long)efl, zf);
+            }
+        }
+    }
+
+    if (writers == 0) {
+        LOG_ERROR("  Value 0x%lx NOT FOUND in any register trace before step 20347", (unsigned long)slot_value);
+        LOG_ERROR("  Value was written to [RSP+0x268] by an earlier step and never touched by registers");
+        LOG_ERROR("  or the value comes from a memory source (like KUSER or pool contents)");
+    }
+}
+
+static void print_rsp_12c_origin_trace(void) {
+    uintptr_t imgb = g_ss_image_base;
+    if (!imgb) return;
+
+    // Find step 20346 (TEST byte [RSP+0x12C], 0x02)
+    int step_20346 = -1;
+    for (int si = 0; si < g_singlestep_count; si++) {
+        uintptr_t off = g_singlestep_rips[si] - imgb;
+        if (off == 0x31dc3e) { step_20346 = si; break; }
+    }
+    if (step_20346 < 0) {
+        LOG_ERROR("=== TRACE_RSP_12C: step 0x31dc3e not found ===");
+        return;
+    }
+
+    uintptr_t slot_addr = g_singlestep_rsp[step_20346] + 0x12C;
+    uint64_t slot_val64 = *(uint64_t*)(slot_addr & ~7ULL);
+    uint8_t  byte_val   = *(uint8_t*)slot_addr;
+    int      bit1 = (byte_val >> 1) & 1;
+
+    LOG_ERROR("=== TRACE_RSP_12C (bit 1 = FAIL flag) ===");
+    LOG_ERROR("  step=20346 off=0x31dc3e slot=RSP+0x12C=0x%lx byte=0x%02x bit1=%d",
+             (unsigned long)slot_addr, byte_val, bit1);
+    LOG_ERROR("  Expected bit1=1 for SUCCESS path, got bit1=%d (FAIL path)", bit1);
+
+    // Scan backward from step_20346 to find the writer
+    LOG_ERROR("  Scanning backward for writers to 0x%lx...", (unsigned long)slot_addr);
+    int writers = 0;
+    // Check 100 steps back for register values that match the byte
+    uint64_t needle = byte_val;
+    for (int si = step_20346 - 1; si >= 0 && si >= step_20346 - 2000 && writers < 5; si--) {
+        uintptr_t rip = g_singlestep_rips[si];
+        uint64_t off = rip - imgb;
+        uint8_t ib[6] = {0};
+        if (rip + 6 <= imgb + 0x2945000) memcpy(ib, (void*)rip, 6);
+
+        // Check if instruction writes to slot_addr: MOV [RSP+0x12C], reg or similar
+        // Detect: 48 89 [modrm with RSP base] or 88 [modrm] (byte store)
+        // The VM stores bytes via 88 44 24 XX (MOV [RSP+XX], AL) or similar
+        if (ib[0] == 0x88 || ib[0] == 0x89 || (ib[0] == 0x48 && ib[1] == 0x89) || (ib[0] == 0x48 && ib[1] == 0x88)) {
+            int rex = (ib[0] == 0x48) ? 1 : 0;
+            uint8_t modrm = ib[rex + 1];
+            int mod = (modrm >> 6) & 3;
+            int rm  = modrm & 7;
+            if (rm == 4 && mod != 3) { // SIB present
+                if (rex + 2 + 2 <= 6) {
+                    // SIB byte: scale:index:base
+                    uint8_t sib = ib[rex + 2];
+                    int base = sib & 7;
+                    int disp_size = (mod == 1) ? 1 : (mod == 2) ? 4 : 0;
+                    if (base == 4) { // RSP as base
+                        int32_t disp = 0;
+                        if (disp_size == 1) disp = (int8_t)ib[rex + 3];
+                        else if (disp_size == 4) memcpy(&disp, ib + rex + 3, 4);
+                        // Check if the target address matches slot_addr
+                        if (disp == 0x12C) {
+                            writers++;
+                            LOG_ERROR("  [WRITER %d] step=%d off=0x%lx bytes=%02x%02x%02x%02x%02x%02x -> writes to RSP+0x12C",
+                                     writers, si, (unsigned long)off,
+                                     ib[0],ib[1],ib[2],ib[3],ib[4],ib[5]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also check if needle value appears in a register
+        if (g_singlestep_rax[si] == needle || g_singlestep_rbx[si] == needle ||
+            g_singlestep_rcx[si] == needle || g_singlestep_rdx[si] == needle) {
+            // Found! This is a candidate for the source
+            writers++;
+            const char* which = (g_singlestep_rax[si]==needle?"RAX":
+                                g_singlestep_rbx[si]==needle?"RBX":
+                                g_singlestep_rcx[si]==needle?"RCX":"RDX");
+            LOG_ERROR("  [REG_HOLD %d] step=%d off=0x%lx %s=0x%lx (byte %d)  bytes=%02x%02x%02x%02x%02x%02x",
+                     writers, si, (unsigned long)off, which,
+                     (unsigned long)g_singlestep_rax[si], byte_val,
+                     ib[0],ib[1],ib[2],ib[3],ib[4],ib[5]);
+        }
+    }
+
+    if (writers == 0) {
+        LOG_ERROR("  No writer found in 2000-step backward scan.");
+        LOG_ERROR("  Checking if value originates from a STUB return or KUSER/pool...");
+    }
 }
 
 int main(void) {
@@ -3457,6 +3796,9 @@ int main(void) {
         }
 
         print_libc_escape_diagnostic(&img, rip, (uintptr_t)g_crash_info.FaultAddress);
+        print_vm_micro_op_effect_trace();
+        print_stack_268_origin_trace();
+        print_rsp_12c_origin_trace();
         print_singlestep_results();
         dump_pool_and_caller_context();
         print_branch_analysis();

@@ -32,6 +32,7 @@ int pe_apply_relocations(PE_IMAGE* image);
  * @brief Resolve a IAT (Import Address Table).
  */
 int pe_resolve_imports(PE_IMAGE* image);
+int pe_resolve_delay_imports(PE_IMAGE* image);
 
 void pe_scan_and_remap_absolute_refs(PE_IMAGE* image);
 void pe_absref_diag_scan_text(PE_IMAGE* image, uintptr_t crash_fault_addr, uintptr_t crash_rip);

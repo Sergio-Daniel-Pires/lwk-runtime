@@ -3,7 +3,10 @@
 #include "driver/log.h"
 #include <string.h>
 #include <stdlib.h>
+#include "trace/trace_dfg.h"
 #include <stdarg.h>
+
+extern int g_dfg_enabled;
 
 #define RUNTIME_FORMAT_MAX 4096
 #define RUNTIME_OUTPUT_MAX 8192
@@ -299,6 +302,17 @@ int vswprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, m
     LOG_INFO("[vswprintf_s] buf=%p size=%zu fmt='%s' arg0=0x%llx caller=%p",
              (void*)buffer, sizeOfBuffer, fmt_preview, arg0, caller);
 
+    if (g_dfg_enabled) {
+        if (arg0 == 0xE0000050ULL || arg0 == 0xE000006BULL || arg0 == 0xE000006CULL ||
+            arg0 == 0x1000004AULL || arg0 == 0x1000004EULL) {
+            char dlbl[128]; snprintf(dlbl, sizeof(dlbl), "VANGUARD_LOG arg=0x%llX", arg0);
+            char dd[256]; snprintf(dd, sizeof(dd), "fmt='%s' caller=%p", fmt_preview, caller);
+            uint64_t n = dfg_add_node(DFG_NODE_LOG, 0, 0, dlbl, arg0, dd);
+            (void)n;
+            dfg_track_semantic_node(n);
+        }
+    }
+
     if (arg0 == 0xE000006BULL || arg0 == 0x1000004AULL || arg0 == 0x1000004EULL) {
         fprintf(stderr, "[SWPRINTF_STATUS] value=0x%llx caller=%p fmt='%s'\n",
                 arg0, caller, fmt_preview);
@@ -332,11 +346,53 @@ int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ..
 
     char fmt_preview[256];
     w16_format_preview(format, fmt_preview, sizeof(fmt_preview));
+
+    // Clamp garbage sizes: w16_vformat_minimal will crash with 14EB sizes
+    if (sizeOfBuffer > 0x100000) {
+        sizeOfBuffer = 0; // will cause ret=-1 or empty output
+    }
+
     LOG_INFO("[swprintf_s] buf=%p size=%zu fmt='%s' R8=0x%lx R9=0x%lx",
              (void*)buffer, sizeOfBuffer, fmt_preview, (unsigned long)r8_val, (unsigned long)r9_val);
 
+    // Translate kernel pool addresses to host backing memory
+    extern void* pool_kernel_translate(void* addr);
+    void* translated_buf = pool_kernel_translate(buffer);
+    if (translated_buf != buffer) {
+        LOG_INFO("[POOL_KERNEL_BUF] buf translation: %p -> %p", (void*)buffer, translated_buf);
+        buffer = (uint16_t*)translated_buf;
+    }
+
     ms_va_list args;
     __builtin_ms_va_start(args, format);
+
+    // Detect Logs path formatting before any potential crash in format
+    if (strstr(fmt_preview, "Logs") || strstr(fmt_preview, "logs")) {
+        LOG_ERROR("[LOGGING_PRE] fmt='%s' buf=%p size=0x%zx arg_r8=0x%lx arg_r9=0x%lx",
+                 fmt_preview, (void*)buffer, sizeOfBuffer, (unsigned long)r8_val, (unsigned long)r9_val);
+        uintptr_t a[5] = {0};
+        if (args) {
+            for (int ai = 0; ai < 5; ai++)
+                a[ai] = ((uintptr_t*)args)[ai];
+        }
+        LOG_ERROR("  args[0-4]: 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx",
+                 (unsigned long)a[0], (unsigned long)a[1], (unsigned long)a[2],
+                 (unsigned long)a[3], (unsigned long)a[4]);
+        for (int ai = 0; ai < 5; ai++) {
+            uintptr_t av = a[ai];
+            if (av > 0x10000 && av < 0x800000000000ULL) {
+                const char* s = (const char*)av;
+                int printable = 1;
+                for (int j = 0; j < 64 && s[j]; j++)
+                    if (s[j] < 32 || s[j] > 126) { printable = 0; break; }
+                if (printable) LOG_ERROR("  arg%d='%s'", ai+1, s);
+                else LOG_ERROR("  arg%d=0x%lx [encrypted/garbage]", ai+1, (unsigned long)av);
+            } else {
+                LOG_ERROR("  arg%d=0x%lx [invalid]", ai+1, (unsigned long)av);
+            }
+        }
+    }
+
     int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, args);
     __builtin_ms_va_end(args);
 
@@ -347,6 +403,48 @@ int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ..
             log_line[lp++] = (buffer[i] < 0x7f && buffer[i] >= 0x20) ? (char)buffer[i] : '?';
         log_line[lp] = 0;
         fprintf(stderr, "[VANGUARD_LOG] %s\n", log_line);
+    }
+
+    // Detect and log the Logs path formatting (happens 96 times in loop)
+    if (strstr(fmt_preview, "\\Logs\\")) {
+        size_t buf_check = (sizeOfBuffer < 512) ? sizeOfBuffer : 0;
+        char line[512] = "";
+        for (size_t i = 0; i < buf_check; i++)
+            line[i] = (buffer[i] >= 32 && buffer[i] < 127) ? (char)buffer[i] : '.';
+        line[buf_check] = 0;
+        
+        // Log va_args if accessible (first 5 %s args)
+        __builtin_ms_va_start(args, format);
+        uintptr_t a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0;
+        a1 = __builtin_va_arg(args, uintptr_t);
+        a2 = __builtin_va_arg(args, uintptr_t);
+        a3 = __builtin_va_arg(args, uintptr_t);
+        a4 = __builtin_va_arg(args, uintptr_t);
+        a5 = __builtin_va_arg(args, uintptr_t);
+        __builtin_ms_va_end(args);
+
+        LOG_ERROR("[LOGGING_LOOP_DETAIL] fmt='%s' ret=%d size=0x%zx buf='%s'",
+                 fmt_preview, ret, sizeOfBuffer, line);
+        LOG_ERROR("  args: a1=0x%lx a2=0x%lx a3=0x%lx a4=0x%lx a5=0x%lx",
+                 (unsigned long)a1, (unsigned long)a2, (unsigned long)a3,
+                 (unsigned long)a4, (unsigned long)a5);
+
+        // Check if args are valid strings
+        for (int ai = 0; ai < 5; ai++) {
+            uintptr_t a = (ai==0?a1:ai==1?a2:ai==2?a3:ai==3?a4:a5);
+            if (a > 0x10000 && a < 0x800000000000ULL) {
+                const char* s = (const char*)a;
+                int printable = 1;
+                for (int j = 0; j < 64 && s[j]; j++)
+                    if (s[j] < 32 || s[j] > 126) { printable = 0; break; }
+                if (printable)
+                    LOG_ERROR("  arg%d='%s'", ai+1, s);
+                else
+                    LOG_ERROR("  arg%d=0x%lx (not printable)", ai+1, (unsigned long)a);
+            } else {
+                LOG_ERROR("  arg%d=0x%lx (invalid ptr)", ai+1, (unsigned long)a);
+            }
+        }
     }
 
     char out_preview[256];
@@ -363,6 +461,25 @@ int _vsnwprintf(uint16_t* buffer, size_t count, const uint16_t* format, ms_va_li
     char fmt_preview[256];
     w16_format_preview(format, fmt_preview, sizeof(fmt_preview));
     LOG_INFO("[_vsnwprintf] buf=%p count=%zu fmt='%s'", (void*)buffer, count, fmt_preview);
+
+    // Catch C0000365 trace
+    if (args && fmt_preview[0] == '%' && (fmt_preview[1] == 'X' || fmt_preview[1] == 'x')) {
+        uintptr_t first_arg = *(uintptr_t*)args;
+        if (first_arg == 0xC0000365ULL || first_arg == 0xC0000365) {
+            void* caller2 = __builtin_return_address(0);
+            LOG_ERROR("[C0000365_TRACE] _vsnwprintf fmt='%s' first_arg=0x%lx buf=%p count=%zu caller=%p",
+                      fmt_preview, (unsigned long)first_arg, (void*)buffer, count, caller2);
+
+            if (g_dfg_enabled) {
+                uint64_t n = dfg_add_node(DFG_NODE_STATUS, 0, 0,
+                                          "STATUS C0000365 (Vanguard log)",
+                                          0xC0000365ULL,
+                                          "formatted by _vsnwprintf as '%X?'");
+                (void)n;
+                dfg_track_semantic_node(n);
+            }
+        }
+    }
 
     int ret = w16_vformat_minimal((WCHAR16*)buffer, count, (const WCHAR16*)format, args);
 

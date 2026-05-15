@@ -37,4 +37,10 @@ __attribute__((ms_abi)) void KeInitializeMutex(void* Mutex, unsigned long Level)
 __attribute__((ms_abi)) unsigned long KeReleaseMutex(void* Mutex, int Wait);
 __attribute__((ms_abi)) void KeInitializeMutant(void* Mutant, int InitialOwner);
 
+__attribute__((ms_abi)) void KeInitializeApc(void* Apc, void* Thread,
+    unsigned char Environment, void* KernelRoutine, void* RundownRoutine,
+    void* NormalRoutine, unsigned char ApcMode, void* NormalContext);
+__attribute__((ms_abi)) int KeInsertQueueApc(void* Apc, void* SystemArgument1,
+    void* SystemArgument2, unsigned char PriorityBoost);
+
 #endif
