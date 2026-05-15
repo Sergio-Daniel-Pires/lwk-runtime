@@ -7,6 +7,118 @@
 #include <string.h>
 #include <stdio.h>
 
+// === MINIMAL IN-MEMORY FILESYSTEM ===
+
+#define FS_MAX_FILES 32
+#define FS_PATH_MAX 512
+
+typedef struct {
+    char path[FS_PATH_MAX];
+    uint8_t* data;
+    size_t size;
+    size_t capacity;
+    int exists;
+} FS_FILE;
+
+typedef struct {
+    uint64_t handle_id;
+    FS_FILE* file;
+    size_t offset;
+    char path[FS_PATH_MAX];
+} FS_HANDLE;
+
+static FS_FILE g_fs_files[FS_MAX_FILES];
+static int g_fs_file_count = 0;
+static FS_HANDLE* g_fs_handles[256];
+static uint64_t g_fs_next_handle = 0x1000;
+static char g_fs_last_write_path[FS_PATH_MAX];
+static uint8_t g_fs_last_write_data[4096];
+static size_t g_fs_last_write_size = 0;
+
+static FS_FILE* fs_find_file(const char* path) {
+    for (int i = 0; i < g_fs_file_count; i++)
+        if (g_fs_files[i].exists && strcmp(g_fs_files[i].path, path) == 0)
+            return &g_fs_files[i];
+    return NULL;
+}
+
+static FS_FILE* fs_create_file(const char* path) {
+    if (g_fs_file_count >= FS_MAX_FILES) return NULL;
+    FS_FILE* f = &g_fs_files[g_fs_file_count++];
+    strncpy(f->path, path, FS_PATH_MAX - 1);
+    f->data = NULL;
+    f->size = 0;
+    f->capacity = 0;
+    f->exists = 1;
+    return f;
+}
+
+static FS_FILE* fs_open_or_create(const char* path, int* created) {
+    FS_FILE* f = fs_find_file(path);
+    if (f) { if (created) *created = 0; return f; }
+    f = fs_create_file(path);
+    if (f && created) *created = 1;
+    return f;
+}
+
+static uint64_t fs_alloc_handle(FS_FILE* file, const char* path) {
+    uint64_t hid = g_fs_next_handle++;
+    for (int i = 0; i < 256; i++) {
+        if (!g_fs_handles[i]) {
+            g_fs_handles[i] = calloc(1, sizeof(FS_HANDLE));
+            g_fs_handles[i]->handle_id = hid;
+            g_fs_handles[i]->file = file;
+            g_fs_handles[i]->offset = 0;
+            strncpy(g_fs_handles[i]->path, path, FS_PATH_MAX - 1);
+            return hid;
+        }
+    }
+    return 0;
+}
+
+static FS_HANDLE* fs_lookup_handle(uint64_t hid) {
+    for (int i = 0; i < 256; i++)
+        if (g_fs_handles[i] && g_fs_handles[i]->handle_id == hid)
+            return g_fs_handles[i];
+    return NULL;
+}
+
+static void fs_free_handle(uint64_t hid) {
+    for (int i = 0; i < 256; i++) {
+        if (g_fs_handles[i] && g_fs_handles[i]->handle_id == hid) {
+            free(g_fs_handles[i]);
+            g_fs_handles[i] = NULL;
+            return;
+        }
+    }
+}
+
+static void fs_write_data(FS_FILE* file, const uint8_t* buf, size_t len) {
+    if (!file || !buf || len == 0) return;
+    size_t needed = file->size + len;
+    if (needed > file->capacity) {
+        size_t new_cap = needed + 4096;
+        uint8_t* nd = realloc(file->data, new_cap);
+        if (!nd) return;
+        file->data = nd;
+        file->capacity = new_cap;
+    }
+    memcpy(file->data + file->size, buf, len);
+    file->size += len;
+}
+
+static size_t fs_read_data(FS_FILE* file, FS_HANDLE* h, uint8_t* buf, size_t len) {
+    if (!file || !h || !buf) return 0;
+    if (h->offset >= file->size) return 0;
+    size_t avail = file->size - h->offset;
+    size_t to_read = len < avail ? len : avail;
+    memcpy(buf, file->data + h->offset, to_read);
+    h->offset += to_read;
+    return to_read;
+}
+
+// === STUBS ===
+
 __attribute__((ms_abi))
 NTSTATUS ZwClose(void* Handle) {
     runtime_trace_stub_call("ZwClose");
@@ -18,6 +130,7 @@ NTSTATUS ZwClose(void* Handle) {
     }
 
     lwk_object_table_close_handle((uint64_t)Handle);
+    fs_free_handle((uint64_t)Handle);
     return STATUS_SUCCESS;
 }
 
@@ -40,23 +153,38 @@ NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
     (void)ApcContext; (void)ByteOffset; (void)Key;
 
     unsigned long actual = 0;
-    if (Buffer && Length >= 52) {
+
+    // FS-based read
+    FS_HANDLE* fh = fs_lookup_handle((uintptr_t)Handle);
+    if (fh && fh->file && fh->file->exists && fh->file->size > 0) {
+        unsigned long req_len = Length & 0xFFFFFFFF;
+        if (req_len > 0 && Buffer) {
+            actual = fs_read_data(fh->file, fh, (uint8_t*)Buffer, req_len);
+        }
+    } else if (fh && fh->file && fh->file->size == 0) {
+        actual = 0;
+    } else {
+        // Fallback: return minimal payload for unregistered handles
+        unsigned long req_len = Length & 0xFFFFFFFF;
         actual = 52;
-        memset(Buffer, 0, actual);
-        ((uint8_t*)Buffer)[0] = 0x2c;  // header matching write format
-    } else if (Buffer && Length > 0) {
-        actual = Length < 64 ? Length : 64;
-        memset(Buffer, 0, actual);
+        if (Buffer && req_len >= 52) {
+            memset(Buffer, 0, actual);
+            ((uint8_t*)Buffer)[0] = 0x2c;
+        } else if (Buffer && req_len > 0) {
+            actual = req_len < 64 ? req_len : 64;
+            memset(Buffer, 0, actual);
+        }
     }
 
     if (IoStatusBlock) {
         uintptr_t* iob = (uintptr_t*)IoStatusBlock;
         iob[0] = 0;         // STATUS_SUCCESS
-        iob[1] = actual;    // bytes read
+        iob[1] = actual;
     }
 
-    fprintf(stderr, "[ZwReadFile] h=0x%lx len=%lu => Info=%lu\n",
-            (unsigned long)(uintptr_t)Handle, Length, actual);
+    fprintf(stderr, "[ZwReadFile] h=0x%lx actual=%lu file_sz=%zu\n",
+            (unsigned long)(uintptr_t)Handle, actual,
+            fh && fh->file ? fh->file->size : 0UL);
     return STATUS_SUCCESS;
 }
 
@@ -70,52 +198,22 @@ NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
     (void)Event; (void)ApcRoutine;
     (void)ApcContext; (void)ByteOffset; (void)Key;
 
-    if (IoStatusBlock) {
-        uintptr_t* iob = (uintptr_t*)IoStatusBlock;
-        uintptr_t status_before = iob[0];
-        uintptr_t info_before  = iob[1];
-        iob[0] = 0;             // STATUS_SUCCESS
-        iob[1] = (uintptr_t)Length; // Information = bytes written
-        fprintf(stderr, "[ZwWriteFile] IO_STATUS_BLOCK at %p: Status %p→0 Info %p→%lu\n",
-                IoStatusBlock, (void*)status_before, (void*)info_before, Length);
-    } else {
-        fprintf(stderr, "[ZwWriteFile] IO_STATUS_BLOCK = NULL\n");
+    // FS-based write
+    unsigned long actual_len = Length & 0xFFFFFFFF;
+    FS_HANDLE* fh = fs_lookup_handle((uintptr_t)Handle);
+    if (fh && fh->file && Buffer && actual_len > 0) {
+        fs_write_data(fh->file, (const uint8_t*)Buffer, actual_len);
     }
 
-    if (Buffer && Length > 0 && Length < 4096) {
-        const unsigned char* b = (const unsigned char*)Buffer;
-        int is_text = 1;
-        for (unsigned long i = 0; i < Length && i < 128; i++) {
-            if (b[i] < 0x20 && b[i] != 0x0a && b[i] != 0x0d && b[i] != 0x09) {
-                is_text = 0; break;
-            }
-        }
-        if (is_text) {
-            char preview[512]; size_t p = 0;
-            for (unsigned long i = 0; i < Length && p < 500; i++)
-                preview[p++] = (b[i] >= 0x20 && b[i] < 0x7f) ? b[i] : (b[i] == 0x0a ? '\n' : '.');
-            preview[p] = 0;
-            fprintf(stderr, "[ZwWriteFile] TEXT handle=0x%lx len=%lu: %s\n",
-                    (unsigned long)(uintptr_t)Handle, Length, preview);
-        }
-        char hex_buf[256];
-        size_t off = 0;
-        for (unsigned long i = 0; i < Length && i < 64; i++)
-            off += snprintf(hex_buf + off, sizeof(hex_buf) - off, "%02x", b[i]);
-        LOG_INFO("[ZwWriteFile] handle=0x%lx len=%lu buf=%.80s", (unsigned long)(uintptr_t)Handle, Length, hex_buf);
-        if (Length >= 2 && Length < 64) {
-            int is_ascii = 1;
-            for (unsigned long i = 0; i < Length; i++) {
-                if (b[i] < 0x20 && b[i] != 0x0a && b[i] != 0x0d) { is_ascii = 0; break; }
-            }
-            char txt[128]; size_t t = 0;
-            for (unsigned long i = 0; i < Length && t < sizeof(txt)-1; i++)
-                txt[t++] = (b[i] >= 0x20 && b[i] < 0x7f) ? b[i] : '.';
-            txt[t] = 0;
-            if (is_ascii) fprintf(stderr, "[ZwWriteFile] ASCII: %s\n", txt);
-            else fprintf(stderr, "[ZwWriteFile] BINARY (non-printable)\n");
-        }
+    if (IoStatusBlock) {
+        uintptr_t* iob = (uintptr_t*)IoStatusBlock;
+        iob[0] = 0;         // STATUS_SUCCESS
+        iob[1] = actual_len;
     }
+
+    fprintf(stderr, "[ZwWriteFile] h=0x%lx len=%lu fs_sz=%zu\n",
+            (unsigned long)(uintptr_t)Handle, actual_len,
+            fh && fh->file ? fh->file->size : 0UL);
     return STATUS_SUCCESS;
 }
 
@@ -197,6 +295,29 @@ NTSTATUS IoCreateFileEx(
     }
 
     *FileHandle = (void*)handle_val;
+
+    // Register in minimal FS model: extract path from OBJECT_ATTRIBUTES
+    {
+        char path[256] = "?";
+        if (ObjectAttributes) {
+            void* on = *(void**)((uint8_t*)ObjectAttributes + 0x10);
+            if (on) {
+                uint16_t ul = *(uint16_t*)((uint8_t*)on + 0);
+                void* ub = *(void**)((uint8_t*)on + 8);
+                if (ub && ul > 0 && ul < 512) {
+                    int pi = 0;
+                    const uint16_t* wb = (const uint16_t*)ub;
+                    for (int i = 0; i < (int)(ul/2) && pi < 250; i++)
+                        path[pi++] = (wb[i] >= 32 && wb[i] < 127) ? (char)wb[i] : '?';
+                    path[pi] = 0;
+                }
+            }
+        }
+        int created = 0;
+        FS_FILE* ff = fs_open_or_create(path, &created);
+        if (ff) fs_alloc_handle(ff, path);
+        fprintf(stderr, "[FS] open path='%s' handle=0x%lx created=%d\n", path, handle_val, created);
+    }
 
     if (IoStatusBlock) {
         uintptr_t* iob = (uintptr_t*)IoStatusBlock;
