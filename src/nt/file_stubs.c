@@ -83,6 +83,20 @@ static FS_HANDLE* fs_lookup_handle(uint64_t hid) {
     return NULL;
 }
 
+static uint64_t fs_register_handle(uint64_t hid, FS_FILE* file, const char* path) {
+    for (int i = 0; i < 256; i++) {
+        if (!g_fs_handles[i]) {
+            g_fs_handles[i] = calloc(1, sizeof(FS_HANDLE));
+            g_fs_handles[i]->handle_id = hid;
+            g_fs_handles[i]->file = file;
+            g_fs_handles[i]->offset = 0;
+            strncpy(g_fs_handles[i]->path, path, FS_PATH_MAX - 1);
+            return hid;
+        }
+    }
+    return 0;
+}
+
 static void fs_free_handle(uint64_t hid) {
     for (int i = 0; i < 256; i++) {
         if (g_fs_handles[i] && g_fs_handles[i]->handle_id == hid) {
@@ -156,6 +170,15 @@ NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
 
     // FS-based read
     FS_HANDLE* fh = fs_lookup_handle((uintptr_t)Handle);
+    // PERSISTENCE BRIDGE: if reading vgkbootstatus.dat (0x1008), echo content
+    // from the log file (0x1004) to simulate previous-boot state
+    if ((uintptr_t)Handle == 0x1008) {
+        FS_HANDLE* log_fh = fs_lookup_handle(0x1004);
+        if (log_fh && log_fh->file && log_fh->file->size > 0) {
+            fh = log_fh;  // read from log file as if it's bootstatus
+            fprintf(stderr, "[FS:BOOTSTATUS] echoing log file content (%zu bytes)\n", log_fh->file->size);
+        }
+    }
     if (fh && fh->file && fh->file->exists && fh->file->size > 0) {
         unsigned long req_len = Length & 0xFFFFFFFF;
         if (req_len > 0 && Buffer) {
@@ -204,6 +227,9 @@ NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
     if (fh && fh->file && Buffer && actual_len > 0) {
         fs_write_data(fh->file, (const uint8_t*)Buffer, actual_len);
     }
+    fprintf(stderr, "[ZwWriteFile] h=0x%lx len=%lu fs_sz=%zu fh=%p\n",
+            (unsigned long)(uintptr_t)Handle, actual_len,
+            fh && fh->file ? fh->file->size : 0UL, (void*)fh);
 
     if (IoStatusBlock) {
         uintptr_t* iob = (uintptr_t*)IoStatusBlock;
@@ -315,7 +341,7 @@ NTSTATUS IoCreateFileEx(
         }
         int created = 0;
         FS_FILE* ff = fs_open_or_create(path, &created);
-        if (ff) fs_alloc_handle(ff, path);
+        if (ff) fs_register_handle(handle_val, ff, path);
         fprintf(stderr, "[FS] open path='%s' handle=0x%lx created=%d\n", path, handle_val, created);
     }
 
