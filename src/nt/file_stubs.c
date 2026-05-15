@@ -83,13 +83,26 @@ NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
     }
 
     if (Buffer && Length > 0 && Length < 4096) {
+        const unsigned char* b = (const unsigned char*)Buffer;
+        int is_text = 1;
+        for (unsigned long i = 0; i < Length && i < 128; i++) {
+            if (b[i] < 0x20 && b[i] != 0x0a && b[i] != 0x0d && b[i] != 0x09) {
+                is_text = 0; break;
+            }
+        }
+        if (is_text) {
+            char preview[512]; size_t p = 0;
+            for (unsigned long i = 0; i < Length && p < 500; i++)
+                preview[p++] = (b[i] >= 0x20 && b[i] < 0x7f) ? b[i] : (b[i] == 0x0a ? '\n' : '.');
+            preview[p] = 0;
+            fprintf(stderr, "[ZwWriteFile] TEXT handle=0x%lx len=%lu: %s\n",
+                    (unsigned long)(uintptr_t)Handle, Length, preview);
+        }
         char hex_buf[256];
         size_t off = 0;
-        const unsigned char* b = (const unsigned char*)Buffer;
-        for (unsigned long i = 0; i < Length && i < 64; i++) {
+        for (unsigned long i = 0; i < Length && i < 64; i++)
             off += snprintf(hex_buf + off, sizeof(hex_buf) - off, "%02x", b[i]);
-        }
-        fprintf(stderr, "[ZwWriteFile] handle=0x%lx len=%lu hex=%.80s\n", (unsigned long)(uintptr_t)Handle, Length, hex_buf);
+        LOG_INFO("[ZwWriteFile] handle=0x%lx len=%lu buf=%.80s", (unsigned long)(uintptr_t)Handle, Length, hex_buf);
         if (Length >= 2 && Length < 64) {
             int is_ascii = 1;
             for (unsigned long i = 0; i < Length; i++) {
@@ -99,7 +112,8 @@ NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
             for (unsigned long i = 0; i < Length && t < sizeof(txt)-1; i++)
                 txt[t++] = (b[i] >= 0x20 && b[i] < 0x7f) ? b[i] : '.';
             txt[t] = 0;
-            fprintf(stderr, "[ZwWriteFile] %s: %s\n", is_ascii ? "ASCII" : "BINARY", txt);
+            if (is_ascii) fprintf(stderr, "[ZwWriteFile] ASCII: %s\n", txt);
+            else fprintf(stderr, "[ZwWriteFile] BINARY (non-printable)\n");
         }
     }
     return STATUS_SUCCESS;

@@ -228,6 +228,8 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
         while (format[i] >= '0' && format[i] <= '9') { width = width * 10 + (format[i] - '0'); i++; }
         if (format[i] == 'h') { length_h = 1; i++; }
         else if (format[i] == 'l') { i++; if (format[i] == 'l') { length_ll = 1; i++; } else { length_l = 1; } }
+        // Windows %I64 / %I32 length modifiers
+        else if (format[i] == 'I') { i++; if (format[i] == '6' && format[i+1] == '4') { length_ll = 1; i += 2; } else if (format[i] == '3' && format[i+1] == '2') { length_l = 1; i += 2; } }
 
         uint16_t spec = format[i];
         if (spec == 0) break;
@@ -284,9 +286,34 @@ int vswprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, m
 
     char fmt_preview[256];
     w16_format_preview(format, fmt_preview, sizeof(fmt_preview));
-    LOG_INFO("[vswprintf_s] buf=%p size=%zu fmt='%s'", (void*)buffer, sizeOfBuffer, fmt_preview);
 
+    unsigned long long arg0 = 0;
+    if (fmt_preview[0] == '%') {
+        ms_va_list sniff;
+        __builtin_ms_va_copy(sniff, args);
+        arg0 = __builtin_va_arg(sniff, unsigned long long);
+        __builtin_ms_va_end(sniff);
+    }
+
+    void* caller = __builtin_return_address(0);
+    LOG_INFO("[vswprintf_s] buf=%p size=%zu fmt='%s' arg0=0x%llx caller=%p",
+             (void*)buffer, sizeOfBuffer, fmt_preview, arg0, caller);
+
+    if (arg0 == 0xE000006BULL || arg0 == 0x1000004AULL || arg0 == 0x1000004EULL) {
+        fprintf(stderr, "[SWPRINTF_STATUS] value=0x%llx caller=%p fmt='%s'\n",
+                arg0, caller, fmt_preview);
+    }
+
+    // For E000006B, also dump the full output buffer (the formatted log line)
     int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, args);
+
+    if (arg0 == 0xE000006BULL || arg0 == 0x1000004AULL || arg0 == 0x1000004EULL) {
+        char log_line[512]; int lp = 0;
+        for (size_t i = 0; i < (size_t)ret && lp < 500; i++)
+            log_line[lp++] = (buffer[i] < 0x7f && buffer[i] >= 0x20) ? (char)buffer[i] : '?';
+        log_line[lp] = 0;
+        fprintf(stderr, "[SWPRINTF_STATUS] full_output='%s'\n", log_line);
+    }
 
     char out_preview[256];
     w16_format_preview(buffer, out_preview, sizeof(out_preview));
@@ -296,17 +323,31 @@ int vswprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, m
 
 __attribute__((ms_abi))
 int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ...) {
+    uintptr_t r9_val, r8_val;
+    __asm__ volatile("mov %%r9, %0" : "=r"(r9_val));
+    __asm__ volatile("mov %%r8, %0" : "=r"(r8_val));
+
     if (!buffer || sizeOfBuffer == 0) return 22;
     if (!format) return 22;
 
     char fmt_preview[256];
     w16_format_preview(format, fmt_preview, sizeof(fmt_preview));
-    LOG_INFO("[swprintf_s] buf=%p size=%zu fmt='%s'", (void*)buffer, sizeOfBuffer, fmt_preview);
+    LOG_INFO("[swprintf_s] buf=%p size=%zu fmt='%s' R8=0x%lx R9=0x%lx",
+             (void*)buffer, sizeOfBuffer, fmt_preview, (unsigned long)r8_val, (unsigned long)r9_val);
 
     ms_va_list args;
     __builtin_ms_va_start(args, format);
     int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, args);
     __builtin_ms_va_end(args);
+
+    // Dump full log line for status-related messages
+    if (strstr(fmt_preview, "%s") && strstr(fmt_preview, "[!]")) {
+        char log_line[600]; int lp = 0;
+        for (size_t i = 0; i < (size_t)ret && lp < 590; i++)
+            log_line[lp++] = (buffer[i] < 0x7f && buffer[i] >= 0x20) ? (char)buffer[i] : '?';
+        log_line[lp] = 0;
+        fprintf(stderr, "[VANGUARD_LOG] %s\n", log_line);
+    }
 
     char out_preview[256];
     w16_format_preview(buffer, out_preview, sizeof(out_preview));

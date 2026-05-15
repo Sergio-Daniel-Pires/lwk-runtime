@@ -2527,6 +2527,66 @@ static void print_dispatch_and_escape_analysis(void) {
     }
 }
 
+static void print_status_value_trace(void) {
+    uintptr_t image_base = g_ss_image_base;
+    uintptr_t image_end   = g_ss_image_end;
+
+    static const uintptr_t targets[3] = { 0xE000006B, 0x1000004A, 0x1000004E };
+    static const char* target_names[3] = { "E000006B", "1000004A", "1000004E" };
+
+    LOG_ERROR("=== STATUS VALUE TRACE ===");
+    for (int t = 0; t < 3; t++) {
+        uintptr_t target = targets[t];
+        int found = 0;
+
+        for (int si = 0; si < g_singlestep_count && !found; si++) {
+            if (g_singlestep_rax[si] == target ||
+                g_singlestep_rcx[si] == target ||
+                g_singlestep_rdx[si] == target ||
+                g_singlestep_r8[si]  == target ||
+                g_singlestep_r9[si]  == target ||
+                g_singlestep_r10[si] == target ||
+                g_singlestep_r11[si] == target) {
+
+                const char* reg = "";
+                if (g_singlestep_rax[si] == target) reg = "RAX";
+                else if (g_singlestep_rcx[si] == target) reg = "RCX";
+                else if (g_singlestep_rdx[si] == target) reg = "RDX";
+                else if (g_singlestep_r8[si] == target) reg = "R8";
+                else if (g_singlestep_r9[si] == target) reg = "R9";
+                else if (g_singlestep_r10[si] == target) reg = "R10";
+                else if (g_singlestep_r11[si] == target) reg = "R11";
+
+                uintptr_t rip = g_singlestep_rips[si];
+                uintptr_t off = (rip >= image_base && rip < image_end) ? rip - image_base : 0;
+                LOG_ERROR("  %s first seen: step %d image+0x%lx reg=%s",
+                         target_names[t], si, (unsigned long)off, reg);
+                LOG_ERROR("    RAX=%016lx RCX=%016lx RDX=%016lx R8=%016lx R9=%016lx R10=%016lx R11=%016lx",
+                         (unsigned long)g_singlestep_rax[si],
+                         (unsigned long)g_singlestep_rcx[si],
+                         (unsigned long)g_singlestep_rdx[si],
+                         (unsigned long)g_singlestep_r8[si],
+                         (unsigned long)g_singlestep_r9[si],
+                         (unsigned long)g_singlestep_r10[si],
+                         (unsigned long)g_singlestep_r11[si]);
+                if (si > 0) {
+                    uintptr_t prv = g_singlestep_rips[si-1];
+                    if (prv >= image_base && prv < image_end) {
+                        uint8_t pb[8]; memcpy(pb, (void*)prv, sizeof(pb));
+                        uint64_t raw; memcpy(&raw, (void*)prv, sizeof(raw));
+                        LOG_ERROR("    prev: image+0x%lx raw=%016lx",
+                                 (unsigned long)(prv - image_base), (unsigned long)raw);
+                    }
+                }
+                found = 1;
+            }
+        }
+        if (!found) {
+            LOG_ERROR("  %s: NOT FOUND in trace registers", target_names[t]);
+        }
+    }
+}
+
 static void print_pre_vm_analysis(void) {
     uintptr_t image_base = g_ss_image_base;
     uintptr_t image_end   = g_ss_image_end;
@@ -3403,6 +3463,7 @@ int main(void) {
         print_cleanup_window_analysis();
         print_deep_vm_guard_rail_analysis();
         print_indirect_call_scan();
+        print_status_value_trace();
         print_dispatch_and_escape_analysis();
         print_vm_entry_analysis();
         print_check_and_dispatcher_analysis();
