@@ -177,7 +177,7 @@ unsigned KeDeregisterBugCheckReasonCallback(
     {
         void* ret = __builtin_return_address(0);
         uintptr_t addr = (uintptr_t)ret;
-        if (ret && g_bp_image_base && addr >= g_bp_image_base && addr < g_bp_image_end) {
+        if (!g_bp_installed && ret && g_bp_image_base && addr >= g_bp_image_base && addr < g_bp_image_end) {
             g_bp_return_addr = addr;
             g_bp_original_byte = *(uint8_t*)addr;
             *(uint8_t*)addr = 0xCC;

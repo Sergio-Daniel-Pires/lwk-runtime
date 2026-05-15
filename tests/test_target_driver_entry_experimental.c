@@ -123,6 +123,7 @@ static uintptr_t g_singlestep_r8[SINGLESTEP_MAX];
 static uintptr_t g_singlestep_r9[SINGLESTEP_MAX];
 static uintptr_t g_singlestep_r10[SINGLESTEP_MAX];
 static uintptr_t g_singlestep_r11[SINGLESTEP_MAX];
+static uint64_t g_singlestep_eflags[SINGLESTEP_MAX];
 static int g_singlestep_count = 0;
 static int g_singlestep_active = 0;
 static int g_singlestep_skip_first = 1;
@@ -166,6 +167,7 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
         g_singlestep_r9[g_singlestep_count]  = r[REG_R9];
         g_singlestep_r10[g_singlestep_count] = r[REG_R10];
         g_singlestep_r11[g_singlestep_count] = r[REG_R11];
+        g_singlestep_eflags[g_singlestep_count] = r[REG_EFL];
         g_singlestep_count++;
     }
 
@@ -505,6 +507,2013 @@ static void dump_pool_and_caller_context(void) {
     if (show_start < 0) LOG_ERROR("  (caller context steps not found in trace)");
 }
 
+typedef enum {
+    INS_CALL,
+    INS_JMP,
+    INS_JCC,
+    INS_RET,
+    INS_CMP,
+    INS_TEST,
+    INS_CMOVCC,
+    INS_SETCC,
+    INS_OTHER,
+} INS_KIND;
+
+static const char* ins_kind_name(INS_KIND k) {
+    switch (k) {
+        case INS_CALL:   return "CALL";
+        case INS_JMP:    return "JMP";
+        case INS_JCC:    return "Jcc";
+        case INS_RET:    return "RET";
+        case INS_CMP:    return "CMP";
+        case INS_TEST:   return "TEST";
+        case INS_CMOVCC: return "CMOVcc";
+        case INS_SETCC:  return "SETcc";
+        default:         return "?";
+    }
+}
+
+static const char* eflags_summary(uint64_t efl) {
+    static char buf[32];
+    buf[0] = (efl & 0x001) ? 'C' : 'c';
+    buf[1] = (efl & 0x040) ? 'Z' : 'z';
+    buf[2] = (efl & 0x080) ? 'S' : 's';
+    buf[3] = (efl & 0x800) ? 'O' : 'o';
+    buf[4] = 0;
+    return buf;
+}
+
+static int classify_insn(const uint8_t* bytes, size_t avail, INS_KIND* kind, int* len, const char** mnemonic) {
+    if (avail < 1) return 0;
+    uint8_t b0 = bytes[0];
+    int rex_off = 0;
+    *mnemonic = "?";
+
+    if (b0 >= 0x40 && b0 <= 0x4F && avail >= 2) { rex_off = 1; b0 = bytes[1]; }
+
+    if (b0 == 0xE8 && avail >= (size_t)(5 + rex_off))      { *kind = INS_CALL; *len = 5 + rex_off; *mnemonic = "CALL"; return 1; }
+    if (b0 == 0xE9 && avail >= (size_t)(5 + rex_off))      { *kind = INS_JMP;  *len = 5 + rex_off; *mnemonic = "JMP";  return 1; }
+    if (b0 == 0xEB && avail >= (size_t)(2 + rex_off))      { *kind = INS_JMP;  *len = 2 + rex_off; *mnemonic = "JMP";  return 1; }
+    if (b0 == 0xC3)                    { *kind = INS_RET;  *len = 1 + rex_off; *mnemonic = "RET";  return 1; }
+    if (b0 == 0xC2 && avail >= (size_t)(3 + rex_off))      { *kind = INS_RET;  *len = 3 + rex_off; *mnemonic = "RET";  return 1; }
+
+    if (b0 == 0xFF && avail >= (size_t)(2 + rex_off)) {
+        int reg = (bytes[1 + rex_off] >> 3) & 7;
+        int amod = (bytes[1 + rex_off] >> 6) & 3;
+        int arm  = bytes[1 + rex_off] & 7;
+        int ilen = 2 + rex_off;
+        if (amod == 1) ilen += 1;
+        else if (amod == 2 || (amod == 0 && arm == 5)) ilen += 4;
+        if (reg == 4)      { *kind = INS_JMP;  *len = ilen; *mnemonic = "JMP*"; return 1; }
+        if (reg == 2)      { *kind = INS_CALL; *len = ilen; *mnemonic = "CALL*";return 1; }
+    }
+
+    if (b0 >= 0x70 && b0 <= 0x7F && avail >= (size_t)(2 + rex_off)) {
+        static const char* jcc_names[16] = {"JO","JNO","JB","JNB","JZ","JNZ","JBE","JA","JS","JNS","JP","JNP","JL","JGE","JLE","JG"};
+        *kind = INS_JCC; *len = 2 + rex_off; *mnemonic = jcc_names[b0 & 0xF]; return 1;
+    }
+
+    if (b0 == 0x0F && avail >= (size_t)(2 + rex_off)) {
+        uint8_t b1 = bytes[1 + rex_off];
+        if (b1 >= 0x80 && b1 <= 0x8F && avail >= (size_t)(6 + rex_off)) {
+            static const char* jcc32_names[16] = {"JO","JNO","JB","JNB","JZ","JNZ","JBE","JA","JS","JNS","JP","JNP","JL","JGE","JLE","JG"};
+            *kind = INS_JCC; *len = 6 + rex_off; *mnemonic = jcc32_names[b1 & 0xF]; return 1;
+        }
+        if (b1 >= 0x40 && b1 <= 0x4F && avail >= (size_t)(3 + rex_off)) {
+            *kind = INS_CMOVCC; *len = 3 + rex_off; *mnemonic = "CMOVcc"; return 1;
+        }
+        if (b1 >= 0x90 && b1 <= 0x9F && avail >= (size_t)(3 + rex_off)) {
+            *kind = INS_SETCC; *len = 3 + rex_off; *mnemonic = "SETcc"; return 1;
+        }
+    }
+
+    if ((b0 >= 0x38 && b0 <= 0x3D) && avail >= (size_t)(2 + rex_off))
+                                       { *kind = INS_CMP; *len = 2 + rex_off; *mnemonic = "CMP";  return 1; }
+    if ((b0 >= 0x84 && b0 <= 0x85) && avail >= (size_t)(2 + rex_off))
+                                       { *kind = INS_TEST; *len = 2 + rex_off; *mnemonic = "TEST"; return 1; }
+    if (b0 == 0xA8 && avail >= (size_t)(2 + rex_off))
+                                       { *kind = INS_TEST; *len = 2 + rex_off; *mnemonic = "TEST"; return 1; }
+    if (b0 == 0xA9 && avail >= (size_t)(5 + rex_off))
+                                       { *kind = INS_TEST; *len = 5 + rex_off; *mnemonic = "TEST"; return 1; }
+
+    if (b0 == 0x83 && avail >= (size_t)(2 + rex_off) && (bytes[1 + rex_off] >> 3 & 7) == 7)
+                                       { *kind = INS_CMP;  *len = 3 + rex_off; *mnemonic = "CMP";  return 1; }
+    if (b0 == 0x81 && avail >= (size_t)(2 + rex_off) && (bytes[1 + rex_off] >> 3 & 7) == 7)
+                                       { *kind = INS_CMP;  *len = 6 + rex_off; *mnemonic = "CMP";  return 1; }
+    if (b0 == 0xF6 && avail >= (size_t)(2 + rex_off) && (bytes[1 + rex_off] >> 3 & 7) == 0)
+                                       { *kind = INS_TEST; *len = 2 + rex_off; *mnemonic = "TEST"; return 1; }
+    if (b0 == 0xF7 && avail >= (size_t)(2 + rex_off) && (bytes[1 + rex_off] >> 3 & 7) == 0)
+                                       { *kind = INS_TEST; *len = 2 + rex_off; *mnemonic = "TEST"; return 1; }
+
+    // Heuristic: skip common REX+opcode+modrm patterns to keep static disasm aligned
+    if (rex_off && avail >= (size_t)(2 + rex_off)) {
+        if (b0 == 0x81)               { *kind = INS_OTHER; *len = 6 + rex_off; *mnemonic = "OP";  return 1; }
+        if (b0 == 0x83)               { *kind = INS_OTHER; *len = 3 + rex_off; *mnemonic = "OP";  return 1; }
+        if ((b0 >= 0x38 && b0 <= 0x3D) || (b0 >= 0x88 && b0 <= 0x8B) || b0 == 0x89)
+                                       { *kind = INS_OTHER; *len = 2 + rex_off; *mnemonic = "MOV"; return 1; }
+        if ((b0 >= 0x00 && b0 <= 0x05) || (b0 >= 0x08 && b0 <= 0x0D))
+                                       { *kind = INS_OTHER; *len = 2 + rex_off; *mnemonic = "ALU"; return 1; }
+        if (b0 == 0x8D)               { *kind = INS_OTHER; *len = 2 + rex_off; *mnemonic = "LEA";  return 1; }
+        if (b0 >= 0xC0 && b0 <= 0xC1) { *kind = INS_OTHER; *len = 3 + rex_off; *mnemonic = "SHIFT"; return 1; }
+        if (b0 >= 0xF6 && b0 <= 0xF7) { *kind = INS_OTHER; *len = 2 + rex_off; *mnemonic = "OP";   return 1; }
+        if (b0 == 0x69)               { *kind = INS_OTHER; *len = 2 + rex_off; *mnemonic = "IMUL"; return 1; }
+        if (b0 == 0x6B)               { *kind = INS_OTHER; *len = 3 + rex_off; *mnemonic = "IMUL"; return 1; }
+        if (b0 == 0xB8 || (b0 >= 0xB0 && b0 <= 0xBF))
+                                       { *kind = INS_OTHER; *len = 2 + rex_off; *mnemonic = "MOV"; return 1; }
+    }
+    // Non-REX fallbacks for same opcodes
+    if (b0 == 0x81)                   { *kind = INS_OTHER; *len = 6; *mnemonic = "OP";  return 1; }
+    if (b0 == 0x83)                   { *kind = INS_OTHER; *len = 3; *mnemonic = "OP";  return 1; }
+    if ((b0 >= 0x88 && b0 <= 0x8B) || b0 == 0x89)
+                                       { *kind = INS_OTHER; *len = 2; *mnemonic = "MOV"; return 1; }
+    if ((b0 >= 0x00 && b0 <= 0x05) || (b0 >= 0x08 && b0 <= 0x0D))
+                                       { *kind = INS_OTHER; *len = 2; *mnemonic = "ALU"; return 1; }
+    if (b0 == 0x8D)                   { *kind = INS_OTHER; *len = 2; *mnemonic = "LEA";  return 1; }
+    if (b0 >= 0xC0 && b0 <= 0xC1)     { *kind = INS_OTHER; *len = 3; *mnemonic = "SHIFT"; return 1; }
+    if (b0 >= 0xF6 && b0 <= 0xF7)     { *kind = INS_OTHER; *len = 2; *mnemonic = "OP";   return 1; }
+    if (b0 == 0x69)                   { *kind = INS_OTHER; *len = 2; *mnemonic = "IMUL"; return 1; }
+    if (b0 == 0x6B)                   { *kind = INS_OTHER; *len = 3; *mnemonic = "IMUL"; return 1; }
+    if (b0 == 0xB8 || (b0 >= 0xB0 && b0 <= 0xBF))
+                                       { *kind = INS_OTHER; *len = 2; *mnemonic = "MOV"; return 1; }
+
+    return 0;
+}
+
+static uintptr_t compute_branch_target(uintptr_t rip, INS_KIND kind, int insn_len, const uint8_t* bytes) {
+    if (kind == INS_CALL || kind == INS_JMP) {
+        if (insn_len >= 5) {
+            int32_t rel32; memcpy(&rel32, bytes + insn_len - 4, 4);
+            return rip + insn_len + (intptr_t)rel32;
+        }
+        if (insn_len == 2) {
+            return rip + 2 + (int8_t)bytes[1];
+        }
+    }
+    if (kind == INS_JCC) {
+        if (insn_len == 2) {
+            return rip + 2 + (int8_t)bytes[1];
+        }
+        if (insn_len >= 6) {
+            int32_t rel32; memcpy(&rel32, bytes + insn_len - 4, 4);
+            return rip + insn_len + (intptr_t)rel32;
+        }
+    }
+    return 0;
+}
+
+static void static_disasm_range(uintptr_t image_base, uintptr_t image_end,
+                                uintptr_t from_off, uintptr_t to_off) {
+    uint8_t* base = (uint8_t*)image_base;
+    size_t sz = image_end - image_base;
+    uintptr_t rip_off = from_off;
+
+    LOG_ERROR("=== STATIC DISASM: image+0x%lx .. image+0x%lx ===", from_off, to_off);
+
+    while (rip_off <= to_off && rip_off < sz) {
+        uint8_t* p = base + rip_off;
+        size_t avail = sz - rip_off;
+        if (avail < 1) break;
+
+        INS_KIND kind; int insn_len; const char* mnemonic;
+        int known = classify_insn(p, avail, &kind, &insn_len, &mnemonic);
+
+        if (known) {
+            char hex[32]; int hpos = 0;
+            for (int i = 0; i < insn_len && i < 8; i++)
+                hpos += snprintf(hex + hpos, sizeof(hex) - hpos, "%02x ", p[i]);
+
+            uintptr_t target = 0;
+            int is_branch = (kind == INS_CALL || kind == INS_JMP || kind == INS_JCC);
+            if (is_branch)
+                target = compute_branch_target(image_base + rip_off, kind, insn_len, p);
+
+            LOG_ERROR("  image+0x%06lx  %-7s %-16s %s%s%lx",
+                     (unsigned long)rip_off, ins_kind_name(kind), hex,
+                     is_branch ? "-> " : "",
+                     is_branch ? (target >= image_base ? "image+" : "") : "",
+                     is_branch ? (target >= image_base ? target - image_base : target) : 0UL);
+
+            if (is_branch && target < image_base && mnemonic[0] == 'J' && mnemonic[1] != 'M')
+                LOG_ERROR("    ^^^ JCC CONDITIONAL — this could divert control flow");
+            if (is_branch && target < image_base && kind == INS_JMP)
+                LOG_ERROR("    ^^^ JMP UNCONDITIONAL — always exits this path");
+
+            rip_off += insn_len;
+        } else {
+            LOG_ERROR("  image+0x%06lx  %-7s %02x ...", (unsigned long)rip_off, "?", p[0]);
+            rip_off++;
+        }
+    }
+}
+
+static void print_branch_analysis(void) {
+    LOG_ERROR("=== BRANCH ANALYSIS: focused on 0x2061a8..0x20620b ===");
+
+    uintptr_t image_base = g_ss_image_base;
+    uintptr_t image_end = g_ss_image_end;
+
+    int entry_step = -1;
+    for (int i = 0; i < g_singlestep_count; i++) {
+        uintptr_t off = g_singlestep_rips[i] - image_base;
+        if (off == 0x2061a8) { entry_step = i; break; }
+    }
+
+    if (entry_step < 0) {
+        LOG_ERROR("  WARNING: RIP never reached 0x2061a8 — scanning for nearest");
+        uintptr_t min_diff = ~0UL;
+        for (int i = 0; i < g_singlestep_count; i++) {
+            uintptr_t off = g_singlestep_rips[i] - image_base;
+            if (off >= 0x206000 && off <= 0x207000) {
+                uintptr_t d = off > 0x2061a8 ? off - 0x2061a8 : 0x2061a8 - off;
+                if (d < min_diff) { min_diff = d; entry_step = i; }
+            }
+        }
+        if (entry_step >= 0)
+            LOG_ERROR("  nearest: step %d, image+0x%lx", entry_step, (unsigned long)(g_singlestep_rips[entry_step] - image_base));
+    }
+
+    static_disasm_range(image_base, image_end, 0x2061a8, 0x20620b);
+
+    LOG_ERROR("=== RUNTIME TRACE: instructions ~300 before 0x2061a8 through escape ===");
+    int show_start = entry_step > 300 ? entry_step - 300 : 0;
+    if (entry_step < 0) show_start = g_singlestep_count > 500 ? g_singlestep_count - 500 : 0;
+
+    int printed = 0;
+
+    for (int i = show_start; i < g_singlestep_count; i++) {
+        uintptr_t rip = g_singlestep_rips[i];
+        uintptr_t off = rip - image_base;
+
+        if (!(rip >= image_base && rip < image_end)) {
+            LOG_ERROR("  [%d] --- ESCAPE --- first_outside=0x%lx", i, rip);
+            break;
+        }
+
+        uint8_t ibytes[8]; memcpy(ibytes, (void*)rip, sizeof(ibytes));
+        INS_KIND kind; int insn_len; const char* mnemonic;
+        int known = classify_insn(ibytes, image_end - rip, &kind, &insn_len, &mnemonic);
+
+        if (known) {
+            uintptr_t target = 0;
+            int taken = 0;
+            if (kind == INS_CALL || kind == INS_JMP || kind == INS_JCC) {
+                uintptr_t static_target = compute_branch_target(rip, kind, insn_len, ibytes);
+                if (i + 1 < g_singlestep_count) {
+                    uintptr_t next_rip = g_singlestep_rips[i+1];
+                    uintptr_t fallthrough = rip + insn_len;
+                    if (next_rip != fallthrough && next_rip >= image_base && next_rip < image_end) {
+                        taken = 1;
+                        target = next_rip;
+                    } else if (kind == INS_CALL || kind == INS_JMP) {
+                        target = static_target;
+                        taken = 1;
+                    } else {
+                        target = static_target;
+                        taken = 0;
+                    }
+                }
+            }
+            if (kind == INS_RET && i + 1 < g_singlestep_count) {
+                target = g_singlestep_rips[i+1];
+                taken = 1;
+            }
+
+            LOG_ERROR("  [%d] %c image+0x%06lx  %-6s  %s  target=%s  "
+                     "RAX=%lx RCX=%lx RDX=%lx RDI=%lx R8=%lx R9=%lx R10=%lx R11=%lx EFL=%s",
+                     i,
+                     (off == 0x2061a8) ? '>' : (off == 0x20620b) ? '*' : ' ',
+                     (unsigned long)off,
+                     mnemonic,
+                     (kind == INS_JCC || kind == INS_JMP) ? (taken ? "TAKEN " : "not   ") :
+                     (kind == INS_CALL) ? "------" :
+                     (kind == INS_RET) ? "------" : "      ",
+                     (kind == INS_CALL || kind == INS_JMP || kind == INS_JCC || kind == INS_RET)
+                         ? (taken && target >= image_base && target < image_end
+                             ? ({ char b[32]; snprintf(b,sizeof(b),"image+0x%lx",target-image_base); b; })
+                             : (target ? ({ char b[32]; snprintf(b,sizeof(b),"0x%lx",target); b; }) : "static_out"))
+                         : "-",
+                     (unsigned long)g_singlestep_rax[i],
+                     (unsigned long)g_singlestep_rcx[i],
+                     (unsigned long)g_singlestep_rdx[i],
+                     (unsigned long)g_singlestep_rdi[i],
+                     (unsigned long)g_singlestep_r8[i],
+                     (unsigned long)g_singlestep_r9[i],
+                     (unsigned long)g_singlestep_r10[i],
+                     (unsigned long)g_singlestep_r11[i],
+                     eflags_summary(g_singlestep_eflags[i]));
+
+            printed++;
+            if (printed > 600) {
+                LOG_ERROR("  ... (truncated after 600 instructions)");
+                break;
+            }
+        }
+    }
+
+    LOG_ERROR("=== ANSWERING QUESTIONS ===");
+    if (entry_step >= 0) {
+        uintptr_t entry_rip = g_singlestep_rips[entry_step];
+        LOG_ERROR("  Q1: 0x2061a8 was reached at step %d", entry_step);
+        LOG_ERROR("      RAX=0x%lx RCX=0x%lx RDX=0x%lx RDI=0x%lx R8=0x%lx",
+                 (unsigned long)g_singlestep_rax[entry_step],
+                 (unsigned long)g_singlestep_rcx[entry_step],
+                 (unsigned long)g_singlestep_rdx[entry_step],
+                 (unsigned long)g_singlestep_rdi[entry_step],
+                 (unsigned long)g_singlestep_r8[entry_step]);
+
+        if (entry_step > 0) {
+            uintptr_t prev_rip = g_singlestep_rips[entry_step - 1];
+            uintptr_t prev_off = prev_rip - image_base;
+            uint8_t ibytes[8]; memcpy(ibytes, (void*)prev_rip, sizeof(ibytes));
+            INS_KIND pk; int pl; const char* pmn;
+            int known = classify_insn(ibytes, image_end - prev_rip, &pk, &pl, &pmn);
+            if (known && (pk == INS_CALL || pk == INS_JMP || pk == INS_JCC || pk == INS_RET)) {
+                LOG_ERROR("      PREV step [%d]: image+0x%lx  %s  (this is the branch that chose 0x2061a8)",
+                         entry_step - 1, (unsigned long)prev_off, pmn);
+            } else {
+                LOG_ERROR("      PREV step [%d]: image+0x%lx  (linear fallthrough to 0x2061a8)",
+                         entry_step - 1, (unsigned long)prev_off);
+            }
+        }
+    } else {
+        LOG_ERROR("  Q1: 0x2061a8 NOT reached in trace");
+    }
+
+    {
+        uintptr_t a = 0x2061a8, b = 0x20620b;
+        uint8_t* base = (uint8_t*)image_base;
+        int has_jcc = 0;
+        uintptr_t last_jcc = 0, last_cmp = 0, last_test = 0;
+        uintptr_t cur = a;
+        while (cur < b && cur < image_end - image_base) {
+            INS_KIND kind; int insn_len; const char* mn;
+            if (classify_insn(base + cur, image_end - image_base - cur, &kind, &insn_len, &mn)) {
+                if (kind == INS_JCC && cur + insn_len <= b) {
+                    has_jcc = 1;
+                    last_jcc = cur;
+                }
+                if (kind == INS_CMP && cur + insn_len <= b) last_cmp = cur;
+                if (kind == INS_TEST && cur + insn_len <= b) last_test = cur;
+                cur += insn_len;
+            } else {
+                cur++;
+            }
+        }
+
+        LOG_ERROR("  Q2: 0x20620b IS linear fallthrough from 0x2061a8?  %s",
+                 has_jcc ? "NO (Jcc exists in range)" : "Yes (no Jcc found)");
+        if (has_jcc)
+            LOG_ERROR("  Q3: Jcc found at image+0x%lx", (unsigned long)last_jcc);
+        else
+            LOG_ERROR("  Q3: No Jcc between 0x2061a8 and 0x20620b");
+
+        uintptr_t cmp_before_call = last_cmp > last_test ? last_cmp : last_test;
+        if (cmp_before_call > 0)
+            LOG_ERROR("  Q4: Last CMP/TEST before 0x20620b: image+0x%lx (%s)",
+                     (unsigned long)cmp_before_call,
+                     (last_cmp > last_test) ? "CMP" : "TEST");
+        else
+            LOG_ERROR("  Q4: No CMP/TEST found before 0x20620b in this range");
+
+        LOG_ERROR("  Q5: Last Jcc before 0x20620b: %s",
+                 last_jcc ? ({ char bb[64]; snprintf(bb,sizeof(bb),"image+0x%lx",last_jcc); bb; }) : "none in range");
+        LOG_ERROR("  Q6: Last CMP: %s  Last TEST: %s",
+                 last_cmp ? ({ char bb[64]; snprintf(bb,sizeof(bb),"image+0x%lx",last_cmp); bb; }) : "none",
+                 last_test ? ({ char bb[64]; snprintf(bb,sizeof(bb),"image+0x%lx",last_test); bb; }) : "none");
+    }
+
+    if (entry_step >= 0) {
+        uintptr_t rax = g_singlestep_rax[entry_step];
+        uintptr_t r8 = g_singlestep_r8[entry_step];
+        LOG_ERROR("  Q7: RAX=0x%016lx  R8=0x%016lx at 0x2061a8:", (unsigned long)rax, (unsigned long)r8);
+        if (rax >= image_base && rax < image_end)
+            LOG_ERROR("      RAX = IN_IMAGE offset 0x%lx", (unsigned long)(rax - image_base));
+        else if (rax == 0)
+            LOG_ERROR("      RAX = NULL (0)");
+        else if ((rax >> 48) == 0 && rax > 0x10000)
+            LOG_ERROR("      RAX = low VA 0x%08lx (Windows user VA?)", (unsigned long)rax);
+        else if ((rax >> 48) == 0xFFFF)
+            LOG_ERROR("      RAX = Windows kernel VA 0x%016lx", (unsigned long)rax);
+        else
+            LOG_ERROR("      RAX = unknown class");
+        if (r8 >= image_base && r8 < image_end)
+            LOG_ERROR("      R8  = IN_IMAGE offset 0x%lx", (unsigned long)(r8 - image_base));
+        else if (r8 == 0)
+            LOG_ERROR("      R8  = NULL (0)");
+        else
+            LOG_ERROR("      R8  = other");
+    }
+
+    LOG_ERROR("=== BACKWARD DISPATCH ANALYSIS: who chose 0x2061a8? ===");
+    if (entry_step < 0) {
+        LOG_ERROR("  Cannot perform backward analysis — 0x2061a8 not reached");
+        return;
+    }
+
+    uintptr_t entry_rip = g_singlestep_rips[entry_step];
+    LOG_ERROR("  Entry RIP = image+0x%lx at step %d", (unsigned long)(entry_rip - image_base), entry_step);
+
+    {
+        uintptr_t prev_rip = entry_step > 0 ? g_singlestep_rips[entry_step - 1] : 0;
+        uintptr_t prev_off = prev_rip ? prev_rip - image_base : 0;
+        uintptr_t disp_rip = 0;
+        uintptr_t disp_off = 0;
+        const char* disp_type = "unknown";
+        uintptr_t disp_reg_val = 0;
+        const char* disp_reg_name = NULL;
+
+        if (prev_rip && prev_rip >= image_base && prev_rip < image_end) {
+            uint8_t ibytes[8];
+            memcpy(ibytes, (void*)prev_rip, sizeof(ibytes));
+            INS_KIND pk; int pl; const char* pmn;
+            int known = classify_insn(ibytes, image_end - prev_rip, &pk, &pl, &pmn);
+
+            if (known && (pk == INS_CALL || pk == INS_JMP || pk == INS_JCC || pk == INS_RET)) {
+                disp_rip = prev_rip;
+                disp_off = prev_off;
+                disp_type = pmn;
+                if (pk == INS_JMP || pk == INS_CALL)
+                    LOG_ERROR("  DISPATCH: step %d image+0x%lx  %s  → 0x2061a8", entry_step - 1, (unsigned long)prev_off, pmn);
+                else if (pk == INS_JCC)
+                    LOG_ERROR("  DISPATCH: step %d image+0x%lx  %s TAKEN  → 0x2061a8", entry_step - 1, (unsigned long)prev_off, pmn);
+                else
+                    LOG_ERROR("  DISPATCH: step %d image+0x%lx  %s  → 0x2061a8", entry_step - 1, (unsigned long)prev_off, pmn);
+
+                if (pk == INS_JMP || pk == INS_CALL) {
+                    uintptr_t static_target = compute_branch_target(prev_rip, pk, pl, ibytes);
+                    uintptr_t actual_next = g_singlestep_rips[entry_step];
+                    if (static_target != actual_next) {
+                        LOG_ERROR("    INDIRECT: static target=0x%lx != actual=image+0x%lx → JMP/CALL reg or mem",
+                                 (unsigned long)static_target, (unsigned long)(actual_next - image_base));
+                        // Detect indirect jump by looking at prev step registers
+                        uintptr_t rax_v = g_singlestep_rax[entry_step - 1];
+                        uintptr_t rbx_v = g_singlestep_rbx[entry_step - 1];
+                        uintptr_t rcx_v = g_singlestep_rcx[entry_step - 1];
+                        uintptr_t rdx_v = g_singlestep_rdx[entry_step - 1];
+                        uintptr_t rdi_v = g_singlestep_rdi[entry_step - 1];
+                        uintptr_t r8_v  = g_singlestep_r8[entry_step - 1];
+                        uintptr_t r9_v  = g_singlestep_r9[entry_step - 1];
+                        uintptr_t r10_v = g_singlestep_r10[entry_step - 1];
+                        uintptr_t r11_v = g_singlestep_r11[entry_step - 1];
+                        struct { const char* name; uintptr_t val; } regs[] = {
+                            {"RAX", rax_v}, {"RBX", rbx_v}, {"RCX", rcx_v}, {"RDX", rdx_v},
+                            {"RDI", rdi_v}, {"R8", r8_v}, {"R9", r9_v}, {"R10", r10_v}, {"R11", r11_v},
+                        };
+                        for (int r = 0; r < 9; r++) {
+                            if (regs[r].val == actual_next) {
+                                disp_reg_val = regs[r].val;
+                                disp_reg_name = regs[r].name;
+                                LOG_ERROR("    >>> Match: %s = image+0x%lx (the dispatch register!)",
+                                         regs[r].name, (unsigned long)(regs[r].val - image_base));
+                                break;
+                            }
+                        }
+                        if (!disp_reg_name) {
+                            // Try looking for registers that don't match exactly but are nearby
+                            for (int r = 0; r < 9; r++) {
+                                if (regs[r].val >= image_base && regs[r].val < image_end) {
+                                    LOG_ERROR("    Register %s = image+0x%lx (IN_IMAGE but != target)",
+                                             regs[r].name, (unsigned long)(regs[r].val - image_base));
+                                }
+                            }
+                        }
+                    } else {
+                        LOG_ERROR("    DIRECT: static target == actual → direct CALL/JMP");
+                    }
+                }
+            } else {
+                uint64_t raw_bytes_at_prev;
+                memcpy(&raw_bytes_at_prev, (void*)prev_rip, 8);
+                if (!known) {
+                    LOG_ERROR("  DISPATCH: step %d image+0x%lx  ??? (unrecognized)  → 0x2061a8",
+                             entry_step - 1, (unsigned long)prev_off);
+                    LOG_ERROR("    raw bytes at dispatch RIP: %016lx", (unsigned long)raw_bytes_at_prev);
+                } else {
+                    uintptr_t next_fallthrough = prev_rip + pl;
+                    LOG_ERROR("  DISPATCH: step %d image+0x%lx  %s  fallthrough=image+0x%lx  next=image+0x%lx  %s",
+                             entry_step - 1, (unsigned long)prev_off, pmn,
+                             (unsigned long)(next_fallthrough - image_base),
+                             (unsigned long)(entry_rip - image_base),
+                             (entry_rip == next_fallthrough) ? "(linear)" : "(NOT linear — branch not recognized!)");
+                    LOG_ERROR("    raw bytes at dispatch RIP: %016lx", (unsigned long)raw_bytes_at_prev);
+                }
+            }
+        } else {
+            LOG_ERROR("  DISPATCH: prev step is outside image or unavailable");
+        }
+
+        if (disp_rip && disp_reg_name) {
+            LOG_ERROR("  === TRACING %s = image+0x%lx backward ===", disp_reg_name, (unsigned long)(disp_reg_val - image_base));
+            int found_source = 0;
+            // Map: step_index -> register names. We need to find where this register was modified.
+            for (int source_step = entry_step - 2; source_step >= 0 && !found_source; source_step--) {
+                uintptr_t src_rip = g_singlestep_rips[source_step];
+                if (!(src_rip >= image_base && src_rip < image_end)) continue;
+                uintptr_t src_off = src_rip - image_base;
+
+                // Check if this register's value changes at this step
+                uintptr_t reg_at_step = 0;
+                if (strcmp(disp_reg_name, "RAX") == 0) reg_at_step = g_singlestep_rax[source_step];
+                else if (strcmp(disp_reg_name, "RBX") == 0) reg_at_step = g_singlestep_rbx[source_step];
+                else if (strcmp(disp_reg_name, "RCX") == 0) reg_at_step = g_singlestep_rcx[source_step];
+                else if (strcmp(disp_reg_name, "RDX") == 0) reg_at_step = g_singlestep_rdx[source_step];
+                else if (strcmp(disp_reg_name, "RDI") == 0) reg_at_step = g_singlestep_rdi[source_step];
+                else if (strcmp(disp_reg_name, "R8") == 0)  reg_at_step = g_singlestep_r8[source_step];
+                else if (strcmp(disp_reg_name, "R9") == 0)  reg_at_step = g_singlestep_r9[source_step];
+                else if (strcmp(disp_reg_name, "R10") == 0) reg_at_step = g_singlestep_r10[source_step];
+                else if (strcmp(disp_reg_name, "R11") == 0) reg_at_step = g_singlestep_r11[source_step];
+                if (reg_at_step != disp_reg_val) continue;
+
+                uintptr_t prev_reg_at_step = 0;
+                if (source_step > 0) {
+                    if (strcmp(disp_reg_name, "RAX") == 0) prev_reg_at_step = g_singlestep_rax[source_step - 1];
+                    else if (strcmp(disp_reg_name, "RBX") == 0) prev_reg_at_step = g_singlestep_rbx[source_step - 1];
+                    else if (strcmp(disp_reg_name, "RCX") == 0) prev_reg_at_step = g_singlestep_rcx[source_step - 1];
+                    else if (strcmp(disp_reg_name, "RDX") == 0) prev_reg_at_step = g_singlestep_rdx[source_step - 1];
+                    else if (strcmp(disp_reg_name, "RDI") == 0) prev_reg_at_step = g_singlestep_rdi[source_step - 1];
+                    else if (strcmp(disp_reg_name, "R8") == 0)  prev_reg_at_step = g_singlestep_r8[source_step - 1];
+                    else if (strcmp(disp_reg_name, "R9") == 0)  prev_reg_at_step = g_singlestep_r9[source_step - 1];
+                    else if (strcmp(disp_reg_name, "R10") == 0) prev_reg_at_step = g_singlestep_r10[source_step - 1];
+                    else if (strcmp(disp_reg_name, "R11") == 0) prev_reg_at_step = g_singlestep_r11[source_step - 1];
+                }
+
+                if (prev_reg_at_step != disp_reg_val || source_step == 0) {
+                    // This is where the register was loaded with this value
+                    uint8_t src_bytes[8]; memcpy(src_bytes, (void*)src_rip, sizeof(src_bytes));
+                    INS_KIND sk; int sl; const char* smn;
+                    int sknown = classify_insn(src_bytes, image_end - src_rip, &sk, &sl, &smn);
+                    LOG_ERROR("    SOURCE: step %d image+0x%06lx  %s=%simage+0x%lx  insn=%s  prev_%s=%simage+0x%lx",
+                             source_step, (unsigned long)src_off,
+                             disp_reg_name,
+                             reg_at_step >= image_base ? "" : "?",
+                             reg_at_step >= image_base ? (unsigned long)(reg_at_step - image_base) : (unsigned long)reg_at_step,
+                             sknown ? smn : "?",
+                             disp_reg_name,
+                             prev_reg_at_step >= image_base ? "" : "?",
+                             prev_reg_at_step >= image_base ? (unsigned long)(prev_reg_at_step - image_base) : (unsigned long)prev_reg_at_step);
+                    found_source = 1;
+
+                    // Check if this looks like a table lookup
+                    uintptr_t rdi_src = g_singlestep_rdi[source_step];
+                    uintptr_t rcx_src = g_singlestep_rcx[source_step];
+                    uintptr_t rdx_src = g_singlestep_rdx[source_step];
+                    LOG_ERROR("       RDI=%016lx RCX=%016lx RDX=%016lx R8=%016lx",
+                             (unsigned long)rdi_src, (unsigned long)rcx_src, (unsigned long)rdx_src,
+                             (unsigned long)g_singlestep_r8[source_step]);
+
+                    if (rdi_src >= image_base && rdi_src < image_end)
+                        LOG_ERROR("       RDI → image+0x%lx (table base?)", (unsigned long)(rdi_src - image_base));
+                    if (rcx_src < 256)
+                        LOG_ERROR("       RCX = %lu (index?)", (unsigned long)rcx_src);
+                }
+            }
+            if (!found_source)
+                LOG_ERROR("    (could not find source step where %s changed)", disp_reg_name);
+        }
+
+        // Show all JCC/CMP/TEST backwards in the window
+        LOG_ERROR("  === Decision chain: Jcc/CMP/TEST backwards from step %d ===", entry_step);
+        int decisions = 0;
+        for (int back_step = entry_step - 1; back_step >= 0 && decisions < 40; back_step--) {
+            uintptr_t brip = g_singlestep_rips[back_step];
+            if (!(brip >= image_base && brip < image_end)) continue;
+            uint8_t bbytes[8]; memcpy(bbytes, (void*)brip, sizeof(bbytes));
+            INS_KIND bk; int bl; const char* bmn;
+            int bknown = classify_insn(bbytes, image_end - brip, &bk, &bl, &bmn);
+            if (!bknown) continue;
+            if (bk != INS_JCC && bk != INS_CMP && bk != INS_TEST) continue;
+            decisions++;
+            uintptr_t boff = brip - image_base;
+            int btaken = 0;
+            uintptr_t btarget = 0;
+            if (bk == INS_JCC && back_step + 1 < g_singlestep_count) {
+                btarget = compute_branch_target(brip, bk, bl, bbytes);
+                uintptr_t next_rip = g_singlestep_rips[back_step + 1];
+                uintptr_t bfall = brip + bl;
+                btaken = (next_rip != bfall);
+            }
+            LOG_ERROR("    step %d image+0x%06lx  %-6s  %s  %s  EFL=%s",
+                     back_step, (unsigned long)boff, bmn,
+                     bk == INS_JCC ? (btaken ? "TAKEN" : "not  ") : "     ",
+                     bk == INS_JCC
+                         ? (btaken && btarget >= image_base && btarget < image_end
+                             ? ({ char bb[32]; snprintf(bb,sizeof(bb),"image+0x%lx",btarget-image_base); bb; })
+                             : (btarget ? ({ char bb[32]; snprintf(bb,sizeof(bb),"0x%lx",btarget); bb; }) : "?"))
+                         : "-",
+                     eflags_summary(g_singlestep_eflags[back_step]));
+            if (bk == INS_JCC && back_step >= 2) {
+                LOG_ERROR("          registers: RAX=%016lx RCX=%016lx RDX=%016lx",
+                         (unsigned long)g_singlestep_rax[back_step],
+                         (unsigned long)g_singlestep_rcx[back_step],
+                         (unsigned long)g_singlestep_rdx[back_step]);
+            }
+            if (bk == INS_CMP || bk == INS_TEST) {
+                uintptr_t rax_c = g_singlestep_rax[back_step];
+                uintptr_t rcx_c = g_singlestep_rcx[back_step];
+                uintptr_t rdx_c = g_singlestep_rdx[back_step];
+                uintptr_t rdi_c = g_singlestep_rdi[back_step];
+                LOG_ERROR("          RAX=%016lx RCX=%016lx RDX=%016lx RDI=%016lx  [compare operands]",
+                         (unsigned long)rax_c, (unsigned long)rcx_c, (unsigned long)rdx_c, (unsigned long)rdi_c);
+                if (rax_c >= image_base && rax_c < image_end)
+                    LOG_ERROR("          RAX → image+0x%lx", (unsigned long)(rax_c - image_base));
+                if (rcx_c >= image_base && rcx_c < image_end)
+                    LOG_ERROR("          RCX → image+0x%lx", (unsigned long)(rcx_c - image_base));
+            }
+        }
+        LOG_ERROR("  === Decision chain: %d branch/compare instructions found ===", decisions);
+    }
+}
+
+static void print_vm_entry_analysis(void) {
+    uintptr_t image_base = g_ss_image_base;
+    uintptr_t image_end = g_ss_image_end;
+
+    const uintptr_t vm_start = 0x11b9000;
+    const uintptr_t vm_end   = 0x11bd000;
+
+    int vm_first_step = -1;
+    for (int i = 0; i < g_singlestep_count; i++) {
+        uintptr_t off = g_singlestep_rips[i] - image_base;
+        if (off >= vm_start && off < vm_end) {
+            vm_first_step = i;
+            break;
+        }
+    }
+
+    LOG_ERROR("=== VM ENTRY ANALYSIS: 0x%lx..0x%lx ===", vm_start, vm_end);
+
+    if (vm_first_step < 0) {
+        LOG_ERROR("  VM range never reached in trace");
+        return;
+    }
+
+    uintptr_t first_vm_rip = g_singlestep_rips[vm_first_step];
+    uintptr_t first_vm_off = first_vm_rip - image_base;
+    LOG_ERROR("  1. First step in VM range: step %d, image+0x%lx", vm_first_step, (unsigned long)first_vm_off);
+
+    if (vm_first_step > 0) {
+        uintptr_t prev_rip = g_singlestep_rips[vm_first_step - 1];
+        uintptr_t prev_off = prev_rip - image_base;
+        uint8_t pb[8]; memcpy(pb, (void*)prev_rip, sizeof(pb));
+        INS_KIND pk; int pl; const char* pmn;
+        int known = classify_insn(pb, image_end - prev_rip, &pk, &pl, &pmn);
+
+        LOG_ERROR("  2. Previous step: step %d, image+0x%lx", vm_first_step - 1, (unsigned long)prev_off);
+
+        if (known && (pk == INS_CALL || pk == INS_JMP || pk == INS_JCC || pk == INS_RET)) {
+            const char* kind_str = (pk == INS_CALL) ? "CALL" : (pk == INS_JMP) ? "JMP" : (pk == INS_JCC) ? "JCC" : "RET";
+            int taken = (pk == INS_CALL || pk == INS_JMP) ? 1 : 0;
+            if (pk == INS_JCC || pk == INS_RET) {
+                uintptr_t expect = prev_rip + pl;
+                taken = (first_vm_rip != expect) ? 1 : 0;
+            }
+            if (pk == INS_JMP || pk == INS_CALL) {
+                uintptr_t static_tgt = compute_branch_target(prev_rip, pk, pl, pb);
+                if (static_tgt == first_vm_rip) {
+                    LOG_ERROR("     transition: DIRECT %s → image+0x%lx", kind_str, (unsigned long)first_vm_off);
+                } else {
+                    LOG_ERROR("     transition: INDIRECT %s → image+0x%lx (static tgt=0x%lx)",
+                             kind_str, (unsigned long)first_vm_off, (unsigned long)static_tgt);
+                    uintptr_t regs[] = {g_singlestep_rax[vm_first_step-1], g_singlestep_rbx[vm_first_step-1],
+                                       g_singlestep_rcx[vm_first_step-1], g_singlestep_rdx[vm_first_step-1],
+                                       g_singlestep_rdi[vm_first_step-1], g_singlestep_r8[vm_first_step-1],
+                                       g_singlestep_r9[vm_first_step-1],  g_singlestep_r10[vm_first_step-1],
+                                       g_singlestep_r11[vm_first_step-1]};
+                    const char* names[] = {"RAX","RBX","RCX","RDX","RDI","R8","R9","R10","R11"};
+                    for (int r = 0; r < 9; r++) {
+                        if (regs[r] == first_vm_rip)
+                            LOG_ERROR("     >>> dispatched via %s", names[r]);
+                    }
+                }
+            } else {
+                LOG_ERROR("     transition: %s %s → image+0x%lx",
+                         kind_str, taken ? "TAKEN" : "not ", (unsigned long)first_vm_off);
+            }
+            uint64_t raw_at_prev; memcpy(&raw_at_prev, (void*)prev_rip, 8);
+            LOG_ERROR("     raw bytes at prev RIP: %016lx", (unsigned long)raw_at_prev);
+        } else if (known) {
+            uintptr_t fallthrough = prev_rip + pl;
+            if (first_vm_rip == fallthrough)
+                LOG_ERROR("     transition: linear fallthrough (insn=%s len=%d)", pmn, pl);
+            else
+                LOG_ERROR("     transition: ??? insn=%s at image+0x%lx, fallthrough=image+0x%lx, next=image+0x%lx (gap!)",
+                         pmn, (unsigned long)prev_off, (unsigned long)(fallthrough - image_base),
+                         (unsigned long)first_vm_off);
+        } else {
+            uint64_t raw_at_prev; memcpy(&raw_at_prev, (void*)prev_rip, 8);
+            LOG_ERROR("     transition: unrecognized instruction at image+0x%lx, raw=%016lx",
+                     (unsigned long)prev_off, (unsigned long)raw_at_prev);
+        }
+    }
+
+    LOG_ERROR("  3. Register state at VM entry (step %d):", vm_first_step);
+    LOG_ERROR("       RAX=%016lx RBX=%016lx RCX=%016lx RDX=%016lx",
+             (unsigned long)g_singlestep_rax[vm_first_step],
+             (unsigned long)g_singlestep_rbx[vm_first_step],
+             (unsigned long)g_singlestep_rcx[vm_first_step],
+             (unsigned long)g_singlestep_rdx[vm_first_step]);
+    LOG_ERROR("       RDI=%016lx R8 =%016lx R9 =%016lx R10=%016lx R11=%016lx",
+             (unsigned long)g_singlestep_rdi[vm_first_step],
+             (unsigned long)g_singlestep_r8[vm_first_step],
+             (unsigned long)g_singlestep_r9[vm_first_step],
+             (unsigned long)g_singlestep_r10[vm_first_step],
+             (unsigned long)g_singlestep_r11[vm_first_step]);
+    LOG_ERROR("       EFL=%s", eflags_summary(g_singlestep_eflags[vm_first_step]));
+
+    LOG_ERROR("  4. Branch/comparison window: 500 steps before VM entry (step %d):", vm_first_step);
+    int pre_start = vm_first_step > 500 ? vm_first_step - 500 : 0;
+    int branch_count = 0;
+    for (int si = pre_start; si < vm_first_step; si++) {
+        uintptr_t rip = g_singlestep_rips[si];
+        if (!(rip >= image_base && rip < image_end)) continue;
+        uint8_t ib[8]; memcpy(ib, (void*)rip, sizeof(ib));
+        INS_KIND ik; int ilen; const char* imn;
+        int iknown = classify_insn(ib, image_end - rip, &ik, &ilen, &imn);
+        if (!iknown) continue;
+        if (ik != INS_CALL && ik != INS_JMP && ik != INS_JCC && ik != INS_RET &&
+            ik != INS_CMP && ik != INS_TEST && ik != INS_CMOVCC && ik != INS_SETCC) continue;
+        branch_count++;
+        uintptr_t off = rip - image_base;
+        int btaken = 0;
+        uintptr_t btarget = 0;
+        if ((ik == INS_JCC || ik == INS_JMP || ik == INS_CALL || ik == INS_RET) && si + 1 < g_singlestep_count) {
+            uintptr_t next_rip = g_singlestep_rips[si + 1];
+            uintptr_t bfall = rip + ilen;
+            if (next_rip != bfall && next_rip >= image_base && next_rip < image_end) {
+                btaken = 1;
+                btarget = next_rip;
+            } else if (ik == INS_CALL || ik == INS_JMP) {
+                btarget = compute_branch_target(rip, ik, ilen, ib);
+                btaken = 1;
+            } else if (ik == INS_JCC) {
+                btarget = compute_branch_target(rip, ik, ilen, ib);
+                btaken = 0;
+            } else {
+                btarget = compute_branch_target(rip, ik, ilen, ib);
+                btaken = 0;
+            }
+        }
+
+        uint64_t raw16 = 0; memcpy(&raw16, ib, ilen > 16 ? 16 : ilen);
+        LOG_ERROR("    step %5d image+0x%06lx  %-6s  %s  target=%s  "
+                 "RAX=%lx RCX=%lx RDX=%lx R8=%lx R9=%lx R10=%lx R11=%lx EFL=%s  raw=%016lx",
+                 si, (unsigned long)off, imn,
+                 (ik == INS_JCC || ik == INS_JMP)
+                     ? (btaken ? "TAKEN " : "not   ")
+                     : (ik == INS_CALL || ik == INS_RET) ? "------" : "      ",
+                 (ik == INS_JCC || ik == INS_JMP || ik == INS_CALL || ik == INS_RET)
+                     ? (btaken && btarget >= image_base && btarget < image_end
+                         ? ({ char tgt[32]; snprintf(tgt,sizeof(tgt),"image+0x%lx",btarget-image_base); tgt; })
+                         : (btarget ? ({ char tgt[32]; snprintf(tgt,sizeof(tgt),"0x%lx",btarget); tgt; }) : "-"))
+                     : "-",
+                 (unsigned long)g_singlestep_rax[si],
+                 (unsigned long)g_singlestep_rcx[si],
+                 (unsigned long)g_singlestep_rdx[si],
+                 (unsigned long)g_singlestep_r8[si],
+                 (unsigned long)g_singlestep_r9[si],
+                 (unsigned long)g_singlestep_r10[si],
+                 (unsigned long)g_singlestep_r11[si],
+                 eflags_summary(g_singlestep_eflags[si]),
+                 (unsigned long)raw16);
+        if (branch_count > 600) {
+            LOG_ERROR("    ... (truncated after 600 branch/compare instructions)");
+            break;
+        }
+    }
+    LOG_ERROR("    Total branch/compare instructions in window: %d", branch_count);
+
+    LOG_ERROR("  5. Origin trace of key registers at VM entry:");
+    const char* trace_regs[] = {"RAX","RCX","RDX","RDI","R8","R9","R10","R11"};
+    for (int tr = 0; tr < 8; tr++) {
+        uintptr_t entry_val = 0;
+        if (strcmp(trace_regs[tr], "RAX") == 0) entry_val = g_singlestep_rax[vm_first_step];
+        else if (strcmp(trace_regs[tr], "RCX") == 0) entry_val = g_singlestep_rcx[vm_first_step];
+        else if (strcmp(trace_regs[tr], "RDX") == 0) entry_val = g_singlestep_rdx[vm_first_step];
+        else if (strcmp(trace_regs[tr], "RDI") == 0) entry_val = g_singlestep_rdi[vm_first_step];
+        else if (strcmp(trace_regs[tr], "R8") == 0)  entry_val = g_singlestep_r8[vm_first_step];
+        else if (strcmp(trace_regs[tr], "R9") == 0)  entry_val = g_singlestep_r9[vm_first_step];
+        else if (strcmp(trace_regs[tr], "R10") == 0) entry_val = g_singlestep_r10[vm_first_step];
+        else if (strcmp(trace_regs[tr], "R11") == 0) entry_val = g_singlestep_r11[vm_first_step];
+
+        int found = 0;
+        for (int back_s = vm_first_step - 1; back_s >= pre_start && !found; back_s--) {
+            uintptr_t val_at_s = 0, val_at_prev = 0;
+            if (strcmp(trace_regs[tr], "RAX") == 0) { val_at_s = g_singlestep_rax[back_s]; val_at_prev = back_s > 0 ? g_singlestep_rax[back_s-1] : 0; }
+            else if (strcmp(trace_regs[tr], "RCX") == 0) { val_at_s = g_singlestep_rcx[back_s]; val_at_prev = back_s > 0 ? g_singlestep_rcx[back_s-1] : 0; }
+            else if (strcmp(trace_regs[tr], "RDX") == 0) { val_at_s = g_singlestep_rdx[back_s]; val_at_prev = back_s > 0 ? g_singlestep_rdx[back_s-1] : 0; }
+            else if (strcmp(trace_regs[tr], "RDI") == 0) { val_at_s = g_singlestep_rdi[back_s]; val_at_prev = back_s > 0 ? g_singlestep_rdi[back_s-1] : 0; }
+            else if (strcmp(trace_regs[tr], "R8") == 0)  { val_at_s = g_singlestep_r8[back_s];  val_at_prev = back_s > 0 ? g_singlestep_r8[back_s-1] : 0; }
+            else if (strcmp(trace_regs[tr], "R9") == 0)  { val_at_s = g_singlestep_r9[back_s];  val_at_prev = back_s > 0 ? g_singlestep_r9[back_s-1] : 0; }
+            else if (strcmp(trace_regs[tr], "R10") == 0) { val_at_s = g_singlestep_r10[back_s]; val_at_prev = back_s > 0 ? g_singlestep_r10[back_s-1] : 0; }
+            else if (strcmp(trace_regs[tr], "R11") == 0) { val_at_s = g_singlestep_r11[back_s]; val_at_prev = back_s > 0 ? g_singlestep_r11[back_s-1] : 0; }
+
+            if (val_at_s != entry_val) continue;
+            if (back_s > 0 && val_at_prev == entry_val) continue;
+
+            uintptr_t back_rip = g_singlestep_rips[back_s];
+            uintptr_t back_off = back_s > 0 ? back_rip - image_base : 0;
+            uint8_t bib[8]; memcpy(bib, (void*)back_rip, sizeof(bib));
+            INS_KIND bik; int bilen; const char* bimn;
+            int biknown = classify_insn(bib, image_end - back_rip, &bik, &bilen, &bimn);
+            LOG_ERROR("    %s: set at step %d image+0x%06lx insn=%s prev_val=0x%016lx final_val=0x%016lx",
+                     trace_regs[tr], back_s, (unsigned long)back_off,
+                     biknown ? bimn : "?",
+                     (unsigned long)val_at_prev,
+                     (unsigned long)entry_val);
+            if (entry_val >= image_base && entry_val < image_end)
+                LOG_ERROR("       NOTE: %s = image+0x%lx (IN_IMAGE)", trace_regs[tr], (unsigned long)(entry_val - image_base));
+            else if (entry_val == 0)
+                LOG_ERROR("       NOTE: %s = NULL", trace_regs[tr]);
+            else if ((entry_val >> 48) == 0xFFFF)
+                LOG_ERROR("       NOTE: %s = Windows kernel VA", trace_regs[tr]);
+            else if (entry_val < 0x10000)
+                LOG_ERROR("       NOTE: %s = small int %lu", trace_regs[tr], (unsigned long)entry_val);
+            else
+                LOG_ERROR("       NOTE: %s = heap/user ptr or unknown", trace_regs[tr]);
+            found = 1;
+        }
+        if (!found)
+            LOG_ERROR("    %s: not modified in 500-step window before VM entry", trace_regs[tr]);
+    }
+}
+
+static void print_check_and_dispatcher_analysis(void) {
+    uintptr_t image_base = g_ss_image_base;
+    uintptr_t image_end = g_ss_image_end;
+
+    LOG_ERROR("=== CHECK FUNCTION & DISPATCHER ANALYSIS ===");
+
+    int call_step = -1;
+    for (int i = 0; i < g_singlestep_count; i++) {
+        uintptr_t off = g_singlestep_rips[i] - image_base;
+        if (off == 0x25ba4f) {
+            call_step = i;
+            break;
+        }
+    }
+
+    if (call_step < 0) {
+        LOG_ERROR("  CALL at 0x25ba4f not found in trace");
+        return;
+    }
+
+    LOG_ERROR("  1. Check function 0x96100 (CALL from 0x25ba4f at step %d):", call_step);
+    LOG_ERROR("     Args at CALL: RCX=0x%016lx", (unsigned long)g_singlestep_rcx[call_step]);
+    LOG_ERROR("                  RDX=0x%016lx", (unsigned long)g_singlestep_rdx[call_step]);
+    LOG_ERROR("                  R8 =0x%016lx", (unsigned long)g_singlestep_r8[call_step]);
+    LOG_ERROR("                  R9 =0x%016lx", (unsigned long)g_singlestep_r9[call_step]);
+    LOG_ERROR("                  R10=0x%016lx", (unsigned long)g_singlestep_r10[call_step]);
+    LOG_ERROR("                  R11=0x%016lx", (unsigned long)g_singlestep_r11[call_step]);
+    LOG_ERROR("                  EFL=%s", eflags_summary(g_singlestep_eflags[call_step]));
+
+    uintptr_t rax_args  = g_singlestep_rax[call_step];
+    uintptr_t rcx_args  = g_singlestep_rcx[call_step];
+    uintptr_t rdx_args  = g_singlestep_rdx[call_step];
+    uintptr_t r8_args   = g_singlestep_r8[call_step];
+    uintptr_t r9_args   = g_singlestep_r9[call_step];
+    uintptr_t r10_args  = g_singlestep_r10[call_step];
+    uintptr_t r11_args  = g_singlestep_r11[call_step];
+
+    if (rcx_args >= image_base && rcx_args < image_end)
+        LOG_ERROR("     RCX → image+0x%lx (IN_IMAGE)", (unsigned long)(rcx_args - image_base));
+    if (rdx_args >= image_base && rdx_args < image_end)
+        LOG_ERROR("     RDX → image+0x%lx (IN_IMAGE)", (unsigned long)(rdx_args - image_base));
+    if (r8_args < 256) LOG_ERROR("     R8 = %lu (small int, likely size/count)", (unsigned long)r8_args);
+    if (r9_args == 0x101010101010101ULL)
+        LOG_ERROR("     R9 = 0x101010101010101 (sentinel / fill pattern)");
+    if (r11_args < 1024)
+        LOG_ERROR("     R11 = %lu (small int)", (unsigned long)r11_args);
+
+    int ret_step = -1;
+    for (int i = call_step + 1; i < g_singlestep_count && i < call_step + 200; i++) {
+        uintptr_t off = g_singlestep_rips[i] - image_base;
+        if (off == 0x25ba54) {
+            ret_step = i;
+            break;
+        }
+    }
+
+    if (ret_step > 0) {
+        uintptr_t rax_after = g_singlestep_rax[ret_step];
+        uint64_t efl_after = g_singlestep_eflags[ret_step];
+        LOG_ERROR("     Return value: RAX=0x%016lx (%s)  EFL=%s",
+                 (unsigned long)rax_after,
+                 rax_after == 0 ? "ZERO / fail?" : rax_after == 1 ? "ONE / success?" : "other",
+                 eflags_summary(efl_after));
+
+        uintptr_t prev_rip = g_singlestep_rips[ret_step - 1];
+        uint8_t pb[8]; memcpy(pb, (void*)prev_rip, sizeof(pb));
+        INS_KIND pk; int pl; const char* pmn;
+        if (classify_insn(pb, image_end - prev_rip, &pk, &pl, &pmn) && pk == INS_RET) {
+            LOG_ERROR("     RET at step %d, rax_before_ret=0x%lx, EFL=%s",
+                     ret_step - 1,
+                     (unsigned long)g_singlestep_rax[ret_step - 1],
+                     eflags_summary(g_singlestep_eflags[ret_step - 1]));
+        }
+
+        int branch_after_ret = 0;
+        for (int i = ret_step; i < g_singlestep_count && i < ret_step + 20; i++) {
+            uintptr_t off = g_singlestep_rips[i] - image_base;
+            uint8_t ib[8]; memcpy(ib, (void*)g_singlestep_rips[i], sizeof(ib));
+            INS_KIND ik; int il; const char* imn;
+            int iknown = classify_insn(ib, image_end - g_singlestep_rips[i], &ik, &il, &imn);
+            if (!iknown) continue;
+            if (ik == INS_JCC || ik == INS_JMP || ik == INS_RET || ik == INS_CALL) {
+                LOG_ERROR("     Step %d image+0x%lx  %s  RAX=0x%lx (post-RET decision)",
+                         i, (unsigned long)off, imn,
+                         (unsigned long)g_singlestep_rax[i]);
+                branch_after_ret++;
+                if (branch_after_ret >= 3) break;
+            }
+        }
+
+        LOG_ERROR("     Post-check path (0x25ba54 → 0x25ba63):");
+        for (int i = ret_step; i < call_step + 50 && i < g_singlestep_count; i++) {
+            uintptr_t off = g_singlestep_rips[i] - image_base;
+            if (off >= 0x25ba54 && off <= 0x25ba70) {
+                uint64_t raw; memcpy(&raw, (void*)g_singlestep_rips[i], 8);
+                LOG_ERROR("       step %d image+0x%06lx  rax=%016lx rcx=%016lx rdx=%016lx r8=%016lx efl=%s  raw=%016lx",
+                         i, (unsigned long)off,
+                         (unsigned long)g_singlestep_rax[i],
+                         (unsigned long)g_singlestep_rcx[i],
+                         (unsigned long)g_singlestep_rdx[i],
+                         (unsigned long)g_singlestep_r8[i],
+                         eflags_summary(g_singlestep_eflags[i]),
+                         (unsigned long)raw);
+                if (off == 0x25ba63) break;
+            }
+        }
+    }
+
+    LOG_ERROR("  2. JZ decision at 0x96129 (step 2458):");
+    int jz_step = -1;
+    for (int i = call_step; i < ret_step && i < g_singlestep_count; i++) {
+        uintptr_t off = g_singlestep_rips[i] - image_base;
+        if (off == 0x96129) { jz_step = i; break; }
+    }
+    if (jz_step > 0) {
+        int test_step = jz_step - 1;
+        uintptr_t test_rip = g_singlestep_rips[test_step];
+        uint64_t raw_test; memcpy(&raw_test, (void*)test_rip, 8);
+        uintptr_t test_off = test_rip - image_base;
+        LOG_ERROR("     TEST instruction at step %d image+0x%lx raw=%016lx",
+                 test_step, (unsigned long)test_off, (unsigned long)raw_test);
+        LOG_ERROR("     Registers: RAX=%016lx RCX=%016lx RDX=%016lx R8=%016lx R9=%016lx R10=%016lx R11=%016lx",
+                 (unsigned long)g_singlestep_rax[test_step],
+                 (unsigned long)g_singlestep_rcx[test_step],
+                 (unsigned long)g_singlestep_rdx[test_step],
+                 (unsigned long)g_singlestep_r8[test_step],
+                 (unsigned long)g_singlestep_r9[test_step],
+                 (unsigned long)g_singlestep_r10[test_step],
+                 (unsigned long)g_singlestep_r11[test_step]);
+        uint64_t efl_before = test_step > 0 ? g_singlestep_eflags[test_step - 1] : 0;
+        uint64_t efl_after  = g_singlestep_eflags[test_step];
+        LOG_ERROR("     EFL before TEST=%s  EFL after TEST=%s",
+                 eflags_summary(efl_before), eflags_summary(efl_after));
+
+        // Parse opcode: F6 /0 ib = test byte ptr [r/m], imm8
+        uint8_t* b = (uint8_t*)&raw_test;
+        if (b[0] == 0xF6 && (b[1] >> 3 & 7) == 0) {
+            LOG_ERROR("     Decoded: TEST byte [r/m], imm8  opcode=F6 modrm=%02x", b[1]);
+            // ModRM: mod=bits[7:6], reg=bits[5:3], r/m=bits[2:0]
+            int mod = (b[1] >> 6) & 3, rm = b[1] & 7;
+            if (mod == 0 && rm == 5) {
+                LOG_ERROR("     ModRM => [RIP+disp32] — reading from a global/data location");
+                int32_t disp; memcpy(&disp, b + 2, 4);
+                uintptr_t target_addr = test_rip + 6 + (intptr_t)disp;
+                uint8_t imm8 = b[6];
+                uint8_t mem_val; memcpy(&mem_val, (void*)target_addr, 1);
+                LOG_ERROR("     Target addr: 0x%lx (image%+ld)  imm8=0x%02x  mem_val=0x%02x  result: %s",
+                         (unsigned long)target_addr,
+                         (long)(target_addr - image_base),
+                         (unsigned int)imm8, (unsigned int)mem_val,
+                         (mem_val & imm8) == 0 ? "ZF=1 (zero!)" : "ZF=0");
+            }
+            uint8_t imm8 = b[2]; // might be wrong offset due to ModRM, but simple case
+            LOG_ERROR("     After TEST: ZF=%c → JZ was %s",
+                     (efl_after & 0x40) ? '1' : '0',
+                     (efl_after & 0x40) ? "TAKEN (because tested value AND imm8 == 0)" : "NOT taken");
+        }
+    }
+
+    int prev_disp_step = -1;
+    for (int i = 0; i < g_singlestep_count; i++) {
+        uintptr_t off = g_singlestep_rips[i] - image_base;
+        if (off == 0x77bd57 && i + 1 < g_singlestep_count) {
+            uintptr_t next_off = g_singlestep_rips[i+1] - image_base;
+            if (next_off == 0x25b9b8) {
+                prev_disp_step = i;
+                break;
+            }
+        }
+    }
+
+    if (prev_disp_step < 0) {
+        LOG_ERROR("  3. Dispatcher 0x77bd57 → 0x25b9b8: not found");
+        return;
+    }
+
+    LOG_ERROR("  3. Dispatcher JMP* RAX at 0x77bd57 (step %d):", prev_disp_step);
+    uintptr_t disp_rax = g_singlestep_rax[prev_disp_step];
+    LOG_ERROR("     RAX = image+0x%lx (dispatched to 0x25b9b8)",
+             (unsigned long)(disp_rax - image_base));
+
+    int origin_step = -1;
+    for (int back = prev_disp_step - 1; back >= 0 && back > prev_disp_step - 500; back--) {
+        uintptr_t val = g_singlestep_rax[back];
+        uintptr_t prev_val = back > 0 ? g_singlestep_rax[back - 1] : 0;
+        if (val != disp_rax) continue;
+        if (back > 0 && prev_val == disp_rax) continue;
+        origin_step = back;
+        break;
+    }
+
+    if (origin_step >= 0) {
+        uintptr_t origin_rip = g_singlestep_rips[origin_step];
+        uintptr_t origin_off = origin_rip - image_base;
+        uint8_t ob[8]; memcpy(ob, (void*)origin_rip, sizeof(ob));
+        INS_KIND ok; int olen; const char* omn;
+        int okn = classify_insn(ob, image_end - origin_rip, &ok, &olen, &omn);
+        uintptr_t prev_rax = origin_step > 0 ? g_singlestep_rax[origin_step - 1] : 0;
+        LOG_ERROR("     RAX origin: step %d image+0x%lx insn=%s prev_RAX=0x%lx final_RAX=image+0x%lx",
+                 origin_step, (unsigned long)origin_off,
+                 okn ? omn : "?",
+                 (unsigned long)prev_rax,
+                 (unsigned long)(disp_rax - image_base));
+        uint64_t raw_org; memcpy(&raw_org, (void*)origin_rip, 8);
+        LOG_ERROR("     raw bytes at origin: %016lx", (unsigned long)raw_org);
+        LOG_ERROR("     context: RCX=%016lx RDX=%016lx R8=%016lx R9=%016lx R10=%016lx R11=%016lx",
+                 (unsigned long)g_singlestep_rcx[origin_step],
+                 (unsigned long)g_singlestep_rdx[origin_step],
+                 (unsigned long)g_singlestep_r8[origin_step],
+                 (unsigned long)g_singlestep_r9[origin_step],
+                 (unsigned long)g_singlestep_r10[origin_step],
+                 (unsigned long)g_singlestep_r11[origin_step]);
+
+        if (okn && (ok == INS_JMP || ok == INS_JCC || ok == INS_CALL || ok == INS_RET)) {
+            LOG_ERROR("     NOTE: previous instruction was a branch — RAX from callee return?");
+        }
+    }
+
+    LOG_ERROR("  4. Branch window: 500 steps before JMP* at 0x77bd57 (step %d):", prev_disp_step);
+    int pre = prev_disp_step > 500 ? prev_disp_step - 500 : 0;
+    int bc = 0;
+    for (int si = pre; si < prev_disp_step; si++) {
+        uintptr_t rip = g_singlestep_rips[si];
+        if (!(rip >= image_base && rip < image_end)) continue;
+        uint8_t ib[8]; memcpy(ib, (void*)rip, sizeof(ib));
+        INS_KIND ik; int ilen; const char* imn;
+        int iknown = classify_insn(ib, image_end - rip, &ik, &ilen, &imn);
+        if (!iknown) continue;
+        if (ik != INS_CALL && ik != INS_JMP && ik != INS_JCC && ik != INS_RET &&
+            ik != INS_CMP && ik != INS_TEST && ik != INS_CMOVCC && ik != INS_SETCC) continue;
+        bc++;
+        uintptr_t off = rip - image_base;
+        int btaken = 0;
+        uintptr_t btarget = 0;
+        if ((ik == INS_JCC || ik == INS_JMP || ik == INS_CALL || ik == INS_RET) && si + 1 < g_singlestep_count) {
+            uintptr_t next_rip = g_singlestep_rips[si + 1];
+            uintptr_t bfall = rip + ilen;
+            if (next_rip != bfall && next_rip >= image_base && next_rip < image_end) {
+                btaken = 1; btarget = next_rip;
+            } else if (ik == INS_CALL || ik == INS_JMP) {
+                btarget = compute_branch_target(rip, ik, ilen, ib); btaken = 1;
+            } else if (ik == INS_JCC) {
+                btarget = compute_branch_target(rip, ik, ilen, ib); btaken = 0;
+            }
+        }
+        LOG_ERROR("    step %5d image+0x%06lx  %-6s  %s  target=%s  "
+                 "RAX=%lx RCX=%lx RDX=%lx R8=%lx R9=%lx R10=%lx R11=%lx EFL=%s",
+                 si, (unsigned long)off, imn,
+                 (ik == INS_JCC || ik == INS_JMP)
+                     ? (btaken ? "TAKEN " : "not   ")
+                     : (ik == INS_CALL || ik == INS_RET) ? "------" : "      ",
+                 (ik == INS_JCC || ik == INS_JMP || ik == INS_CALL || ik == INS_RET)
+                     ? (btaken && btarget >= image_base && btarget < image_end
+                         ? ({ char t[32]; snprintf(t,sizeof(t),"image+0x%lx",btarget-image_base); t; })
+                         : (btarget ? ({ char t[32]; snprintf(t,sizeof(t),"0x%lx",btarget); t; }) : "-"))
+                     : "-",
+                 (unsigned long)g_singlestep_rax[si],
+                 (unsigned long)g_singlestep_rcx[si],
+                 (unsigned long)g_singlestep_rdx[si],
+                 (unsigned long)g_singlestep_r8[si],
+                 (unsigned long)g_singlestep_r9[si],
+                 (unsigned long)g_singlestep_r10[si],
+                 (unsigned long)g_singlestep_r11[si],
+                 eflags_summary(g_singlestep_eflags[si]));
+        if (bc > 600) { LOG_ERROR("    ... (truncated)"); break; }
+    }
+    LOG_ERROR("    Total: %d branch/compare instructions in window", bc);
+}
+
+static void print_layer_77b_analysis(void) {
+    uintptr_t image_base = g_ss_image_base;
+    uintptr_t image_end = g_ss_image_end;
+
+    LOG_ERROR("=== OBUSCATED BLOCK: find real entry (iterative backward walk) ===");
+
+    uintptr_t search_start = 0x778000;
+    const uintptr_t search_end = 0x77d000;
+    int rounds = 0;
+    int found_entry_step = -1;
+    uintptr_t found_start_off = 0;
+    const char* found_kind = NULL;
+    uintptr_t found_target = 0;
+    const char* found_disp_reg = NULL;
+    uintptr_t found_disp_reg_val = 0;
+    uint64_t found_raw_bytes = 0;
+
+    while (search_start <= 0x77dfff && rounds < 32) {
+        int fs = -1;
+        for (int i = 0; i < g_singlestep_count; i++) {
+            uintptr_t off = g_singlestep_rips[i] - image_base;
+            if (off >= search_start && off < search_end) {
+                fs = i;
+                break;
+            }
+        }
+        if (fs < 0) {
+            search_start -= 0x1000;
+            rounds++;
+            continue;
+        }
+
+        uintptr_t foff = g_singlestep_rips[fs] - image_base;
+
+        if (fs == 0) {
+            LOG_ERROR("  Range [image+0x%lx, image+0x%lx): first step is step 0 → start of trace",
+                     search_start, search_end);
+            found_entry_step = fs;
+            found_start_off = foff;
+            found_kind = "TRACE_START";
+            break;
+        }
+
+        uintptr_t prev_rip = g_singlestep_rips[fs - 1];
+        uintptr_t prev_off = prev_rip - image_base;
+        uint8_t pb[8]; memcpy(pb, (void*)prev_rip, sizeof(pb));
+        INS_KIND pk; int pl; const char* pmn;
+        int known = classify_insn(pb, image_end - prev_rip, &pk, &pl, &pmn);
+
+        int is_branch_entry = 0;
+        if (known && (pk == INS_CALL || pk == INS_JMP || pk == INS_JCC || pk == INS_RET)) {
+            if (pk == INS_CALL || pk == INS_JMP) {
+                is_branch_entry = 1;
+                found_kind = (pk == INS_CALL) ? "CALL" : "JMP";
+            } else if (pk == INS_JCC) {
+                uintptr_t fall = prev_rip + pl;
+                if (foff != (fall - image_base)) is_branch_entry = 1;
+                found_kind = "JCC";
+            } else {
+                uintptr_t fall = prev_rip + pl;
+                if (foff != (fall - image_base)) is_branch_entry = 1;
+                found_kind = "RET";
+            }
+        }
+        if (!is_branch_entry && known && strcmp(pmn, "JMP*") == 0) {
+            is_branch_entry = 1;
+            found_kind = "JMP_REG";
+        }
+        if (!is_branch_entry && known && strcmp(pmn, "CALL*") == 0) {
+            is_branch_entry = 1;
+            found_kind = "CALL_REG";
+        }
+
+        if (!is_branch_entry && known) {
+            uintptr_t fall = prev_rip + pl;
+            if (foff != (fall - image_base)) {
+                uint64_t raw; memcpy(&raw, (void*)prev_rip, 8);
+                LOG_ERROR("  Range [image+0x%lx..%lx): step %d prev=image+0x%lx insn=%s → GAP (not fallthrough), raw=%016lx",
+                         search_start, search_end, fs, prev_off, pmn, (unsigned long)raw);
+                is_branch_entry = 1;
+                found_kind = "UNKNOWN_BRANCH";
+            }
+        }
+
+        if (is_branch_entry) {
+            LOG_ERROR("  FOUND ENTRY: expanding range to image+0x%lx..0x%lx", search_start, search_end);
+            LOG_ERROR("  First in range: step %d image+0x%lx", fs, (unsigned long)foff);
+            LOG_ERROR("  Entry via: %s at step %d image+0x%lx", found_kind, fs - 1, (unsigned long)prev_off);
+
+            uint64_t raw; memcpy(&raw, (void*)prev_rip, 8);
+            found_raw_bytes = raw;
+            LOG_ERROR("  Prev raw bytes: %016lx", (unsigned long)raw);
+
+            if (pk == INS_CALL || pk == INS_JMP || pk == INS_JCC || pk == INS_RET) {
+                uintptr_t static_tgt = compute_branch_target(prev_rip, pk, pl, pb);
+                LOG_ERROR("  Static target: 0x%lx (%simage+0x%lx)",
+                         (unsigned long)static_tgt,
+                         static_tgt >= image_base ? "" : "NOT IN IMAGE ",
+                         static_tgt >= image_base ? (unsigned long)(static_tgt - image_base) : 0);
+
+                if (static_tgt != g_singlestep_rips[fs]) {
+                    found_disp_reg_val = g_singlestep_rips[fs];
+                    found_target = g_singlestep_rips[fs];
+                    LOG_ERROR("  INDIRECT: actual target image+0x%lx (checking registers...)",
+                             (unsigned long)(g_singlestep_rips[fs] - image_base));
+                    uintptr_t regs[] = {g_singlestep_rax[fs-1], g_singlestep_rbx[fs-1],
+                                       g_singlestep_rcx[fs-1], g_singlestep_rdx[fs-1],
+                                       g_singlestep_rdi[fs-1], g_singlestep_r8[fs-1],
+                                       g_singlestep_r9[fs-1],  g_singlestep_r10[fs-1],
+                                       g_singlestep_r11[fs-1]};
+                    const char* names[] = {"RAX","RBX","RCX","RDX","RDI","R8","R9","R10","R11"};
+                    for (int r = 0; r < 9; r++) {
+                        if (regs[r] == g_singlestep_rips[fs]) {
+                            found_disp_reg = names[r];
+                            found_disp_reg_val = regs[r];
+                            LOG_ERROR("  >>> dispatched via %s = image+0x%lx", names[r],
+                                     (unsigned long)(regs[r] - image_base));
+                        }
+                    }
+                    if (!found_disp_reg) {
+                        for (int r = 0; r < 9; r++) {
+                            if (regs[r] >= image_base && regs[r] < image_end)
+                                LOG_ERROR("  register %s = image+0x%lx (in image but != target)",
+                                         names[r], (unsigned long)(regs[r] - image_base));
+                        }
+                    }
+                } else {
+                    found_target = static_tgt;
+                    LOG_ERROR("  DIRECT %s → image+0x%lx", found_kind, (unsigned long)(static_tgt - image_base));
+                }
+            }
+
+            found_entry_step = fs;
+            found_start_off = foff;
+            break;
+        }
+
+        LOG_ERROR("  Range [image+0x%lx..%lx): step %d prev=image+0x%lx (%s) → FALLTHROUGH, expanding...",
+                 search_start, search_end, fs, prev_off, known ? pmn : "?");
+
+        search_start -= 0x1000;
+        rounds++;
+    }
+
+    if (found_entry_step < 0) {
+        LOG_ERROR("  Could not find branch entry — reached search limit");
+        return;
+    }
+
+    int block_start_step = found_entry_step;
+    uintptr_t block_start_off = found_start_off;
+    uintptr_t block_end_off = g_singlestep_rips[g_singlestep_count - 2] - image_base;
+    for (int i = g_singlestep_count - 2; i >= found_entry_step; i--) {
+        uintptr_t off = g_singlestep_rips[i] - image_base;
+        if (off >= search_start && off < search_end) {
+            block_end_off = off;
+            break;
+        }
+    }
+
+    LOG_ERROR("  === Continuous block: image+0x%lx .. image+0x%lx (%lu bytes) ===",
+             block_start_off, block_end_off, (unsigned long)(block_end_off - block_start_off));
+    LOG_ERROR("     Steps: %d .. %d (%d steps)", block_start_step, g_singlestep_count - 1,
+             g_singlestep_count - block_start_step);
+    LOG_ERROR("     Entry: step %d image+0x%lx via %s",
+             found_entry_step - 1,
+             (unsigned long)(g_singlestep_rips[found_entry_step - 1] - image_base),
+             found_kind);
+
+    if (found_disp_reg) {
+        LOG_ERROR("  === Tracing dispatch register %s = image+0x%lx backward ===",
+                 found_disp_reg, (unsigned long)(found_disp_reg_val - image_base));
+        for (int s = found_entry_step - 2; s >= 0; s--) {
+            uintptr_t val = 0, prev = s > 0 ? 0 : ~0ULL;
+            if (strcmp(found_disp_reg, "RAX") == 0) { val = g_singlestep_rax[s]; prev = s>0?g_singlestep_rax[s-1]:0; }
+            else if (strcmp(found_disp_reg, "RBX") == 0) { val = g_singlestep_rbx[s]; prev = s>0?g_singlestep_rbx[s-1]:0; }
+            else if (strcmp(found_disp_reg, "RCX") == 0) { val = g_singlestep_rcx[s]; prev = s>0?g_singlestep_rcx[s-1]:0; }
+            else if (strcmp(found_disp_reg, "RDX") == 0) { val = g_singlestep_rdx[s]; prev = s>0?g_singlestep_rdx[s-1]:0; }
+            else if (strcmp(found_disp_reg, "RDI") == 0) { val = g_singlestep_rdi[s]; prev = s>0?g_singlestep_rdi[s-1]:0; }
+            else if (strcmp(found_disp_reg, "R8") == 0)  { val = g_singlestep_r8[s];  prev = s>0?g_singlestep_r8[s-1]:0; }
+            else if (strcmp(found_disp_reg, "R9") == 0)  { val = g_singlestep_r9[s];  prev = s>0?g_singlestep_r9[s-1]:0; }
+            else if (strcmp(found_disp_reg, "R10") == 0) { val = g_singlestep_r10[s]; prev = s>0?g_singlestep_r10[s-1]:0; }
+            else if (strcmp(found_disp_reg, "R11") == 0) { val = g_singlestep_r11[s]; prev = s>0?g_singlestep_r11[s-1]:0; }
+            if (val != found_disp_reg_val) continue;
+            if (s > 0 && prev == found_disp_reg_val) continue;
+
+            uintptr_t srip = g_singlestep_rips[s];
+            uintptr_t soff = srip - image_base;
+            uint8_t sb[8]; memcpy(sb, (void*)srip, sizeof(sb));
+            INS_KIND sk; int sl; const char* smn;
+            int skn = classify_insn(sb, image_end - srip, &sk, &sl, &smn);
+            LOG_ERROR("    Source step %d image+0x%06lx insn=%s prev=%s=0x%lx",
+                     s, (unsigned long)soff, skn?smn:"?", found_disp_reg, (unsigned long)prev);
+            uint64_t sraw; memcpy(&sraw, (void*)srip, 8);
+            LOG_ERROR("    raw=%016lx  RCX=%016lx RDX=%016lx R8=%016lx R9=%016lx R10=%016lx R11=%016lx",
+                     (unsigned long)sraw,
+                     (unsigned long)g_singlestep_rcx[s],
+                     (unsigned long)g_singlestep_rdx[s],
+                     (unsigned long)g_singlestep_r8[s],
+                     (unsigned long)g_singlestep_r9[s],
+                     (unsigned long)g_singlestep_r10[s],
+                     (unsigned long)g_singlestep_r11[s]);
+            break;
+        }
+    }
+
+    LOG_ERROR("  === Branch window: 500 steps before block entry (step %d) ===",
+             found_entry_step);
+    int pre = found_entry_step > 500 ? found_entry_step - 500 : 0;
+    int bc = 0;
+    uintptr_t last_rax_before = 0, last_rcx_before = 0;
+    int last_branch_step = -1;
+    for (int si = pre; si < found_entry_step; si++) {
+        uintptr_t rip = g_singlestep_rips[si];
+        if (!(rip >= image_base && rip < image_end)) continue;
+        uint8_t ib[8]; memcpy(ib, (void*)rip, sizeof(ib));
+        INS_KIND ik; int il; const char* imn;
+        int ikn = classify_insn(ib, image_end - rip, &ik, &il, &imn);
+        if (!ikn) continue;
+        if (ik != INS_CALL && ik != INS_JMP && ik != INS_JCC && ik != INS_RET &&
+            ik != INS_CMP && ik != INS_TEST && ik != INS_CMOVCC && ik != INS_SETCC) continue;
+        bc++;
+        last_rax_before = g_singlestep_rax[si];
+        last_rcx_before = g_singlestep_rcx[si];
+        last_branch_step = si;
+        uintptr_t off = rip - image_base;
+        int bt = 0; uintptr_t btgt = 0;
+        if ((ik == INS_JCC || ik == INS_JMP || ik == INS_CALL || ik == INS_RET) && si+1 < g_singlestep_count) {
+            uintptr_t nr = g_singlestep_rips[si+1];
+            uintptr_t bf = rip + il;
+            if (nr != bf && nr >= image_base && nr < image_end) { bt = 1; btgt = nr; }
+            else if (ik == INS_CALL || ik == INS_JMP) { btgt = compute_branch_target(rip, ik, il, ib); bt = 1; }
+            else if (ik == INS_JCC) { btgt = compute_branch_target(rip, ik, il, ib); bt = 0; }
+        }
+        uint64_t raw16 = 0; memcpy(&raw16, ib, il > 16 ? 16 : il);
+        LOG_ERROR("    step %5d image+0x%06lx  %-6s  %s  target=%s  "
+                 "RAX=%lx RCX=%lx RDX=%lx R8=%lx R9=%lx EFL=%s  raw=%016lx",
+                 si, (unsigned long)off, imn,
+                 (ik == INS_JCC || ik == INS_JMP)
+                     ? (bt ? "TAKEN " : "not   ")
+                     : (ik == INS_CALL || ik == INS_RET) ? "------" : "      ",
+                 (ik == INS_JCC || ik == INS_JMP || ik == INS_CALL || ik == INS_RET)
+                     ? (bt && btgt >= image_base && btgt < image_end
+                         ? ({ char t[32]; snprintf(t,sizeof(t),"image+0x%lx",btgt-image_base); t; })
+                         : (btgt ? ({ char t[32]; snprintf(t,sizeof(t),"0x%lx",btgt); t; }) : "-"))
+                     : "-",
+                 (unsigned long)g_singlestep_rax[si],
+                 (unsigned long)g_singlestep_rcx[si],
+                 (unsigned long)g_singlestep_rdx[si],
+                 (unsigned long)g_singlestep_r8[si],
+                 (unsigned long)g_singlestep_r9[si],
+                 eflags_summary(g_singlestep_eflags[si]),
+                 (unsigned long)raw16);
+        if (bc > 600) { LOG_ERROR("    ... (truncated)"); break; }
+    }
+    LOG_ERROR("    Total: %d branch/compare instructions", bc);
+
+    LOG_ERROR("  === Summary ===");
+    LOG_ERROR("    Block: image+0x%lx..0x%lx", block_start_off, block_end_off);
+    LOG_ERROR("    Entry via: %s at image+0x%lx (step %d)",
+             found_kind,
+             (unsigned long)(g_singlestep_rips[found_entry_step - 1] - image_base),
+             found_entry_step - 1);
+    LOG_ERROR("    Block size: %lu bytes (%d single-step steps)",
+             (unsigned long)(block_end_off - block_start_off),
+             g_singlestep_count - found_entry_step);
+    if (found_disp_reg)
+        LOG_ERROR("    Dispatch register: %s = image+0x%lx",
+                 found_disp_reg, (unsigned long)(found_disp_reg_val - image_base));
+    LOG_ERROR("    Register state at entry: RAX=%lx RCX=%lx RDX=%lx R8=%lx R9=%lx R10=%lx R11=%lx",
+             (unsigned long)g_singlestep_rax[found_entry_step],
+             (unsigned long)g_singlestep_rcx[found_entry_step],
+             (unsigned long)g_singlestep_rdx[found_entry_step],
+             (unsigned long)g_singlestep_r8[found_entry_step],
+             (unsigned long)g_singlestep_r9[found_entry_step],
+             (unsigned long)g_singlestep_r10[found_entry_step],
+             (unsigned long)g_singlestep_r11[found_entry_step]);
+}
+
+static void print_cleanup_window_analysis(void) {
+    uintptr_t image_base = g_ss_image_base;
+    uintptr_t image_end   = g_ss_image_end;
+
+    LOG_ERROR("=== CLEANUP DECISION WINDOW: first 50 steps from BP return ===");
+    LOG_ERROR("  Total single-step steps: %d", g_singlestep_count);
+
+    int show_steps = g_singlestep_count < 50 ? g_singlestep_count : 50;
+    LOG_ERROR("  === First %d steps (all instructions) ===", show_steps);
+    for (int si = 0; si < show_steps; si++) {
+        uintptr_t rip = g_singlestep_rips[si];
+        if (!(rip >= image_base && rip < image_end)) continue;
+        uint8_t ib[8]; memcpy(ib, (void*)rip, sizeof(ib));
+        INS_KIND ik; int il; const char* imn;
+        int ikn = classify_insn(ib, image_end - rip, &ik, &il, &imn);
+        uintptr_t off = rip - image_base;
+        uint64_t raw16 = 0; memcpy(&raw16, ib, il > 16 ? 16 : il);
+        int bt = 0; uintptr_t btgt = 0;
+        if ((ik == INS_JCC || ik == INS_JMP || ik == INS_CALL || ik == INS_RET) && si+1 < g_singlestep_count) {
+            uintptr_t nr = g_singlestep_rips[si+1];
+            uintptr_t bf = rip + il;
+            if (nr != bf && nr >= image_base && nr < image_end) { bt = 1; btgt = nr; }
+            else if (ik == INS_CALL || ik == INS_JMP) { btgt = compute_branch_target(rip, ik, il, ib); bt = 1; }
+            else if (ik == INS_JCC) { btgt = compute_branch_target(rip, ik, il, ib); bt = 0; }
+        }
+        LOG_ERROR("    step %5d image+0x%06lx  %-6s  %s  RAX=%lx RCX=%lx RDX=%lx EFL=%s  raw=%016lx",
+                 si, (unsigned long)off, ikn?imn:"?",
+                 (ikn && (ik == INS_JCC || ik == INS_JMP || ik == INS_CALL || ik == INS_RET))
+                     ? (bt ? "TAKEN" : "not  ") : "---",
+                 (unsigned long)g_singlestep_rax[si],
+                 (unsigned long)g_singlestep_rcx[si],
+                 (unsigned long)g_singlestep_rdx[si],
+                 eflags_summary(g_singlestep_eflags[si]),
+                 (unsigned long)raw16);
+    }
+
+    LOG_ERROR("  === Branches/comparisons in first 3000 steps ===");
+    int bc = 0;
+    int limit = g_singlestep_count < 3000 ? g_singlestep_count : 3000;
+    for (int si = 0; si < limit; si++) {
+        uintptr_t rip = g_singlestep_rips[si];
+        if (!(rip >= image_base && rip < image_end)) continue;
+        uint8_t ib[8]; memcpy(ib, (void*)rip, sizeof(ib));
+        INS_KIND ik; int il; const char* imn;
+        int ikn = classify_insn(ib, image_end - rip, &ik, &il, &imn);
+        if (!ikn) continue;
+        if (ik != INS_CALL && ik != INS_JMP && ik != INS_JCC && ik != INS_RET &&
+            ik != INS_CMP && ik != INS_TEST && ik != INS_CMOVCC && ik != INS_SETCC) continue;
+        bc++;
+        uintptr_t off = rip - image_base;
+        int bt = 0; uintptr_t btgt = 0;
+        if ((ik == INS_JCC || ik == INS_JMP || ik == INS_CALL || ik == INS_RET) && si+1 < g_singlestep_count) {
+            uintptr_t nr = g_singlestep_rips[si+1];
+            uintptr_t bf = rip + il;
+            if (nr != bf && nr >= image_base && nr < image_end) { bt = 1; btgt = nr; }
+            else if (ik == INS_CALL || ik == INS_JMP) { btgt = compute_branch_target(rip, ik, il, ib); bt = 1; }
+            else if (ik == INS_JCC) { btgt = compute_branch_target(rip, ik, il, ib); bt = 0; }
+        }
+        LOG_ERROR("    step %5d image+0x%06lx  %-6s  %s  target=%s  RAX=%lx RCX=%lx RDX=%lx EFL=%s",
+                 si, (unsigned long)off, imn,
+                 (ik == INS_JCC || ik == INS_JMP)
+                     ? (bt ? "TAKEN " : "not   ")
+                     : (ik == INS_CALL || ik == INS_RET) ? "------" : "      ",
+                 (ik == INS_JCC || ik == INS_JMP || ik == INS_CALL || ik == INS_RET)
+                     ? (bt && btgt >= image_base && btgt < image_end
+                         ? ({ char t[32]; snprintf(t,sizeof(t),"image+0x%lx",btgt-image_base); t; })
+                         : (btgt ? ({ char t[32]; snprintf(t,sizeof(t),"0x%lx",btgt); t; }) : "-"))
+                     : "-",
+                 (unsigned long)g_singlestep_rax[si],
+                 (unsigned long)g_singlestep_rcx[si],
+                 (unsigned long)g_singlestep_rdx[si],
+                 eflags_summary(g_singlestep_eflags[si]));
+        if (bc > 200) { LOG_ERROR("    ... (truncated at 200)"); break; }
+    }
+    LOG_ERROR("    Total branches/comparisons in window: %d", bc);
+
+    LOG_ERROR("  === External CALLs in window ===");
+    for (int si = 0; si < limit; si++) {
+        uintptr_t rip = g_singlestep_rips[si];
+        if (!(rip >= image_base && rip < image_end)) continue;
+        uint8_t ib[8]; memcpy(ib, (void*)rip, sizeof(ib));
+        INS_KIND ik; int il; const char* imn;
+        int ikn = classify_insn(ib, image_end - rip, &ik, &il, &imn);
+        if (!ikn || (ik != INS_CALL && ik != INS_JMP)) continue;
+        uintptr_t tgt = compute_branch_target(rip, ik, il, ib);
+        if (tgt >= image_base && tgt < image_end) continue;
+        uintptr_t off = rip - image_base;
+        LOG_ERROR("    step %d image+0x%lx %s → 0x%lx  RAX=%lx RCX=%lx",
+                 si, (unsigned long)off, imn, (unsigned long)tgt,
+                 (unsigned long)g_singlestep_rax[si],
+                 (unsigned long)g_singlestep_rcx[si]);
+    }
+}
+
+static void print_deep_vm_guard_rail_analysis(void) {
+    uintptr_t image_base = g_ss_image_base;
+    uintptr_t image_end   = g_ss_image_end;
+
+    LOG_ERROR("=== DEEP VM GUARD RAIL ANALYSIS (from 0x26330d8) ===");
+
+    int vm_entry_step = -1;
+    for (int i = 0; i < g_singlestep_count; i++) {
+        if (g_singlestep_rips[i] - image_base == 0x26330d8) {
+            vm_entry_step = i;
+            break;
+        }
+    }
+
+    if (vm_entry_step < 0) {
+        LOG_ERROR("  VM entry at 0x26330d8 not found in trace");
+        return;
+    }
+
+    LOG_ERROR("  VM entry at step %d", vm_entry_step);
+
+    int stub_call_step = -1;
+    uintptr_t stub_target = 0;
+    int jcc_count = 0, first_real_jcc_step = -1;
+    int escape_step = -1;
+    uintptr_t last_offset = 0;
+
+    for (int si = vm_entry_step; si < g_singlestep_count; si++) {
+        uintptr_t rip = g_singlestep_rips[si];
+        last_offset = rip - image_base;
+
+        if (rip < image_base || rip >= image_end) {
+            escape_step = si;
+            break;
+        }
+
+        static const uintptr_t sinks[] = {0x25ba4f, 0x05c4c0, 0xda20f, 0xda260, 0x2a98e9, 0x11b99cd};
+        static const char* sink_names[] = {"25ba4f","05c4c0","da20f","da260","2a98e9(KeDereg)","11b99cd"};
+        for (int s = 0; s < 6; s++) {
+            if (last_offset == sinks[s]) {
+                LOG_ERROR("  GUARD RAIL: known sink %s at step %d (%d steps from VM entry)",
+                         sink_names[s], si, si - vm_entry_step);
+                LOG_ERROR("  STOP_REASON = known_cleanup_or_fail_sink");
+                LOG_ERROR("  recommended: backtrack before IoCreateFileEx #2");
+                return;
+            }
+        }
+
+        uint8_t ib[8]; memcpy(ib, (void*)rip, sizeof(ib));
+        INS_KIND ik; int il; const char* imn;
+        int ikn = classify_insn(ib, image_end - rip, &ik, &il, &imn);
+        if (!ikn) continue;
+
+        if (ik == INS_CALL || ik == INS_JMP) {
+            uintptr_t tgt = compute_branch_target(rip, ik, il, ib);
+            if (tgt < image_base || tgt >= image_end) {
+                stub_call_step = si;
+                stub_target = tgt;
+                LOG_ERROR("  GUARD RAIL: external CALL/JMP at step %d offset=0x%lx → 0x%lx",
+                         si, (unsigned long)last_offset, (unsigned long)tgt);
+                LOG_ERROR("    RAX=%lx RCX=%lx RDX=%lx",
+                         (unsigned long)g_singlestep_rax[si],
+                         (unsigned long)g_singlestep_rcx[si],
+                         (unsigned long)g_singlestep_rdx[si]);
+                LOG_ERROR("  STOP_REASON = external_stub_or_import  new_semantic: yes");
+                LOG_ERROR("  new_stub_or_import: target=0x%lx", (unsigned long)tgt);
+                LOG_ERROR("  recommended: investigate this stub/import");
+                return;
+            }
+        }
+
+        if (ik == INS_JCC) {
+            jcc_count++;
+            if (first_real_jcc_step < 0) first_real_jcc_step = si;
+        }
+
+        if (si - vm_entry_step > 500 && stub_call_step < 0) {
+            LOG_ERROR("  GUARD RAIL: >500 steps, no external call. JCCs: %d first step: %d",
+                     jcc_count, first_real_jcc_step);
+            LOG_ERROR("  last_offset: 0x%lx", (unsigned long)last_offset);
+            LOG_ERROR("  STOP_REASON = linear_obfuscated_region  new_semantic: no");
+            LOG_ERROR("  recommended: backtrack before IoCreateFileEx #2");
+            return;
+        }
+    }
+
+    if (escape_step >= 0) {
+        LOG_ERROR("  GUARD RAIL: control-flow escape at step %d", escape_step);
+        LOG_ERROR("  STOP_REASON = known_cleanup_or_fail_sink  new_semantic: no");
+        LOG_ERROR("  recommended: backtrack before IoCreateFileEx #2");
+    }
+}
+
+static const char* classify_target(uintptr_t tgt, uintptr_t base, uintptr_t end) {
+    if (tgt >= base && tgt < end) return "IN_IMAGE";
+    if (tgt == 0) return "NULL";
+    if ((tgt >> 48) == 0xFFFF) return "WINDOWS_VA";
+    if (tgt < 0x10000) return "SMALL_INT";
+    // Heap range detection (typical Linux low 48-bit VA with specific patterns)
+    if ((tgt >> 48) == 0 && tgt > 0x10000) return "HEAP_OR_USER";
+    return "UNKNOWN";
+}
+
+static uintptr_t compute_indirect_target(uintptr_t rip, int step_idx, uintptr_t base, uintptr_t end) {
+    uint8_t ib[8]; memcpy(ib, (void*)rip, sizeof(ib));
+    int b0 = ib[0];
+    int rex_off = (b0 >= 0x40 && b0 <= 0x4F) ? 1 : 0;
+    uint8_t opc = ib[rex_off];
+    if (opc != 0xFF) return 0;
+
+    uint8_t modrm = ib[1 + rex_off];
+    int reg = (modrm >> 3) & 7;  // 2=CALL, 4=JMP (ignored for target resolution)
+    int amod = (modrm >> 6) & 3;
+    int arm  = modrm & 7;
+
+    if (amod == 3) {
+        // Register direct: FF D0-D7 or FF E0-E7
+        uintptr_t reg_val = 0;
+        switch (arm) {
+            case 0: reg_val = g_singlestep_rax[step_idx]; break;
+            case 1: reg_val = g_singlestep_rcx[step_idx]; break;
+            case 2: reg_val = g_singlestep_rdx[step_idx]; break;
+            case 3: reg_val = g_singlestep_rbx[step_idx]; break;
+            case 6: reg_val = g_singlestep_rdi[step_idx]; break;
+            default: return 0;  // RSP=4, RBP=5, R8-R15 need REX
+        }
+        return reg_val;
+    }
+
+    if (amod == 0 && arm == 5) {
+        // RIP-relative: FF 15 disp32 or FF 25 disp32
+        int32_t disp;
+        memcpy(&disp, ib + 2 + rex_off, 4);
+        uintptr_t ptr_addr = rip + 6 + rex_off + (intptr_t)disp;
+        uintptr_t ptr_val;
+        memcpy(&ptr_val, (void*)ptr_addr, sizeof(ptr_val));
+        return ptr_val;
+    }
+
+    // Memory indirect: [base_reg + disp], but we can't easily read memory
+    // Fallback: try to use register values
+    return 0;
+}
+
+static void print_indirect_call_scan(void) {
+    uintptr_t base = g_ss_image_base;
+    uintptr_t end  = g_ss_image_end;
+
+    LOG_ERROR("=== INDIRECT CALL/JMP SCAN (FF /2, FF /4) ===");
+    LOG_ERROR("  Total steps: %d", g_singlestep_count);
+
+    int found = 0;
+    // Holds last few indirect calls for summary
+    uintptr_t last_ff_targets[10] = {0};
+    int last_ff_steps[10] = {0};
+    const char* last_ff_classes[10] = {0};
+    const char* last_ff_kinds[10] = {0};
+    int n_last = 0;
+
+    for (int si = 0; si < g_singlestep_count; si++) {
+        uintptr_t rip = g_singlestep_rips[si];
+        if (rip < base || rip >= end) continue;
+
+        uint8_t ib[8]; memcpy(ib, (void*)rip, sizeof(ib));
+        int b0 = ib[0];
+        int rex = (b0 >= 0x40 && b0 <= 0x4F) ? 1 : 0;
+        uint8_t opc = ib[rex];
+        if (opc != 0xFF) continue;
+
+        int reg = (ib[1 + rex] >> 3) & 7;
+        if (reg != 2 && reg != 4) continue;
+
+        uintptr_t off = rip - base;
+        uintptr_t tgt = compute_indirect_target(rip, si, base, end);
+        const char* kind = reg == 2 ? "CALL*" : "JMP*";
+        const char* cls = tgt ? classify_target(tgt, base, end) : "UNRESOLVED";
+
+        uint64_t raw; memcpy(&raw, (void*)rip, sizeof(raw));
+        int keep = 0;
+        if (tgt == 0) keep = 0;  // Don't bother if unresolved
+        else if (tgt < base || tgt >= end) keep = 1;  // External target - always interesting
+        else keep = 0;  // In-image target - skip for now
+
+        if (keep) {
+            found++;
+            LOG_ERROR("    step %5d image+0x%06lx  %-5s  raw=%016lx  target=0x%lx  [%s]",
+                     si, (unsigned long)off, kind, (unsigned long)raw,
+                     (unsigned long)tgt, cls);
+            if (n_last < 10) {
+                last_ff_targets[n_last] = tgt;
+                last_ff_steps[n_last] = si;
+                last_ff_classes[n_last] = cls;
+                last_ff_kinds[n_last] = kind;
+                n_last++;
+            }
+        }
+    }
+
+    LOG_ERROR("  Indirect CALL*/JMP* with external targets: %d", found);
+
+    if (found == 0) {
+        LOG_ERROR("  No FF /2 or FF /4 with external targets found in trace");
+        LOG_ERROR("  (FF /2 and FF /4 instructions may exist but target image-internal addresses)");
+        LOG_ERROR("  The escape is NOT caused by an indirect call through FF — it's a direct E8/E9 or RET chain");
+    }
+
+    // Re-scan for ALL FF /2 and FF /4 regardless of target
+    int total_ff = 0;
+    for (int si = 0; si < g_singlestep_count && total_ff < 20; si++) {
+        uintptr_t rip = g_singlestep_rips[si];
+        if (rip < base || rip >= end) continue;
+        uint8_t ib[8]; memcpy(ib, (void*)rip, sizeof(ib));
+        int b0 = ib[0];
+        int rex = (b0 >= 0x40 && b0 <= 0x4F) ? 1 : 0;
+        uint8_t opc = ib[rex];
+        if (opc != 0xFF) continue;
+        int reg = (ib[1 + rex] >> 3) & 7;
+        if (reg != 2 && reg != 4) continue;
+        total_ff++;
+    }
+    LOG_ERROR("  Total FF /2 or FF /4 instructions in trace: %d (first 20 shown)", total_ff < 20 ? total_ff : 20);
+}
+
+static void print_dispatch_and_escape_analysis(void) {
+    uintptr_t image_base = g_ss_image_base;
+    uintptr_t image_end   = g_ss_image_end;
+
+    LOG_ERROR("=== OUTER DISPATCHER (0x256a80-0x256b20) STATIC DISASSEMBLY ===");
+    for (uintptr_t cur = image_base + 0x256a80; cur < image_base + 0x256b20 && cur < image_end; ) {
+        uint8_t ib[8]; memcpy(ib, (void*)cur, sizeof(ib));
+        INS_KIND ik; int il; const char* imn;
+        int ikn = classify_insn(ib, image_end - cur, &ik, &il, &imn);
+        uintptr_t off = cur - image_base;
+        uint64_t raw; memcpy(&raw, (void*)cur, sizeof(raw));
+
+        const char* marker = "";
+        if (off == 0x256a90) marker = " <-- RET from 0xda155 lands here";
+
+        if (ikn && (ik == INS_CALL || ik == INS_JMP || ik == INS_RET || ik == INS_JCC ||
+                    ik == INS_CMP  || ik == INS_TEST)) {
+            uintptr_t btgt = 0;
+            if (ik == INS_CALL || ik == INS_JMP || ik == INS_JCC)
+                btgt = compute_branch_target(cur, ik, il, ib);
+            int is_byte_test = 0;
+            for (int b = 0; b < il && b < 8; b++) {
+                if (ib[b] == 0xA8 || ib[b] == 0xF6 || ib[b] == 0x3C) is_byte_test = 1;
+            }
+            LOG_ERROR("    image+0x%06lx  %-6s  target=%s  raw=%016lx%s%s",
+                     (unsigned long)off, imn,
+                     (btgt && btgt >= image_base && btgt < image_end)
+                         ? ({ char t[32]; snprintf(t,sizeof(t),"image+0x%lx",btgt-image_base); t; })
+                         : (btgt ? ({ char t[32]; snprintf(t,sizeof(t),"0x%lx",btgt); t; }) : "-"),
+                     (unsigned long)raw, marker,
+                     is_byte_test ? " <-- byte test (AL/DIL?)" : "");
+        } else {
+            LOG_ERROR("    image+0x%06lx  %-6s                  raw=%016lx%s",
+                     (unsigned long)off, ikn ? imn : "?", (unsigned long)raw, marker);
+        }
+        cur += ikn ? il : 1;
+    }
+
+    LOG_ERROR("=== ESCAPE TARGET CLASSIFICATION ===");
+    uintptr_t last_in = g_last_in_image_rip;
+    uintptr_t last_off = last_in ? last_in - image_base : 0;
+    LOG_ERROR("  last_in_image: image+0x%lx", (unsigned long)last_off);
+
+    for (int i = 0; i < g_singlestep_count; i++) {
+        uintptr_t rip = g_singlestep_rips[i];
+        if (rip < image_base || rip >= image_end) {
+            if (i > 0) {
+                uintptr_t d_rip = g_singlestep_rips[i-1];
+                uintptr_t d_off = d_rip - image_base;
+                uint8_t db[8]; memcpy(db, (void*)d_rip, sizeof(db));
+                uint64_t draw; memcpy(&draw, (void*)d_rip, sizeof(draw));
+                LOG_ERROR("  escape from step %d: image+0x%lx raw=%016lx",
+                         i-1, (unsigned long)d_off, (unsigned long)draw);
+                LOG_ERROR("    RAX=%016lx RCX=%016lx RDX=%016lx R8=%016lx EFL=%s",
+                         (unsigned long)g_singlestep_rax[i-1],
+                         (unsigned long)g_singlestep_rcx[i-1],
+                         (unsigned long)g_singlestep_rdx[i-1],
+                         (unsigned long)g_singlestep_r8[i-1],
+                         eflags_summary(g_singlestep_eflags[i-1]));
+
+                // FF 25 = JMP [rip+disp32] — decode the slot
+                int b0 = db[0];
+                int rex = (b0 >= 0x40 && b0 <= 0x4F) ? 1 : 0;
+                uint8_t opc = db[rex];
+                if (opc == 0xFF && ((db[1+rex] >> 3) & 7) == 4) {
+                    int mod = (db[1+rex] >> 6) & 3;
+                    int rm  = db[1+rex] & 7;
+                    if (mod == 0 && rm == 5) {
+                        int32_t disp;
+                        memcpy(&disp, db + 2 + rex, 4);
+                        uintptr_t slot_addr = d_rip + 6 + rex + (intptr_t)disp;
+                        uintptr_t slot_val;
+                        memcpy(&slot_val, (void*)slot_addr, sizeof(slot_val));
+                        LOG_ERROR("  === FF 25 SLOT ANALYSIS ===");
+                        LOG_ERROR("    instruction: image+0x%lx + 6 + disp32(0x%x) = 0x%lx",
+                                 (unsigned long)d_off, (unsigned)disp, (unsigned long)slot_addr);
+                        LOG_ERROR("    slot_address: 0x%lx (%simage+0x%lx)",
+                                 (unsigned long)slot_addr,
+                                 slot_addr >= image_base && slot_addr < image_end ? "" : "NOT IN IMAGE ",
+                                 slot_addr >= image_base ? (unsigned long)(slot_addr - image_base) : 0UL);
+                        LOG_ERROR("    slot_value:   0x%lx", (unsigned long)slot_val);
+
+                        // Classify slot value
+                        if (slot_val == 0)
+                            LOG_ERROR("    classification: NULL");
+                        else if ((slot_val >> 48) == 0xFFFF)
+                            LOG_ERROR("    classification: WINDOWS_KERNEL_VA (deliberate API call?)");
+                        else if (slot_val >= image_base && slot_val < image_end)
+                            LOG_ERROR("    classification: IN_IMAGE @+0x%lx", (unsigned long)(slot_val - image_base));
+                        else if (slot_val < 0x10000)
+                            LOG_ERROR("    classification: SMALL_INT (corruption)");
+                        else if ((slot_val >> 48) == 0)
+                            LOG_ERROR("    classification: HEAP_OR_USER (garbage pointer)");
+                        else
+                            LOG_ERROR("    classification: UNKNOWN");
+
+                        // Check what section the SLOT itself is in
+                        if (slot_addr >= image_base && slot_addr < image_end) {
+                            uintptr_t slot_section_off = slot_addr - image_base;
+                            const char* section = "?";
+                            if (slot_section_off >= 0x1000 && slot_section_off < 0x28b9000)
+                                section = ".text (inside obfuscated code)";
+                            else if (slot_section_off >= 0x28b9000 && slot_section_off < 0x290b000)
+                                section = ".rdata (read-only data)";
+                            else if (slot_section_off >= 0x290b000 && slot_section_off < 0x2945000)
+                                section = ".data (writable data)";
+                            else
+                                section = "header/other";
+                            LOG_ERROR("    slot section: %s @image+0x%lx",
+                                     section, (unsigned long)slot_section_off);
+                        }
+
+                        // Check page protection
+                        char prot_path[256];
+                        snprintf(prot_path, sizeof(prot_path), "/proc/self/maps");
+                        FILE* f = fopen(prot_path, "r");
+                        if (f) {
+                            char line[512];
+                            while (fgets(line, sizeof(line), f)) {
+                                uintptr_t lo, hi;
+                                if (sscanf(line, "%lx-%lx", &lo, &hi) == 2) {
+                                    if (slot_addr >= lo && slot_addr < hi) {
+                                        line[strcspn(line, "\n")] = 0;
+                                        LOG_ERROR("    page protection: %s", line);
+                                        break;
+                                    }
+                                }
+                            }
+                            fclose(f);
+                        }
+
+                        // Check if slot is near a known IAT entry
+                        int nearest_iat = -1;
+                        intptr_t best_iat_diff = INTPTR_MAX;
+                        for (int j = 0; j < iat_diag_count; j++) {
+                            uintptr_t iat_addr = iat_diag_addresses[j];
+                            if (iat_addr >= image_base && iat_addr < image_end) {
+                                intptr_t diff = (intptr_t)(slot_addr - iat_addr);
+                                if (labs(diff) < labs(best_iat_diff)) {
+                                    best_iat_diff = diff;
+                                    nearest_iat = j;
+                                }
+                            }
+                        }
+                        if (nearest_iat >= 0 && labs(best_iat_diff) < 0x100000) {
+                            LOG_ERROR("    nearest IAT slot: %s (%+ld bytes)",
+                                     iat_diag_symbols[nearest_iat] ? iat_diag_symbols[nearest_iat] : "?",
+                                     (long)best_iat_diff);
+                        } else {
+                            LOG_ERROR("    nearest IAT slot: none within 1MB");
+                        }
+                    }
+                }
+            }
+            long rel = (long)(rip - image_base);
+            LOG_ERROR("  escape target: 0x%lx (image%+ld)", (unsigned long)rip, rel);
+            if ((rip >> 48) == 0xFFFF)
+                LOG_ERROR("    -> WINDOWS KERNEL VA (likely unemulated API)");
+            else if (rip == 0)
+                LOG_ERROR("    -> NULL deref");
+            else if (rip < 0x10000)
+                LOG_ERROR("    -> small int (corruption)");
+            else
+                LOG_ERROR("    -> heap/user addr %p", (void*)rip);
+            break;
+        }
+    }
+
+    // Scan for KUSER -1 sentinel (-1 = 0xFFFFFFFFFFFFFFFF in traces)
+    LOG_ERROR("=== KUSER/ABSREF CORRUPTION TRACE ===");
+    for (int i = 0; i < g_singlestep_count && i < 10000; i++) {
+        uintptr_t r8 = g_singlestep_r8[i];
+        if (r8 == 0xFFFFFFFFFFFFFFFF) {
+            uintptr_t rip = g_singlestep_rips[i];
+            if (rip >= image_base && rip < image_end) {
+                LOG_ERROR("  step %d: R8=0xFFFFFFFFFFFFFFFF at image+0x%lx (KUSER sentinel detected)",
+                         i, (unsigned long)(rip - image_base));
+                LOG_ERROR("    RAX=%016lx RCX=%016lx RDX=%016lx",
+                         (unsigned long)g_singlestep_rax[i],
+                         (unsigned long)g_singlestep_rcx[i],
+                         (unsigned long)g_singlestep_rdx[i]);
+                break;
+            }
+        }
+    }
+}
+
+static void print_pre_vm_analysis(void) {
+    uintptr_t image_base = g_ss_image_base;
+    uintptr_t image_end   = g_ss_image_end;
+
+    LOG_ERROR("=== PRE-VM ANALYSIS: code between KeDereg return and VM entry ===");
+
+    uintptr_t bp_addr = g_bp_return_addr;
+    uintptr_t bp_off = bp_addr ? bp_addr - image_base : 0;
+    uintptr_t step0_off = g_singlestep_count > 0 ? g_singlestep_rips[0] - image_base : 0;
+
+    LOG_ERROR("  KeDereg return: image+0x%lx  VM entry JMP: image+0x%lx  gap: %lu bytes",
+             (unsigned long)bp_off, (unsigned long)step0_off,
+             (unsigned long)(step0_off - bp_off));
+
+    if (bp_off < 0x1000 || bp_off >= image_end - image_base) {
+        LOG_ERROR("  Invalid breakpoint offset, skipping analysis");
+        return;
+    }
+
+    LOG_ERROR("  === Static disasm: image+0x2a9600..0x2a9920 ===");
+    uintptr_t last_jcc_off = 0, last_jcc_was_taken = 0;
+    for (uintptr_t cur = image_base + 0x2a9600; cur < image_base + 0x2a9920 && cur < image_end; ) {
+        uint8_t ib[8]; memcpy(ib, (void*)cur, sizeof(ib));
+        INS_KIND ik; int il; const char* imn;
+        int ikn = classify_insn(ib, image_end - cur, &ik, &il, &imn);
+        uintptr_t off = cur - image_base;
+        uint64_t raw; memcpy(&raw, (void*)cur, sizeof(raw));
+
+        const char* marker = "";
+        if (off == bp_off) marker = " <-- KeDereg RETURN";
+        else if (off == step0_off) marker = " <-- JMP to VM (step 0)";
+        else if (off == bp_off - 5) marker = " <-- KeDereg CALLSITE?";
+
+        if (ikn && (ik == INS_CALL || ik == INS_JMP || ik == INS_RET || ik == INS_JCC ||
+                    ik == INS_CMP  || ik == INS_TEST || ik == INS_CMOVCC || ik == INS_SETCC)) {
+            uintptr_t btgt = 0;
+            if (ik == INS_CALL || ik == INS_JMP || ik == INS_JCC)
+                btgt = compute_branch_target(cur, ik, il, ib);
+            LOG_ERROR("    image+0x%06lx  %-6s  target=%s  raw=%016lx%s",
+                     (unsigned long)off, imn,
+                     (btgt && btgt >= image_base && btgt < image_end)
+                         ? ({ char t[32]; snprintf(t,sizeof(t),"image+0x%lx",btgt-image_base); t; })
+                         : (btgt ? ({ char t[32]; snprintf(t,sizeof(t),"0x%lx",btgt); t; }) : "-"),
+                     (unsigned long)raw, marker);
+            if (ik == INS_JCC && off < bp_off) {
+                last_jcc_off = off;
+                last_jcc_was_taken = (btgt && btgt >= image_base);
+            }
+        } else {
+            LOG_ERROR("    image+0x%06lx  %-6s                  raw=%016lx%s",
+                     (unsigned long)off, ikn ? imn : "?", (unsigned long)raw, marker);
+        }
+        cur += ikn ? il : 1;
+    }
+
+    LOG_ERROR("  === Code in KeDereg return→JMP gap (image+0x%lx..0x%lx) ===",
+             (unsigned long)bp_off, (unsigned long)step0_off);
+    uintptr_t s = bp_addr;
+    for (int gi = 0; gi < 20 && s < image_base + step0_off && s < image_end; gi++) {
+        uint8_t ib[8]; memcpy(ib, (void*)s, sizeof(ib));
+        INS_KIND ik; int il; const char* imn;
+        int ikn = classify_insn(ib, image_end - s, &ik, &il, &imn);
+        uint64_t raw; memcpy(&raw, (void*)s, sizeof(raw));
+        LOG_ERROR("    image+0x%06lx  %-6s  len=%d  raw=%016lx",
+                 (unsigned long)(s - image_base), ikn ? imn : "?", ikn ? il : 1, (unsigned long)raw);
+        s += ikn ? il : 1;
+    }
+
+    uintptr_t callsite5 = bp_off >= 5 ? bp_off - 5 : 0;
+    uintptr_t callsite6 = bp_off >= 6 ? bp_off - 6 : 0;
+    LOG_ERROR("  === Callsite analysis ===");
+    LOG_ERROR("  Possible direct CALL (E8, 5 bytes) at: image+0x%lx", (unsigned long)callsite5);
+    LOG_ERROR("  Possible indirect CALL (FF 15, 6 bytes) at: image+0x%lx", (unsigned long)callsite6);
+
+    uint8_t cs[7]; memset(cs, 0, sizeof(cs));
+    if (callsite5 >= 0x2a9600) memcpy(cs, (void*)(image_base + callsite5), 7);
+    LOG_ERROR("  Bytes at callsite5: %02x %02x %02x %02x %02x %02x %02x",
+             cs[0], cs[1], cs[2], cs[3], cs[4], cs[5], cs[6]);
+
+    uint8_t cs6[7]; memset(cs6, 0, sizeof(cs6));
+    if (callsite6 >= 0x2a9600) memcpy(cs6, (void*)(image_base + callsite6), 7);
+    LOG_ERROR("  Bytes at callsite6: %02x %02x %02x %02x %02x %02x %02x",
+             cs6[0], cs6[1], cs6[2], cs6[3], cs6[4], cs6[5], cs6[6]);
+
+    if (cs[0] == 0xE8) {
+        int32_t rel; memcpy(&rel, cs + 1, 4);
+        uintptr_t tgt = (uintptr_t)(image_base + bp_off) + (intptr_t)rel;
+        LOG_ERROR("  CALL rel32 at image+0x%lx → target 0x%lx%s",
+                 (unsigned long)callsite5, (unsigned long)tgt,
+                 tgt >= image_base ? " (IN_IMAGE)" : "");
+    } else if (cs6[0] == 0xFF && (cs6[1] >> 3 & 7) == 2) {
+        LOG_ERROR("  CALL r/m at image+0x%lx", (unsigned long)callsite6);
+        if ((cs6[1] & 7) == 5) {
+            int32_t rel; memcpy(&rel, cs6 + 2, 4);
+            uintptr_t tgt = (uintptr_t)(image_base + bp_off) + (intptr_t)rel;
+            LOG_ERROR("  FF 15 [RIP+0x%08x] → IAT ptr at 0x%lx", (unsigned)rel, (unsigned long)tgt);
+        }
+    } else if (cs[0] == 0xFF && (cs[1] >> 3 & 7) == 2) {
+        LOG_ERROR("  CALL r/m at image+0x%lx modrm=%02x", (unsigned long)callsite5, cs[1]);
+    } else {
+        LOG_ERROR("  Callsite pattern not E8 or FF/2 — check alignment");
+        if (callsite6 >= 0x2a9600)
+            LOG_ERROR("  Checking for JCC / JMP at image+0x%lx instead...", (unsigned long)callsite6);
+    }
+
+    LOG_ERROR("  Return→JMP gap: %lu bytes (%s)",
+             (unsigned long)(step0_off - bp_off),
+             step0_off - bp_off < 32 ? "VERY SHORT — likely post-call cleanup" : "significant");
+    if (last_jcc_off)
+        LOG_ERROR("  Last JCC before KeDereg call: image+0x%lx (static)", (unsigned long)last_jcc_off);
+    else
+        LOG_ERROR("  No JCC found between 0x2a9600 and KeDereg callsite");
+    LOG_ERROR("  JMP to VM at image+0x%lx is UNCONDITIONAL (E9)", (unsigned long)step0_off);
+    LOG_ERROR("  JMP to VM at image+0x%lx is UNCONDITIONAL (E9)", (unsigned long)step0_off);
+    LOG_ERROR("  Next: trace code BEFORE KeDereg callsite at ~image+0x%lx (or +0x%lx)",
+             (unsigned long)callsite6, (unsigned long)callsite5);
+
+    LOG_ERROR("  === Flight recorder context ===");
+    LOG_ERROR("  Breakpoint installed at: image+0x%lx (stub return)", (unsigned long)bp_off);
+    if (bp_off == 0x2a98ef)
+        LOG_ERROR("  This is the KeDereg return — single-step starts too late to see pre-KeDereg code");
+    else
+        LOG_ERROR("  This is a pre-KeDereg stub — single-step should capture cleanup decision window");
+}
+
 static void print_nearest_iat_to_rip(uintptr_t rip) {
     if (iat_diag_count == 0) return;
     if (rip == 0) return;
@@ -759,9 +2768,28 @@ int main(void) {
     LOG_INFO("PE loaded: base=%p, entry=%p, size=%zu",
              img.base_address, img.entry_point, img.image_size);
 
+    {
+        const uintptr_t SO = 0x99168;
+        uintptr_t sa = (uintptr_t)img.base_address + SO;
+        uint64_t sv; memcpy(&sv, (void*)sa, sizeof(sv));
+        uint8_t sb[8]; memcpy(sb, (void*)sa, 8);
+        LOG_INFO("SLOT[after_pe_load]: image+0x%lx val=0x%016lx bytes=%02x%02x%02x%02x%02x%02x%02x%02x",
+                 (unsigned long)SO, (unsigned long)sv,
+                 sb[0],sb[1],sb[2],sb[3],sb[4],sb[5],sb[6],sb[7]);
+    }
+
     if (pe_apply_relocations(&img) != 0) {
         LOG_ERROR("Failed to apply relocations");
         return 1;
+    }
+    {
+        const uintptr_t SO = 0x99168;
+        uintptr_t sa = (uintptr_t)img.base_address + SO;
+        uint64_t sv; memcpy(&sv, (void*)sa, sizeof(sv));
+        uint8_t sb[8]; memcpy(sb, (void*)sa, 8);
+        LOG_INFO("SLOT[after_reloc]: image+0x%lx val=0x%016lx bytes=%02x%02x%02x%02x%02x%02x%02x%02x",
+                 (unsigned long)SO, (unsigned long)sv,
+                 sb[0],sb[1],sb[2],sb[3],sb[4],sb[5],sb[6],sb[7]);
     }
 
     PE_IMPORT_AUDIT_REPORT report;
@@ -770,11 +2798,27 @@ int main(void) {
         import_audit_print(&report);
         return 1;
     }
-
-    import_audit_print(&report);
+    {
+        const uintptr_t SO = 0x99168;
+        uintptr_t sa = (uintptr_t)img.base_address + SO;
+        uint64_t sv; memcpy(&sv, (void*)sa, sizeof(sv));
+        uint8_t sb[8]; memcpy(sb, (void*)sa, 8);
+        LOG_INFO("SLOT[after_imports]: image+0x%lx val=0x%016lx bytes=%02x%02x%02x%02x%02x%02x%02x%02x",
+                 (unsigned long)SO, (unsigned long)sv,
+                 sb[0],sb[1],sb[2],sb[3],sb[4],sb[5],sb[6],sb[7]);
+    }
 
     LOG_INFO("Scanning and remapping absolute kernel references...");
     pe_scan_and_remap_absolute_refs(&img);
+    {
+        const uintptr_t SO = 0x99168;
+        uintptr_t sa = (uintptr_t)img.base_address + SO;
+        uint64_t sv; memcpy(&sv, (void*)sa, sizeof(sv));
+        uint8_t sb[8]; memcpy(sb, (void*)sa, 8);
+        LOG_INFO("SLOT[after_absref]: image+0x%lx val=0x%016lx bytes=%02x%02x%02x%02x%02x%02x%02x%02x",
+                 (unsigned long)SO, (unsigned long)sv,
+                 sb[0],sb[1],sb[2],sb[3],sb[4],sb[5],sb[6],sb[7]);
+    }
 
     collect_iat_entries(&img);
 
@@ -846,6 +2890,74 @@ int main(void) {
     PDRIVER_INITIALIZE driver_entry = (PDRIVER_INITIALIZE)img.entry_point;
 
     LOG_INFO("Calling experimental DriverEntry (%p)...", driver_entry);
+
+    // FIX: Only 0x99168 — the escape FF25 slot corrupted by import resolver.
+    // Other BOUNDIMPORT slots are legitimate IAT that need resolver output.
+    {
+        uintptr_t base = (uintptr_t)img.base_address;
+        uintptr_t slot = base + 0x99168;
+        uintptr_t rva = 0xC56AE;
+        uintptr_t correct = base + rva;
+        uint64_t before; memcpy(&before, (void*)slot, sizeof(before));
+        memcpy((void*)slot, &correct, sizeof(correct));
+        LOG_INFO("SLOT_FIX: 0x99168 0x%016lx -> 0x%016lx", before, correct);
+    }
+
+    g_ss_image_base = (uintptr_t)img.base_address;
+    g_ss_image_end   = (uintptr_t)img.base_address + img.image_size;
+
+    // PATCH: force SETS DIL → MOV DIL,1 to test pool_ptr bit-test causality
+    {
+        uint8_t* patch_addr = (uint8_t*)img.base_address + 0xda146;
+        uint8_t orig[4]; memcpy(orig, patch_addr, 4);
+        LOG_INFO("SETS_PATCH: orig bytes at image+0xda146 = %02x %02x %02x %02x",
+                 orig[0], orig[1], orig[2], orig[3]);
+        uint8_t forced[] = {0x40, 0xB7, 0x01, 0x90}; // MOV DIL,1; NOP
+        memcpy(patch_addr, forced, 4);
+        LOG_INFO("SETS_PATCH: forced bytes = %02x %02x %02x %02x",
+                 patch_addr[0], patch_addr[1], patch_addr[2], patch_addr[3]);
+    }
+
+    // PATCH: force JZ 0xda108 → unconditional JMP (skip check function call)
+    {
+        uint8_t* jz_patch = (uint8_t*)img.base_address + 0xda108;
+        uint8_t jz_orig[6]; memcpy(jz_orig, jz_patch, 6);
+        LOG_INFO("JZ_PATCH: orig bytes at image+0xda108 = %02x %02x %02x %02x %02x %02x (JZ +0x18 → %s)",
+                 jz_orig[0], jz_orig[1], jz_orig[2], jz_orig[3], jz_orig[4], jz_orig[5],
+                 (jz_orig[0] == 0x0F && jz_orig[1] == 0x84) ? "CONFIRMED JZ" : "UNEXPECTED");
+        uint8_t jz_forced[] = {0xE9, 0x19, 0x00, 0x00, 0x00, 0x90}; // JMP +0x19 (to 0xda126); NOP
+        memcpy(jz_patch, jz_forced, 6);
+        LOG_INFO("JZ_PATCH: forced bytes = %02x %02x %02x %02x %02x %02x (unconditional skip to 0xda126)",
+                 jz_patch[0], jz_patch[1], jz_patch[2], jz_patch[3], jz_patch[4], jz_patch[5]);
+    }
+
+    // PATCH: flip JZ 0x96129 → JMP (force NOT-taken, skip zero-path)
+    {
+        uint8_t* patch = (uint8_t*)img.base_address + 0x96129;
+        uint8_t orig[2]; memcpy(orig, patch, 2);
+        LOG_INFO("JZ_96129: orig=%02x %02x (%s)", orig[0], orig[1],
+                 (orig[0]==0x74)?"JZ":"UNKNOWN");
+        patch[0] = 0xEB; // JMP short (same size, unconditional — force NOT taken path)
+        LOG_INFO("JZ_96129: forced=%02x %02x (unconditional JMP forward)", patch[0], patch[1]);
+    }
+
+    uint8_t* flag_base = (uint8_t*)img.base_address;
+    uint8_t* test_insn = flag_base + 0x96122;
+    uint8_t b0 = test_insn[0];
+    int rex_off = (b0 >= 0x40 && b0 <= 0x4F) ? 1 : 0;
+    uint8_t opc = test_insn[rex_off];
+    uint8_t modrm = test_insn[1 + rex_off];
+    int32_t disp32;
+    memcpy(&disp32, test_insn + 2 + rex_off, 4);
+    uint8_t imm8 = test_insn[6 + rex_off];
+    uintptr_t target = (uintptr_t)img.base_address + 0x96122 + (6 + rex_off + 1) + (intptr_t)disp32;
+    uintptr_t target_off = target - (uintptr_t)img.base_address;
+    uint8_t target_byte = *(uint8_t*)target;
+    LOG_INFO("Flag check at 0x96122: TEST byte [image+0x%lx], 0x%02x  byte=0x%02x → ZF=%d → JZ %s",
+             (unsigned long)target_off, (unsigned)imm8,
+             (unsigned)target_byte,
+             !(target_byte & imm8),
+             !(target_byte & imm8) ? "TAKEN" : "NOT taken");
 
     g_ss_image_base = (uintptr_t)img.base_address;
     g_ss_image_end   = (uintptr_t)img.base_address + img.image_size;
@@ -1035,7 +3147,7 @@ int main(void) {
         LOG_ERROR("  r10: %p  r11: %p  r12: %p", (void*)g_crash_info.R10, (void*)g_crash_info.R11, (void*)g_crash_info.R12);
         LOG_ERROR("  r13: %p  r14: %p  r15: %p", (void*)g_crash_info.R13, (void*)g_crash_info.R14, (void*)g_crash_info.R15);
 
-        runtime_trace_dump_recent(100);
+        runtime_trace_dump_recent(2047);
 
         {
             void* kuser_addr = runtime_kuser_shared_data_address();
@@ -1073,6 +3185,15 @@ int main(void) {
         print_libc_escape_diagnostic(&img, rip, (uintptr_t)g_crash_info.FaultAddress);
         print_singlestep_results();
         dump_pool_and_caller_context();
+        print_branch_analysis();
+        print_cleanup_window_analysis();
+        print_deep_vm_guard_rail_analysis();
+        print_indirect_call_scan();
+        print_dispatch_and_escape_analysis();
+        print_vm_entry_analysis();
+        print_check_and_dispatcher_analysis();
+        print_layer_77b_analysis();
+        print_pre_vm_analysis();
         print_nearest_iat_to_rip(rip);
         print_iat_first_entries(5);
 

@@ -9,6 +9,7 @@
 #include "driver/device.h"
 #include "driver/irp.h"
 #include "driver/mdl.h"
+#include "nt/runtime_event_trace.h"
 
 // DbgPrint stub
 __attribute__((ms_abi))
@@ -79,10 +80,14 @@ int IoCreateDevice(
 ) {
     printf("[IoCreateDevice] Creating device object (Type: 0x%lx, Char: 0x%lx)\n",
            DeviceType, DeviceCharacteristics);
+    runtime_trace_event("IoCreateDevice",
+        (uintptr_t)DriverObject, DeviceType, DeviceCharacteristics,
+        (uintptr_t)DeviceObject, 0, 0, NULL);
 
     // Create the device object using our device management system
     PDEVICE_OBJECT device = device_create((PDRIVER_OBJECT)DriverObject, DeviceExtensionSize);
     if (!device) {
+        runtime_trace_event("IoCreateDevice", 0,0,0,0, 0, STATUS_INSUFFICIENT_RESOURCES, "FAIL: no memory");
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 

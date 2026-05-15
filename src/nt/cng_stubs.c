@@ -150,6 +150,18 @@ NTSTATUS BCryptGetProperty(
 
     if (!hObject || !pszProperty) return STATUS_INVALID_PARAMETER;
 
+    fprintf(stderr, "[BCryptGetProperty] hObject=%p prop='%c%c%c%c%c%c%c%c' cbOut=%lu\n",
+            hObject,
+            pszProperty[0] ? (char)pszProperty[0] : '?',
+            pszProperty[1] ? (char)pszProperty[1] : '?',
+            pszProperty[2] ? (char)pszProperty[2] : '?',
+            pszProperty[3] ? (char)pszProperty[3] : '?',
+            pszProperty[4] ? (char)pszProperty[4] : '?',
+            pszProperty[5] ? (char)pszProperty[5] : '?',
+            pszProperty[6] ? (char)pszProperty[6] : '?',
+            pszProperty[7] ? (char)pszProperty[7] : '?',
+            (unsigned long)cbOutput);
+
     uint32_t magic = *(uint32_t*)hObject;
     ULONG hash_len = 32;
     ULONG object_len = 128;
@@ -223,11 +235,26 @@ NTSTATUS BCryptHashData(
         (uintptr_t)hHash, (uintptr_t)pbInput,
         (uintptr_t)cbInput, (uintptr_t)dwFlags, 0, 0, NULL);
 
-    if (!hHash) return STATUS_INVALID_PARAMETER;
+    if (!hHash) {
+        fprintf(stderr, "[BCryptHashData] NULL hHash\n");
+        return STATUS_INVALID_PARAMETER;
+    }
 
     LWK_CNG_HASH* hash = (LWK_CNG_HASH*)hHash;
-    if (hash->Magic != LWK_CNG_HASH_MAGIC) return STATUS_INVALID_PARAMETER;
-    if (cbInput > 0 && !pbInput) return STATUS_INVALID_PARAMETER;
+    if (hash->Magic != LWK_CNG_HASH_MAGIC) {
+        fprintf(stderr, "[BCryptHashData] bad magic\n");
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (cbInput > 0 && !pbInput) {
+        fprintf(stderr, "[BCryptHashData] NULL input with len=%lu\n", (unsigned long)cbInput);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    char hex_preview[129]; int ho = 0;
+    for (ULONG i = 0; i < cbInput && i < 64; i++)
+        ho += snprintf(hex_preview+ho, sizeof(hex_preview)-ho, "%02x", pbInput[i]);
+    fprintf(stderr, "[BCryptHashData] hHash=%p input=%p len=%lu hex=%s\n",
+            hHash, pbInput, (unsigned long)cbInput, hex_preview);
 
     fake_hash_mix(hash, pbInput, cbInput);
     return STATUS_SUCCESS;
@@ -245,19 +272,37 @@ NTSTATUS BCryptFinishHash(
         (uintptr_t)hHash, (uintptr_t)pbOutput,
         (uintptr_t)cbOutput, (uintptr_t)dwFlags, 0, 0, NULL);
 
-    if (!hHash || !pbOutput) return STATUS_INVALID_PARAMETER;
+    if (!hHash || !pbOutput) {
+        fprintf(stderr, "[BCryptFinishHash] NULL param: hHash=%p out=%p\n", hHash, pbOutput);
+        return STATUS_INVALID_PARAMETER;
+    }
 
     LWK_CNG_HASH* hash = (LWK_CNG_HASH*)hHash;
-    if (hash->Magic != LWK_CNG_HASH_MAGIC) return STATUS_INVALID_PARAMETER;
-    if (cbOutput < hash->HashLength) return STATUS_BUFFER_TOO_SMALL;
-
-    uint64_t x = hash->State ^ hash->TotalBytes;
-    for (ULONG i = 0; i < hash->HashLength; i++) {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        pbOutput[i] = (unsigned char)(x & 0xFF);
+    if (hash->Magic != LWK_CNG_HASH_MAGIC) {
+        fprintf(stderr, "[BCryptFinishHash] bad magic\n");
+        return STATUS_INVALID_PARAMETER;
     }
+
+    fprintf(stderr, "[BCryptFinishHash] hHash=%p out=%p cbOutput=%lu hashLen=%lu flags=0x%lx totalBytes=%lu\n",
+            hHash, pbOutput, (unsigned long)cbOutput, (unsigned long)hash->HashLength,
+            (unsigned long)dwFlags, (unsigned long)hash->TotalBytes);
+
+    if (cbOutput < hash->HashLength) {
+        fprintf(stderr, "[BCryptFinishHash] buffer too small: %lu < %lu\n",
+                (unsigned long)cbOutput, (unsigned long)hash->HashLength);
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    // Fill with deterministic pattern: 0xA5 ^ i
+    for (ULONG i = 0; i < hash->HashLength; i++)
+        pbOutput[i] = (unsigned char)(0xA5 ^ (unsigned char)i);
+
+    char hex_out[129]; int ho2 = 0;
+    for (ULONG i = 0; i < hash->HashLength && i < 64; i++)
+        ho2 += snprintf(hex_out+ho2, sizeof(hex_out)-ho2, "%02x", pbOutput[i]);
+    fprintf(stderr, "[BCryptFinishHash] output hex (first %lu): %s\n",
+            (unsigned long)hash->HashLength, hex_out);
+
     return STATUS_SUCCESS;
 }
 

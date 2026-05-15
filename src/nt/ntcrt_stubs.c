@@ -3,9 +3,64 @@
 #include "driver/log.h"
 #include <string.h>
 #include <stdlib.h>
+#include <stdarg.h>
 
 #define RUNTIME_FORMAT_MAX 4096
 #define RUNTIME_OUTPUT_MAX 8192
+
+typedef uint16_t WCHAR16;
+typedef __builtin_ms_va_list ms_va_list;
+
+// ---- WCHAR16 minimal helpers (no libc wide functions) ----
+
+static void w16_format_preview(const WCHAR16* fmt, char* out, size_t out_cap) {
+    size_t i = 0;
+    if (!out || out_cap == 0) return;
+    if (!fmt) { snprintf(out, out_cap, "<null>"); return; }
+    while (fmt[i] && i + 1 < out_cap) {
+        uint16_t ch = fmt[i];
+        out[i] = (ch >= 0x20 && ch <= 0x7e) ? (char)ch : '?';
+        i++;
+    }
+    out[i] = 0;
+}
+
+static int w16_putc(WCHAR16* out, size_t cap, size_t* pos, char c) {
+    if (!out || !pos || cap == 0) return -1;
+    if (*pos + 1 >= cap) { out[cap - 1] = 0; return -1; }
+    out[*pos] = (WCHAR16)(unsigned char)c;
+    (*pos)++;
+    out[*pos] = 0;
+    return 0;
+}
+
+static int w16_put_ascii(WCHAR16* out, size_t cap, size_t* pos, const char* s) {
+    if (!s) s = "(null)";
+    while (*s) { if (w16_putc(out, cap, pos, *s++) != 0) return -1; }
+    return 0;
+}
+
+static int w16_put_uint(WCHAR16* out, size_t cap, size_t* pos,
+                        unsigned long long value, int base, int width,
+                        int zero_pad, int uppercase) {
+    char fmt[16], tmp[64];
+    if (base == 16)
+        snprintf(fmt, sizeof(fmt), "%%%s%d%s", zero_pad ? "0" : "", width, uppercase ? "llX" : "llx");
+    else
+        snprintf(fmt, sizeof(fmt), "%%%s%dllu", zero_pad ? "0" : "", width);
+    snprintf(tmp, sizeof(tmp), fmt, value);
+    return w16_put_ascii(out, cap, pos, tmp);
+}
+
+static int w16_put_int(WCHAR16* out, size_t cap, size_t* pos,
+                       long long value, int width, int zero_pad) {
+    char fmt[16], tmp[64];
+    snprintf(fmt, sizeof(fmt), "%%%s%dlld", zero_pad ? "0" : "", width);
+    snprintf(tmp, sizeof(tmp), fmt, value);
+    return w16_put_ascii(out, cap, pos, tmp);
+}
+
+// ---- Existing utf16 helpers ----
 
 static size_t utf16_strnlen(const uint16_t* s, size_t max) {
     size_t n = 0;
@@ -145,32 +200,137 @@ int vsprintf_s(char* buffer, size_t sizeOfBuffer, const char* format, va_list ar
     return written >= 0 ? written : 34;
 }
 
-__attribute__((ms_abi))
-int vswprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, va_list args) {
-    (void)format;
-    (void)args;
+// ---- WCHAR16 minimal format parser ----
 
-    if (!buffer || sizeOfBuffer == 0) return 22;
+static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
+                               const WCHAR16* format, ms_va_list args) {
+    size_t pos = 0;
+    if (!buffer || sizeOfBuffer == 0) return -1;
     buffer[0] = 0;
-    return 0;
+    if (!format) return -1;
+
+    size_t i = 0;
+    while (format[i] != 0) {
+        uint16_t ch = format[i];
+        if (ch != '%') {
+            if (ch <= 0x7f) { w16_putc(buffer, sizeOfBuffer, &pos, (char)ch); }
+            else {
+                if (pos + 1 >= sizeOfBuffer) { buffer[sizeOfBuffer - 1] = 0; return -1; }
+                buffer[pos++] = ch; buffer[pos] = 0;
+            }
+            i++; continue;
+        }
+        i++;
+        if (format[i] == '%') { w16_putc(buffer, sizeOfBuffer, &pos, '%'); i++; continue; }
+
+        int zero_pad = 0, width = 0, length_h = 0, length_l = 0, length_ll = 0;
+        if (format[i] == '0') { zero_pad = 1; i++; }
+        while (format[i] >= '0' && format[i] <= '9') { width = width * 10 + (format[i] - '0'); i++; }
+        if (format[i] == 'h') { length_h = 1; i++; }
+        else if (format[i] == 'l') { i++; if (format[i] == 'l') { length_ll = 1; i++; } else { length_l = 1; } }
+
+        uint16_t spec = format[i];
+        if (spec == 0) break;
+        i++;
+
+        switch (spec) {
+            case 'u': case 'd': case 'i': case 'x': case 'X': {
+                unsigned long long v;
+                if (length_h)      v = (unsigned long long)(unsigned short)__builtin_va_arg(args, unsigned int);
+                else if (length_ll) v = __builtin_va_arg(args, unsigned long long);
+                else if (length_l)  v = __builtin_va_arg(args, unsigned long);
+                else                v = __builtin_va_arg(args, unsigned int);
+
+                if (spec == 'd' || spec == 'i') {
+                    if (w16_put_int(buffer, sizeOfBuffer, &pos, (long long)v, width, zero_pad) != 0)
+                        return -1;
+                } else {
+                    int base = (spec == 'x' || spec == 'X') ? 16 : 10;
+                    if (w16_put_uint(buffer, sizeOfBuffer, &pos, v, base, width, zero_pad, spec == 'X') != 0)
+                        return -1;
+                }
+                break;
+            }
+            case 's': {
+                const WCHAR16* s = __builtin_va_arg(args, const WCHAR16*);
+                if (!s) s = (const WCHAR16*)L"(null)";
+                while (*s) {
+                    if (pos + 1 >= sizeOfBuffer) { buffer[sizeOfBuffer - 1] = 0; return -1; }
+                    buffer[pos++] = *s++; buffer[pos] = 0;
+                }
+                break;
+            }
+            case 'S': {
+                const char* s = __builtin_va_arg(args, const char*);
+                if (w16_put_ascii(buffer, sizeOfBuffer, &pos, s) != 0) return -1;
+                break;
+            }
+            case 'c':
+                w16_putc(buffer, sizeOfBuffer, &pos, (char)__builtin_va_arg(args, int));
+                break;
+            default:
+                buffer[0] = 0;
+                return -1;
+        }
+    }
+    buffer[pos] = 0;
+    return (int)pos;
 }
 
-int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ...) {
-    va_list args;
-    va_start(args, format);
-    int ret = vswprintf_s(buffer, sizeOfBuffer, format, args);
-    va_end(args);
+__attribute__((ms_abi))
+int vswprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ms_va_list args) {
+    if (!buffer || sizeOfBuffer == 0) return 22;
+    if (!format) return 22;
+
+    char fmt_preview[256];
+    w16_format_preview(format, fmt_preview, sizeof(fmt_preview));
+    LOG_INFO("[vswprintf_s] buf=%p size=%zu fmt='%s'", (void*)buffer, sizeOfBuffer, fmt_preview);
+
+    int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, args);
+
+    char out_preview[256];
+    w16_format_preview(buffer, out_preview, sizeof(out_preview));
+    LOG_INFO("[vswprintf_s] result=%d out='%s'", ret, out_preview);
     return ret;
 }
 
 __attribute__((ms_abi))
-int _vsnwprintf(uint16_t* buffer, size_t count, const uint16_t* format, va_list args) {
-    (void)format;
-    (void)args;
+int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ...) {
+    if (!buffer || sizeOfBuffer == 0) return 22;
+    if (!format) return 22;
 
+    char fmt_preview[256];
+    w16_format_preview(format, fmt_preview, sizeof(fmt_preview));
+    LOG_INFO("[swprintf_s] buf=%p size=%zu fmt='%s'", (void*)buffer, sizeOfBuffer, fmt_preview);
+
+    ms_va_list args;
+    __builtin_ms_va_start(args, format);
+    int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, args);
+    __builtin_ms_va_end(args);
+
+    char out_preview[256];
+    w16_format_preview(buffer, out_preview, sizeof(out_preview));
+    LOG_INFO("[swprintf_s] result=%d out='%s'", ret, out_preview);
+    return ret;
+}
+
+__attribute__((ms_abi))
+int _vsnwprintf(uint16_t* buffer, size_t count, const uint16_t* format, ms_va_list args) {
     if (!buffer || count == 0) return -1;
-    buffer[0] = 0;
-    return 0;
+    if (!format) return -1;
+
+    char fmt_preview[256];
+    w16_format_preview(format, fmt_preview, sizeof(fmt_preview));
+    LOG_INFO("[_vsnwprintf] buf=%p count=%zu fmt='%s'", (void*)buffer, count, fmt_preview);
+
+    int ret = w16_vformat_minimal((WCHAR16*)buffer, count, (const WCHAR16*)format, args);
+
+    char out_preview[256];
+    w16_format_preview(buffer, out_preview, sizeof(out_preview));
+    LOG_INFO("[_vsnwprintf] result=%d out='%s'", ret, out_preview);
+
+    if (ret >= 0 && (size_t)ret >= count) return -1;
+    return ret;
 }
 
 __attribute__((ms_abi))

@@ -14,6 +14,21 @@ __attribute__((ms_abi)) NTSTATUS ZwWriteFile(void* Handle, void* Event, void* Ap
                                               void* ApcContext, void* IoStatusBlock,
                                               void* Buffer, unsigned long Length,
                                               void* ByteOffset, void* Key);
-__attribute__((ms_abi)) NTSTATUS IoCreateFileEx(void** FileHandle);
+__attribute__((ms_abi)) NTSTATUS IoCreateFileEx(
+    void** FileHandle,
+    unsigned long DesiredAccess,
+    void* ObjectAttributes,
+    void* IoStatusBlock,
+    void* AllocationSize,
+    unsigned long FileAttributes,
+    unsigned long ShareAccess,
+    unsigned long Disposition,
+    unsigned long CreateOptions,
+    void* EaBuffer,
+    unsigned long EaLength,
+    unsigned long CreateFileType,
+    void* ExtraCreateParameters,
+    unsigned long Options,
+    void* DriverContext);
 
 #endif

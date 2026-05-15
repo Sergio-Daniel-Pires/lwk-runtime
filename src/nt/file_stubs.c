@@ -37,8 +37,26 @@ NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
     runtime_trace_stub_call("ZwReadFile");
     runtime_trace_event("ZwReadFile", (uintptr_t)Handle, (uintptr_t)Buffer, Length, 0, 0, 0, NULL);
     (void)Event; (void)ApcRoutine;
-    (void)ApcContext; (void)IoStatusBlock;
-    (void)ByteOffset; (void)Key;
+    (void)ApcContext; (void)ByteOffset; (void)Key;
+
+    unsigned long actual = 0;
+    if (Buffer && Length >= 52) {
+        actual = 52;
+        memset(Buffer, 0, actual);
+        ((uint8_t*)Buffer)[0] = 0x2c;  // header matching write format
+    } else if (Buffer && Length > 0) {
+        actual = Length < 64 ? Length : 64;
+        memset(Buffer, 0, actual);
+    }
+
+    if (IoStatusBlock) {
+        uintptr_t* iob = (uintptr_t*)IoStatusBlock;
+        iob[0] = 0;         // STATUS_SUCCESS
+        iob[1] = actual;    // bytes read
+    }
+
+    fprintf(stderr, "[ZwReadFile] h=0x%lx len=%lu => Info=%lu\n",
+            (unsigned long)(uintptr_t)Handle, Length, actual);
     return STATUS_SUCCESS;
 }
 
@@ -50,24 +68,108 @@ NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
     runtime_trace_stub_call("ZwWriteFile");
     runtime_trace_event("ZwWriteFile", (uintptr_t)Handle, (uintptr_t)Buffer, Length, 0, 0, 0, NULL);
     (void)Event; (void)ApcRoutine;
-    (void)ApcContext; (void)IoStatusBlock;
-    (void)ByteOffset; (void)Key;
+    (void)ApcContext; (void)ByteOffset; (void)Key;
+
+    if (IoStatusBlock) {
+        uintptr_t* iob = (uintptr_t*)IoStatusBlock;
+        uintptr_t status_before = iob[0];
+        uintptr_t info_before  = iob[1];
+        iob[0] = 0;             // STATUS_SUCCESS
+        iob[1] = (uintptr_t)Length; // Information = bytes written
+        fprintf(stderr, "[ZwWriteFile] IO_STATUS_BLOCK at %p: Status %p→0 Info %p→%lu\n",
+                IoStatusBlock, (void*)status_before, (void*)info_before, Length);
+    } else {
+        fprintf(stderr, "[ZwWriteFile] IO_STATUS_BLOCK = NULL\n");
+    }
+
+    if (Buffer && Length > 0 && Length < 4096) {
+        char hex_buf[256];
+        size_t off = 0;
+        const unsigned char* b = (const unsigned char*)Buffer;
+        for (unsigned long i = 0; i < Length && i < 64; i++) {
+            off += snprintf(hex_buf + off, sizeof(hex_buf) - off, "%02x", b[i]);
+        }
+        fprintf(stderr, "[ZwWriteFile] handle=0x%lx len=%lu hex=%.80s\n", (unsigned long)(uintptr_t)Handle, Length, hex_buf);
+        if (Length >= 2 && Length < 64) {
+            int is_ascii = 1;
+            for (unsigned long i = 0; i < Length; i++) {
+                if (b[i] < 0x20 && b[i] != 0x0a && b[i] != 0x0d) { is_ascii = 0; break; }
+            }
+            char txt[128]; size_t t = 0;
+            for (unsigned long i = 0; i < Length && t < sizeof(txt)-1; i++)
+                txt[t++] = (b[i] >= 0x20 && b[i] < 0x7f) ? b[i] : '.';
+            txt[t] = 0;
+            fprintf(stderr, "[ZwWriteFile] %s: %s\n", is_ascii ? "ASCII" : "BINARY", txt);
+        }
+    }
     return STATUS_SUCCESS;
 }
 
 __attribute__((ms_abi))
-NTSTATUS IoCreateFileEx(void** FileHandle) {
+NTSTATUS IoCreateFileEx(
+    void** FileHandle,
+    unsigned long DesiredAccess,
+    void* ObjectAttributes,
+    void* IoStatusBlock,
+    void* AllocationSize,
+    unsigned long FileAttributes,
+    unsigned long ShareAccess,
+    unsigned long Disposition,
+    unsigned long CreateOptions,
+    void* EaBuffer,
+    unsigned long EaLength,
+    unsigned long CreateFileType,
+    void* ExtraCreateParameters,
+    unsigned long Options,
+    void* DriverContext)
+{
     runtime_trace_stub_call("IoCreateFileEx");
-    fprintf(stderr, "[IO_CREATE_FILE_EX_CALLED] FileHandle=%p\n", (void*)FileHandle);
+    fprintf(stderr, "[IO_CREATE_FILE_EX_CALLED] FileHandle=%p IoStatusBlock=%p Access=0x%lx Disp=%lu Opt=0x%lx\n",
+            (void*)FileHandle, IoStatusBlock, DesiredAccess, Disposition, CreateOptions);
+
+    // Log OBJECT_ATTRIBUTES path
+    if (ObjectAttributes) {
+        uint8_t* oa = (uint8_t*)ObjectAttributes;
+        uint32_t oa_len = *(uint32_t*)(oa + 0);
+        uintptr_t root_dir = *(uintptr_t*)(oa + 8);
+        void* object_name = *(void**)(oa + 0x10);
+        fprintf(stderr, "[IoCreateFileEx] ObjAttr=%p len=%u RootDir=0x%lx ObjName=%p\n",
+                ObjectAttributes, oa_len, (unsigned long)root_dir, object_name);
+        if (object_name) {
+            uint8_t* us = (uint8_t*)object_name;
+            uint16_t us_len = *(uint16_t*)(us + 0);
+            uint16_t us_max = *(uint16_t*)(us + 2);
+            void* us_buf   = *(void**)(us + 8);
+            fprintf(stderr, "[IoCreateFileEx]   ObjName: len=%u max=%u buf=%p\n",
+                    us_len, us_max, us_buf);
+            if (us_buf && us_len > 0 && us_len < 512) {
+                char path[256]; int pi = 0;
+                const uint16_t* wbuf = (const uint16_t*)us_buf;
+                for (int i = 0; i < (int)(us_len/2) && pi < (int)sizeof(path)-1; i++) {
+                    uint16_t wc = wbuf[i];
+                    path[pi++] = (wc >= 32 && wc < 127) ? (char)wc : '?';
+                }
+                path[pi] = 0;
+                fprintf(stderr, "[IoCreateFileEx]   PATH: %s\n", path);
+            }
+        }
+    } else {
+        fprintf(stderr, "[IoCreateFileEx] ObjAttr=NULL\n");
+    }
+
+    static int if_create_count = 0;
+    if_create_count++;
+    void* caller_ret = __builtin_return_address(0);
+    uintptr_t caller_off = (uintptr_t)caller_ret - g_bp_image_base;
+    LOG_INFO("[IoCreateFileEx #%d] caller=image+0x%lx FileHandle=%p",
+             if_create_count, (unsigned long)caller_off, (void*)FileHandle);
 
     if (!FileHandle) {
-        runtime_trace_stub_failure("IoCreateFileEx", STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
     }
 
     FILE_OBJECT* file = calloc(1, sizeof(FILE_OBJECT));
     if (!file) {
-        runtime_trace_stub_failure("IoCreateFileEx", STATUS_INSUFFICIENT_RESOURCES);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -77,11 +179,22 @@ NTSTATUS IoCreateFileEx(void** FileHandle) {
     uint64_t handle_val = 0;
     if (!lwk_object_table_create_handle(file, LWK_OBJECT_TYPE_FILE, &handle_val)) {
         free(file);
-        runtime_trace_stub_failure("IoCreateFileEx", STATUS_INSUFFICIENT_RESOURCES);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     *FileHandle = (void*)handle_val;
+
+    if (IoStatusBlock) {
+        uintptr_t* iob = (uintptr_t*)IoStatusBlock;
+        uintptr_t s_before = iob[0], i_before = iob[1];
+        iob[0] = 0;          // STATUS_SUCCESS
+        iob[1] = 1;          // FILE_OPENED (or FILE_CREATED)
+        fprintf(stderr, "[IoCreateFileEx] IO_STATUS_BLOCK at %p: Status %p→0 Info %p→1 handle=0x%lx\n",
+                IoStatusBlock, (void*)s_before, (void*)i_before, handle_val);
+    } else {
+        fprintf(stderr, "[IoCreateFileEx] IO_STATUS_BLOCK = NULL\n");
+    }
+
     {
         char txt[96];
         snprintf(txt, sizeof(txt), "file=%p low32=0x%08x handle=0x%lx",
@@ -90,5 +203,6 @@ NTSTATUS IoCreateFileEx(void** FileHandle) {
             (uintptr_t)file, handle_val, 0, 0,
             handle_val, 0, txt);
     }
+
     return STATUS_SUCCESS;
 }

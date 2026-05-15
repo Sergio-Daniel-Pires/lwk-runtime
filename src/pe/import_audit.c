@@ -299,6 +299,7 @@ int pe_resolve_imports_ex(
 
     uint8_t* base = (uint8_t*)image->base_address;
     DOS_HEADER* dos = (DOS_HEADER*)base;
+    size_t image_sz = image->image_size;
 
     if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
         LOG_ERROR("Invalid DOS signature");
@@ -309,24 +310,49 @@ int pe_resolve_imports_ex(
     IMAGE_DATA_DIRECTORY import_dir =
         nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
 
+    LOG_INFO("Import dir: RVA=0x%lx Size=0x%lx (image_sz=0x%zx)",
+             (unsigned long)import_dir.VirtualAddress,
+             (unsigned long)import_dir.Size, image_sz);
+
     if (import_dir.VirtualAddress == 0 || import_dir.Size == 0) {
         LOG_INFO("No import table found.");
         if (report) report->SafeToCallDriverEntry = 1;
         return 0;
     }
 
-    if (import_dir.VirtualAddress + import_dir.Size > image->image_size) {
+    if (import_dir.VirtualAddress + import_dir.Size > image_sz) {
         LOG_ERROR("Import table out of bounds");
         return -1;
+    }
+
+    // Check if slot 0x99168 exists in image range for debug logging
+    int trace_slot = (0x99168 < image_sz);
+    uint64_t pre_val = 0;
+    if (trace_slot) {
+        memcpy(&pre_val, base + 0x99168, sizeof(pre_val));
+        LOG_INFO("[IMPORT-DEBUG] slot 0x99168 before processing: 0x%016lx", (unsigned long)pre_val);
     }
 
     IMAGE_IMPORT_DESCRIPTOR* desc =
         (IMAGE_IMPORT_DESCRIPTOR*)(base + import_dir.VirtualAddress);
 
     int has_unsafe = 0;
+    int desc_idx = 0;
 
     while (desc->Name != 0) {
         char* dll_name = (char*)(base + desc->Name);
+
+        // Validate DLL name
+        int name_valid = 1;
+        if ((uintptr_t)dll_name < (uintptr_t)base || 
+            (uintptr_t)dll_name >= (uintptr_t)base + image_sz) {
+            LOG_ERROR("[IMPORT-INVALID] desc[%d] Name RVA 0x%lx out of bounds", desc_idx, (unsigned long)desc->Name);
+            name_valid = 0;
+        }
+
+        LOG_INFO("[IMPORT] desc[%d] Name=0x%lx DLL=%s FirstThunk=0x%lx OrigFirstThunk=0x%lx",
+                 desc_idx, (unsigned long)desc->Name, name_valid ? dll_name : "INVALID",
+                 (unsigned long)desc->FirstThunk, (unsigned long)desc->OriginalFirstThunk);
 
         uint64_t* thunk = NULL;
         if (desc->OriginalFirstThunk) {
@@ -335,10 +361,24 @@ int pe_resolve_imports_ex(
             thunk = (uint64_t*)(base + desc->FirstThunk);
         }
 
-        if (!thunk) { desc++; continue; }
+        // Validate thunk table pointer
+        if (!thunk || (uintptr_t)thunk < (uintptr_t)base || 
+            (uintptr_t)thunk >= (uintptr_t)base + image_sz) {
+            LOG_ERROR("[IMPORT-INVALID] desc[%d] thunk pointer out of bounds", desc_idx);
+            desc++; desc_idx++; continue;
+        }
 
         uint64_t* iat = (uint64_t*)(base + desc->FirstThunk);
 
+        // Validate IAT pointer
+        if ((uintptr_t)iat < (uintptr_t)base || 
+            (uintptr_t)iat >= (uintptr_t)base + image_sz) {
+            LOG_ERROR("[IMPORT-INVALID] desc[%d] IAT FirstThunk RVA 0x%lx out of bounds", 
+                     desc_idx, (unsigned long)desc->FirstThunk);
+            desc++; desc_idx++; continue;
+        }
+
+        int thunk_idx = 0;
         while (*thunk) {
             uint64_t entry = *thunk;
 
@@ -346,9 +386,22 @@ int pe_resolve_imports_ex(
                 IMAGE_IMPORT_BY_NAME* import =
                     (IMAGE_IMPORT_BY_NAME*)(base + entry);
 
-                if ((uint8_t*)import < base ||
-                    (uint8_t*)import >= base + image->image_size) {
+                // Validate import by name pointer
+                if ((uintptr_t)import < (uintptr_t)base ||
+                    (uintptr_t)import >= (uintptr_t)base + image_sz) {
+                    LOG_ERROR("[IMPORT-INVALID] desc[%d] thunk[%d] RVA 0x%lx out of bounds",
+                             desc_idx, thunk_idx, (unsigned long)entry);
                     break;
+                }
+
+                // Log IAT slot before writing
+                if (iat && (uintptr_t)iat >= (uintptr_t)base &&
+                    (uintptr_t)iat < (uintptr_t)base + image_sz) {
+                    uintptr_t iat_rva = (uintptr_t)iat - (uintptr_t)base;
+                    uint64_t iat_before = *iat;
+                    LOG_INFO("[IMPORT-WRITE] desc[%d] thunk[%d] %s!%s IAT slot=image+0x%lx value_before=0x%016lx",
+                             desc_idx, thunk_idx, name_valid ? dll_name : "?",
+                             import->Name, (unsigned long)iat_rva, (unsigned long)iat_before);
                 }
 
                 if (report) report->TotalImports++;
@@ -414,11 +467,20 @@ int pe_resolve_imports_ex(
         }
 
         desc++;
+        desc_idx++;
     }
 
     if (report) report->SafeToCallDriverEntry = !has_unsafe;
 
-    LOG_INFO("Import resolution completed.");
+    if (trace_slot) {
+        uint64_t post_val;
+        memcpy(&post_val, base + 0x99168, sizeof(post_val));
+        LOG_INFO("[IMPORT-DEBUG] slot 0x99168 after processing: 0x%016lx (%schanged)",
+                 (unsigned long)post_val,
+                 post_val != pre_val ? "" : "un");
+    }
+
+    LOG_INFO("Import resolution completed (%d descriptors processed).", desc_idx);
 
     if (fail_on_unresolved && has_unsafe) {
         LOG_ERROR("Unresolved or blocker imports detected");
