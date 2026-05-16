@@ -42,6 +42,9 @@ bool lwk_mem_write(uint64_t guest_addr, const void* in, size_t len);
 // Quick pointer (no bounds check, for hot paths)
 void* lwk_mem_ptr(uint64_t guest_addr);
 
+// Dynamic kernel region: allocate on first fault to unknown kernel VA
+void* lwk_mem_dynamic_region_for_fault(uint64_t fault_addr, uint64_t rip);
+
 // Dump all regions
 void lwk_mem_region_dump(void);
 

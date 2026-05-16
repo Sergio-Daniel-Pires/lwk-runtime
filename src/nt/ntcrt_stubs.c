@@ -8,6 +8,20 @@
 
 extern int g_dfg_enabled;
 
+static const char* classify_arg(uintptr_t v) {
+    if (v == 0) return "ZERO";
+    if (v < 0x1000) return "SMALL_INT";
+    if (v >= 0xFFFF800000000000ULL && v < 0xFFFF810000000000ULL) return "POOL_PTR";
+    if (v >= 0xFFFFF78000000000ULL && v < 0xFFFFF78000001000ULL) return "KUSER_PTR";
+    if (v >= 0x7F0000000000ULL && v < 0x800000000000ULL) return "STACK_PTR";
+    if (v >= 0x560000000000ULL && v < 0x570000000000ULL) return "HOST_PTR";
+    if (v >= 0x140000000ULL && v < 0x170000000ULL) return "IMAGE_PTR";
+    if (v < 0x10000) return "SMALL_INT";
+    if (v > 0x10000 && v < 0x800000000000ULL) return "USER_PTR";
+    if (v > 0x800000000000ULL) return "KERNEL_OR_ENC";
+    return "GARBAGE";
+}
+
 #define RUNTIME_FORMAT_MAX 4096
 #define RUNTIME_OUTPUT_MAX 8192
 
@@ -366,30 +380,23 @@ int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ..
     ms_va_list args;
     __builtin_ms_va_start(args, format);
 
-    // Detect Logs path formatting before any potential crash in format
-    if (strstr(fmt_preview, "Logs") || strstr(fmt_preview, "logs")) {
-        LOG_ERROR("[LOGGING_PRE] fmt='%s' buf=%p size=0x%zx arg_r8=0x%lx arg_r9=0x%lx",
-                 fmt_preview, (void*)buffer, sizeOfBuffer, (unsigned long)r8_val, (unsigned long)r9_val);
-        uintptr_t a[5] = {0};
+    // Enhanced argument classification for all swprintf_s calls
+    {
+        LOG_ERROR("[SWPRINTF_CALLSITE] fmt='%s' buf=%p size=0x%zx r8=%p r9=%p",
+                 fmt_preview, (void*)buffer, sizeOfBuffer, (void*)(uintptr_t)r8_val, (void*)(uintptr_t)r9_val);
+        LOG_ERROR("  buf=%s  size=%s  r8=%s  r9=%s",
+                 classify_arg((uintptr_t)buffer), classify_arg(sizeOfBuffer),
+                 classify_arg(r8_val), classify_arg(r9_val));
+        
         if (args) {
-            for (int ai = 0; ai < 5; ai++)
-                a[ai] = ((uintptr_t*)args)[ai];
-        }
-        LOG_ERROR("  args[0-4]: 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx",
-                 (unsigned long)a[0], (unsigned long)a[1], (unsigned long)a[2],
-                 (unsigned long)a[3], (unsigned long)a[4]);
-        for (int ai = 0; ai < 5; ai++) {
-            uintptr_t av = a[ai];
-            if (av > 0x10000 && av < 0x800000000000ULL) {
-                const char* s = (const char*)av;
-                int printable = 1;
-                for (int j = 0; j < 64 && s[j]; j++)
-                    if (s[j] < 32 || s[j] > 126) { printable = 0; break; }
-                if (printable) LOG_ERROR("  arg%d='%s'", ai+1, s);
-                else LOG_ERROR("  arg%d=0x%lx [encrypted/garbage]", ai+1, (unsigned long)av);
-            } else {
-                LOG_ERROR("  arg%d=0x%lx [invalid]", ai+1, (unsigned long)av);
-            }
+            uintptr_t a[8] = {0};
+            for (int ai = 0; ai < 8; ai++) a[ai] = ((uintptr_t*)args)[ai];
+            LOG_ERROR("  va_args[0-7]: %s %s %s %s %s %s %s %s",
+                     classify_arg(a[0]), classify_arg(a[1]), classify_arg(a[2]), classify_arg(a[3]),
+                     classify_arg(a[4]), classify_arg(a[5]), classify_arg(a[6]), classify_arg(a[7]));
+            LOG_ERROR("  va_vals: 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx",
+                     (unsigned long)a[0], (unsigned long)a[1], (unsigned long)a[2], (unsigned long)a[3],
+                     (unsigned long)a[4], (unsigned long)a[5], (unsigned long)a[6], (unsigned long)a[7]);
         }
     }
 
@@ -450,6 +457,41 @@ int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ..
     char out_preview[256];
     w16_format_preview(buffer, out_preview, sizeof(out_preview));
     LOG_INFO("[swprintf_s] result=%d out='%s'", ret, out_preview);
+    return ret;
+}
+
+// ATOMIC_FF25 wrapper: called from singlestep handler with raw ms_abi register values
+// Must use __attribute__((ms_abi)) to match Windows x64 calling convention
+__attribute__((ms_abi))
+int lwk_atomic_swprintf_s_msabi(
+    uint16_t* buffer,
+    size_t sizeOfBuffer,
+    const uint16_t* format,
+    uint64_t a0,
+    uint64_t a1,
+    uint64_t a2,
+    uint64_t a3,
+    uint64_t a4)
+{
+    if (!buffer || sizeOfBuffer == 0 || !format) return -1;
+
+    // Translate kernel pool addresses
+    extern void* pool_kernel_translate(void* addr);
+    buffer = (uint16_t*)pool_kernel_translate(buffer);
+
+    // Build synthetic va_list from raw args
+    uint64_t va_buf[5] = {a0, a1, a2, a3, a4};
+    char* ms_va = (char*)va_buf;
+    
+    int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, ms_va);
+
+    // Log the result
+    char fmt[256], out[256];
+    w16_format_preview(format, fmt, sizeof(fmt));
+    w16_format_preview(buffer, out, sizeof(out));
+    LOG_INFO("[ATOMIC_SWPRINTF] ret=%d buf=%p size=%zu fmt='%s' out='%s' a0=0x%lx",
+             ret, (void*)buffer, sizeOfBuffer, fmt, out, (unsigned long)a0);
+
     return ret;
 }
 

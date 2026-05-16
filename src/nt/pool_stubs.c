@@ -13,24 +13,28 @@ int g_dfg_enabled = 0;
 
 // Kernel pool simulation with fake 0xFFFF8000... addresses
 #define KERNEL_POOL_SIZE (64 * 1024 * 1024)  // 64MB
-#define KERNEL_POOL_BASE 0xFFFF800001000000ULL
+#define KERNEL_POOL_USER_BASE 0xFFFF800001000000ULL
+#define KERNEL_POOL_HEADER_SIZE 0x10000ULL
+#define KERNEL_POOL_BASE (KERNEL_POOL_USER_BASE - KERNEL_POOL_HEADER_SIZE)
 static void* g_kernel_pool_backing = NULL;
-static uint64_t g_kernel_pool_next = KERNEL_POOL_BASE;
+static uint64_t g_kernel_pool_next = KERNEL_POOL_USER_BASE;
+static int g_kernel_pool_initialized = 0;
 static int g_kernel_pool_inited = 0;
 
 static void kernel_pool_init(void) {
-    if (g_kernel_pool_inited) return;
-    g_kernel_pool_backing = mmap(NULL, KERNEL_POOL_SIZE, PROT_READ|PROT_WRITE,
+    if (g_kernel_pool_initialized) return;
+    size_t total_size = KERNEL_POOL_SIZE + KERNEL_POOL_HEADER_SIZE;
+    g_kernel_pool_backing = mmap(NULL, total_size, PROT_READ|PROT_WRITE,
                                   MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
     if (g_kernel_pool_backing != MAP_FAILED) {
-        g_kernel_pool_inited = 1;
-        LOG_INFO("[KERNEL_POOL] backing=%p size=%dMB base=0x%lx",
-                 g_kernel_pool_backing, KERNEL_POOL_SIZE/(1024*1024),
+        g_kernel_pool_initialized = 1;
+        LOG_INFO("[KERNEL_POOL] backing=%p size=%zuMB user_base=0x%lx region_base=0x%lx",
+                 g_kernel_pool_backing, total_size/(1024*1024),
+                 (unsigned long)KERNEL_POOL_USER_BASE,
                  (unsigned long)KERNEL_POOL_BASE);
-        // Register with memory region system
         lwk_memory_region_t reg = {
             .guest_base = KERNEL_POOL_BASE,
-            .size = KERNEL_POOL_SIZE,
+            .size = total_size,
             .host_base = g_kernel_pool_backing,
             .perms = MEM_PERM_READ | MEM_PERM_WRITE,
             .kind = MEM_POOL,
@@ -41,8 +45,8 @@ static void kernel_pool_init(void) {
 }
 
 static void* kernel_pool_alloc(size_t size) {
-    if (!g_kernel_pool_inited) kernel_pool_init();
-    if (!g_kernel_pool_inited) return NULL;
+    if (!g_kernel_pool_initialized) kernel_pool_init();
+    if (!g_kernel_pool_initialized) return NULL;
     
     size = (size + 15) & ~15ULL; // align to 16
     uint64_t ret = g_kernel_pool_next;
@@ -58,9 +62,9 @@ static void* kernel_pool_alloc(size_t size) {
 
 // Convert fake kernel address to real backing address
 void* kernel_pool_translate(void* addr) {
-    if (!g_kernel_pool_inited || !g_kernel_pool_backing) return addr;
+    if (!g_kernel_pool_initialized || !g_kernel_pool_backing) return addr;
     uintptr_t ua = (uintptr_t)addr;
-    if (ua >= KERNEL_POOL_BASE && ua < KERNEL_POOL_BASE + KERNEL_POOL_SIZE) {
+    if (ua >= KERNEL_POOL_BASE && ua < KERNEL_POOL_BASE + KERNEL_POOL_SIZE + KERNEL_POOL_HEADER_SIZE) {
         uintptr_t offset = ua - KERNEL_POOL_BASE;
         return (void*)((uintptr_t)g_kernel_pool_backing + offset);
     }

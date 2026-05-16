@@ -115,7 +115,7 @@ static const char* iat_diag_symbols[IAT_DIAG_MAX];
 static int iat_diag_count = 0;
 static int iat_diag_null_count = 0;
 
-#define SINGLESTEP_MAX 25000
+#define SINGLESTEP_MAX 500000
 static uintptr_t g_singlestep_rips[SINGLESTEP_MAX];
 static uintptr_t g_singlestep_rbx[SINGLESTEP_MAX];
 static uintptr_t g_singlestep_rax[SINGLESTEP_MAX];
@@ -161,6 +161,28 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
         g_singlestep_skip_first = 0;
         r[REG_EFL] |= 0x100;
         return;
+    }
+
+    // ATOMIC_FF25: emulate JMP to swprintf_s directly
+    {
+         uintptr_t off = rip - g_ss_image_base;
+        if (off == 0x8634e) {
+            write(STDERR_FILENO, "ATO\n", 4);
+            extern __attribute__((ms_abi)) int swprintf_s(uint16_t*, size_t, const uint16_t*, ...);
+            extern void* pool_kernel_translate(void* addr);
+            uintptr_t rs = (uintptr_t)r[REG_RSP];
+            uint16_t* buf = (uint16_t*)pool_kernel_translate((void*)(uintptr_t)r[REG_RCX]);
+            const uint16_t* fmt = (const uint16_t*)(uintptr_t)r[REG_R8];
+            int ret = swprintf_s(buf, (size_t)r[REG_RDX], fmt,
+                (uintptr_t)r[REG_R9],
+                *(uint64_t*)(rs+0x20), *(uint64_t*)(rs+0x28),
+                *(uint64_t*)(rs+0x30), *(uint64_t*)(rs+0x38));
+            r[REG_RAX] = (greg_t)ret;
+            r[REG_RIP] = (greg_t)*(uintptr_t*)rs;
+            r[REG_RSP] = (greg_t)(rs + 8);
+            static int ac = 0; ac++;
+            LOG_ERROR("[ATOMIC_FF25 #%d] step=%d ret=%d", ac, g_singlestep_count, ret);
+        }
     }
 
     if (g_singlestep_count < SINGLESTEP_MAX) {

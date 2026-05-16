@@ -42,6 +42,11 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
         system_time = ((int64_t)(1973289600 + EPOCH_OFFSET_SEC)) * NS100_PER_SEC;
         interrupt_time = (int64_t)3600 * NS100_PER_SEC; // 1 hour uptime
         tick_count = 3600000; // 1 hour in ms
+    } else if (getenv("LWK_KUSER_TICK_FAST")) {
+        // Fast-forward: 30 days uptime to break time-based init polls
+        system_time = ((int64_t)time(NULL) + 86400*30 + EPOCH_OFFSET_SEC) * NS100_PER_SEC;
+        interrupt_time = (int64_t)86400 * 30 * NS100_PER_SEC;
+        tick_count = 86400 * 30 * 1000;
     } else {
         system_time = ((int64_t)ts_real.tv_sec + EPOCH_OFFSET_SEC) * NS100_PER_SEC
                      + ts_real.tv_nsec / 100;

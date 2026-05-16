@@ -2,8 +2,11 @@
 #include "driver/log.h"
 #include <string.h>
 #include <stdlib.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
-#define MAX_REGIONS 64
+#define MAX_REGIONS 128
+#define DYNAMIC_REGION_SIZE 0x100000 // 1MB per dynamic region
 
 static lwk_memory_region_t g_regions[MAX_REGIONS];
 static int g_region_count = 0;
@@ -111,4 +114,65 @@ void lwk_mem_region_dump(void) {
                  (unsigned long)r->guest_base, r->host_base,
                  (unsigned long)r->size, (unsigned)r->perms);
     }
+}
+
+// Dynamic kernel region: allocate on first fault
+void* lwk_mem_dynamic_region_for_fault(uint64_t fault_addr, uint64_t rip) {
+    if (g_region_count >= MAX_REGIONS) return NULL;
+    if (fault_addr < 0xFFFF800000000000ULL) return NULL; // not a kernel VA
+    
+    // Round down to page
+    uint64_t guest_base = fault_addr & ~0xFFFFULL; // 64KB aligned
+    if (guest_base < 0xFFFF800000000000ULL) guest_base = 0xFFFF800000000000ULL + (guest_base & 0xFFFF);
+    
+    // Allocate host backing
+    void* host_base = mmap(NULL, DYNAMIC_REGION_SIZE, PROT_READ|PROT_WRITE,
+                            MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    if (host_base == MAP_FAILED) {
+        LOG_ERROR("[DYNAMIC_REGION] mmap failed for fault=0x%lx", (unsigned long)fault_addr);
+        return NULL;
+    }
+    
+    char name[64];
+    const char* kind_guess = "kernel_obj";
+    if (fault_addr >= 0xFFFF800001000000ULL && fault_addr < 0xFFFF800002000000ULL) kind_guess = "pool_data";
+    else if (fault_addr >= 0xFFFF800000000000ULL && fault_addr < 0xFFFF800001000000ULL) kind_guess = "pool_header";
+    else if (fault_addr >= 0xFFFF800200000000ULL && fault_addr < 0xFFFF800400000000ULL) kind_guess = "driver_ctx";
+    else if (fault_addr >= 0xFFFFF78000000000ULL && fault_addr < 0xFFFFF78000001000ULL) kind_guess = "kuser";
+    else kind_guess = "kernel_obj";
+    
+    snprintf(name, sizeof(name), "dyn_%s_%lx", kind_guess, (unsigned long)guest_base);
+    
+    lwk_memory_region_t reg = {
+        .guest_base = guest_base,
+        .size = DYNAMIC_REGION_SIZE,
+        .host_base = host_base,
+        .perms = MEM_PERM_READ | MEM_PERM_WRITE,
+        .kind = MEM_POOL,
+        .name = name,
+    };
+    
+    lwk_mem_region_add(&reg);
+    
+    LOG_ERROR("[DYNAMIC_REGION] fault=0x%lx rip=0x%lx kind=%s region=0x%lx size=0x%x host=%p",
+             (unsigned long)fault_addr, (unsigned long)rip,
+             kind_guess, (unsigned long)guest_base, DYNAMIC_REGION_SIZE, host_base);
+    
+    // Find distance from nearest existing region
+    int nearest = -1;
+    uint64_t nearest_dist = ~0ULL;
+    for (int i = 0; i < g_region_count - 1; i++) {
+        uint64_t dist = fault_addr > g_regions[i].guest_base
+            ? fault_addr - (g_regions[i].guest_base + g_regions[i].size)
+            : g_regions[i].guest_base - fault_addr;
+        if (dist < nearest_dist) { nearest_dist = dist; nearest = i; }
+    }
+    if (nearest >= 0) {
+        LOG_ERROR("  nearest region: [%d] %s base=0x%lx distance=%lx",
+                 nearest, g_regions[nearest].name,
+                 (unsigned long)g_regions[nearest].guest_base,
+                 (unsigned long)nearest_dist);
+    }
+    
+    return host_base;
 }
