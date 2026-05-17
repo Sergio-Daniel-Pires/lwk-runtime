@@ -13,7 +13,8 @@ extern void* pool_kernel_translate(void* addr);
 static const char* classify_arg(uintptr_t v) {
     if (v == 0) return "ZERO";
     if (v < 0x1000) return "SMALL_INT";
-    if (v >= 0xFFFF800000000000ULL && v < 0xFFFF810000000000ULL) return "POOL_PTR";
+    if (v >= 0x700000000000ULL && v < 0x708000000000ULL) return "POOL_PTR";
+    if (v >= 0xFFFF800000000000ULL && v < 0xFFFF810000000000ULL) return "POOL_PTR(legacy)";
     if (v >= 0xFFFFF78000000000ULL && v < 0xFFFFF78000001000ULL) return "KUSER_PTR";
     if (v >= 0x7F0000000000ULL && v < 0x800000000000ULL) return "STACK_PTR";
     if (v >= 0x560000000000ULL && v < 0x570000000000ULL) return "HOST_PTR";
@@ -30,6 +31,7 @@ static const char* classify_arg(uintptr_t v) {
 static int is_foreign_ptr(uintptr_t p) {
     const char* cls = classify_arg(p);
     // These are safe: they exist in the host process address space
+    if (p >= 0x700000000000ULL && p < 0x708000000000ULL) return 0;  // POOL_PTR (mapped)
     if (p >= 0x140000000ULL && p < 0x170000000ULL) return 0;  // IMAGE_PTR
     if (p >= 0x560000000000ULL && p < 0x570000000000ULL) return 0;  // HOST_PTR (approx)
     if (p >= 0x7F0000000000ULL && p < 0x800000000000ULL) return 0;  // STACK_PTR
@@ -61,7 +63,11 @@ static inline const char* safe_str_ptr(const char* p) {
     if (translated != (void*)p) {
         return (const char*)translated;
     }
-    // Log the failure via the new layer
+    // If raw fallback is allowed, pass through raw (legacy)
+    if (guest_ptr_allow_raw_fallback()) {
+        return p;
+    }
+    // Hard fail
     LOG_WARN("[safe_str_ptr] translation failed: ptr=%p region=%s reason=%s",
              p, gr.region_name, gr.fail_reason ? gr.fail_reason : "?");
     guest_ptr_detect_host_leak(gp, "safe_str_ptr");
@@ -78,6 +84,9 @@ static inline const uint16_t* safe_wstr_ptr(const uint16_t* p) {
     void* translated = pool_kernel_translate((void*)p);
     if (translated != (void*)p) {
         return (const uint16_t*)translated;
+    }
+    if (guest_ptr_allow_raw_fallback()) {
+        return p;
     }
     LOG_WARN("[safe_wstr_ptr] translation failed: ptr=%p region=%s reason=%s",
              p, gr.region_name, gr.fail_reason ? gr.fail_reason : "?");

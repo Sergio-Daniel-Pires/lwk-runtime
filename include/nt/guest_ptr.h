@@ -94,6 +94,11 @@ void        guest_ptr_dump_regions(void);
 
 // === HOST_PTR_LEAK: loga se um valor parece host pointer vindo do driver ===
 void guest_ptr_detect_host_leak(uint64_t value, const char* context);
+void guest_ptr_detect_host_backing_leak(uint64_t value, const char* context);
+
+// === Raw pointer fallback: returns true if raw dereference is allowed when translation fails ===
+// Default: false (hard fail). Set LWK_ALLOW_RAW_FALLBACK=1 for legacy behavior.
+int guest_ptr_allow_raw_fallback(void);
 
 #ifdef __cplusplus
 }

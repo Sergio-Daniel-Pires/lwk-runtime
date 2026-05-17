@@ -4,6 +4,14 @@
 #include <string.h>
 #include <stdlib.h>
 
+// Backing table accessors (defined in pool_stubs.c)
+extern void*    kernel_pool_backing_ptr(void);
+extern uint64_t kernel_pool_guest_base(void);
+extern size_t   kernel_pool_total_size(void);
+
+// Forward declaration
+static const char* find_known_backing(uintptr_t hp);
+
 // === Internal region table (wraps memory_region for now) ===
 
 static const char* region_kind_name(guest_region_kind_t k) {
@@ -18,6 +26,21 @@ static const char* region_kind_name(guest_region_kind_t k) {
     }
 }
 
+// Validate that a null terminator exists within the given bound.
+// Returns the actual string length (up to bound), or bound if no terminator found.
+static size_t validate_string_terminator(const void* host, size_t bound, int is_wide) {
+    if (!host || bound == 0) return bound;
+    const uint8_t* p = (const uint8_t*)host;
+    for (size_t i = 0; i < bound; i++) {
+        if (p[i] == 0) {
+            if (!is_wide) return i; // narrow: single \0
+            // wide: need \0\0 at even offset
+            if (i + 1 < bound && p[i+1] == 0) return i;
+        }
+    }
+    return bound; // no terminator found within bound
+}
+
 // === Classification: determine region kind from guest address ===
 
 static guest_region_kind_t classify_guest_address(uint64_t addr) {
@@ -25,7 +48,11 @@ static guest_region_kind_t classify_guest_address(uint64_t addr) {
     if (addr >= 0x7FF000000000ULL && addr < 0x800000000000ULL)
         return GUEST_REGION_STACK;
 
-    // Kernel pool: 0xFFFF800000000000 - 0xFFFF810000000000
+    // Kernel pool (mapped at 0x700000000000 in LWK user-space)
+    if (addr >= 0x700000000000ULL && addr < 0x708000000000ULL)
+        return GUEST_REGION_POOL;
+
+    // Legacy kernel pool range (0xFFFF8000xxxxxxxx) — for diagnostics
     if (addr >= 0xFFFF800000000000ULL && addr < 0xFFFF810000000000ULL)
         return GUEST_REGION_POOL;
 
@@ -78,7 +105,27 @@ guest_ptr_result_t runtime_guest_to_host(
         r.fail_reason = NULL;
         return r;
 
-    case GUEST_REGION_POOL:
+    case GUEST_REGION_POOL: {
+        // If the pool is mmap'd at its guest VA, it's an identity mapping
+        extern int kernel_pool_is_mapped(void);
+        if (kernel_pool_is_mapped()) {
+            r.host_ptr = (void*)(uintptr_t)guest_ptr;
+            r.available_bytes = requested_bytes > 0 ? requested_bytes : 64;
+            r.exact = true;
+            r.fail_reason = NULL;
+            if (access == GUEST_ACCESS_STRING || access == GUEST_ACCESS_WSTRING) {
+                int is_wide = (access == GUEST_ACCESS_WSTRING);
+                size_t term_off = validate_string_terminator(r.host_ptr, r.available_bytes, is_wide);
+                if (term_off >= r.available_bytes) {
+                    r.fail_reason = "STRING access: no null terminator within bound";
+                } else {
+                    r.available_bytes = term_off + (is_wide ? 2 : 1);
+                }
+            }
+            return r;
+        }
+        // Fall through to MEMREGION-style lookup for fallback pool
+    }
     case GUEST_REGION_KUSER:
     case GUEST_REGION_MEMREGION:
     case GUEST_REGION_IMAGE: {
@@ -95,26 +142,37 @@ guest_ptr_result_t runtime_guest_to_host(
             r.host_ptr = host;
             r.exact = true;
             r.fail_reason = NULL;
-
-            // Get available bytes from the region
-            // Re-scan to find the exact region for bounds
-            for (int i = 0; i < 128; i++) {
-                // We can't access g_regions directly from here since it's static
-                // in memory_region.c. Use a simpler approach: assume 64KB
-                // if we have a valid translation.
-            }
-            // Conservative: assume at least requested_bytes are available
             r.available_bytes = cap;
+
+            // For string access, validate null terminator within bounds
+            if (access == GUEST_ACCESS_STRING || access == GUEST_ACCESS_WSTRING) {
+                int is_wide = (access == GUEST_ACCESS_WSTRING);
+                size_t term_off = validate_string_terminator(host, cap, is_wide);
+                if (term_off >= cap) {
+                    r.fail_reason = "STRING access: no null terminator within bound";
+                    r.available_bytes = cap;
+                    // Still return the pointer (caller can decide to use or reject)
+                } else {
+                    r.available_bytes = term_off + (is_wide ? 2 : 1); // include terminator
+                }
+            }
             return r;
         }
 
-        // Address is in the range but not in any registered region
         r.fail_reason = "guest address in known range but not backed by any memory region";
         return r;
     }
 
     case GUEST_REGION_UNKNOWN:
     default: {
+        // Check known backings first (kernel pool backing, etc.)
+        const char* backing = find_known_backing(guest_ptr);
+        if (backing) {
+            r.fail_reason = "HOST_BACKING_LEAK — pointer belongs to host backing but "
+                           "appeared in guest context (likely POOL_REDIR artifact)";
+            r.region_name = backing;
+            return r;
+        }
         // Check if it's a plausible HOST pointer that leaked
         // (0x500000000000 - 0x7F0000000000 range)
         if (guest_ptr >= 0x500000000000ULL && guest_ptr < 0x7F0000000000ULL) {
@@ -153,15 +211,69 @@ void guest_ptr_register_region(
     lwk_mem_region_add(&reg);
 }
 
+// Check if a host pointer is inside a known backing buffer.
+// Returns the backing name, or NULL if unknown.
+static const char* find_known_backing(uintptr_t hp) {
+    // If pool is mapped at guest VA, the pool range IS the backing
+    extern int kernel_pool_is_mapped(void);
+    if (kernel_pool_is_mapped()) {
+        extern uint64_t kernel_pool_guest_base(void);
+        extern size_t kernel_pool_total_size(void);
+        uint64_t base = kernel_pool_guest_base();
+        size_t size = kernel_pool_total_size();
+        if (hp >= base && hp < base + size) return "kernel_pool (mapped, identity)";
+    }
+    // Check against kernel pool backing (fallback mode)
+    void* kp_backing = kernel_pool_backing_ptr();
+    if (kp_backing) {
+        uintptr_t start = (uintptr_t)kp_backing;
+        size_t size = kernel_pool_total_size();
+        if (hp >= start && hp < start + size) return "kernel_pool_backing";
+    }
+    return NULL;
+}
+
 // === HOST_PTR_LEAK detection ===
 
 void guest_ptr_detect_host_leak(uint64_t value, const char* context) {
-    // Host pointers are typically in 0x500000000000 - 0x7F0000000000 or 0x7F0000000000 - 0x800000000000
-    // If a guest stub receives a value in this range, it might be a leaked host pointer.
-    if (value >= 0x500000000000ULL && value < 0x7F0000000000ULL) {
-        LOG_WARN("[HOST_PTR_LEAK] value=0x%lx looks like host heap pointer, context=%s",
+    const char* backing = find_known_backing((uintptr_t)value);
+    if (backing) {
+        LOG_WARN("[HOST_PTR_LEAK] value=0x%lx belongs to backing '%s', context=%s",
+                 (unsigned long)value, backing, context ? context : "?");
+    } else if (value >= 0x7F0000000000ULL && value < 0x800000000000ULL) {
+        // Stack range — likely a legitimate stack pointer, not a leak
+        return;
+    } else if (value >= 0x140000000ULL && value < 0x170000000ULL) {
+        // Image range — legitimate PE pointer
+        return;
+    } else if (value > 0x100000000000ULL) {
+        // High address — may be a host pointer we don't track yet
+        LOG_WARN("[HOST_PTR_LEAK] value=0x%lx (high, unknown backing) context=%s",
                  (unsigned long)value, context ? context : "?");
     }
+}
+
+void guest_ptr_detect_host_backing_leak(uint64_t value, const char* context) {
+    const char* backing = find_known_backing((uintptr_t)value);
+    if (backing) {
+        LOG_WARN("[HOST_BACKING_LEAK] value=0x%lx is from backing '%s' but appeared in guest context=%s",
+                 (unsigned long)value, backing, context ? context : "?");
+    }
+}
+
+// === Raw pointer fallback gate ===
+int guest_ptr_allow_raw_fallback(void) {
+    static int checked = 0;
+    static int allowed = 1; // default: allowed (until we've migrated all stubs)
+    if (!checked) {
+        // Opt-out: set LWK_NO_RAW_FALLBACK=1 to disable raw fallback
+        const char* env = getenv("LWK_NO_RAW_FALLBACK");
+        if (env && atoi(env)) allowed = 0;
+        const char* allow = getenv("LWK_ALLOW_RAW_FALLBACK");
+        if (allow && atoi(allow)) allowed = 1;
+        checked = 1;
+    }
+    return allowed;
 }
 
 // === Diagnostics ===
