@@ -262,9 +262,6 @@ void ExFreePoolWithTag(void* P, unsigned long Tag) {
     if (host) {
         memset(host, 0, 64);
     }
-
-    LOG_INFO("[pool_free] guest=0x%lx host=%p tag=0x%lx mapped=%d",
-             (unsigned long)gp, host, (unsigned long)Tag, g_pool_mapped);
 }
 
 __attribute__((ms_abi))
@@ -278,7 +275,4 @@ void ExFreePool(void* P) {
     if (host) {
         memset(host, 0, 64);
     }
-
-    LOG_INFO("[pool_free] ExFreePool guest=0x%lx host=%p mapped=%d",
-             (unsigned long)gp, host, g_pool_mapped);
 }

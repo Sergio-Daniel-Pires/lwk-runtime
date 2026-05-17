@@ -179,9 +179,10 @@ static void ring_dump_event(const trace_event_t* e) {
 
 void trace_ring_dump(int last_n) {
     uint32_t total = g_head;
-    uint32_t start = (total > (uint32_t)last_n) ? total - (uint32_t)last_n : 0;
+    if ((uint32_t)last_n > total) last_n = (int)total;
+    uint32_t start = total - (uint32_t)last_n;
 
-    ring_puts("\n=== TRACE RING (last ");
+    ring_puts("\n=== TRACE RING (");
     ring_putdec(last_n);
     ring_puts(" of ");
     ring_putdec(total);

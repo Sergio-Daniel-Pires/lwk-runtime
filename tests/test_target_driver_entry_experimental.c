@@ -3682,7 +3682,11 @@ int main(void) {
     NTSTATUS status;
     int crashed = 0;
     if (sigsetjmp(g_sigjmp, 1) == 0) {
+        // Suppress LOG_INFO/LOG_WARN during driver execution to avoid
+        // self-crash from logging contaminated data through libc fprintf.
+        log_set_level(LOG_LEVEL_ERROR);
         status = driver_entry(&driver, &registry_path);
+        log_set_level(LOG_LEVEL_INFO);
         LOG_INFO("DriverEntry returned: 0x%08X (%s)",
                  status, ntstatus_to_string(status));
         LOG_INFO("  last stub called:   %s", runtime_trace_last_stub());
@@ -3700,7 +3704,7 @@ int main(void) {
             offset = rip - base;
         }
 
-        // === TRACE RING DUMP (before any LOG_ERROR, to capture pre-crash state) ===
+        // === TRACE RING DUMP (before any LOG_ERROR, full dump) ===
         trace_ring_dump(TRACE_RING_SIZE);
 
         LOG_ERROR("DriverEntry caused signal %d during init", g_crash_info.Signal);
