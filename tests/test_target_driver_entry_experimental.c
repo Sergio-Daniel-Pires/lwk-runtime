@@ -147,8 +147,9 @@ static int g_trace_depth = 0;
 // Post-KeDereg single-step window
 static int g_post_kedereg_active = 0;
 static int g_post_kedereg_step = 0;
-static int g_post_kedereg_max = 256;
+static int g_post_kedereg_max = 0;  // 0 = unlimited
 static int g_post_kedereg_trace = 1;
+static int g_post_kedereg_stop_on_escape = 1;
 
 #define RIP_TRACE_N 64
 
@@ -201,7 +202,9 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                     g_first_outside_rip = 0;
 
                     const char* steps = getenv("LWK_POST_KEDEREG_STEPS");
-                    g_post_kedereg_max = steps ? atoi(steps) : 256;
+                    g_post_kedereg_max = steps ? atoi(steps) : 0;  // 0 = unlimited
+                    const char* soe = getenv("LWK_POST_KEDEREG_STOP_ON_ESCAPE");
+                    g_post_kedereg_stop_on_escape = soe ? (soe[0] != '0') : 1;
                     const char* t = getenv("LWK_POST_KEDEREG_TRACE");
                     g_post_kedereg_trace = (t && t[0] == '0') ? 0 : 1;
                 }
@@ -312,36 +315,54 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
             trace_ring_put(TRACE_RET, 0,
                 (uint64_t)(img_off), (uint64_t)ret_target,
                 (uint64_t)tclass, 0, 0, 0);
-            if (getenv("LWK_POST_KEDEREG_STOP_ON_ESCAPE") && tclass != PTR_CLASS_IMAGE && tclass != PTR_CLASS_POOL) {
-                fprintf(stderr, "[POST_KEDEREG_ESCAPE] step=%d RET from image+0x%lx -> 0x%lx class=%d\n",
-                        g_post_kedereg_step, (unsigned long)img_off, (unsigned long)ret_target, tclass);
-                g_post_kedereg_active = 0;
-                return;
-            }
         }
 
         // Special event: indirect CALL/JMP (FF /2, FF /4, FF 25)
         if (p[0] == 0xFF) {
             uintptr_t target = 0;
             uint32_t tclass = PTR_CLASS_UNKNOWN;
+            const char* indir_kind = "indirect";
+
             if (p[1] == 0x25) {
+                // JMP [rip+disp] — memory indirect via RIP-relative
                 int32_t disp = *(int32_t*)(p + 2);
                 uintptr_t mem_target = rip + 6 + (intptr_t)disp;
                 target = *(uintptr_t*)mem_target;
                 tclass = post_kedereg_classify_ptr(target, rsp);
+                indir_kind = "indir_mem";
+            } else {
+                // FF /2 (call) or FF /4 (jmp) — may be register-indirect
+                uint8_t modrm = p[1];
+                uint8_t mod = (modrm >> 6) & 3;
+                uint8_t rm  = modrm & 7;
+                if (mod == 3) {
+                    // Register-indirect: read target from register
+                    uint8_t rex_b = 0;
+                    if (p[-1] == 0x41 || p[-1] == 0x49) rex_b = 8; // REX.B for R8-R15
+                    static const int reg_map[8] = {
+                        REG_RAX, REG_RCX, REG_RDX, REG_RBX,
+                        REG_RSP, REG_RBP, REG_RSI, REG_RDI
+                    };
+                    int reg_id = reg_map[rm] + (rex_b ? (REG_R8 - REG_RAX) : 0);
+                    if (reg_id < REG_R8) rex_b = 0;
+                    target = (uintptr_t)r[reg_id + (rex_b ? 8 : 0)];
+                    tclass = post_kedereg_classify_ptr(target, rsp);
+                    indir_kind = "indir_reg";
+                }
             }
+
             trace_ring_put(TRACE_INDIRECT_CALL, 0,
                 (uint64_t)target, (uint64_t)rip, 0, 0, 0, 0);
-            if (getenv("LWK_POST_KEDEREG_STOP_ON_ESCAPE") && tclass != PTR_CLASS_IMAGE) {
-                fprintf(stderr, "[POST_KEDEREG_ESCAPE] step=%d INDIR from image+0x%lx -> 0x%lx class=%d\n",
-                        g_post_kedereg_step, (unsigned long)img_off, (unsigned long)target, tclass);
+            if (g_post_kedereg_stop_on_escape && tclass != PTR_CLASS_IMAGE) {
+                fprintf(stderr, "[POST_KEDEREG_ESCAPE] step=%d %s from image+0x%lx -> 0x%lx class=%d\n",
+                        g_post_kedereg_step, indir_kind, (unsigned long)img_off, (unsigned long)target, tclass);
                 g_post_kedereg_active = 0;
                 return;
             }
         }
 
         g_post_kedereg_step++;
-        if (g_post_kedereg_step >= g_post_kedereg_max) {
+        if (g_post_kedereg_max > 0 && g_post_kedereg_step >= g_post_kedereg_max) {
             g_post_kedereg_active = 0;
         }
         return;
