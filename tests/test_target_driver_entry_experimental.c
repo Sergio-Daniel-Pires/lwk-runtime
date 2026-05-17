@@ -155,6 +155,10 @@ static int g_post_kedereg_stop_on_escape = 1;
 static uintptr_t g_last_r8 = 0;
 static uintptr_t g_prev_step_rip = 0;
 static int g_r8_writes = 0;
+static uintptr_t g_last_r8_mem_load_rip = 0;  // RIP of last 'mov r8, [mem]'
+static uint64_t  g_last_r8_mem_load_ea  = 0;   // effective address of that load
+static uintptr_t g_last_r8_null_load_rip = 0;   // RIP of last 'mov r8, [mem]' that loaded 0
+static uint64_t  g_last_r8_null_load_ea  = 0;   // EA of that NULL load
 
 #define RIP_TRACE_N 64
 
@@ -296,6 +300,46 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                         } else {
                             // mov r8, [mem]
                             is_mem_load = 1;
+                            g_last_r8_mem_load_rip = g_prev_step_rip;
+
+                            // Compute EA of the memory operand
+                            {
+                                static const int greg[8] = { REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI };
+                                uint8_t rexb = 0; int rexx = 0;
+                                if ((b0 & 0xF0) == 0x40) { rexb = (b0 & 1) ? 8 : 0; rexx = (b0 & 2) ? 8 : 0; }
+                                uintptr_t mov_ea = 0;
+                                int mov_mod = (b2 >> 6) & 3, mov_rm = b2 & 7;
+                                int mov_disp_size = (mov_mod == 1) ? 1 : (mov_mod == 2) ? 4 : (mov_rm == 5 ? 4 : 0);
+                                int32_t mov_disp = 0;
+                                int mov_insn_len = 3 + mov_disp_size;
+
+                                if (mov_rm == 4) {
+                                    int sib = ((uint8_t*)g_prev_step_rip)[3];
+                                    int sib_scale = (sib >> 6) & 3;
+                                    int sib_index = (sib >> 3) & 7;
+                                    int sib_base  = sib & 7;
+                                    int sc = (sib_scale == 0) ? 1 : (sib_scale == 1) ? 2 : (sib_scale == 2) ? 4 : 8;
+                                    if (sib_index != 4) mov_ea += (uintptr_t)r[greg[sib_index] + rexx] * sc;
+                                    if (!(sib_base == 5 && mov_mod == 0))
+                                        mov_ea += (uintptr_t)r[greg[sib_base] + rexb];
+                                    mov_disp = (mov_disp_size == 1) ? (int8_t)((uint8_t*)g_prev_step_rip)[4] :
+                                                (mov_disp_size == 4) ? *(int32_t*)((uint8_t*)g_prev_step_rip + 4) : 0;
+                                    mov_ea += mov_disp;
+                                    mov_insn_len = 4 + mov_disp_size;
+                                } else {
+                                    if (mov_rm == 5 && mov_mod == 0) {
+                                        // RIP-relative
+                                        mov_disp = *(int32_t*)(g_prev_step_rip + 3);
+                                        mov_ea = g_prev_step_rip + mov_insn_len + (intptr_t)mov_disp;
+                                    } else {
+                                        mov_ea = (uintptr_t)r[greg[mov_rm] + rexb];
+                                        mov_disp = (mov_disp_size == 1) ? (int8_t)((uint8_t*)g_prev_step_rip)[3] :
+                                                    (mov_disp_size == 4) ? *(int32_t*)((uint8_t*)g_prev_step_rip + 3) : 0;
+                                        mov_ea += mov_disp;
+                                    }
+                                }
+                                g_last_r8_mem_load_ea = mov_ea;
+                            }
                             snprintf(write_desc, sizeof(write_desc), "mov r8, [mem:0x%lx]", (unsigned long)g_prev_step_rip);
                         }
                     }
@@ -323,6 +367,8 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                         post_kedereg_classify_ptr(cur_r8, rsp));
 
                 if (is_mem_load && cur_r8 == 0) {
+                    g_last_r8_null_load_rip = g_prev_step_rip;
+                    g_last_r8_null_load_ea  = g_last_r8_mem_load_ea;
                     fprintf(stderr, "[R8_WRITE #%d] *** R8 loaded NULL from memory at image+0x%lx ***\n",
                             g_r8_writes, (unsigned long)(g_prev_step_rip - g_ss_image_base));
                     fprintf(stderr, "[R8_WRITE #%d]    regs: rbx=0x%lx rcx=0x%lx rdx=0x%lx\n",
@@ -546,6 +592,80 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                         fprintf(stderr, "  [+0x%03lx] 0x%016lx\n", (unsigned long)((uintptr_t)dp - ea), (unsigned long)*dp);
                     }
                 }
+
+                // === Target slot diagnosis: which slot fed NULL to R8? ===
+                if (g_last_r8_null_load_rip && g_last_r8_null_load_ea && (uintptr_t)r[REG_R8] == 0) {
+                    uintptr_t load_rip = g_last_r8_null_load_rip;
+                    uint64_t slot_ea = g_last_r8_null_load_ea;
+                    int64_t slot_ioff = (int64_t)(slot_ea - g_ss_image_base);
+                    uint64_t slot_val = *(volatile uint64_t*)slot_ea;
+                    fprintf(stderr, "  --- NULL-slot diagnosis ---\n");
+                    fprintf(stderr, "  last_mov_r8_mem at image+0x%lx\n", (unsigned long)(load_rip - g_ss_image_base));
+                    fprintf(stderr, "  slot_ea=0x%lx\n", (unsigned long)slot_ea);
+                    fprintf(stderr, "  slot_current_qword=0x%016lx\n", (unsigned long)slot_val);
+
+                    int in_image = (slot_ea >= g_ss_image_base && slot_ea < g_ss_image_end);
+                    if (in_image) {
+                        fprintf(stderr, "  slot_image_off=0x%lx\n", (unsigned long)slot_ioff);
+                    } else {
+                        fprintf(stderr, "  slot_region=%s\n",
+                                slot_ea < 0x10000 ? "LOW32" :
+                                (slot_ea >= g_ss_image_base && slot_ea < g_ss_image_end) ? "IMAGE" :
+                                "STACK/HOST (not in image)");
+                        fprintf(stderr, "  slot_region_detail: EA is outside loaded PE image [%p,%p)\n",
+                                (void*)g_ss_image_base, (void*)g_ss_image_end);
+                    }
+
+                    // Identify PE section if in image
+                    if (in_image) {
+                        uint8_t* img_base = (uint8_t*)g_ss_image_base;
+                        DOS_HEADER* dos = (DOS_HEADER*)img_base;
+                        int pe_valid = (dos && dos->e_magic == IMAGE_DOS_SIGNATURE);
+                        if (pe_valid) {
+                            NT_HEADERS64* nt = (NT_HEADERS64*)(img_base + dos->e_lfanew);
+                        int nsec = nt->FileHeader.NumberOfSections;
+                        SECTION_HEADER* sec = (SECTION_HEADER*)((uint8_t*)&nt->OptionalHeader + nt->FileHeader.SizeOfOptionalHeader);
+                        const char* sec_name = "?";
+                        uint32_t sec_off = 0;
+                        for (int i = 0; i < nsec; i++) {
+                            if ((uint64_t)slot_ioff >= sec[i].VirtualAddress &&
+                                (uint64_t)slot_ioff < sec[i].VirtualAddress + sec[i].VirtualSize) {
+                                char name[9] = {0};
+                                memcpy(name, sec[i].Name, 8);
+                                sec_name = name;
+                                sec_off = (uint32_t)slot_ioff - sec[i].VirtualAddress;
+                                break;
+                            }
+                        }
+                        fprintf(stderr, "  slot_section=%s+0x%x\n", sec_name, sec_off);
+
+                        // Check base relocations
+                        uint32_t reloc_rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress;
+                        uint32_t reloc_size = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size;
+                        int has_reloc = 0, reloc_type = 0;
+                        if (reloc_rva && reloc_size) {
+                            IMAGE_BASE_RELOCATION* br = (IMAGE_BASE_RELOCATION*)(img_base + reloc_rva);
+                            uintptr_t br_end = (uintptr_t)br + reloc_size;
+                            while ((uintptr_t)br < br_end && br->SizeOfBlock) {
+                                uint32_t n = (br->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / 2;
+                                uint16_t* ent = (uint16_t*)(br + 1);
+                                for (uint32_t j = 0; j < n; j++) {
+                                    uint32_t trva = br->VirtualAddress + (ent[j] & 0xFFF);
+                                    uint32_t ttype = ent[j] >> 12;
+                                    if (trva == (uint32_t)slot_ioff) {
+                                        has_reloc = 1;
+                                        reloc_type = ttype;
+                                        break;
+                                    }
+                                }
+                                if (has_reloc) break;
+                                br = (IMAGE_BASE_RELOCATION*)((uint8_t*)br + br->SizeOfBlock);
+                            }
+                        }
+                        fprintf(stderr, "  slot_has_reloc=%d  reloc_type=%d\n", has_reloc, reloc_type);
+                    }
+                }
+                }  // close NULL-slot diagnosis
 
                 g_post_kedereg_active = 0;
                 return;
