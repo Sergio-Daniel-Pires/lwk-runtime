@@ -160,6 +160,17 @@ static uint64_t  g_last_r8_mem_load_ea  = 0;   // effective address of that load
 static uintptr_t g_last_r8_null_load_rip = 0;   // RIP of last 'mov r8, [mem]' that loaded 0
 static uint64_t  g_last_r8_null_load_ea  = 0;   // EA of that NULL load
 
+// Stack slot tracking — watch writes to the EA that fed NULL to R8
+static uint64_t g_tracked_slot_ea = 0;
+static uint64_t g_tracked_slot_last_val = 0;
+static int g_tracked_slot_active = 0;
+static intptr_t g_tracked_slot_rsp_delta = 0;
+static intptr_t g_tracked_slot_rbp_delta = 0;
+static int g_tracked_slot_writes = 0;
+static uintptr_t g_tracked_slot_last_write_rip = 0;
+static uint64_t g_tracked_slot_last_write_old = 0;
+static uint64_t g_tracked_slot_last_write_new = 0;
+
 #define RIP_TRACE_N 64
 
 static uintptr_t g_rip_trace[RIP_TRACE_N];
@@ -369,6 +380,14 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                 if (is_mem_load && cur_r8 == 0) {
                     g_last_r8_null_load_rip = g_prev_step_rip;
                     g_last_r8_null_load_ea  = g_last_r8_mem_load_ea;
+
+                    // Activate stack slot tracking
+                    g_tracked_slot_ea = g_last_r8_mem_load_ea;
+                    g_tracked_slot_last_val = 0;
+                    g_tracked_slot_active = 1;
+                    g_tracked_slot_rsp_delta = (intptr_t)(g_last_r8_mem_load_ea - (uintptr_t)r[REG_RSP]);
+                    g_tracked_slot_rbp_delta = (intptr_t)(g_last_r8_mem_load_ea - (uintptr_t)r[REG_RBP]);
+                    g_tracked_slot_writes = 0;
                     fprintf(stderr, "[R8_WRITE #%d] *** R8 loaded NULL from memory at image+0x%lx ***\n",
                             g_r8_writes, (unsigned long)(g_prev_step_rip - g_ss_image_base));
                     fprintf(stderr, "[R8_WRITE #%d]    regs: rbx=0x%lx rcx=0x%lx rdx=0x%lx\n",
@@ -665,10 +684,45 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                         fprintf(stderr, "  slot_has_reloc=%d  reloc_type=%d\n", has_reloc, reloc_type);
                     }
                 }
+
+                // Write history for the tracked stack slot
+                fprintf(stderr, "  slot_write_history: %d writes since NULL load\n", g_tracked_slot_writes);
+                fprintf(stderr, "  slot_ea=0x%lx\n", (unsigned long)g_tracked_slot_ea);
+                fprintf(stderr, "  slot_rsp_delta=0x%lx slot_rbp_delta=0x%lx\n",
+                        (unsigned long)g_tracked_slot_rsp_delta, (unsigned long)g_tracked_slot_rbp_delta);
+                if (g_tracked_slot_writes > 0) {
+                    fprintf(stderr, "  last_write at image+0x%lx old=0x%lx new=0x%lx\n",
+                            (unsigned long)(g_tracked_slot_last_write_rip - g_ss_image_base),
+                            (unsigned long)g_tracked_slot_last_write_old,
+                            (unsigned long)g_tracked_slot_last_write_new);
+                } else {
+                    fprintf(stderr, "  *** slot was NEVER written after NULL load ***\n");
+                }
                 }  // close NULL-slot diagnosis
 
                 g_post_kedereg_active = 0;
                 return;
+            }
+        }
+
+        // Track writes to the stack slot that fed NULL to R8
+        if (g_tracked_slot_active && g_tracked_slot_ea >= 0x1000) {
+            volatile uint64_t* slotp = (volatile uint64_t*)g_tracked_slot_ea;
+            uint64_t cur_val = *slotp;
+            if (cur_val != g_tracked_slot_last_val) {
+                g_tracked_slot_writes++;
+                g_tracked_slot_last_write_rip = g_prev_step_rip;
+                g_tracked_slot_last_write_old = g_tracked_slot_last_val;
+                g_tracked_slot_last_write_new = cur_val;
+                fprintf(stderr, "[STACK_SLOT_WRITE #%d] step=%d image+0x%lx ea=0x%lx old=0x%lx new=0x%lx rsp_off=0x%lx rbp_off=0x%lx\n",
+                        g_tracked_slot_writes, g_post_kedereg_step,
+                        (unsigned long)(g_prev_step_rip - g_ss_image_base),
+                        (unsigned long)g_tracked_slot_ea,
+                        (unsigned long)g_tracked_slot_last_write_old,
+                        (unsigned long)g_tracked_slot_last_write_new,
+                        (unsigned long)g_tracked_slot_rsp_delta,
+                        (unsigned long)g_tracked_slot_rbp_delta);
+                g_tracked_slot_last_val = cur_val;
             }
         }
 
