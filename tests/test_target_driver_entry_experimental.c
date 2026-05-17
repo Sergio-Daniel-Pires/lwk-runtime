@@ -12,6 +12,7 @@
 #include "nt/trap_stubs.h"
 #include "nt/object_manager.h"
 #include "nt/runtime_event_trace.h"
+#include "nt/trace_ring.h"
 #include "nt/data_exports.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -3953,6 +3954,9 @@ int main(void) {
             }
         }
 
+        // === TRACE RING DUMP ===
+        trace_ring_dump(128);
+
         // === TRUNCATION DIAGNOSTIC: fault_addr vs low32 of registers and stack ===
         {
             uintptr_t fa = (uintptr_t)g_crash_info.FaultAddress;
@@ -3974,6 +3978,101 @@ int main(void) {
                      (unsigned long)g_crash_info.Rsi,
                      (unsigned long)g_crash_info.R14,
                      (unsigned long)g_crash_info.Rbp);
+
+            // === RBX CLASSIFICATION: which binary/region does it belong to? ===
+            {
+                uintptr_t rbx = (uintptr_t)g_crash_info.Rbx;
+                // dladdr: resolve to symbol
+                Dl_info dli;
+                memset(&dli, 0, sizeof(dli));
+                if (dladdr((void*)rbx, &dli)) {
+                    LOG_ERROR("  RBX_DLADDR: fname=%s sname=%s saddr=%p off=0x%lx",
+                             dli.dli_fname ? dli.dli_fname : "?",
+                             dli.dli_sname ? dli.dli_sname : "?",
+                             dli.dli_saddr,
+                             dli.dli_saddr ? (unsigned long)(rbx - (uintptr_t)dli.dli_saddr) : 0UL);
+                    if (dli.dli_fname && strstr(dli.dli_fname, "target_driver_entry")) {
+                        LOG_ERROR("  RBX_IS_STUB: RBX is inside test binary — likely an IAT-resolved stub function pointer");
+                    }
+                }
+                // /proc/self/maps: find the mapping
+                FILE* maps = fopen("/proc/self/maps", "r");
+                if (maps) {
+                    char line[256];
+                    while (fgets(line, sizeof(line), maps)) {
+                        uintptr_t start, end;
+                        if (sscanf(line, "%lx-%lx", &start, &end) == 2) {
+                            if (rbx >= start && rbx < end) {
+                                char* path = line;
+                                for (int sp = 0; sp < 5; sp++) {
+                                    path = strchr(path, ' ');
+                                    if (!path) break;
+                                    while (*path == ' ') path++;
+                                }
+                                char perms[8] = {0};
+                                sscanf(line, "%*x-%*x %4s", perms);
+                                if (path && *path) {
+                                    char* nl = strchr(path, '\n');
+                                    if (nl) *nl = 0;
+                                    LOG_ERROR("  RBX_MAPS: [0x%lx-0x%lx] %s %s",
+                                             (unsigned long)start, (unsigned long)end,
+                                             perms, path);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    fclose(maps);
+                }
+                uint32_t fa_low_val = (uint32_t)fa;
+                LOG_ERROR("  RBX_TRUNC: rbx=0x%lx low32(RBX)=0x%08x fault=0x%016lx delta=%+ld",
+                         (unsigned long)rbx, (uint32_t)rbx, (unsigned long)fa,
+                         (long)((int64_t)(int32_t)(fa_low_val - (uint32_t)rbx)));
+
+                // === Compare RBX against known IAT stub addresses ===
+                int nearest_stub = -1;
+                int64_t nearest_stub_delta = INT64_MAX;
+                for (int si = 0; si < g_known_stub_count; si++) {
+                    uintptr_t stub_addr = (uintptr_t)(void*)g_known_stub_addrs[si];
+                    if (stub_addr == 0) continue;
+                    int64_t d = (int64_t)(rbx - stub_addr);
+                    if (d >= 0 && d < nearest_stub_delta) {
+                        nearest_stub_delta = d;
+                        nearest_stub = si;
+                    }
+                }
+                if (nearest_stub >= 0 && nearest_stub_delta < 0x100000) {
+                    uintptr_t stub_addr = (uintptr_t)(void*)g_known_stub_addrs[nearest_stub];
+                    LOG_ERROR("  RBX_NEAR_STUB: idx=%d addr=0x%lx delta=%+ld (rbx is stub_addr+%ld)",
+                             nearest_stub, (unsigned long)stub_addr,
+                             (long)nearest_stub_delta, (long)nearest_stub_delta);
+                } else {
+                    LOG_ERROR("  RBX_NEAR_STUB: no matching IAT stub within 1MB of 0x%lx (searched %d)",
+                             (unsigned long)rbx, g_known_stub_count);
+                }
+
+                // === Compare RBX against data import IAT slot values ===
+                {
+                    LOG_ERROR("  RBX_DATA_IMPORTS:");
+                    extern unsigned char KeNumberProcessors;
+                    extern void* MmHighestUserAddress;
+                    extern void* IoFileObjectType;
+                    extern LWK_OBJECT_TYPE g_lwk_file_object_type;
+
+                    uintptr_t knp = (uintptr_t)&KeNumberProcessors;
+                    uintptr_t mhu = (uintptr_t)&MmHighestUserAddress;
+                    uintptr_t ifo = (uintptr_t)&IoFileObjectType;
+                    uintptr_t glf = (uintptr_t)&g_lwk_file_object_type;
+
+                    LOG_ERROR("    KeNumberProcessors    &var=%p rbx-&var=%+ld",   (void*)knp, (long)(rbx - knp));
+                    LOG_ERROR("    MmHighestUserAddress  &var=%p rbx-&var=%+ld",   (void*)mhu, (long)(rbx - mhu));
+                    LOG_ERROR("    IoFileObjectType       &var=%p rbx-&var=%+ld",   (void*)ifo, (long)(rbx - ifo));
+                    LOG_ERROR("    g_lwk_file_object_type  addr=%p rbx-addr=%+ld", (void*)&g_lwk_file_object_type, (long)(rbx - (uintptr_t)&g_lwk_file_object_type));
+                    LOG_ERROR("    KeNumberProcessors    VALUE=%u", (unsigned)KeNumberProcessors);
+                    LOG_ERROR("    MmHighestUserAddress  VALUE=%p", MmHighestUserAddress);
+                    LOG_ERROR("    IoFileObjectType       VALUE=%p (-> g_lwk_file_object_type)", IoFileObjectType);
+                }
+            }
 
             // Check if fault_addr is an offset from known pool backing
             extern void* kernel_pool_backing_ptr(void);

@@ -1,6 +1,7 @@
 #include "nt/ntcrt_stubs.h"
 #include "nt/runtime_event_trace.h"
 #include "nt/guest_ptr.h"
+#include "nt/trace_ring.h"
 #include "driver/log.h"
 #include <string.h>
 #include <stdlib.h>
@@ -463,6 +464,7 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
                                                   gr.region == GUEST_REGION_IMAGE));
                         if (!safe) {
                             void* caller = __builtin_return_address(0);
+                            TRACE_BAD_PTR(s, (uint32_t)gr.region);
                             LOG_WARN("[BAD_STR_ARG] w16_vformat %%s ptr=%p class=%s region=%s reason=%s caller=%p",
                                      (void*)sp, classify_arg(sp),
                                      gr.region_name,
@@ -494,6 +496,7 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
                                                   gr.region == GUEST_REGION_IMAGE));
                         if (!safe) {
                             void* caller = __builtin_return_address(0);
+                            TRACE_BAD_PTR(s, (uint32_t)gr.region);
                             LOG_WARN("[BAD_STR_ARG] w16_vformat %%S ptr=%p class=%s region=%s reason=%s caller=%p",
                                      (void*)sp, classify_arg(sp),
                                      gr.region_name,
@@ -524,6 +527,7 @@ __attribute__((ms_abi))
 int vswprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ms_va_list args) {
     if (!buffer || sizeOfBuffer == 0) return 22;
     if (!format) return 22;
+    TRACE_STUB_ENTER(STUB_VSWPRINTF_S, buffer, format);
 
     char fmt_preview[256];
     w16_format_preview(format, fmt_preview, sizeof(fmt_preview));
@@ -561,6 +565,7 @@ int vswprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, m
 
     LOG_INFO("[vswprintf_s] result=%d buf=%p class=%s fmt='%s'",
              ret, (void*)buffer, classify_arg((uintptr_t)buffer), fmt_preview);
+    TRACE_STUB_EXIT(STUB_VSWPRINTF_S, ret);
     return ret;
 }
 
@@ -572,6 +577,7 @@ int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ..
 
     if (!buffer || sizeOfBuffer == 0) return 22;
     if (!format) return 22;
+    TRACE_STUB_ENTER(STUB_SWPRINTF_S, buffer, format);
 
     char fmt_preview[256];
     w16_format_preview(format, fmt_preview, sizeof(fmt_preview));
@@ -605,20 +611,26 @@ int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ..
     __builtin_ms_va_end(args);
 
     // Dump full log line for status-related messages
-    if (strstr(fmt_preview, "%s") && strstr(fmt_preview, "[!]")) {
-        char log_line[600]; int lp = 0;
-        for (size_t i = 0; i < (size_t)ret && lp < 590; i++)
-            log_line[lp++] = (buffer[i] < 0x7f && buffer[i] >= 0x20) ? (char)buffer[i] : '?';
-        log_line[lp] = 0;
-        fprintf(stderr, "[VANGUARD_LOG] %s\n", log_line);
+    TRACE_HOST_CALL(TRACE_HOST_STRSTR, fmt_preview, "%s", 0);
+    if (strstr(fmt_preview, "%s")) {
+        TRACE_HOST_CALL(TRACE_HOST_STRSTR, fmt_preview, "[!]", 0);
+        if (strstr(fmt_preview, "[!]")) {
+            char log_line[600]; int lp = 0;
+            for (size_t i = 0; i < (size_t)ret && lp < 590; i++)
+                log_line[lp++] = (buffer[i] < 0x7f && buffer[i] >= 0x20) ? (char)buffer[i] : '?';
+            log_line[lp] = 0;
+            fprintf(stderr, "[VANGUARD_LOG] %s\n", log_line);
+        }
     }
 
     // Detect and log the Logs path formatting
+    TRACE_HOST_CALL(TRACE_HOST_STRSTR, fmt_preview, "\\Logs\\", 0);
     if (strstr(fmt_preview, "\\Logs\\")) {
         LOG_INFO("[swprintf_s] log-path: buf=%p class=%s size=%zu",
                  (void*)buffer, classify_arg((uintptr_t)buffer), sizeOfBuffer);
     }
 
+    TRACE_STUB_EXIT(STUB_SWPRINTF_S, ret);
     return ret;
 }
 
