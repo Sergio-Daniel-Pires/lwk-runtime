@@ -4,7 +4,6 @@
 #include "driver/log.h"
 #include <string.h>
 #include <stdlib.h>
-#include <unistd.h>
 #include "trace/trace_dfg.h"
 #include <stdarg.h>
 
@@ -252,13 +251,83 @@ int wcscat_s(uint16_t* dst, size_t dst_count, const uint16_t* src) {
     return 0;
 }
 
+// === Narrow-char minimal formatter (no libc) ===
+
+static int char_putc(char* out, size_t cap, size_t* pos, char c) {
+    if (!out || !pos || cap == 0) return -1;
+    if (*pos + 1 >= cap) { out[cap - 1] = 0; return -1; }
+    out[*pos] = c; (*pos)++; out[*pos] = 0;
+    return 0;
+}
+
+static int char_put_str(char* out, size_t cap, size_t* pos, const char* s) {
+    if (!s) s = "(null)";
+    uintptr_t sp = (uintptr_t)s;
+    if (sp > 0x10000 && sp != (uintptr_t)(ptrdiff_t)"(null)") {
+        guest_ptr_result_t gr = runtime_guest_to_host(sp, GUEST_STRING_MAX_BOUND, GUEST_ACCESS_STRING);
+        int safe = (gr.exact && (gr.region == GUEST_REGION_POOL ||
+                                  gr.region == GUEST_REGION_STACK ||
+                                  gr.region == GUEST_REGION_IMAGE));
+        if (!safe) {
+            LOG_WARN("[BAD_STR_ARG] char_vformat %%s ptr=%p class=%s region=%s",
+                     (void*)sp, classify_arg(sp), gr.region_name);
+            s = "<bad-str>";
+        }
+    }
+    while (*s) { if (char_putc(out, cap, pos, *s++) != 0) return -1; }
+    return 0;
+}
+
+static int char_put_uint(char* out, size_t cap, size_t* pos,
+                         unsigned long long v, int base, int w, int zp, int up) {
+    char t[64]; int i = 0;
+    if (v == 0) t[i++] = '0';
+    else for (; v; v /= (unsigned)base) {
+        unsigned d = (unsigned)(v % (unsigned)base);
+        t[i++] = (char)(d < 10 ? '0' + d : (up ? 'A' : 'a') + d - 10);
+    }
+    while (i < w) t[i++] = zp ? '0' : ' ';
+    for (int j = i - 1; j >= 0; j--) if (char_putc(out, cap, pos, t[j]) != 0) return -1;
+    return 0;
+}
+
+static int char_put_int(char* out, size_t cap, size_t* pos, long long v, int w, int zp) {
+    if (v < 0) { if (char_putc(out, cap, pos, '-') != 0) return -1; v = -v; }
+    return char_put_uint(out, cap, pos, (unsigned long long)v, 10, w, zp, 0);
+}
+
+static int char_vformat_minimal(char* b, size_t sz, const char* f, ms_va_list a) {
+    size_t p = 0;
+    if (!b || !sz) return -1; b[0] = 0; if (!f) return -1;
+    while (*f && p + 1 < sz) {
+        if (*f != '%') { if (char_putc(b, sz, &p, *f++) != 0) return -1; continue; }
+        f++;
+        int zp = 0, w = 0, ll = 0, l = 0, h = 0;
+        if (*f == '0') { zp = 1; f++; }
+        while (*f >= '0' && *f <= '9') { w = w * 10 + (*f - '0'); f++; }
+        if (*f == 'l') { l = 1; f++; if (*f == 'l') { ll = 1; l = 0; f++; } }
+        if (*f == 'h') { h = 1; f++; }
+        char s = *f++;
+        if (s == '%') { char_putc(b, sz, &p, '%'); continue; }
+        if (s == 's') { char_put_str(b, sz, &p, __builtin_va_arg(a, const char*)); continue; }
+        if (s == 'p') { char_put_uint(b, sz, &p, (uintptr_t)__builtin_va_arg(a, void*), 16, 0, 0, 0); continue; }
+        if (s == 'c') { char_putc(b, sz, &p, (char)__builtin_va_arg(a, int)); continue; }
+        unsigned long long v = h ? (unsigned short)__builtin_va_arg(a, unsigned)
+                              : ll ? __builtin_va_arg(a, unsigned long long)
+                              : l  ? __builtin_va_arg(a, unsigned long)
+                              :       __builtin_va_arg(a, unsigned);
+        if (s == 'd' || s == 'i') char_put_int(b, sz, &p, (long long)v, w, zp);
+        else char_put_uint(b, sz, &p, v, s == 'x' || s == 'X' ? 16 : 10, w, zp, s == 'X');
+    }
+    b[p] = 0; return (int)p;
+}
+
+// === _snprintf_s ===
+
 __attribute__((ms_abi))
 int _snprintf_s(char* buffer, size_t sizeOfBuffer, size_t count, const char* format, ...) {
     if (!buffer || sizeOfBuffer == 0) return 22;
     if (!format) return 22;
-    write(STDERR_FILENO, "[_snprintf_s]\n", 14);
-    LOG_INFO("[_snprintf_s] CALLED buf=%p size=%zu count=%zu fmt=%p class=%s",
-             (void*)buffer, sizeOfBuffer, count, (void*)format, classify_arg((uintptr_t)format));
 
     // Diagnostic: detect truncated/host pointers
     {
@@ -288,7 +357,7 @@ int _snprintf_s(char* buffer, size_t sizeOfBuffer, size_t count, const char* for
 
     ms_va_list args;
     __builtin_ms_va_start(args, format);
-    int written = vsnprintf(buffer, limit, format, args);
+    int written = char_vformat_minimal(buffer, limit, format, args);
     __builtin_ms_va_end(args);
 
     buffer[sizeOfBuffer - 1] = '\0';
