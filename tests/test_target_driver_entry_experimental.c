@@ -3700,6 +3700,9 @@ int main(void) {
             offset = rip - base;
         }
 
+        // === TRACE RING DUMP (before any LOG_ERROR, to capture pre-crash state) ===
+        trace_ring_dump(TRACE_RING_SIZE);
+
         LOG_ERROR("DriverEntry caused signal %d during init", g_crash_info.Signal);
         LOG_ERROR("  fault_addr:  %p", g_crash_info.FaultAddress);
         LOG_ERROR("  rip:         %p", (void*)rip);
@@ -3953,9 +3956,6 @@ int main(void) {
                 LOG_ERROR("  g_bp_return_addr matches KeDereg ret addr -- tracking consistent");
             }
         }
-
-        // === TRACE RING DUMP ===
-        trace_ring_dump(128);
 
         // === TRUNCATION DIAGNOSTIC: fault_addr vs low32 of registers and stack ===
         {

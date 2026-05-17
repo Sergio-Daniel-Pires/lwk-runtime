@@ -1,4 +1,5 @@
 #include "driver/log.h"
+#include "nt/trace_ring.h"
 #include <stdarg.h>
 #include <time.h>
 
@@ -17,6 +18,9 @@ static const char* level_strings[] = {
 
 void log_internal(log_level_t level, const char* file, int line, const char* fmt, ...) {
     if (level < g_log_level) return;
+
+    // Trace: every LOG call goes through fprintf/vfprintf (libc)
+    TRACE_HOST_CALL(TRACE_HOST_FPRINTF, fmt, (uint64_t)level, (uint64_t)line);
 
     time_t now = time(NULL);
     struct tm* tm_info = localtime(&now);

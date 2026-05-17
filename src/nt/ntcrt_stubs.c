@@ -532,49 +532,13 @@ int vswprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, m
     char fmt_preview[256];
     w16_format_preview(format, fmt_preview, sizeof(fmt_preview));
 
-    unsigned long long arg0 = 0;
-    if (fmt_preview[0] == '%') {
-        ms_va_list sniff;
-        __builtin_ms_va_copy(sniff, args);
-        arg0 = __builtin_va_arg(sniff, unsigned long long);
-        __builtin_ms_va_end(sniff);
-    }
-
-    void* caller = __builtin_return_address(0);
-    LOG_INFO("[vswprintf_s] buf=%p size=%zu fmt='%s' arg0=0x%llx caller=%p",
-             (void*)buffer, sizeOfBuffer, fmt_preview, arg0, caller);
-
-    if (g_dfg_enabled) {
-        if (arg0 == 0xE0000050ULL || arg0 == 0xE000006BULL || arg0 == 0xE000006CULL ||
-            arg0 == 0x1000004AULL || arg0 == 0x1000004EULL) {
-            char dlbl[128]; snprintf(dlbl, sizeof(dlbl), "VANGUARD_LOG arg=0x%llX", arg0);
-            char dd[256]; snprintf(dd, sizeof(dd), "fmt='%s' caller=%p", fmt_preview, caller);
-            uint64_t n = dfg_add_node(DFG_NODE_LOG, 0, 0, dlbl, arg0, dd);
-            (void)n;
-            dfg_track_semantic_node(n);
-        }
-    }
-
-    if (arg0 == 0xE000006BULL || arg0 == 0x1000004AULL || arg0 == 0x1000004EULL) {
-        fprintf(stderr, "[SWPRINTF_STATUS] value=0x%llx caller=%p fmt='%s'\n",
-                arg0, caller, fmt_preview);
-    }
-
-    // For E000006B, also dump the full output buffer (the formatted log line)
     int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, args);
-
-    LOG_INFO("[vswprintf_s] result=%d buf=%p class=%s fmt='%s'",
-             ret, (void*)buffer, classify_arg((uintptr_t)buffer), fmt_preview);
     TRACE_STUB_EXIT(STUB_VSWPRINTF_S, ret);
     return ret;
 }
 
 __attribute__((ms_abi))
 int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ...) {
-    uintptr_t r9_val, r8_val;
-    __asm__ volatile("mov %%r9, %0" : "=r"(r9_val));
-    __asm__ volatile("mov %%r8, %0" : "=r"(r8_val));
-
     if (!buffer || sizeOfBuffer == 0) return 22;
     if (!format) return 22;
     TRACE_STUB_ENTER(STUB_SWPRINTF_S, buffer, format);
@@ -584,24 +548,7 @@ int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ..
 
     // Clamp garbage sizes: w16_vformat_minimal will crash with 14EB sizes
     if (sizeOfBuffer > 0x100000) {
-        sizeOfBuffer = 0; // will cause ret=-1 or empty output
-    }
-
-    LOG_INFO("[swprintf_s] buf=%p size=%zu fmt='%s' R8=0x%lx R9=0x%lx",
-             (void*)buffer, sizeOfBuffer, fmt_preview, (unsigned long)r8_val, (unsigned long)r9_val);
-
-    // Translate kernel pool addresses to host backing memory
-    void* translated_buf = pool_kernel_translate(buffer);
-    if (translated_buf != buffer) {
-        LOG_INFO("[POOL_KERNEL_BUF] buf translation: %p -> %p", (void*)buffer, translated_buf);
-        buffer = (uint16_t*)translated_buf;
-    }
-
-    // ALSO translate the format string pointer (it might be in kernel pool too)
-    const uint16_t* translated_fmt = safe_wstr_ptr(format);
-    if (translated_fmt != format) {
-        LOG_INFO("[POOL_KERNEL_FMT] fmt translation: %p -> %p", (void*)format, (void*)translated_fmt);
-        format = translated_fmt;
+        sizeOfBuffer = 0;
     }
 
     ms_va_list args;
@@ -609,26 +556,6 @@ int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ..
 
     int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, args);
     __builtin_ms_va_end(args);
-
-    // Dump full log line for status-related messages
-    TRACE_HOST_CALL(TRACE_HOST_STRSTR, fmt_preview, "%s", 0);
-    if (strstr(fmt_preview, "%s")) {
-        TRACE_HOST_CALL(TRACE_HOST_STRSTR, fmt_preview, "[!]", 0);
-        if (strstr(fmt_preview, "[!]")) {
-            char log_line[600]; int lp = 0;
-            for (size_t i = 0; i < (size_t)ret && lp < 590; i++)
-                log_line[lp++] = (buffer[i] < 0x7f && buffer[i] >= 0x20) ? (char)buffer[i] : '?';
-            log_line[lp] = 0;
-            fprintf(stderr, "[VANGUARD_LOG] %s\n", log_line);
-        }
-    }
-
-    // Detect and log the Logs path formatting
-    TRACE_HOST_CALL(TRACE_HOST_STRSTR, fmt_preview, "\\Logs\\", 0);
-    if (strstr(fmt_preview, "\\Logs\\")) {
-        LOG_INFO("[swprintf_s] log-path: buf=%p class=%s size=%zu",
-                 (void*)buffer, classify_arg((uintptr_t)buffer), sizeOfBuffer);
-    }
 
     TRACE_STUB_EXIT(STUB_SWPRINTF_S, ret);
     return ret;
@@ -658,13 +585,6 @@ int lwk_atomic_swprintf_s_msabi(
     char* ms_va = (char*)va_buf;
 
     int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, ms_va);
-
-    // Log the result
-    char fmt[256], out[256];
-    w16_format_preview(format, fmt, sizeof(fmt));
-    w16_format_preview(buffer, out, sizeof(out));
-    LOG_INFO("[ATOMIC_SWPRINTF] ret=%d buf=%p size=%zu fmt='%s' out='%s' a0=0x%lx",
-             ret, (void*)buffer, sizeOfBuffer, fmt, out, (unsigned long)a0);
 
     return ret;
 }
@@ -698,9 +618,6 @@ int _vsnwprintf(uint16_t* buffer, size_t count, const uint16_t* format, ms_va_li
     }
 
     int ret = w16_vformat_minimal((WCHAR16*)buffer, count, (const WCHAR16*)format, args);
-
-    LOG_INFO("[_vsnwprintf] result=%d buf=%p class=%s fmt='%s'",
-             ret, (void*)buffer, classify_arg((uintptr_t)buffer), fmt_preview);
 
     if (ret >= 0 && (size_t)ret >= count) return -1;
     return ret;

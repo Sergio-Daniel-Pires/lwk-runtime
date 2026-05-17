@@ -413,68 +413,40 @@ NTSTATUS IoCreateFileEx(
     char path[256] = "?";
 
     if (ObjectAttributes) {
-        // Translate ObjectAttributes via the guest_ptr layer
         uint64_t oa_guest = (uint64_t)(uintptr_t)ObjectAttributes;
         guest_ptr_result_t oa_r;
         uint8_t* oa = guest_ptr_read(oa_guest, 0x18, &oa_r);
-        if (!oa) {
-            fprintf(stderr, "[IoCreateFileEx] ObjAttr=%p translation FAILED: %s\n",
-                    ObjectAttributes,
-                    oa_r.fail_reason ? oa_r.fail_reason : "?");
-            goto skip_objattr;
-        }
+        if (!oa) goto skip_objattr;
 
         uint32_t oa_len = *(uint32_t*)(oa + 0);
         uintptr_t root_dir = *(uintptr_t*)(oa + 8);
         void* object_name = *(void**)(oa + 0x10);
 
-        fprintf(stderr,
-                "[IoCreateFileEx] ObjAttr=%p len=%u RootDir=0x%lx ObjName=%p\n",
-                ObjectAttributes, oa_len, (unsigned long)root_dir,
-                object_name);
-
         if (object_name) {
             uint64_t us_guest = (uint64_t)(uintptr_t)object_name;
             guest_ptr_result_t us_r;
             uint8_t* us = guest_ptr_read(us_guest, 0x10, &us_r);
-            if (!us) {
-                fprintf(stderr, "[IoCreateFileEx]   ObjName UNICODE_STRING translation FAILED: %s\n",
-                        us_r.fail_reason ? us_r.fail_reason : "?");
-                goto skip_objname;
-            }
+            if (!us) goto skip_objname;
 
             uint16_t us_len = *(uint16_t*)(us + 0);
-            uint16_t us_max = *(uint16_t*)(us + 2);
             void* us_buf = *(void**)(us + 8);
-
-            fprintf(stderr,
-                    "[IoCreateFileEx]   ObjName: len=%u max=%u buf=%p\n",
-                    us_len, us_max, us_buf);
 
             if (us_buf && us_len > 0 && us_len < 512) {
                 uint64_t buf_guest = (uint64_t)(uintptr_t)us_buf;
                 guest_ptr_result_t buf_r;
                 const uint16_t* wbuf = guest_ptr_wstring(buf_guest, &buf_r);
-                if (!wbuf) {
-                    fprintf(stderr, "[IoCreateFileEx]   Buffer translation FAILED: %s\n",
-                            buf_r.fail_reason ? buf_r.fail_reason : "?");
-                    goto skip_objname;
-                }
+                if (!wbuf) goto skip_objname;
 
                 int pi = 0;
                 for (int i = 0; i < (int)(us_len / 2) && pi < (int)sizeof(path) - 1; i++) {
                     uint16_t wc = wbuf[i];
                     path[pi++] = (wc >= 32 && wc < 127) ? (char)wc : '?';
                 }
-
                 path[pi] = 0;
-                fprintf(stderr, "[IoCreateFileEx]   PATH: %s\n", path);
             }
             skip_objname:;
         }
         skip_objattr:;
-    } else {
-        fprintf(stderr, "[IoCreateFileEx] ObjAttr=NULL\n");
     }
 
     static int if_create_count = 0;
