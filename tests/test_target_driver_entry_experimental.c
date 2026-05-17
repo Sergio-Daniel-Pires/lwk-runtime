@@ -583,6 +583,34 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                         fprintf(stderr, "  image+0x%lx  %02x %02x %02x %02x %02x %02x %02x %02x\n",
                                 (unsigned long)io, ib[0], ib[1], ib[2], ib[3], ib[4], ib[5], ib[6], ib[7]);
                     }
+                    fprintf(stderr, "\nCODE_INTEGRITY (file vs memory):\n");
+                    {
+                        const char* dp = getenv("LWK_DRIVER_PATH");
+                        if (!dp) dp = TARGET_DRIVER_PATH;
+                        FILE* f = fopen(dp, "rb");
+                        if (f) {
+                            uint8_t* base = (uint8_t*)g_ss_image_base;
+                            DOS_HEADER* dos = (DOS_HEADER*)base;
+                            NT_HEADERS64* nt = (NT_HEADERS64*)(base + dos->e_lfanew);
+                            SECTION_HEADER* sec = (SECTION_HEADER*)((uint8_t*)&nt->OptionalHeader + nt->FileHeader.SizeOfOptionalHeader);
+                            int nsec = nt->FileHeader.NumberOfSections;
+                            uint32_t check[] = {0x77ae6d, 0x77ae79, 0x77ae7f, 0x77ae85, 0x77bd2a, 0x77bd57, 0};
+                            for (int ci = 0; check[ci]; ci++) {
+                                uint32_t rva = check[ci], file_off = 0; int fs = 0;
+                                for (int si = 0; si < nsec; si++)
+                                    if (rva >= sec[si].VirtualAddress && rva < sec[si].VirtualAddress + sec[si].VirtualSize)
+                                        { file_off = sec[si].PointerToRawData + (rva - sec[si].VirtualAddress); fs = 1; break; }
+                                uint8_t fb[6]={0}, mb[6]={0};
+                                if (fs) { fseek(f, file_off, SEEK_SET); fread(fb, 1, 6, f); }
+                                memcpy(mb, base + rva, 6);
+                                fprintf(stderr, "  image+0x%x: file=%02x%02x%02x%02x%02x%02x mem=%02x%02x%02x%02x%02x%02x %s\n",
+                                        rva, fb[0],fb[1],fb[2],fb[3],fb[4],fb[5],
+                                        mb[0],mb[1],mb[2],mb[3],mb[4],mb[5],
+                                        (memcmp(fb,mb,6)==0)?"MATCH":"DIFFER");
+                            }
+                            fclose(f);
+                        }
+                    }
                     fprintf(stderr, "=== END ANALYSIS ===\n\n");
                 }
             }
