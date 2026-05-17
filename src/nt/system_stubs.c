@@ -8,6 +8,7 @@
 #include "driver/log.h"
 
 extern int g_dfg_enabled;
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <stdio.h>
@@ -264,6 +265,14 @@ unsigned KeDeregisterBugCheckReasonCallback(
     TRACE_STUB_ENTER(STUB_KEDEREGCB, (uint64_t)(uintptr_t)CallbackRecord, 0);
     (void)CallbackRecord;
     TRACE_STUB_EXIT(STUB_KEDEREGCB, 1);
+
+    {
+        const char* ret_off = getenv("LWK_KEDEREG_RET");
+        if (ret_off) {
+            uintptr_t off = (uintptr_t)strtoull(ret_off, NULL, 0);
+            runtime_bp_install_at_image_offset(off);
+        }
+    }
     return 1;
 }
 

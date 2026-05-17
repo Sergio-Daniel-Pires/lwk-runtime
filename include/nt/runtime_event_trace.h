@@ -32,5 +32,6 @@ extern uintptr_t g_bp_return_addr;
 extern uint8_t  g_bp_original_byte;
 extern int      g_bp_installed;
 void runtime_bp_install_at_return(void);
+void runtime_bp_install_at_image_offset(uintptr_t rva);
 
 #endif

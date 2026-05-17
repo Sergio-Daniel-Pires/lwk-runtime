@@ -152,11 +152,66 @@ static uint8_t   g_rip_op_trace[RIP_TRACE_N];
 static int       g_rip_trace_idx = 0;
 
 static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
-    if (!g_singlestep_active) return;
-
     ucontext_t* ctx = (ucontext_t*)ucontext;
     greg_t* r = ctx->uc_mcontext.gregs;
     uintptr_t rip = (uintptr_t)r[REG_RIP];
+
+    // Handle breakpoint hits (INT3 / 0xCC) — always, even when single-step is off
+    if (g_bp_installed) {
+        *(uint8_t*)g_bp_return_addr = g_bp_original_byte;
+        g_bp_installed = 0;
+        g_singlestep_skip_first = 1;
+        r[REG_RIP] = g_bp_return_addr;
+        r[REG_EFL] |= 0x100;
+
+        if (getenv("LWK_DIAG"))
+            fprintf(stderr, "[BP] SIGTRAP hit at bp return_addr; restored byte, RIP set to image+0x%lx\n",
+                 (unsigned long)(g_bp_return_addr - g_ss_image_base));
+
+        {
+            const char* kr = getenv("LWK_KEDEREG_RET");
+            if (kr) {
+                uintptr_t kedereg_off = (uintptr_t)strtoull(kr, NULL, 0);
+                if (g_bp_return_addr == g_ss_image_base + kedereg_off)
+                    fprintf(stderr, "[KEDEREG_RET] driver returned from KeDereg, resume at image+0x%lx sp=%p rax=0x%lx\n",
+                            (unsigned long)kedereg_off,
+                            (void*)(uintptr_t)r[REG_RSP],
+                            (unsigned long)r[REG_RAX]);
+            }
+        }
+
+        {
+            uintptr_t off = rip - g_ss_image_base;
+            if (getenv("LWK_DIAG")) {
+                fprintf(stderr, "[POST_KEDEREG_STEP] step=%d off=image+0x%lx "
+                        "rax=%016lx rbx=%016lx rcx=%016lx rdx=%016lx "
+                        "rdi=%016lx rsi=%016lx r8=%016lx r9=%016lx "
+                        "r10=%016lx r11=%016lx r14=%016lx r15=%016lx\n",
+                        g_singlestep_count,
+                        (unsigned long)off,
+                        (unsigned long)r[REG_RAX],
+                        (unsigned long)r[REG_RBX],
+                        (unsigned long)r[REG_RCX],
+                        (unsigned long)r[REG_RDX],
+                        (unsigned long)r[REG_RDI],
+                        (unsigned long)r[REG_RSI],
+                        (unsigned long)r[REG_R8],
+                        (unsigned long)r[REG_R9],
+                        (unsigned long)r[REG_R10],
+                        (unsigned long)r[REG_R11],
+                        (unsigned long)r[REG_R14],
+                        (unsigned long)r[REG_R15]);
+
+                uint8_t* p = (uint8_t*)rip;
+                fprintf(stderr, "[POST_KEDEREG_BYTES] %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                        p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+            }
+        }
+
+        return;
+    }
+
+    if (!g_singlestep_active) return;
 
     // Track handler entry near the KeDereg BP address
     static int g_ss_entry_count = 0;
@@ -228,45 +283,6 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
         g_rip_trace[i] = rip;
         g_rip_op_trace[i] = p[0];
         g_rip_target_trace[i] = target;
-    }
-
-    if (g_bp_installed) {
-        *(uint8_t*)g_bp_return_addr = g_bp_original_byte;
-        g_bp_installed = 0;
-        g_singlestep_skip_first = 1;
-        r[REG_RIP] = g_bp_return_addr;
-        r[REG_EFL] |= 0x100;
-        if (getenv("LWK_DIAG"))
-            LOG_ERROR("[BP] SIGTRAP hit at bp return_addr; restored byte, RIP set to image+0x%lx",
-                 (unsigned long)(g_bp_return_addr - g_ss_image_base));
-
-        uintptr_t off = rip - g_ss_image_base;
-        if (getenv("LWK_DIAG")) {
-            LOG_ERROR("[POST_KEDEREG_STEP] step=%d off=image+0x%lx "
-                    "rax=%016lx rbx=%016lx rcx=%016lx rdx=%016lx "
-                    "rdi=%016lx rsi=%016lx r8=%016lx r9=%016lx "
-                    "r10=%016lx r11=%016lx r14=%016lx r15=%016lx",
-                    g_singlestep_count,
-                    (unsigned long)off,
-                    (unsigned long)r[REG_RAX],
-                    (unsigned long)r[REG_RBX],
-                    (unsigned long)r[REG_RCX],
-                    (unsigned long)r[REG_RDX],
-                    (unsigned long)r[REG_RDI],
-                    (unsigned long)r[REG_RSI],
-                    (unsigned long)r[REG_R8],
-                    (unsigned long)r[REG_R9],
-                    (unsigned long)r[REG_R10],
-                    (unsigned long)r[REG_R11],
-                    (unsigned long)r[REG_R14],
-                    (unsigned long)r[REG_R15]);
-
-            uint8_t* p = (uint8_t*)rip;
-            LOG_ERROR("[POST_KEDEREG_BYTES] %02x %02x %02x %02x %02x %02x %02x %02x",
-                    p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
-        }
-
-        return;
     }
 
     if (g_singlestep_skip_first) {
