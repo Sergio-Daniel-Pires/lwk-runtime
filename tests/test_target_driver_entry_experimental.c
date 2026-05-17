@@ -138,6 +138,16 @@ static uintptr_t g_ss_image_end = 0;
 static uintptr_t* g_known_stub_addrs = NULL;
 static int g_known_stub_count = 0;
 static int g_callout_allowed_count = 0;
+static int g_prev_valid = 0;
+static int g_trace_subcall = 0;
+static int g_trace_depth = 0;
+
+#define RIP_TRACE_N 64
+
+static uintptr_t g_rip_trace[RIP_TRACE_N];
+static uintptr_t g_rip_target_trace[RIP_TRACE_N];
+static uint8_t   g_rip_op_trace[RIP_TRACE_N];
+static int       g_rip_trace_idx = 0;
 
 static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
     if (!g_singlestep_active) return;
@@ -145,6 +155,76 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
     ucontext_t* ctx = (ucontext_t*)ucontext;
     greg_t* r = ctx->uc_mcontext.gregs;
     uintptr_t rip = (uintptr_t)r[REG_RIP];
+
+    // Track handler entry near the KeDereg BP address
+    static int g_ss_entry_count = 0;
+    g_ss_entry_count++;
+    if (rip == 0x1402a98ef || rip == (uintptr_t)g_bp_return_addr || rip == 0x1402a98ef + 1) {
+        LOG_ERROR("[SS-BP-HIT] singlestep handler entered after KeDereg! entry=%d rip=0x%lx g_bp_installed=%d ss_active=%d",
+                 g_ss_entry_count, (unsigned long)rip, g_bp_installed, g_singlestep_active);
+    }
+
+    if (rip >= g_ss_image_base && rip < g_ss_image_end) {
+        uint8_t* p = (uint8_t*)rip;
+        uintptr_t target = 0;
+
+        if (p[0] == 0xE8 || p[0] == 0xE9) {
+            int32_t rel = *(int32_t*)(p + 1);
+            target = rip + 5 + rel;
+        }
+        if (p[0] == 0xFF && p[1] == 0x25) {
+            int32_t disp = *(int32_t*)(p + 2);
+
+            uintptr_t mem_target =
+                rip + 6 + disp;
+
+            uintptr_t final_target =
+                *(uintptr_t*)mem_target;
+
+            target = final_target;
+
+            LOG_ERROR(
+                "[INDIRECT_CALL] image+0x%lx -> [0x%lx] = 0x%lx",
+                rip - g_ss_image_base,
+                mem_target,
+                final_target
+            );
+            uintptr_t off = rip - g_ss_image_base;
+            if (off == 0x8634e) {
+                uintptr_t rsp = (uintptr_t)r[REG_RSP];
+
+                uint64_t a2 = *(uint64_t*)(rsp + 0x20);
+                uint64_t a3 = *(uint64_t*)(rsp + 0x28);
+                uint64_t a4 = *(uint64_t*)(rsp + 0x30);
+                uint64_t a5 = *(uint64_t*)(rsp + 0x38);
+
+                LOG_ERROR("[SWPRINTF_BOUNDARY] rip=image+0x%lx target=0x%lx", off, final_target);
+                LOG_ERROR("[SWPRINTF_BOUNDARY] rcx=%016lx rdx=%016lx r8=%016lx r9=%016lx",
+                        (unsigned long)r[REG_RCX],
+                        (unsigned long)r[REG_RDX],
+                        (unsigned long)r[REG_R8],
+                        (unsigned long)r[REG_R9]);
+
+                LOG_ERROR("[SWPRINTF_BOUNDARY] stack a2=%016lx a3=%016lx a4=%016lx a5=%016lx",
+                        (unsigned long)a2,
+                        (unsigned long)a3,
+                        (unsigned long)a4,
+                        (unsigned long)a5);
+
+                LOG_ERROR("[SWPRINTF_BOUNDARY] low12: r9=0x%lx a2=0x%lx a3=0x%lx a4=0x%lx a5=0x%lx",
+                        (unsigned long)(r[REG_R9] & 0xfff),
+                        (unsigned long)(a2 & 0xfff),
+                        (unsigned long)(a3 & 0xfff),
+                        (unsigned long)(a4 & 0xfff),
+                        (unsigned long)(a5 & 0xfff));
+            }
+        }
+
+        int i = g_rip_trace_idx++ % RIP_TRACE_N;
+        g_rip_trace[i] = rip;
+        g_rip_op_trace[i] = p[0];
+        g_rip_target_trace[i] = target;
+    }
 
     if (g_bp_installed) {
         *(uint8_t*)g_bp_return_addr = g_bp_original_byte;
@@ -154,6 +234,31 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
         r[REG_EFL] |= 0x100;
         LOG_ERROR("[BP] SIGTRAP hit at bp return_addr; restored byte, RIP set to image+0x%lx",
                  (unsigned long)(g_bp_return_addr - g_ss_image_base));
+
+        uintptr_t off = rip - g_ss_image_base;
+        LOG_ERROR("[POST_KEDEREG_STEP] step=%d off=image+0x%lx "
+                "rax=%016lx rbx=%016lx rcx=%016lx rdx=%016lx "
+                "rdi=%016lx rsi=%016lx r8=%016lx r9=%016lx "
+                "r10=%016lx r11=%016lx r14=%016lx r15=%016lx",
+                g_singlestep_count,
+                (unsigned long)off,
+                (unsigned long)r[REG_RAX],
+                (unsigned long)r[REG_RBX],
+                (unsigned long)r[REG_RCX],
+                (unsigned long)r[REG_RDX],
+                (unsigned long)r[REG_RDI],
+                (unsigned long)r[REG_RSI],
+                (unsigned long)r[REG_R8],
+                (unsigned long)r[REG_R9],
+                (unsigned long)r[REG_R10],
+                (unsigned long)r[REG_R11],
+                (unsigned long)r[REG_R14],
+                (unsigned long)r[REG_R15]);
+
+        uint8_t* p = (uint8_t*)rip;
+        LOG_ERROR("[POST_KEDEREG_BYTES] %02x %02x %02x %02x %02x %02x %02x %02x",
+                p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+
         return;
     }
 
@@ -161,28 +266,6 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
         g_singlestep_skip_first = 0;
         r[REG_EFL] |= 0x100;
         return;
-    }
-
-    // ATOMIC_FF25: emulate JMP to swprintf_s directly
-    {
-         uintptr_t off = rip - g_ss_image_base;
-        if (off == 0x8634e) {
-            write(STDERR_FILENO, "ATO\n", 4);
-            extern __attribute__((ms_abi)) int swprintf_s(uint16_t*, size_t, const uint16_t*, ...);
-            extern void* pool_kernel_translate(void* addr);
-            uintptr_t rs = (uintptr_t)r[REG_RSP];
-            uint16_t* buf = (uint16_t*)pool_kernel_translate((void*)(uintptr_t)r[REG_RCX]);
-            const uint16_t* fmt = (const uint16_t*)(uintptr_t)r[REG_R8];
-            int ret = swprintf_s(buf, (size_t)r[REG_RDX], fmt,
-                (uintptr_t)r[REG_R9],
-                *(uint64_t*)(rs+0x20), *(uint64_t*)(rs+0x28),
-                *(uint64_t*)(rs+0x30), *(uint64_t*)(rs+0x38));
-            r[REG_RAX] = (greg_t)ret;
-            r[REG_RIP] = (greg_t)*(uintptr_t*)rs;
-            r[REG_RSP] = (greg_t)(rs + 8);
-            static int ac = 0; ac++;
-            LOG_ERROR("[ATOMIC_FF25 #%d] step=%d ret=%d", ac, g_singlestep_count, ret);
-        }
     }
 
     if (g_singlestep_count < SINGLESTEP_MAX) {
@@ -205,7 +288,7 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
     // Test whether -1 is causal for the crash
     {
         uintptr_t off = rip - g_ss_image_base;
-        if (off == 0x1ea18e2 && (uintptr_t)r[REG_R8] == 0xFFFFFFFFFFFFFFFF) {
+        if (getenv("LWK_PATCH_SENTINEL") && off == 0x1ea18e2 && (uintptr_t)r[REG_R8] == 0xFFFFFFFFFFFFFFFF) {
             uintptr_t new_r8 = g_ss_image_base + 0x52078;
             uintptr_t old_r8 = (uintptr_t)r[REG_R8];
             r[REG_R8] = (greg_t)new_r8;
@@ -556,7 +639,7 @@ static void dump_pool_and_caller_context(void) {
             uintptr_t rdi = g_singlestep_rdi[i];
             uintptr_t rax = g_singlestep_rax[i];
             uintptr_t rbx = g_singlestep_rbx[i];
-            
+
             // Check if any register points into the pool range
             uintptr_t regs[] = {rdi, rax, rbx, g_singlestep_rdx[i], g_singlestep_rcx[i]};
             const char* names[] = {"RDI", "RAX", "RBX", "RDX", "RCX"};
@@ -3057,74 +3140,102 @@ static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
             write(STDERR_FILENO, "REDIR\n", 6);
             return;
         }
-        // MEMORY REGION redirect: translate guest addresses to host backing
+        // KERNEL POOL redirect: translate 0xFFFF8000.... addresses to host backing
         {
+            extern void* kernel_pool_translate(void* addr);
             uintptr_t fa = (uintptr_t)info->si_addr;
-            void* host = lwk_mem_ptr(fa);
-            if (host) {
-                // Emulate the access using KUSER-style instruction parsing
-                char txt[64]; snprintf(txt, sizeof(txt), "MEMREGION_REDIR\n");
-                write(STDERR_FILENO, txt, strlen(txt));
-                
-                ucontext_t* ctx = (ucontext_t*)ucontext;
-                greg_t* r = ctx->uc_mcontext.gregs;
-                
-                size_t len = 1;
-                int is_write = 0;
-                uintptr_t guest_val = 0;
-                uintptr_t new_rip = r[REG_RIP];
-                
-                // Parse faulting instruction (simple: MOV [addr], reg or MOV reg, [addr])
-                uint8_t* ib = (uint8_t*)new_rip;
-                int has_rw = 0;
-                
-                // MOV [addr], AL/AX/EAX/RAX: 88-8B with modrm pointing to memory
-                if ((ib[0] & 0xFE) == 0x88) {
-                    // MOV r/m8, r  or MOV r/m, r
-                    has_rw = 1;
-                    is_write = 1;
-                    int rex = ((ib[0] & 0xFE) == 0x88 && (ib[0] & 0x01)) ? 0 : 0;
-                    // Just read/write a single byte/qword
-                    len = (ib[0] >= 0x89) ? 8 : 1;
-                    if (ib[0] == 0x89) { /* full mov r/m, r */ is_write = 1; }
-                }
-                
-                if (has_rw || 1) {
-                    // Simple: copy from or to the host backing
-                    // The exact size is hard to determine without full decoder.
-                    // For now, just read the value at the fault address and put it in RAX,
-                    // or if it's a write, do nothing (the write already happened to guest addr,
-                    // which we can't support — the SIGSEGV prevented it).
-                    // Read current value from host backing
-                    uint64_t cur = *(uint64_t*)host;
-                    // Set RAX to current value (for reads)
-                    // For writes: the write to guest addr failed, so we need to write to host
-                    // But we don't know the source register without full decode
-                    // For now, just skip the instruction
-                    new_rip = r[REG_RIP] + 2; // approximate instruction length
-                    if (ib[0] >= 0x88 && ib[0] <= 0x8B) {
-                        if (ib[0] == 0x8B) { is_write = 0; } // MOV reg, [addr] = read
-                        // For MOV r/m, [addr]: read into register
-                        if (!is_write) {
-                            int reg_field = (ib[1] >> 3) & 7;
-                            static int reg_map[] = {REG_RAX,REG_RCX,REG_RDX,REG_RBX,
-                                                     REG_RSP,REG_RBP,REG_RSI,REG_RDI};
-                            if (reg_field < 8) {
-                                r[reg_map[reg_field]] = (greg_t)*(uint64_t*)host;
-                                new_rip = r[REG_RIP] + 2; // adjust as needed
-                            }
-                        }
-                        // Instruction length varies — estimate from modrm
-                        int mod = (ib[1] >> 6) & 3;
-                        int rm = ib[1] & 7;
-                        if (mod == 0 && rm == 4) new_rip = r[REG_RIP] + 3; // SIB
-                        else if (mod == 0 && rm == 5) new_rip = r[REG_RIP] + 6; // RIP-rel
-                        else if (mod == 1) new_rip = r[REG_RIP] + 3; // disp8
-                        else if (mod == 2) new_rip = r[REG_RIP] + 6; // disp32
-                        else new_rip = r[REG_RIP] + 2;
+            void* host = kernel_pool_translate((void*)fa);
+            if (host && host != (void*)fa) {
+                // Fault address is in the kernel pool range and has a host backing.
+                // Scan registers for values in the kernel pool range and translate them.
+                int fixed = 0;
+                for (int ri = 0; ri < 16; ri++) {
+                    int regs[] = {REG_RAX,REG_RBX,REG_RCX,REG_RDX,REG_RSI,REG_RDI,REG_RBP,REG_RSP,
+                                  REG_R8,REG_R9,REG_R10,REG_R11,REG_R12,REG_R13,REG_R14,REG_R15};
+                    uintptr_t rval = (uintptr_t)r[regs[ri]];
+                    void* translated = kernel_pool_translate((void*)rval);
+                    if (translated != (void*)rval) {
+                        r[regs[ri]] = (greg_t)(uintptr_t)translated;
+                        fixed++;
                     }
-                    r[REG_RIP] = (greg_t)new_rip;
+                }
+                if (fixed > 0) {
+                    fprintf(stderr, "[POOL_REDIR] redirected %d reg(s) from kernel pool range (fault=0x%lx)\n",
+                            fixed, (unsigned long)fa);
                     return;
+                }
+            }
+        }
+        // MEMORY REGION redirect: translate guest addresses to host backing
+        if (getenv("LWK_MEMREGION_REDIR")) {
+            {
+                uintptr_t fa = (uintptr_t)info->si_addr;
+                void* host = lwk_mem_ptr(fa);
+                if (host) {
+                    // Emulate the access using KUSER-style instruction parsing
+                    char txt[64]; snprintf(txt, sizeof(txt), "MEMREGION_REDIR\n");
+                    write(STDERR_FILENO, txt, strlen(txt));
+
+                    ucontext_t* ctx = (ucontext_t*)ucontext;
+                    greg_t* r = ctx->uc_mcontext.gregs;
+
+                    size_t len = 1;
+                    int is_write = 0;
+                    uintptr_t guest_val = 0;
+                    uintptr_t new_rip = r[REG_RIP];
+
+                    // Parse faulting instruction (simple: MOV [addr], reg or MOV reg, [addr])
+                    uint8_t* ib = (uint8_t*)new_rip;
+                    int has_rw = 0;
+
+                    // MOV [addr], AL/AX/EAX/RAX: 88-8B with modrm pointing to memory
+                    if ((ib[0] & 0xFE) == 0x88) {
+                        // MOV r/m8, r  or MOV r/m, r
+                        has_rw = 1;
+                        is_write = 1;
+                        int rex = ((ib[0] & 0xFE) == 0x88 && (ib[0] & 0x01)) ? 0 : 0;
+                        // Just read/write a single byte/qword
+                        len = (ib[0] >= 0x89) ? 8 : 1;
+                        if (ib[0] == 0x89) { /* full mov r/m, r */ is_write = 1; }
+                    }
+
+                    if (has_rw || 1) {
+                        // Simple: copy from or to the host backing
+                        // The exact size is hard to determine without full decoder.
+                        // For now, just read the value at the fault address and put it in RAX,
+                        // or if it's a write, do nothing (the write already happened to guest addr,
+                        // which we can't support — the SIGSEGV prevented it).
+                        // Read current value from host backing
+                        uint64_t cur = *(uint64_t*)host;
+                        // Set RAX to current value (for reads)
+                        // For writes: the write to guest addr failed, so we need to write to host
+                        // But we don't know the source register without full decode
+                        // For now, just skip the instruction
+                        new_rip = r[REG_RIP] + 2; // approximate instruction length
+                        if (ib[0] >= 0x88 && ib[0] <= 0x8B) {
+                            if (ib[0] == 0x8B) { is_write = 0; } // MOV reg, [addr] = read
+                            // For MOV r/m, [addr]: read into register
+                            if (!is_write) {
+                                int reg_field = (ib[1] >> 3) & 7;
+                                static int reg_map[] = {REG_RAX,REG_RCX,REG_RDX,REG_RBX,
+                                                        REG_RSP,REG_RBP,REG_RSI,REG_RDI};
+                                if (reg_field < 8) {
+                                    r[reg_map[reg_field]] = (greg_t)*(uint64_t*)host;
+                                    new_rip = r[REG_RIP] + 2; // adjust as needed
+                                }
+                            }
+                            // Instruction length varies — estimate from modrm
+                            int mod = (ib[1] >> 6) & 3;
+                            int rm = ib[1] & 7;
+                            if (mod == 0 && rm == 4) new_rip = r[REG_RIP] + 3; // SIB
+                            else if (mod == 0 && rm == 5) new_rip = r[REG_RIP] + 6; // RIP-rel
+                            else if (mod == 1) new_rip = r[REG_RIP] + 3; // disp8
+                            else if (mod == 2) new_rip = r[REG_RIP] + 6; // disp32
+                            else new_rip = r[REG_RIP] + 2;
+                        }
+                        r[REG_RIP] = (greg_t)new_rip;
+                        return;
+                    }
                 }
             }
         }
@@ -3541,41 +3652,6 @@ int main(void) {
     g_ss_image_base = (uintptr_t)img.base_address;
     g_ss_image_end   = (uintptr_t)img.base_address + img.image_size;
 
-    // PATCH: force SETS DIL → MOV DIL,1 to test pool_ptr bit-test causality
-    {
-        uint8_t* patch_addr = (uint8_t*)img.base_address + 0xda146;
-        uint8_t orig[4]; memcpy(orig, patch_addr, 4);
-        LOG_INFO("SETS_PATCH: orig bytes at image+0xda146 = %02x %02x %02x %02x",
-                 orig[0], orig[1], orig[2], orig[3]);
-        uint8_t forced[] = {0x40, 0xB7, 0x01, 0x90}; // MOV DIL,1; NOP
-        memcpy(patch_addr, forced, 4);
-        LOG_INFO("SETS_PATCH: forced bytes = %02x %02x %02x %02x",
-                 patch_addr[0], patch_addr[1], patch_addr[2], patch_addr[3]);
-    }
-
-    // PATCH: force JZ 0xda108 → unconditional JMP (skip check function call)
-    {
-        uint8_t* jz_patch = (uint8_t*)img.base_address + 0xda108;
-        uint8_t jz_orig[6]; memcpy(jz_orig, jz_patch, 6);
-        LOG_INFO("JZ_PATCH: orig bytes at image+0xda108 = %02x %02x %02x %02x %02x %02x (JZ +0x18 → %s)",
-                 jz_orig[0], jz_orig[1], jz_orig[2], jz_orig[3], jz_orig[4], jz_orig[5],
-                 (jz_orig[0] == 0x0F && jz_orig[1] == 0x84) ? "CONFIRMED JZ" : "UNEXPECTED");
-        uint8_t jz_forced[] = {0xE9, 0x19, 0x00, 0x00, 0x00, 0x90}; // JMP +0x19 (to 0xda126); NOP
-        memcpy(jz_patch, jz_forced, 6);
-        LOG_INFO("JZ_PATCH: forced bytes = %02x %02x %02x %02x %02x %02x (unconditional skip to 0xda126)",
-                 jz_patch[0], jz_patch[1], jz_patch[2], jz_patch[3], jz_patch[4], jz_patch[5]);
-    }
-
-    // PATCH: flip JZ 0x96129 → JMP (force NOT-taken, skip zero-path)
-    {
-        uint8_t* patch = (uint8_t*)img.base_address + 0x96129;
-        uint8_t orig[2]; memcpy(orig, patch, 2);
-        LOG_INFO("JZ_96129: orig=%02x %02x (%s)", orig[0], orig[1],
-                 (orig[0]==0x74)?"JZ":"UNKNOWN");
-        patch[0] = 0xEB; // JMP short (same size, unconditional — force NOT taken path)
-        LOG_INFO("JZ_96129: forced=%02x %02x (unconditional JMP forward)", patch[0], patch[1]);
-    }
-
     uint8_t* flag_base = (uint8_t*)img.base_address;
     uint8_t* test_insn = flag_base + 0x96122;
     uint8_t b0 = test_insn[0];
@@ -3817,24 +3893,64 @@ int main(void) {
             }
         }
 
-        print_libc_escape_diagnostic(&img, rip, (uintptr_t)g_crash_info.FaultAddress);
-        print_vm_micro_op_effect_trace();
-        print_stack_268_origin_trace();
-        print_rsp_12c_origin_trace();
-        print_singlestep_results();
+        // print_libc_escape_diagnostic(&img, rip, (uintptr_t)g_crash_info.FaultAddress);
+        // print_vm_micro_op_effect_trace();
+        // print_stack_268_origin_trace();
+        // print_rsp_12c_origin_trace();
+        // print_singlestep_results();
         dump_pool_and_caller_context();
-        print_branch_analysis();
-        print_cleanup_window_analysis();
-        print_deep_vm_guard_rail_analysis();
-        print_indirect_call_scan();
-        print_status_value_trace();
-        print_dispatch_and_escape_analysis();
-        print_vm_entry_analysis();
-        print_check_and_dispatcher_analysis();
-        print_layer_77b_analysis();
-        print_pre_vm_analysis();
-        print_nearest_iat_to_rip(rip);
-        print_iat_first_entries(5);
+        // print_branch_analysis();
+        // print_cleanup_window_analysis();
+        // print_deep_vm_guard_rail_analysis();
+        // print_indirect_call_scan();
+        // print_status_value_trace();
+        // print_dispatch_and_escape_analysis();
+        // print_vm_entry_analysis();
+        // print_check_and_dispatcher_analysis();
+        // print_layer_77b_analysis();
+        // print_pre_vm_analysis();
+        // print_nearest_iat_to_rip(rip);
+        // print_iat_first_entries(5);
+
+        // === BP STATE DIAGNOSTIC ===
+        {
+            uint8_t* image_base = (uint8_t*)img.base_address;
+            uintptr_t ke_dereg_ret_offset = 0x2a98ef;
+            uint8_t* ke_dereg_ret_addr = image_base + ke_dereg_ret_offset;
+
+            LOG_ERROR("=== BP state at crash time ===");
+            LOG_ERROR("  g_singlestep_active:  %d", g_singlestep_active);
+            LOG_ERROR("  g_singlestep_count:   %d", g_singlestep_count);
+            LOG_ERROR("  g_bp_installed:      %d", g_bp_installed);
+            LOG_ERROR("  g_bp_return_addr:    0x%lx (image+0x%lx)",
+                     (unsigned long)g_bp_return_addr,
+                     g_bp_return_addr ? (unsigned long)(g_bp_return_addr - (uintptr_t)image_base) : 0);
+            LOG_ERROR("  g_bp_original_byte:  0x%02x", (unsigned)g_bp_original_byte);
+
+            if (g_bp_return_addr) {
+                uint8_t cur_byte_at_bp = *(volatile uint8_t*)g_bp_return_addr;
+                LOG_ERROR("  byte at g_bp_return_addr now: 0x%02x (orig was 0x%02x, expected 0xCC)%s",
+                         (unsigned)cur_byte_at_bp,
+                         (unsigned)g_bp_original_byte,
+                         cur_byte_at_bp == 0xCC ? " [CC SURVIVED!]" :
+                         cur_byte_at_bp == g_bp_original_byte ? " [restored to orig]" :
+                         " [UNKNOWN byte]");
+            }
+
+            uint8_t ke_dereg_byte = *(volatile uint8_t*)ke_dereg_ret_addr;
+            LOG_ERROR("  byte at KeDereg ret (image+0x%lx): 0x%02x (orig=0x48)%s",
+                     (unsigned long)ke_dereg_ret_offset,
+                     (unsigned)ke_dereg_byte,
+                     ke_dereg_byte == 0xCC ? " [CC SURVIVED!]" :
+                     ke_dereg_byte == 0x48 ? " [original 0x48 -- BP was overwritten or not installed]" :
+                     " [UNKNOWN byte]");
+
+            if (g_bp_return_addr && g_bp_return_addr != (uintptr_t)ke_dereg_ret_addr) {
+                LOG_ERROR("  WARNING: g_bp_return_addr != KeDereg ret addr -- BP tracking mismatch!");
+            } else if (g_bp_return_addr == (uintptr_t)ke_dereg_ret_addr) {
+                LOG_ERROR("  g_bp_return_addr matches KeDereg ret addr -- tracking consistent");
+            }
+        }
 
         pe_absref_diag_scan_text(&img, (uintptr_t)g_crash_info.FaultAddress, rip);
         pe_scan_external_branches(&img, g_last_in_image_rip ? (g_last_in_image_rip - (uintptr_t)img.base_address) : 0);

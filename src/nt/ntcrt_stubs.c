@@ -7,6 +7,7 @@
 #include <stdarg.h>
 
 extern int g_dfg_enabled;
+extern void* pool_kernel_translate(void* addr);
 
 static const char* classify_arg(uintptr_t v) {
     if (v == 0) return "ZERO";
@@ -20,6 +21,39 @@ static const char* classify_arg(uintptr_t v) {
     if (v > 0x10000 && v < 0x800000000000ULL) return "USER_PTR";
     if (v > 0x800000000000ULL) return "KERNEL_OR_ENC";
     return "GARBAGE";
+}
+
+// Returns 1 if the pointer looks like a Windows VA that is NOT a valid host pointer.
+// Safe host pointers: IMAGE_PTR range (0x140000000+), HOST_PTR range, STACK_PTR range.
+// Unsafe: USER_PTR (0x10000 - 0x7FFFFFFFFFFF), KERNEL_OR_ENC, GARBAGE, SMALL_INT.
+static int is_foreign_ptr(uintptr_t p) {
+    const char* cls = classify_arg(p);
+    // These are safe: they exist in the host process address space
+    if (p >= 0x140000000ULL && p < 0x170000000ULL) return 0;  // IMAGE_PTR
+    if (p >= 0x560000000000ULL && p < 0x570000000000ULL) return 0;  // HOST_PTR (approx)
+    if (p >= 0x7F0000000000ULL && p < 0x800000000000ULL) return 0;  // STACK_PTR
+    if (p == 0) return 1;
+    if (p < 0x10000) return 1;
+    // Kernel pool addresses (0xFFFF8000xxxxxxxx) are not host pointers
+    if (p >= 0xFFFF800000000000ULL && p < 0xFFFFFF0000000000ULL) return 1;
+    // Reject anything that looks like a truncated Windows user address
+    if (p < 0x800000000000ULL && p > 0x10000) return 1;
+    return 0;  // default: allow
+}
+
+// Translate a guest pointer to host pointer (kernel pool -> host backing)
+extern void* pool_kernel_translate(void* addr);
+
+static inline const char* safe_str_ptr(const char* p) {
+    if (!p) return NULL;
+    void* translated = pool_kernel_translate((void*)p);
+    return (const char*)translated;
+}
+
+static inline const uint16_t* safe_wstr_ptr(const uint16_t* p) {
+    if (!p) return NULL;
+    void* translated = pool_kernel_translate((void*)p);
+    return (const uint16_t*)translated;
 }
 
 #define RUNTIME_FORMAT_MAX 4096
@@ -370,35 +404,21 @@ int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ..
              (void*)buffer, sizeOfBuffer, fmt_preview, (unsigned long)r8_val, (unsigned long)r9_val);
 
     // Translate kernel pool addresses to host backing memory
-    extern void* pool_kernel_translate(void* addr);
     void* translated_buf = pool_kernel_translate(buffer);
     if (translated_buf != buffer) {
         LOG_INFO("[POOL_KERNEL_BUF] buf translation: %p -> %p", (void*)buffer, translated_buf);
         buffer = (uint16_t*)translated_buf;
     }
 
+    // ALSO translate the format string pointer (it might be in kernel pool too)
+    const uint16_t* translated_fmt = safe_wstr_ptr(format);
+    if (translated_fmt != format) {
+        LOG_INFO("[POOL_KERNEL_FMT] fmt translation: %p -> %p", (void*)format, (void*)translated_fmt);
+        format = translated_fmt;
+    }
+
     ms_va_list args;
     __builtin_ms_va_start(args, format);
-
-    // Enhanced argument classification for all swprintf_s calls
-    {
-        LOG_ERROR("[SWPRINTF_CALLSITE] fmt='%s' buf=%p size=0x%zx r8=%p r9=%p",
-                 fmt_preview, (void*)buffer, sizeOfBuffer, (void*)(uintptr_t)r8_val, (void*)(uintptr_t)r9_val);
-        LOG_ERROR("  buf=%s  size=%s  r8=%s  r9=%s",
-                 classify_arg((uintptr_t)buffer), classify_arg(sizeOfBuffer),
-                 classify_arg(r8_val), classify_arg(r9_val));
-        
-        if (args) {
-            uintptr_t a[8] = {0};
-            for (int ai = 0; ai < 8; ai++) a[ai] = ((uintptr_t*)args)[ai];
-            LOG_ERROR("  va_args[0-7]: %s %s %s %s %s %s %s %s",
-                     classify_arg(a[0]), classify_arg(a[1]), classify_arg(a[2]), classify_arg(a[3]),
-                     classify_arg(a[4]), classify_arg(a[5]), classify_arg(a[6]), classify_arg(a[7]));
-            LOG_ERROR("  va_vals: 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx",
-                     (unsigned long)a[0], (unsigned long)a[1], (unsigned long)a[2], (unsigned long)a[3],
-                     (unsigned long)a[4], (unsigned long)a[5], (unsigned long)a[6], (unsigned long)a[7]);
-        }
-    }
 
     int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, args);
     __builtin_ms_va_end(args);
@@ -419,7 +439,7 @@ int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ..
         for (size_t i = 0; i < buf_check; i++)
             line[i] = (buffer[i] >= 32 && buffer[i] < 127) ? (char)buffer[i] : '.';
         line[buf_check] = 0;
-        
+
         // Log va_args if accessible (first 5 %s args)
         __builtin_ms_va_start(args, format);
         uintptr_t a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0;
@@ -482,7 +502,7 @@ int lwk_atomic_swprintf_s_msabi(
     // Build synthetic va_list from raw args
     uint64_t va_buf[5] = {a0, a1, a2, a3, a4};
     char* ms_va = (char*)va_buf;
-    
+
     int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, ms_va);
 
     // Log the result
@@ -585,38 +605,33 @@ NTSTATUS RtlDuplicateUnicodeString(
 
 __attribute__((ms_abi))
 int runtime_strcmp(const char* a, const char* b) {
-    LOG_INFO("[strcmp] a=%p b=%p", a, b);
+    const char* ha = safe_str_ptr(a);
+    const char* hb = safe_str_ptr(b);
+    LOG_INFO("[strcmp] a=%p->%p b=%p->%p", a, ha, b, hb);
 
-    if (!a || !b) {
-        LOG_WARN("[strcmp] NULL argument: a=%p b=%p", a, b);
+    if (!ha || !hb) {
+        LOG_WARN("[strcmp] NULL after translate: a=%p(%s) b=%p(%s)",
+                 a, classify_arg((uintptr_t)a), b, classify_arg((uintptr_t)b));
         return 1;
     }
 
-    if ((uintptr_t)a < 0x10000 || (uintptr_t)b < 0x10000) {
-        LOG_WARN("[strcmp] suspicious pointer: a=%p b=%p", a, b);
-        return 1;
-    }
-
-    runtime_trace_event("strcmp", (uintptr_t)a, (uintptr_t)b, 0, 0, 0, 0, NULL);
-    return strcmp(a, b);
+    runtime_trace_event("strcmp", (uintptr_t)ha, (uintptr_t)hb, 0, 0, 0, 0, NULL);
+    return strcmp(ha, hb);
 }
 
 __attribute__((ms_abi))
 size_t runtime_strlen(const char* s) {
-    LOG_INFO("[strlen] s=%p", s);
+    const char* hs = safe_str_ptr(s);
+    LOG_INFO("[strlen] s=%p->%p", s, hs);
 
-    if (!s) {
-        LOG_WARN("[strlen] NULL argument");
+    if (!hs) {
+        LOG_WARN("[strlen] NULL after translate: s=%p(%s)",
+                 s, classify_arg((uintptr_t)s));
         return 0;
     }
 
-    if ((uintptr_t)s < 0x10000) {
-        LOG_WARN("[strlen] suspicious pointer: s=%p", s);
-        return 0;
-    }
-
-    runtime_trace_event("strlen", (uintptr_t)s, 0, 0, 0, 0, 0, NULL);
-    return strlen(s);
+    runtime_trace_event("strlen", (uintptr_t)hs, 0, 0, 0, 0, 0, NULL);
+    return strlen(hs);
 }
 
 __attribute__((ms_abi))
@@ -657,20 +672,17 @@ void* runtime_memset(void* dst, int c, size_t n) {
 
 __attribute__((ms_abi))
 char* runtime_strchr(const char* s, int c) {
-    LOG_INFO("[strchr] s=%p c=%d", s, c);
+    const char* hs = safe_str_ptr(s);
+    LOG_INFO("[strchr] s=%p->%p c=%d", s, hs, c);
 
-    if (!s) {
-        LOG_WARN("[strchr] NULL argument");
+    if (!hs) {
+        LOG_WARN("[strchr] NULL after translate: s=%p(%s)",
+                 s, classify_arg((uintptr_t)s));
         return NULL;
     }
 
-    if ((uintptr_t)s < 0x10000) {
-        LOG_WARN("[strchr] suspicious pointer: s=%p", s);
-        return NULL;
-    }
-
-    runtime_trace_event("strchr", (uintptr_t)s, c, 0, 0, 0, 0, NULL);
-    return strchr(s, c);
+    runtime_trace_event("strchr", (uintptr_t)hs, c, 0, 0, 0, 0, NULL);
+    return strchr(hs, c);
 }
 
 __attribute__((ms_abi))

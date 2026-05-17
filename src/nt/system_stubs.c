@@ -258,34 +258,7 @@ __attribute__((ms_abi))
 unsigned KeDeregisterBugCheckReasonCallback(
     void* CallbackRecord
 ) {
-    runtime_trace_stub_call("KeDeregisterBugCheckReasonCallback");
-
-    if (g_dfg_enabled) {
-        uint64_t n = dfg_add_node(DFG_NODE_CLEANUP, 0, 0,
-                                  "KeDeregisterBugCheckReasonCallback",
-                                  (uint64_t)(uintptr_t)CallbackRecord,
-                                  "cleanup path");
-        (void)n;
-        dfg_track_semantic_node(n);
-    }
-    runtime_trace_event("KeDeregBugChkCB",
-        (uintptr_t)CallbackRecord, 0, 0, 0,
-        1, 0, NULL);
     (void)CallbackRecord;
-
-    {
-        void* ret = __builtin_return_address(0);
-        uintptr_t addr = (uintptr_t)ret;
-        if (!g_bp_installed && ret && g_bp_image_base && addr >= g_bp_image_base && addr < g_bp_image_end) {
-            g_bp_return_addr = addr;
-            g_bp_original_byte = *(uint8_t*)addr;
-            *(uint8_t*)addr = 0xCC;
-            g_bp_installed = 1;
-            LOG_INFO("[BP] installed at image+0x%lx (orig=0x%02x)",
-                     (unsigned long)(addr - g_bp_image_base), g_bp_original_byte);
-        }
-    }
-
     return 1;
 }
 

@@ -238,13 +238,13 @@ void pe_absref_diag_scan_text(PE_IMAGE* image, uintptr_t crash_fault_addr, uintp
             if (near_f) near_fault++;
             if (near_r) near_rip++;
 
-            if (candidates <= 20 || near_f || near_r) {
-                LOG_ERROR("  [%s] image+0x%06lx val=0x%012lx relocated=%p %s%s",
-                         sec_name, (unsigned long)pos, val,
-                         (void*)relocated,
-                         near_f ? "[NEAR FAULT]" : "",
-                         near_r ? "[NEAR RIP]" : "");
-            }
+            // if (candidates <= 20 || near_f || near_r) {
+            //     LOG_ERROR("  [%s] image+0x%06lx val=0x%012lx relocated=%p %s%s",
+            //              sec_name, (unsigned long)pos, val,
+            //              (void*)relocated,
+            //              near_f ? "[NEAR FAULT]" : "",
+            //              near_r ? "[NEAR RIP]" : "");
+            // }
         }
     }
 
@@ -315,12 +315,12 @@ void pe_scan_external_branches(PE_IMAGE* image, uintptr_t focus_offset) {
         if (best < 0) break;
         uint32_t rel32;
         memcpy(&rel32, base + ext_offsets[best] + 1, 4);
-        LOG_ERROR("    image+0x%06lx  %s  rel32=%+d (0x%08x)  off=%+ld  %s",
-                 (unsigned long)ext_offsets[best],
-                 ext_ops[best] == 'C' ? "E8" : "E9",
-                 (int)rel32, rel32,
-                 (long)ext_deltas[best],
-                 ext_deltas[best] < 0 ? "BEFORE" : "AFTER");
+        // LOG_ERROR("    image+0x%06lx  %s  rel32=%+d (0x%08x)  off=%+ld  %s",
+        //          (unsigned long)ext_offsets[best],
+        //          ext_ops[best] == 'C' ? "E8" : "E9",
+        //          (int)rel32, rel32,
+        //          (long)ext_deltas[best],
+        //          ext_deltas[best] < 0 ? "BEFORE" : "AFTER");
         ext_deltas[best] = 0;
     }
 }
@@ -354,24 +354,24 @@ void pe_scan_callers_of(PE_IMAGE* image, const uintptr_t* targets, int ntargets)
         uintptr_t target_va = (uintptr_t)(base + i) + insn_len + (intptr_t)rel32;
         uintptr_t target_off = target_va - (uintptr_t)base;
 
-        for (int t = 0; t < ntargets; t++) {
-            if (target_off == targets[t]) {
-                found++;
-                LOG_ERROR("  [%s] image+0x%06lx -> image+0x%06lx  rel=%+d",
-                         kind, (unsigned long)i, (unsigned long)target_off, (int)rel32);
-                // dump before bytes
-                char hex[80]; int p = 0;
-                size_t s0 = i >= 16 ? i - 16 : 0;
-                for (size_t j = s0; j < i; j++)
-                    p += snprintf(hex+p, sizeof(hex)-p, "%02x ", base[j]);
-                LOG_ERROR("    before: %s", hex);
-                p = 0;
-                for (size_t j = i + insn_len; j < i + insn_len + 16 && j < sz; j++)
-                    p += snprintf(hex+p, sizeof(hex)-p, "%02x ", base[j]);
-                LOG_ERROR("    after:  %s", hex);
-                break;
-            }
-        }
+        // for (int t = 0; t < ntargets; t++) {
+        //     if (target_off == targets[t]) {
+        //         found++;
+        //         LOG_ERROR("  [%s] image+0x%06lx -> image+0x%06lx  rel=%+d",
+        //                  kind, (unsigned long)i, (unsigned long)target_off, (int)rel32);
+        //         // dump before bytes
+        //         char hex[80]; int p = 0;
+        //         size_t s0 = i >= 16 ? i - 16 : 0;
+        //         for (size_t j = s0; j < i; j++)
+        //             p += snprintf(hex+p, sizeof(hex)-p, "%02x ", base[j]);
+        //         LOG_ERROR("    before: %s", hex);
+        //         p = 0;
+        //         for (size_t j = i + insn_len; j < i + insn_len + 16 && j < sz; j++)
+        //             p += snprintf(hex+p, sizeof(hex)-p, "%02x ", base[j]);
+        //         LOG_ERROR("    after:  %s", hex);
+        //         break;
+        //     }
+        // }
     }
     LOG_ERROR("  total callers found: %d", found);
 }

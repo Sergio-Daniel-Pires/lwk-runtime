@@ -160,12 +160,56 @@ void ExFreePoolWithTag(void* P, unsigned long Tag) {
         return;
     }
 
+    // Is this pointer inside the kernel pool backing buffer?
+    // (After POOL_REDIR, the VA was translated to a host ptr inside the backing)
+    if (g_kernel_pool_backing) {
+        uintptr_t up = (uintptr_t)P;
+        uintptr_t backing_start = (uintptr_t)g_kernel_pool_backing;
+        uintptr_t backing_end = backing_start + KERNEL_POOL_SIZE + KERNEL_POOL_HEADER_SIZE;
+        if (up >= backing_start && up < backing_end) {
+            LOG_INFO("[KERNEL_POOL_FREE] in backing: ptr=%p offset=0x%lx tag=0x%lx",
+                     P, (unsigned long)(up - backing_start), (unsigned long)Tag);
+            memset(P, 0, 64);
+            return;  // Don't free() into the mmap'd backing buffer
+        }
+    }
+
+    // If this is a kernel pool address (not yet redirected), translate first
+    void* host_p = kernel_pool_translate(P);
+    if (host_p != P) {
+        LOG_INFO("[KERNEL_POOL_FREE] tag=0x%lx kernel=%p -> host=%p",
+                 (unsigned long)Tag, P, host_p);
+        fprintf(stderr, "[FAILSINK_POOL_FREE] kernel=0x%lx -> host=%p tag=0x%lx\n",
+                (unsigned long)(uintptr_t)P, host_p, (unsigned long)Tag);
+        memset(host_p, 0, 64);
+        return;
+    }
+
     free(P);
 }
 
 __attribute__((ms_abi))
 void ExFreePool(void* P) {
     if (!P) {
+        return;
+    }
+
+    if (g_kernel_pool_backing) {
+        uintptr_t up = (uintptr_t)P;
+        uintptr_t backing_start = (uintptr_t)g_kernel_pool_backing;
+        uintptr_t backing_end = backing_start + KERNEL_POOL_SIZE + KERNEL_POOL_HEADER_SIZE;
+        if (up >= backing_start && up < backing_end) {
+            LOG_INFO("[KERNEL_POOL_FREE] ExFreePool in backing: ptr=%p offset=0x%lx",
+                     P, (unsigned long)(up - backing_start));
+            memset(P, 0, 64);
+            return;
+        }
+    }
+
+    void* host_p = kernel_pool_translate(P);
+    if (host_p != P) {
+        LOG_INFO("[KERNEL_POOL_FREE] ExFreePool kernel=%p -> host=%p", P, host_p);
+        memset(host_p, 0, 64);
         return;
     }
 
