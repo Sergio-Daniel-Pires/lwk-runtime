@@ -158,6 +158,9 @@ static uintptr_t g_rip_target_trace[RIP_TRACE_N];
 static uint8_t   g_rip_op_trace[RIP_TRACE_N];
 static int       g_rip_trace_idx = 0;
 
+extern uint64_t kernel_pool_guest_base(void);
+extern size_t   kernel_pool_total_size(void);
+
 static uint32_t post_kedereg_classify_ptr(uintptr_t p, uintptr_t rsp) {
     if (p >= g_ss_image_base && p < g_ss_image_end) return PTR_CLASS_IMAGE;
     if (p >= (uintptr_t)kernel_pool_guest_base() && p < (uintptr_t)kernel_pool_guest_base() + kernel_pool_total_size())
@@ -319,43 +322,146 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
 
         // Special event: indirect CALL/JMP (FF /2, FF /4, FF 25)
         if (p[0] == 0xFF) {
-            uintptr_t target = 0;
-            uint32_t tclass = PTR_CLASS_UNKNOWN;
-            const char* indir_kind = "indirect";
+            uintptr_t target = 0, ea = 0;
+            uintptr_t base_val = 0, base_reg_val = 0, index_val = 0;
+            uint32_t tclass = PTR_CLASS_UNKNOWN, ea_class = PTR_CLASS_UNKNOWN, base_class = PTR_CLASS_UNKNOWN;
+            char instr_desc[128] = {0};
+            const char *base_name = "?", *reg_or_mem = "?";
 
-            if (p[1] == 0x25) {
-                // JMP [rip+disp] — memory indirect via RIP-relative
-                int32_t disp = *(int32_t*)(p + 2);
-                uintptr_t mem_target = rip + 6 + (intptr_t)disp;
-                target = *(uintptr_t*)mem_target;
+            uint8_t rex = 0;
+            for (int ri = 1; ri <= 4; ri++) {
+                uint8_t pb = p[-ri];
+                if ((pb & 0xF0) == 0x40) { rex = pb; break; }
+            }
+            int rex_b = (rex & 1) ? 8 : 0;
+            int rex_x = (rex & 2) ? 8 : 0;
+            int modrm_byte = p[1];
+            int mod = (modrm_byte >> 6) & 3;
+            int reg_op = (modrm_byte >> 3) & 7;
+            int rm   = modrm_byte & 7;
+
+            static const int gr[8] = { REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI };
+            static const char* grn[16] = { "rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi","r8","r9","r10","r11","r12","r13","r14","r15" };
+
+            int base_reg = -1, index_reg = -1, scale = 0;
+            int32_t disp = 0;
+            int disp_size = 0;
+            int insn_len = 2;
+
+            if (reg_op == 2) reg_or_mem = "call"; else if (reg_op == 4) reg_or_mem = "jmp";
+
+            if (mod == 3) {
+                int reg_idx = gr[rm] + rex_b;
+                target = (uintptr_t)r[reg_idx];
+                base_reg = reg_idx;
+                base_name = grn[rm + rex_b];
+                base_val = target;
                 tclass = post_kedereg_classify_ptr(target, rsp);
-                indir_kind = "indir_mem";
+                snprintf(instr_desc, sizeof(instr_desc), "%s %s", reg_or_mem, base_name);
             } else {
-                // FF /2 (call) or FF /4 (jmp) — may be register-indirect
-                uint8_t modrm = p[1];
-                uint8_t mod = (modrm >> 6) & 3;
-                uint8_t rm  = modrm & 7;
-                if (mod == 3) {
-                    // Register-indirect: read target from register
-                    uint8_t rex_b = 0;
-                    if (p[-1] == 0x41 || p[-1] == 0x49) rex_b = 8; // REX.B for R8-R15
-                    static const int reg_map[8] = {
-                        REG_RAX, REG_RCX, REG_RDX, REG_RBX,
-                        REG_RSP, REG_RBP, REG_RSI, REG_RDI
-                    };
-                    int reg_id = reg_map[rm] + (rex_b ? (REG_R8 - REG_RAX) : 0);
-                    if (reg_id < REG_R8) rex_b = 0;
-                    target = (uintptr_t)r[reg_id + (rex_b ? 8 : 0)];
-                    tclass = post_kedereg_classify_ptr(target, rsp);
-                    indir_kind = "indir_reg";
+                // Memory-indirect: compute EA
+                int has_sib = (rm == 4);
+                disp_size = (mod == 1) ? 1 : (mod == 2) ? 4 : (rm == 5 ? 4 : 0);
+                insn_len += disp_size;
+
+                if (has_sib) {
+                    int sib_byte = p[2];
+                    int sib_scale = (sib_byte >> 6) & 3;
+                    int sib_index = (sib_byte >> 3) & 7;
+                    int sib_base  = sib_byte & 7;
+                    scale = (sib_scale == 0) ? 1 : (sib_scale == 1) ? 2 : (sib_scale == 2) ? 4 : 8;
+
+                    if (sib_index != 4) {
+                        index_reg = gr[sib_index] + rex_x;
+                        index_val = (uintptr_t)r[index_reg];
+                        ea += index_val * scale;
+                    }
+                    if (!(sib_base == 5 && mod == 0)) {
+                        base_reg = gr[sib_base] + rex_b;
+                        base_reg_val = (uintptr_t)r[base_reg];
+                        ea += base_reg_val;
+                        base_name = grn[sib_base + rex_b];
+                    } else {
+                        // [rbp+disp32] or [r13+disp32] with mod=0: base is implicit riprel
+                        base_name = "?";
+                    }
+                    insn_len++;
+                } else {
+                    if (rm == 5 && mod == 0) {
+                        base_name = "rip";
+                    } else {
+                        base_reg = gr[rm] + rex_b;
+                        base_reg_val = (uintptr_t)r[base_reg];
+                        ea = base_reg_val;
+                        base_name = grn[rm + rex_b];
+                    }
                 }
+
+                // Read displacement
+                uint8_t* dp = p + 2 + (has_sib ? 1 : 0);
+                if (disp_size == 1) disp = (int8_t)*dp;
+                else if (disp_size == 4) memcpy(&disp, dp, 4);
+                ea += disp;
+
+                if (rm == 5 && mod == 0 && !has_sib) {
+                    // RIP-relative: ea = rip + insn_len + disp
+                    ea = rip + insn_len + (intptr_t)disp;
+                    snprintf(instr_desc, sizeof(instr_desc), "%s qword ptr [rip%+d]", reg_or_mem, disp);
+                } else if (base_reg >= 0 && index_reg >= 0) {
+                    snprintf(instr_desc, sizeof(instr_desc), "%s qword ptr [%s+%s*%d%+d]", reg_or_mem, base_name, grn[(index_reg >= 8) ? index_reg : index_reg] + (index_reg >= 8 ? 8 : 0), scale, disp);
+                } else if (base_reg >= 0) {
+                    snprintf(instr_desc, sizeof(instr_desc), "%s qword ptr [%s%+d]", reg_or_mem, base_name, disp);
+                } else {
+                    snprintf(instr_desc, sizeof(instr_desc), "%s qword ptr [%s%+d]", reg_or_mem, base_name, disp);
+                }
+
+                ea_class = post_kedereg_classify_ptr(ea, rsp);
+                base_class = (base_reg >= 0) ? post_kedereg_classify_ptr(base_reg_val, rsp) : PTR_CLASS_UNKNOWN;
+
+                // Read target from effective address
+                volatile uint64_t* eap = (volatile uint64_t*)ea;
+                target = (eap && ea >= 0x1000) ? *eap : 0;
+                tclass = post_kedereg_classify_ptr(target, rsp);
             }
 
             trace_ring_put(TRACE_INDIRECT_CALL, 0,
-                (uint64_t)target, (uint64_t)rip, 0, 0, 0, 0);
+                (uint64_t)target, (uint64_t)rip, (uint64_t)ea, (uint64_t)(base_reg >= 0 ? r[base_reg] : 0), 0, 0);
+
             if (g_post_kedereg_stop_on_escape && tclass != PTR_CLASS_IMAGE) {
-                fprintf(stderr, "[POST_KEDEREG_ESCAPE] step=%d %s from image+0x%lx -> 0x%lx class=%d\n",
-                        g_post_kedereg_step, indir_kind, (unsigned long)img_off, (unsigned long)target, tclass);
+                fprintf(stderr, "[POST_KEDEREG_ESCAPE]\n");
+                fprintf(stderr, "  from=image+0x%lx\n", (unsigned long)img_off);
+                fprintf(stderr, "  instr=\"%s\"\n", instr_desc[0] ? instr_desc : reg_or_mem);
+                fprintf(stderr, "  base_reg=%s\n", base_name);
+                fprintf(stderr, "  base=0x%lx\n", (unsigned long)base_reg_val);
+                fprintf(stderr, "  base_class=%d\n", base_class);
+                if (mod != 3) {
+                    fprintf(stderr, "  disp=0x%x\n", disp);
+                    fprintf(stderr, "  ea=0x%lx\n", (unsigned long)ea);
+                    fprintf(stderr, "  ea_class=%d\n", ea_class);
+                }
+                if (index_reg >= 0)
+                    fprintf(stderr, "  index=%s value=0x%lx scale=%d\n", grn[(index_reg < 8 ? index_reg : index_reg - 8) + (index_reg < 8 ? 0 : 8)], (unsigned long)index_val, scale);
+                fprintf(stderr, "  target=0x%lx\n", (unsigned long)target);
+                fprintf(stderr, "  target_class=%d\n", tclass);
+                fprintf(stderr, "  regs: rax=0x%lx rbx=0x%lx rcx=0x%lx rdx=0x%lx\n",
+                    (unsigned long)r[REG_RAX], (unsigned long)r[REG_RBX], (unsigned long)r[REG_RCX], (unsigned long)r[REG_RDX]);
+                fprintf(stderr, "        rdi=0x%lx rsi=0x%lx r8=0x%lx r9=0x%lx\n",
+                    (unsigned long)r[REG_RDI], (unsigned long)r[REG_RSI], (unsigned long)r[REG_R8], (unsigned long)r[REG_R9]);
+                fprintf(stderr, "        r10=0x%lx r11=0x%lx r12=0x%lx r13=0x%lx\n",
+                    (unsigned long)r[REG_R10], (unsigned long)r[REG_R11], (unsigned long)r[REG_R12], (unsigned long)r[REG_R13]);
+                fprintf(stderr, "        r14=0x%lx r15=0x%lx rsp=0x%lx rbp=0x%lx\n",
+                    (unsigned long)r[REG_R14], (unsigned long)r[REG_R15], (unsigned long)rsp, (unsigned long)r[REG_RBP]);
+
+                // If EA is pool/object, dump it
+                if (ea_class == PTR_CLASS_POOL && ea >= 0x1000) {
+                    fprintf(stderr, "  pool_ea_dump: ea=0x%lx\n", (unsigned long)ea);
+                    volatile uint64_t* dp = (volatile uint64_t*)((ea & ~63ULL) - 64);
+                    for (int i = 0; i < 32; i++, dp++) {
+                        if ((uintptr_t)dp == ea) fprintf(stderr, " >"); else fprintf(stderr, "  ");
+                        fprintf(stderr, "  [+0x%03lx] 0x%016lx\n", (unsigned long)((uintptr_t)dp - ea), (unsigned long)*dp);
+                    }
+                }
+
                 g_post_kedereg_active = 0;
                 return;
             }
