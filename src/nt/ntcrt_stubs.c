@@ -105,7 +105,15 @@ typedef __builtin_ms_va_list ms_va_list;
 static void w16_format_preview(const WCHAR16* fmt, char* out, size_t out_cap) {
     size_t i = 0;
     if (!out || out_cap == 0) return;
-    if (!fmt) { snprintf(out, out_cap, "<null>"); return; }
+    if (!fmt) { strcpy(out, "<null>"); return; }
+    // Diagnostic: detect truncated/host pointers used as format strings
+    {
+        uintptr_t fp = (uintptr_t)fmt;
+        if (fp > 0 && fp < 0x800000000000ULL) {
+            LOG_WARN("[STRING_ARG_TRUNC?] w16_format_preview fmt=%p class=%s low32=0x%08x",
+                     (void*)fp, classify_arg(fp), (uint32_t)fp);
+        }
+    }
     while (fmt[i] && i + 1 < out_cap) {
         uint16_t ch = fmt[i];
         out[i] = (ch >= 0x20 && ch <= 0x7e) ? (char)ch : '?';
@@ -247,6 +255,20 @@ int _snprintf_s(char* buffer, size_t sizeOfBuffer, size_t count, const char* for
     if (!buffer || sizeOfBuffer == 0) return 22;
     if (!format) return 22;
 
+    // Diagnostic: detect truncated/host pointers
+    {
+        uintptr_t bp = (uintptr_t)buffer;
+        uintptr_t fp = (uintptr_t)format;
+        if (fp > 0 && fp < 0x800000000000ULL && fp > 0x10000) {
+            LOG_WARN("[STRING_ARG_TRUNC?] _snprintf_s fmt=%p class=%s low32=0x%08x",
+                     (void*)fp, classify_arg(fp), (uint32_t)fp);
+        }
+        if (bp > 0 && bp < 0x800000000000ULL && bp > 0x10000) {
+            LOG_WARN("[STRING_ARG_TRUNC?] _snprintf_s buf=%p class=%s low32=0x%08x",
+                     (void*)bp, classify_arg(bp), (uint32_t)bp);
+        }
+    }
+
     size_t limit;
     int allow_truncate = 0;
 
@@ -277,6 +299,19 @@ __attribute__((ms_abi))
 int vsprintf_s(char* buffer, size_t sizeOfBuffer, const char* format, va_list args) {
     if (!buffer || sizeOfBuffer == 0) return 22;
     if (!format) return 22;
+
+    {
+        uintptr_t bp = (uintptr_t)buffer;
+        uintptr_t fp = (uintptr_t)format;
+        if (fp > 0 && fp < 0x800000000000ULL && fp > 0x10000) {
+            LOG_WARN("[STRING_ARG_TRUNC?] vsprintf_s fmt=%p class=%s low32=0x%08x",
+                     (void*)fp, classify_arg(fp), (uint32_t)fp);
+        }
+        if (bp > 0 && bp < 0x800000000000ULL && bp > 0x10000) {
+            LOG_WARN("[STRING_ARG_TRUNC?] vsprintf_s buf=%p class=%s low32=0x%08x",
+                     (void*)bp, classify_arg(bp), (uint32_t)bp);
+        }
+    }
 
     int written = vsnprintf(buffer, sizeOfBuffer, format, args);
 
@@ -345,6 +380,29 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
             case 's': {
                 const WCHAR16* s = __builtin_va_arg(args, const WCHAR16*);
                 if (!s) s = (const WCHAR16*)L"(null)";
+                {
+                    uintptr_t sp = (uintptr_t)s;
+                    if (sp != (uintptr_t)L"(null)" && sp > 0x10000) {
+                        guest_ptr_result_t gr = runtime_guest_to_host(sp, GUEST_STRING_MAX_BOUND, GUEST_ACCESS_WSTRING);
+                        int safe = (gr.exact && (gr.region == GUEST_REGION_POOL ||
+                                                  gr.region == GUEST_REGION_STACK ||
+                                                  gr.region == GUEST_REGION_IMAGE));
+                        if (!safe) {
+                            void* caller = __builtin_return_address(0);
+                            LOG_WARN("[BAD_STR_ARG] w16_vformat %%s ptr=%p class=%s region=%s reason=%s caller=%p",
+                                     (void*)sp, classify_arg(sp),
+                                     gr.region_name,
+                                     gr.fail_reason ? gr.fail_reason : "?",
+                                     caller);
+                            const char* bad = "<bad-str>";
+                            while (*bad) {
+                                if (pos + 1 >= sizeOfBuffer) { buffer[sizeOfBuffer - 1] = 0; return -1; }
+                                buffer[pos++] = (WCHAR16)*bad++; buffer[pos] = 0;
+                            }
+                            break;
+                        }
+                    }
+                }
                 while (*s) {
                     if (pos + 1 >= sizeOfBuffer) { buffer[sizeOfBuffer - 1] = 0; return -1; }
                     buffer[pos++] = *s++; buffer[pos] = 0;
@@ -353,6 +411,26 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
             }
             case 'S': {
                 const char* s = __builtin_va_arg(args, const char*);
+                {
+                    uintptr_t sp = (uintptr_t)s;
+                    if (sp > 0x10000) {
+                        guest_ptr_result_t gr = runtime_guest_to_host(sp, GUEST_STRING_MAX_BOUND, GUEST_ACCESS_STRING);
+                        int safe = (gr.exact && (gr.region == GUEST_REGION_POOL ||
+                                                  gr.region == GUEST_REGION_STACK ||
+                                                  gr.region == GUEST_REGION_IMAGE));
+                        if (!safe) {
+                            void* caller = __builtin_return_address(0);
+                            LOG_WARN("[BAD_STR_ARG] w16_vformat %%S ptr=%p class=%s region=%s reason=%s caller=%p",
+                                     (void*)sp, classify_arg(sp),
+                                     gr.region_name,
+                                     gr.fail_reason ? gr.fail_reason : "?",
+                                     caller);
+                            const char* bad = "<bad-str>";
+                            if (w16_put_ascii(buffer, sizeOfBuffer, &pos, bad) != 0) return -1;
+                            break;
+                        }
+                    }
+                }
                 if (w16_put_ascii(buffer, sizeOfBuffer, &pos, s) != 0) return -1;
                 break;
             }
@@ -407,17 +485,8 @@ int vswprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, m
     // For E000006B, also dump the full output buffer (the formatted log line)
     int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, args);
 
-    if (arg0 == 0xE000006BULL || arg0 == 0x1000004AULL || arg0 == 0x1000004EULL) {
-        char log_line[512]; int lp = 0;
-        for (size_t i = 0; i < (size_t)ret && lp < 500; i++)
-            log_line[lp++] = (buffer[i] < 0x7f && buffer[i] >= 0x20) ? (char)buffer[i] : '?';
-        log_line[lp] = 0;
-        fprintf(stderr, "[SWPRINTF_STATUS] full_output='%s'\n", log_line);
-    }
-
-    char out_preview[256];
-    w16_format_preview(buffer, out_preview, sizeof(out_preview));
-    LOG_INFO("[vswprintf_s] result=%d out='%s'", ret, out_preview);
+    LOG_INFO("[vswprintf_s] result=%d buf=%p class=%s fmt='%s'",
+             ret, (void*)buffer, classify_arg((uintptr_t)buffer), fmt_preview);
     return ret;
 }
 
@@ -470,51 +539,12 @@ int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ..
         fprintf(stderr, "[VANGUARD_LOG] %s\n", log_line);
     }
 
-    // Detect and log the Logs path formatting (happens 96 times in loop)
+    // Detect and log the Logs path formatting
     if (strstr(fmt_preview, "\\Logs\\")) {
-        size_t buf_check = (sizeOfBuffer < 512) ? sizeOfBuffer : 0;
-        char line[512] = "";
-        for (size_t i = 0; i < buf_check; i++)
-            line[i] = (buffer[i] >= 32 && buffer[i] < 127) ? (char)buffer[i] : '.';
-        line[buf_check] = 0;
-
-        // Log va_args if accessible (first 5 %s args)
-        __builtin_ms_va_start(args, format);
-        uintptr_t a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0;
-        a1 = __builtin_va_arg(args, uintptr_t);
-        a2 = __builtin_va_arg(args, uintptr_t);
-        a3 = __builtin_va_arg(args, uintptr_t);
-        a4 = __builtin_va_arg(args, uintptr_t);
-        a5 = __builtin_va_arg(args, uintptr_t);
-        __builtin_ms_va_end(args);
-
-        LOG_ERROR("[LOGGING_LOOP_DETAIL] fmt='%s' ret=%d size=0x%zx buf='%s'",
-                 fmt_preview, ret, sizeOfBuffer, line);
-        LOG_ERROR("  args: a1=0x%lx a2=0x%lx a3=0x%lx a4=0x%lx a5=0x%lx",
-                 (unsigned long)a1, (unsigned long)a2, (unsigned long)a3,
-                 (unsigned long)a4, (unsigned long)a5);
-
-        // Check if args are valid strings
-        for (int ai = 0; ai < 5; ai++) {
-            uintptr_t a = (ai==0?a1:ai==1?a2:ai==2?a3:ai==3?a4:a5);
-            if (a > 0x10000 && a < 0x800000000000ULL) {
-                const char* s = (const char*)a;
-                int printable = 1;
-                for (int j = 0; j < 64 && s[j]; j++)
-                    if (s[j] < 32 || s[j] > 126) { printable = 0; break; }
-                if (printable)
-                    LOG_ERROR("  arg%d='%s'", ai+1, s);
-                else
-                    LOG_ERROR("  arg%d=0x%lx (not printable)", ai+1, (unsigned long)a);
-            } else {
-                LOG_ERROR("  arg%d=0x%lx (invalid ptr)", ai+1, (unsigned long)a);
-            }
-        }
+        LOG_INFO("[swprintf_s] log-path: buf=%p class=%s size=%zu",
+                 (void*)buffer, classify_arg((uintptr_t)buffer), sizeOfBuffer);
     }
 
-    char out_preview[256];
-    w16_format_preview(buffer, out_preview, sizeof(out_preview));
-    LOG_INFO("[swprintf_s] result=%d out='%s'", ret, out_preview);
     return ret;
 }
 
@@ -583,9 +613,8 @@ int _vsnwprintf(uint16_t* buffer, size_t count, const uint16_t* format, ms_va_li
 
     int ret = w16_vformat_minimal((WCHAR16*)buffer, count, (const WCHAR16*)format, args);
 
-    char out_preview[256];
-    w16_format_preview(buffer, out_preview, sizeof(out_preview));
-    LOG_INFO("[_vsnwprintf] result=%d out='%s'", ret, out_preview);
+    LOG_INFO("[_vsnwprintf] result=%d buf=%p class=%s fmt='%s'",
+             ret, (void*)buffer, classify_arg((uintptr_t)buffer), fmt_preview);
 
     if (ret >= 0 && (size_t)ret >= count) return -1;
     return ret;
