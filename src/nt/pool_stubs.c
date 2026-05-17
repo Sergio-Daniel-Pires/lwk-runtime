@@ -1,5 +1,6 @@
 #include "nt/pool_stubs.h"
 #include "nt/runtime_event_trace.h"
+#include "nt/guest_ptr.h"
 #include "trace/trace_dfg.h"
 #include "driver/log.h"
 #include "runtime/memory_region.h"
@@ -41,6 +42,11 @@ static void kernel_pool_init(void) {
             .name = "kernel_pool"
         };
         lwk_mem_region_add(&reg);
+
+        // Also register via the new centralized layer
+        guest_ptr_register_region(KERNEL_POOL_BASE, total_size,
+                                  g_kernel_pool_backing, GUEST_REGION_POOL,
+                                  "kernel_pool");
     }
 }
 
@@ -74,6 +80,11 @@ void* kernel_pool_translate(void* addr) {
 // Translate from signal handler (in test file)
 void* pool_kernel_translate(void* addr) {
     return kernel_pool_translate(addr);
+}
+
+// Accessor for crash diagnostics
+void* kernel_pool_backing_ptr(void) {
+    return g_kernel_pool_backing;
 }
 
 void* g_failsink_pool_ptr = NULL;
@@ -135,7 +146,11 @@ void* ExAllocatePoolWithTag(int PoolType, size_t NumberOfBytes, unsigned long Ta
     if (kp_env && atoi(kp_env) && p) {
         void* kaddr = kernel_pool_alloc(NumberOfBytes);
         if (kaddr) {
-            memcpy(kernel_pool_translate(kaddr), p, NumberOfBytes);
+            guest_ptr_result_t gr = runtime_guest_to_host(
+                (uint64_t)(uintptr_t)kaddr, NumberOfBytes, GUEST_ACCESS_WRITE);
+            if (gr.host_ptr) {
+                memcpy(gr.host_ptr, p, NumberOfBytes);
+            }
             free(p);
             if (g_failsink_pool_ptr == p) g_failsink_pool_ptr = kaddr;
             LOG_INFO("[KERNEL_POOL] tag=0x%lx bytes=%zu host=%p kernel=0x%lx",
@@ -160,8 +175,25 @@ void ExFreePoolWithTag(void* P, unsigned long Tag) {
         return;
     }
 
-    // Is this pointer inside the kernel pool backing buffer?
-    // (After POOL_REDIR, the VA was translated to a host ptr inside the backing)
+    uint64_t gp = (uint64_t)(uintptr_t)P;
+
+    // Check via the new translation layer first
+    {
+        guest_ptr_result_t gr = runtime_guest_to_host(gp, 0, GUEST_ACCESS_FREE);
+        if (gr.host_ptr && gr.exact) {
+            // Guest pointer belongs to a known region (POOL, MEMREGION, etc.)
+            // Don't free() — zero it instead (backing is mmap'd or managed elsewhere)
+            size_t zero_len = gr.available_bytes > 0 && gr.available_bytes < 64
+                              ? gr.available_bytes : 64;
+            memset(gr.host_ptr, 0, zero_len);
+            LOG_INFO("[pool_free] guest ptr freed via runtime_guest_to_host: "
+                     "guest=0x%lx host=%p region=%s tag=0x%lx",
+                     (unsigned long)gp, gr.host_ptr, gr.region_name, (unsigned long)Tag);
+            return;
+        }
+    }
+
+    // Legacy path: host pointer in the kernel pool backing buffer
     if (g_kernel_pool_backing) {
         uintptr_t up = (uintptr_t)P;
         uintptr_t backing_start = (uintptr_t)g_kernel_pool_backing;
@@ -170,28 +202,54 @@ void ExFreePoolWithTag(void* P, unsigned long Tag) {
             LOG_INFO("[KERNEL_POOL_FREE] in backing: ptr=%p offset=0x%lx tag=0x%lx",
                      P, (unsigned long)(up - backing_start), (unsigned long)Tag);
             memset(P, 0, 64);
-            return;  // Don't free() into the mmap'd backing buffer
+            return;
         }
     }
 
-    // If this is a kernel pool address (not yet redirected), translate first
+    // Legacy path: kernel pool guest VA via old translator
     void* host_p = kernel_pool_translate(P);
     if (host_p != P) {
         LOG_INFO("[KERNEL_POOL_FREE] tag=0x%lx kernel=%p -> host=%p",
                  (unsigned long)Tag, P, host_p);
-        fprintf(stderr, "[FAILSINK_POOL_FREE] kernel=0x%lx -> host=%p tag=0x%lx\n",
-                (unsigned long)(uintptr_t)P, host_p, (unsigned long)Tag);
         memset(host_p, 0, 64);
         return;
     }
 
-    free(P);
+    // Only free() if we can prove it's a legacy host heap pointer
+    // (not a guest VA, not in stack range, not in image range)
+    guest_ptr_result_t gr = runtime_guest_to_host(gp, 0, GUEST_ACCESS_FREE);
+    if (gr.region == GUEST_REGION_UNKNOWN && gp >= 0x500000000000ULL) {
+        // Looks like a host heap pointer — safe to free
+        free(P);
+        return;
+    }
+
+    // If we reach here, the pointer is suspicious — log and skip free
+    LOG_ERROR("[pool_free] REFUSING to free suspicious pointer: "
+              "ptr=%p region=%s guest=0x%lx tag=0x%lx",
+              P, gr.region_name, (unsigned long)gp, (unsigned long)Tag);
+    guest_ptr_detect_host_leak(gp, "ExFreePoolWithTag");
+    // Don't free — safety first
 }
 
 __attribute__((ms_abi))
 void ExFreePool(void* P) {
     if (!P) {
         return;
+    }
+
+    uint64_t gp = (uint64_t)(uintptr_t)P;
+
+    {
+        guest_ptr_result_t gr = runtime_guest_to_host(gp, 0, GUEST_ACCESS_FREE);
+        if (gr.host_ptr && gr.exact) {
+            size_t zero_len = gr.available_bytes > 0 && gr.available_bytes < 64
+                              ? gr.available_bytes : 64;
+            memset(gr.host_ptr, 0, zero_len);
+            LOG_INFO("[pool_free] ExFreePool guest ptr: guest=0x%lx host=%p region=%s",
+                     (unsigned long)gp, gr.host_ptr, gr.region_name);
+            return;
+        }
     }
 
     if (g_kernel_pool_backing) {
@@ -213,5 +271,13 @@ void ExFreePool(void* P) {
         return;
     }
 
-    free(P);
+    guest_ptr_result_t gr = runtime_guest_to_host(gp, 0, GUEST_ACCESS_FREE);
+    if (gr.region == GUEST_REGION_UNKNOWN && gp >= 0x500000000000ULL) {
+        free(P);
+        return;
+    }
+
+    LOG_ERROR("[pool_free] ExFreePool REFUSING to free suspicious pointer: "
+              "ptr=%p region=%s", P, gr.region_name);
+    guest_ptr_detect_host_leak(gp, "ExFreePool");
 }

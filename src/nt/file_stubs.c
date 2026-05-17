@@ -2,6 +2,7 @@
 #include "nt/runtime_trace.h"
 #include "nt/runtime_event_trace.h"
 #include "nt/object_manager.h"
+#include "nt/guest_ptr.h"
 #include "driver/log.h"
 #include "trace/trace_dfg.h"
 #include <stdlib.h>
@@ -193,6 +194,21 @@ NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
     (void)Event; (void)ApcRoutine;
     (void)ApcContext; (void)ByteOffset; (void)Key;
 
+    // Translate guest Buffer to host pointer before writing to it
+    uint8_t* host_buf = NULL;
+    if (Buffer) {
+        guest_ptr_result_t br = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)Buffer, Length & 0xFFFFFFFF, GUEST_ACCESS_WRITE);
+        if (br.host_ptr) {
+            host_buf = (uint8_t*)br.host_ptr;
+        } else {
+            fprintf(stderr, "[ZwReadFile] Buffer translation FAILED: %s\n",
+                    br.fail_reason ? br.fail_reason : "?");
+            // Fallback: try raw pointer (legacy)
+            host_buf = (uint8_t*)Buffer;
+        }
+    }
+
     unsigned long actual = 0;
 
     // FS-based read
@@ -206,7 +222,6 @@ NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
             fprintf(stderr, "[FS:BOOTSTATUS] echoing log file content (%zu bytes)\n", log_fh->file->size);
             // DUMP full hex for cross-run comparison
             fprintf(stderr, "[BOOTSTATUS_DUMP] size=%zu sha256=", log_fh->file->size);
-            // Simple hex dump of first 64 bytes
             for (size_t i = 0; i < log_fh->file->size && i < 128; i++)
                 fprintf(stderr, "%02x", log_fh->file->data[i]);
             fprintf(stderr, "\n");
@@ -214,28 +229,36 @@ NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
     }
     if (fh && fh->file && fh->file->exists && fh->file->size > 0) {
         unsigned long req_len = Length & 0xFFFFFFFF;
-        if (req_len > 0 && Buffer) {
-            actual = fs_read_data(fh->file, fh, (uint8_t*)Buffer, req_len);
+        if (req_len > 0 && host_buf) {
+            actual = fs_read_data(fh->file, fh, host_buf, req_len);
         }
     } else if (fh && fh->file && fh->file->size == 0) {
         actual = 0;
     } else {
-        // Fallback: return minimal payload for unregistered handles
         unsigned long req_len = Length & 0xFFFFFFFF;
         actual = 52;
-        if (Buffer && req_len >= 52) {
-            memset(Buffer, 0, actual);
-            ((uint8_t*)Buffer)[0] = 0x2c;
-        } else if (Buffer && req_len > 0) {
+        if (host_buf && req_len >= 52) {
+            memset(host_buf, 0, actual);
+            host_buf[0] = 0x2c;
+        } else if (host_buf && req_len > 0) {
             actual = req_len < 64 ? req_len : 64;
-            memset(Buffer, 0, actual);
+            memset(host_buf, 0, actual);
         }
     }
 
     if (IoStatusBlock) {
-        uintptr_t* iob = (uintptr_t*)IoStatusBlock;
-        iob[0] = 0;         // STATUS_SUCCESS
-        iob[1] = actual;
+        uint64_t iob_guest = (uint64_t)(uintptr_t)IoStatusBlock;
+        guest_ptr_result_t iob_r;
+        uintptr_t* iob = guest_ptr_read(iob_guest, 2 * sizeof(uintptr_t), &iob_r);
+        if (iob) {
+            iob[0] = 0;         // STATUS_SUCCESS
+            iob[1] = actual;
+        } else {
+            // Legacy fallback
+            uintptr_t* iob_raw = (uintptr_t*)IoStatusBlock;
+            iob_raw[0] = 0;
+            iob_raw[1] = actual;
+        }
     }
 
     fprintf(stderr, "[ZwReadFile] h=0x%lx actual=%lu file_sz=%zu\n",
@@ -289,10 +312,28 @@ NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
     (void)Key;
 
     unsigned long actual_len = Length & 0xFFFFFFFF;
+    if (actual_len > 0x1000000) {
+        actual_len = 0;
+    }
+
     FS_HANDLE* fh = fs_lookup_handle((uintptr_t)Handle);
 
-    if (fh && fh->file && Buffer && actual_len > 0) {
-        fs_write_data(fh->file, (const uint8_t*)Buffer, actual_len);
+    // Translate guest Buffer to host pointer before reading from it
+    const uint8_t* host_buf = NULL;
+    if (Buffer) {
+        guest_ptr_result_t br = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)Buffer, actual_len, GUEST_ACCESS_READ);
+        if (br.host_ptr) {
+            host_buf = (const uint8_t*)br.host_ptr;
+        } else {
+            fprintf(stderr, "[ZwWriteFile] Buffer translation FAILED: %s\n",
+                    br.fail_reason ? br.fail_reason : "?");
+            host_buf = (const uint8_t*)Buffer;
+        }
+    }
+
+    if (fh && fh->file && host_buf && actual_len > 0) {
+        fs_write_data(fh->file, host_buf, actual_len);
     }
 
     fprintf(stderr, "[ZwWriteFile] h=0x%lx len=%lu fs_sz=%zu fh=%p\n",
@@ -372,7 +413,17 @@ NTSTATUS IoCreateFileEx(
     char path[256] = "?";
 
     if (ObjectAttributes) {
-        uint8_t* oa = (uint8_t*)ObjectAttributes;
+        // Translate ObjectAttributes via the guest_ptr layer
+        uint64_t oa_guest = (uint64_t)(uintptr_t)ObjectAttributes;
+        guest_ptr_result_t oa_r;
+        uint8_t* oa = guest_ptr_read(oa_guest, 0x18, &oa_r);
+        if (!oa) {
+            fprintf(stderr, "[IoCreateFileEx] ObjAttr=%p translation FAILED: %s\n",
+                    ObjectAttributes,
+                    oa_r.fail_reason ? oa_r.fail_reason : "?");
+            goto skip_objattr;
+        }
+
         uint32_t oa_len = *(uint32_t*)(oa + 0);
         uintptr_t root_dir = *(uintptr_t*)(oa + 8);
         void* object_name = *(void**)(oa + 0x10);
@@ -383,7 +434,15 @@ NTSTATUS IoCreateFileEx(
                 object_name);
 
         if (object_name) {
-            uint8_t* us = (uint8_t*)object_name;
+            uint64_t us_guest = (uint64_t)(uintptr_t)object_name;
+            guest_ptr_result_t us_r;
+            uint8_t* us = guest_ptr_read(us_guest, 0x10, &us_r);
+            if (!us) {
+                fprintf(stderr, "[IoCreateFileEx]   ObjName UNICODE_STRING translation FAILED: %s\n",
+                        us_r.fail_reason ? us_r.fail_reason : "?");
+                goto skip_objname;
+            }
+
             uint16_t us_len = *(uint16_t*)(us + 0);
             uint16_t us_max = *(uint16_t*)(us + 2);
             void* us_buf = *(void**)(us + 8);
@@ -393,9 +452,16 @@ NTSTATUS IoCreateFileEx(
                     us_len, us_max, us_buf);
 
             if (us_buf && us_len > 0 && us_len < 512) {
-                int pi = 0;
-                const uint16_t* wbuf = (const uint16_t*)us_buf;
+                uint64_t buf_guest = (uint64_t)(uintptr_t)us_buf;
+                guest_ptr_result_t buf_r;
+                const uint16_t* wbuf = guest_ptr_wstring(buf_guest, &buf_r);
+                if (!wbuf) {
+                    fprintf(stderr, "[IoCreateFileEx]   Buffer translation FAILED: %s\n",
+                            buf_r.fail_reason ? buf_r.fail_reason : "?");
+                    goto skip_objname;
+                }
 
+                int pi = 0;
                 for (int i = 0; i < (int)(us_len / 2) && pi < (int)sizeof(path) - 1; i++) {
                     uint16_t wc = wbuf[i];
                     path[pi++] = (wc >= 32 && wc < 127) ? (char)wc : '?';
@@ -404,7 +470,9 @@ NTSTATUS IoCreateFileEx(
                 path[pi] = 0;
                 fprintf(stderr, "[IoCreateFileEx]   PATH: %s\n", path);
             }
+            skip_objname:;
         }
+        skip_objattr:;
     } else {
         fprintf(stderr, "[IoCreateFileEx] ObjAttr=NULL\n");
     }

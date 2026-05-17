@@ -4,6 +4,7 @@
 #include "pe/import_audit.h"
 #include "driver/driver_runtime.h"
 #include "runtime/memory_region.h"
+#include "nt/guest_ptr.h"
 #include "driver/dispatch.h"
 #include "driver/log.h"
 #include "nt/kuser_shared_data.h"
@@ -23,7 +24,6 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <sys/mman.h>
-extern void* pool_kernel_translate(void* addr);
 
 #ifndef TARGET_DRIVER_PATH
 #define TARGET_DRIVER_PATH "data/drivers/target_driver.sys"
@@ -3140,28 +3140,28 @@ static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
             write(STDERR_FILENO, "REDIR\n", 6);
             return;
         }
-        // KERNEL POOL redirect: translate 0xFFFF8000.... addresses to host backing
+        // KERNEL POOL redirect: translate guest addresses via runtime_guest_to_host
         {
-            extern void* kernel_pool_translate(void* addr);
             uintptr_t fa = (uintptr_t)info->si_addr;
-            void* host = kernel_pool_translate((void*)fa);
-            if (host && host != (void*)fa) {
-                // Fault address is in the kernel pool range and has a host backing.
-                // Scan registers for values in the kernel pool range and translate them.
+            guest_ptr_result_t gr = runtime_guest_to_host(fa, 0, GUEST_ACCESS_READ);
+            if (gr.host_ptr && gr.exact && gr.region != GUEST_REGION_STACK) {
+                // Fault address is in a known guest region (POOL, MEMREGION, etc.)
+                // Scan all registers for guest addresses and translate them.
                 int fixed = 0;
+                int regs[] = {REG_RAX,REG_RBX,REG_RCX,REG_RDX,REG_RSI,REG_RDI,REG_RBP,REG_RSP,
+                              REG_R8,REG_R9,REG_R10,REG_R11,REG_R12,REG_R13,REG_R14,REG_R15};
                 for (int ri = 0; ri < 16; ri++) {
-                    int regs[] = {REG_RAX,REG_RBX,REG_RCX,REG_RDX,REG_RSI,REG_RDI,REG_RBP,REG_RSP,
-                                  REG_R8,REG_R9,REG_R10,REG_R11,REG_R12,REG_R13,REG_R14,REG_R15};
                     uintptr_t rval = (uintptr_t)r[regs[ri]];
-                    void* translated = kernel_pool_translate((void*)rval);
-                    if (translated != (void*)rval) {
-                        r[regs[ri]] = (greg_t)(uintptr_t)translated;
+                    guest_ptr_result_t rr = runtime_guest_to_host(rval, 0, GUEST_ACCESS_READ);
+                    if (rr.host_ptr && rr.exact && rr.host_ptr != (void*)rval) {
+                        r[regs[ri]] = (greg_t)(uintptr_t)rr.host_ptr;
                         fixed++;
                     }
                 }
                 if (fixed > 0) {
-                    fprintf(stderr, "[POOL_REDIR] redirected %d reg(s) from kernel pool range (fault=0x%lx)\n",
-                            fixed, (unsigned long)fa);
+                    fprintf(stderr, "[POOL_REDIR] redirected %d reg(s) via runtime_guest_to_host "
+                            "(fault=0x%lx region=%s)\n",
+                            fixed, (unsigned long)fa, gr.region_name);
                     return;
                 }
             }
@@ -3887,11 +3887,12 @@ int main(void) {
                     LOG_ERROR("    fault_addr is past PE image end (+0x%lx)", fa - me);
                 else if (fa >= (uintptr_t)ks && fa < (uintptr_t)ks + 0x1000)
                     LOG_ERROR("    fault_addr is INSIDE KUSER model page (offset 0x%lx)", fa - (uintptr_t)ks);
-                else if ((fa & 0xFFFF000000000000) == 0 && fa > 0x10000)
-                    LOG_ERROR("    fault_addr looks like unrelocated kernel/user addr (Windows VA 0x%08lx?)",
-                             (unsigned long)(fa & 0xFFFFFFFF));
+                else
+                    LOG_ERROR("    fault_addr: %s (guest_ptr layer)", guest_ptr_describe(fa));
             }
         }
+
+        guest_ptr_dump_regions();
 
         // print_libc_escape_diagnostic(&img, rip, (uintptr_t)g_crash_info.FaultAddress);
         // print_vm_micro_op_effect_trace();
@@ -3949,6 +3950,123 @@ int main(void) {
                 LOG_ERROR("  WARNING: g_bp_return_addr != KeDereg ret addr -- BP tracking mismatch!");
             } else if (g_bp_return_addr == (uintptr_t)ke_dereg_ret_addr) {
                 LOG_ERROR("  g_bp_return_addr matches KeDereg ret addr -- tracking consistent");
+            }
+        }
+
+        // === TRUNCATION DIAGNOSTIC: fault_addr vs low32 of registers and stack ===
+        {
+            uintptr_t fa = (uintptr_t)g_crash_info.FaultAddress;
+            uint32_t fa_low = (uint32_t)fa;
+
+            LOG_ERROR("=== TRUNCATION DIAG: fault_addr=0x%lx low32=0x%08x ===",
+                     (unsigned long)fa, (unsigned)fa_low);
+
+            // Log full registers that carry the fault value
+            LOG_ERROR("  REGS: RDX=0x%016lx RDI=0x%016lx R15=0x%016lx",
+                     (unsigned long)g_crash_info.Rdx,
+                     (unsigned long)g_crash_info.Rdi,
+                     (unsigned long)g_crash_info.R15);
+            LOG_ERROR("  REGS: RAX=0x%016lx RBX=0x%016lx RCX=0x%016lx",
+                     (unsigned long)g_crash_info.Rax,
+                     (unsigned long)g_crash_info.Rbx,
+                     (unsigned long)g_crash_info.Rcx);
+            LOG_ERROR("  REGS: RSI=0x%016lx R14=0x%016lx RBP=0x%016lx",
+                     (unsigned long)g_crash_info.Rsi,
+                     (unsigned long)g_crash_info.R14,
+                     (unsigned long)g_crash_info.Rbp);
+
+            // Check if fault_addr is an offset from known pool backing
+            extern void* kernel_pool_backing_ptr(void);
+            void* backing = kernel_pool_backing_ptr();
+            if (backing) {
+                uintptr_t bb = (uintptr_t)backing;
+                if (fa >= bb && fa < bb + (64UL * 1024 * 1024)) {
+                    LOG_ERROR("  POOL_BACKING: fault_addr IN backing at offset 0x%lx",
+                             (unsigned long)(fa - bb));
+                } else {
+                    int64_t off = (int64_t)(fa - bb);
+                    LOG_ERROR("  POOL_BACKING: base=0x%lx fault=0x%lx delta=%+ld",
+                             (unsigned long)bb, (unsigned long)fa, (long)off);
+                }
+            }
+
+            // Also check if fault_addr is near any register's low32
+            struct { const char* name; uintptr_t val; } regs[] = {
+                {"RAX", g_crash_info.Rax}, {"RBX", g_crash_info.Rbx},
+                {"RCX", g_crash_info.Rcx}, {"RDX", g_crash_info.Rdx},
+                {"RSI", g_crash_info.Rsi}, {"RDI", g_crash_info.Rdi},
+                {"RBP", g_crash_info.Rbp},
+                {"R8",  g_crash_info.R8},  {"R9",  g_crash_info.R9},
+                {"R10", g_crash_info.R10}, {"R11", g_crash_info.R11},
+                {"R12", g_crash_info.R12}, {"R13", g_crash_info.R13},
+                {"R14", g_crash_info.R14}, {"R15", g_crash_info.R15},
+            };
+            for (size_t i = 0; i < sizeof(regs)/sizeof(regs[0]); i++) {
+                uint32_t lo = (uint32_t)regs[i].val;
+                int64_t delta = (int64_t)(int32_t)(fa_low - lo);
+                if (delta >= -0x8000 && delta <= 0x8000 && regs[i].val != fa) {
+                    LOG_ERROR("  NEAR:  %s=0x%016lx low32=0x%08x delta=%+ld",
+                             regs[i].name, (unsigned long)regs[i].val,
+                             (unsigned)lo, (long)delta);
+                }
+            }
+
+            // Search single-step register traces for the full host pointer
+            // (the fault_addr is low32 of a host ptr + offset)
+            {
+                struct { const char* name; uintptr_t* arr; } traces[] = {
+                    {"RAX", g_singlestep_rax},
+                    {"RBX", g_singlestep_rbx},
+                    {"RCX", g_singlestep_rcx},
+                    {"RDX", g_singlestep_rdx},
+                    {"RDI", g_singlestep_rdi},
+                    {"R8",  g_singlestep_r8},
+                    {"R9",  g_singlestep_r9},
+                    {"R10", g_singlestep_r10},
+                    {"R11", g_singlestep_r11},
+                };
+                int best_step = -1;
+                int64_t best_delta = 0x10000;
+                const char* best_reg = NULL;
+                uintptr_t best_val = 0;
+                for (int t = 0; t < (int)(sizeof(traces)/sizeof(traces[0])); t++) {
+                    for (int i = 0; i < g_singlestep_count && i < SINGLESTEP_MAX; i++) {
+                        uintptr_t v = traces[t].arr[i];
+                        if (v == 0 || v < 0x10000) continue;
+                        uint32_t v_lo = (uint32_t)v;
+                        int64_t d = (int64_t)(int32_t)(fa_low - v_lo);
+                        if (d >= 0 && d < best_delta) {
+                            best_delta = d;
+                            best_step = i;
+                            best_reg = traces[t].name;
+                            best_val = v;
+                        }
+                    }
+                }
+                if (best_step >= 0 && best_delta < 0x10000) {
+                    uintptr_t rip = g_singlestep_rips[best_step];
+                    LOG_ERROR("  SS_TRACE: step=%d rip=image+0x%lx %s=0x%016lx delta=%ld reconstructed=0x%016lx",
+                             best_step,
+                             (unsigned long)(rip - g_ss_image_base),
+                             best_reg,
+                             (unsigned long)best_val,
+                             (long)best_delta,
+                             (unsigned long)((best_val & 0xFFFFFFFF00000000ULL) | fa_low));
+                    for (int j = best_step - 2; j <= best_step + 2; j++) {
+                        if (j >= 0 && j < g_singlestep_count && j < SINGLESTEP_MAX) {
+                            LOG_ERROR("  SS[%d]: rip=image+0x%lx rax=0x%016lx rbx=0x%016lx rcx=0x%016lx rdi=0x%016lx",
+                                     j,
+                                     (unsigned long)(g_singlestep_rips[j] - g_ss_image_base),
+                                     (unsigned long)g_singlestep_rax[j],
+                                     (unsigned long)g_singlestep_rbx[j],
+                                     (unsigned long)g_singlestep_rcx[j],
+                                     (unsigned long)g_singlestep_rdi[j]);
+                        }
+                    }
+                } else {
+                    LOG_ERROR("  SS_TRACE: no matching host ptr found in %d steps (searched RAX,RBX,RCX,RDX,RDI,R8-R11)",
+                             g_singlestep_count < SINGLESTEP_MAX ? g_singlestep_count : SINGLESTEP_MAX);
+                }
             }
         }
 

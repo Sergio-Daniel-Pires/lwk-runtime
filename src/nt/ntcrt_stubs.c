@@ -1,5 +1,6 @@
 #include "nt/ntcrt_stubs.h"
 #include "nt/runtime_event_trace.h"
+#include "nt/guest_ptr.h"
 #include "driver/log.h"
 #include <string.h>
 #include <stdlib.h>
@@ -42,18 +43,46 @@ static int is_foreign_ptr(uintptr_t p) {
 }
 
 // Translate a guest pointer to host pointer (kernel pool -> host backing)
+// Primary: use the centralized guest_ptr layer. Fallback: pool_kernel_translate.
 extern void* pool_kernel_translate(void* addr);
 
 static inline const char* safe_str_ptr(const char* p) {
     if (!p) return NULL;
+    uint64_t gp = (uint64_t)(uintptr_t)p;
+    guest_ptr_result_t gr = runtime_guest_to_host(gp, GUEST_STRING_MAX_BOUND, GUEST_ACCESS_STRING);
+    if (gr.host_ptr && gr.exact) {
+        if (gr.region == GUEST_REGION_STACK) {
+            guest_ptr_detect_host_leak(gp, "safe_str_ptr(stack pass-through)");
+        }
+        return (const char*)gr.host_ptr;
+    }
+    // Fallback to old translator for non-exact matches
     void* translated = pool_kernel_translate((void*)p);
-    return (const char*)translated;
+    if (translated != (void*)p) {
+        return (const char*)translated;
+    }
+    // Log the failure via the new layer
+    LOG_WARN("[safe_str_ptr] translation failed: ptr=%p region=%s reason=%s",
+             p, gr.region_name, gr.fail_reason ? gr.fail_reason : "?");
+    guest_ptr_detect_host_leak(gp, "safe_str_ptr");
+    return NULL;
 }
 
 static inline const uint16_t* safe_wstr_ptr(const uint16_t* p) {
     if (!p) return NULL;
+    uint64_t gp = (uint64_t)(uintptr_t)p;
+    guest_ptr_result_t gr = runtime_guest_to_host(gp, GUEST_STRING_MAX_BOUND, GUEST_ACCESS_WSTRING);
+    if (gr.host_ptr && gr.exact) {
+        return (const uint16_t*)gr.host_ptr;
+    }
     void* translated = pool_kernel_translate((void*)p);
-    return (const uint16_t*)translated;
+    if (translated != (void*)p) {
+        return (const uint16_t*)translated;
+    }
+    LOG_WARN("[safe_wstr_ptr] translation failed: ptr=%p region=%s reason=%s",
+             p, gr.region_name, gr.fail_reason ? gr.fail_reason : "?");
+    guest_ptr_detect_host_leak(gp, "safe_wstr_ptr");
+    return NULL;
 }
 
 #define RUNTIME_FORMAT_MAX 4096
