@@ -176,6 +176,12 @@ static uintptr_t g_block_entry_rva = 0;
 static intptr_t  g_block_entry_slot_off = 0x160;
 static int g_block_entry_hit = 0;
 
+// Last control transfer tracking
+static uintptr_t g_last_ctrl_xfer_from = 0;
+static uintptr_t g_last_ctrl_xfer_to = 0;
+static uint32_t  g_last_ctrl_xfer_type = 0; // 1=CALL, 2=JMP, 3=RET
+static int        g_ctrl_xfer_count = 0;
+
 #define RIP_TRACE_N 64
 
 static uintptr_t g_rip_trace[RIP_TRACE_N];
@@ -316,6 +322,19 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                             (d == g_block_entry_slot_off) ? "  <-- slot" : "");
                 }
 
+                // Report last control transfer
+                if (g_last_ctrl_xfer_from) {
+                    uintptr_t lfro = g_last_ctrl_xfer_from - g_ss_image_base;
+                    uintptr_t lfto = g_last_ctrl_xfer_to;
+                    int in_img = (lfto >= g_ss_image_base && lfto < g_ss_image_end);
+                    const char* xtype = g_last_ctrl_xfer_type == 1 ? "CALL" :
+                                        g_last_ctrl_xfer_type == 2 ? "JMP" : "RET";
+                    fprintf(stderr, "  last_ctrl_xfer: %s image+0x%lx -> 0x%lx (in_img=%d) count=%d\n",
+                            xtype, (unsigned long)lfro, (unsigned long)lfto, in_img, g_ctrl_xfer_count);
+                } else {
+                    fprintf(stderr, "  last_ctrl_xfer: none (count=%d)\n", g_ctrl_xfer_count);
+                }
+
                 // Activate stack slot tracking from this point
                 g_tracked_slot_ea = slot_ea;
                 g_tracked_slot_last_val = slot_val;
@@ -323,6 +342,29 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                 g_tracked_slot_rsp_delta = g_block_entry_slot_off;
                 g_tracked_slot_rbp_delta = (intptr_t)(slot_ea - (uintptr_t)r[REG_RBP]);
                 g_tracked_slot_writes = 0;
+            }
+        }
+
+        // Control transfer tracking from previous instruction
+        if (g_prev_step_rip && g_prev_step_rip >= g_ss_image_base && g_prev_step_rip < g_ss_image_end) {
+            uint8_t* pp = (uint8_t*)g_prev_step_rip;
+            uintptr_t prev_off = g_prev_step_rip - g_ss_image_base;
+            int is_xfer = 0; uint32_t xfer_type = 0;
+
+            if (pp[0] == 0xE8) { is_xfer = 1; xfer_type = 1; }      // CALL direct
+            else if (pp[0] == 0xE9) { is_xfer = 1; xfer_type = 2; }  // JMP direct
+            else if (pp[0] == 0xC3 || pp[0] == 0xC2) { is_xfer = 1; xfer_type = 3; }  // RET
+            else if (pp[0] == 0xFF) {
+                int rm = pp[1] & 7, reg = (pp[1] >> 3) & 7;
+                if (reg == 2) { is_xfer = 1; xfer_type = 1; }        // CALL indirect
+                else if (reg == 4) { is_xfer = 1; xfer_type = 2; }   // JMP indirect
+            }
+
+            if (is_xfer) {
+                g_last_ctrl_xfer_from = g_prev_step_rip;
+                g_last_ctrl_xfer_to = rip;
+                g_last_ctrl_xfer_type = xfer_type;
+                g_ctrl_xfer_count++;
             }
         }
 
