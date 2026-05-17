@@ -15,7 +15,7 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
 
     memset(Runtime, 0, sizeof(*Runtime));
 
-    LOG_INFO("Loading driver: %s", DriverPath);
+    LOG_DEBUG("Loading driver: %s", DriverPath);
 
     Runtime->Image = pe_load(DriverPath);
     if (!Runtime->Image.base_address) {
@@ -23,7 +23,7 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
         return STATUS_UNSUCCESSFUL;
     }
 
-    LOG_INFO("Image loaded at %p, entry %p, size %zu",
+    LOG_DEBUG("Image loaded at %p, entry %p, size %zu",
              Runtime->Image.base_address,
              Runtime->Image.entry_point,
              Runtime->Image.image_size);
@@ -35,19 +35,19 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
 
     PE_IMPORT_AUDIT_REPORT report;
     if (pe_resolve_imports_ex(&Runtime->Image, &report, 0) != 0) {
-        import_audit_print(&report);
+        if (log_dev_enabled()) import_audit_print(&report);
         LOG_ERROR("pe_resolve_imports failed");
         return STATUS_UNSUCCESSFUL;
     }
-    import_audit_print(&report);
+    if (log_dev_enabled()) import_audit_print(&report);
 
     PE_IMPORT_AUDIT_REPORT delay_report;
     if (pe_resolve_delay_imports_ex(&Runtime->Image, &delay_report) != 0) {
-        import_audit_print(&delay_report);
+        if (log_dev_enabled()) import_audit_print(&delay_report);
         LOG_ERROR("pe_resolve_delay_imports failed");
         return STATUS_UNSUCCESSFUL;
     }
-    import_audit_print(&delay_report);
+    if (log_dev_enabled()) import_audit_print(&delay_report);
 
     dispatch_initialize(&Runtime->DriverObject);
 
@@ -86,7 +86,7 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
     Runtime->DeviceObject = Runtime->DriverObject.DeviceObject;
     Runtime->Loaded = 1;
 
-    LOG_INFO("Driver loaded: DeviceObject=%p, DEVICE_CONTROL handler=%p",
+    LOG_DEBUG("Driver loaded: DeviceObject=%p, DEVICE_CONTROL handler=%p",
              Runtime->DeviceObject,
              Runtime->DriverObject.MajorFunction[IRP_MJ_DEVICE_CONTROL]);
 

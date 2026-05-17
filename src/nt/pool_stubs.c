@@ -1,6 +1,7 @@
 #include "nt/pool_stubs.h"
 #include "nt/runtime_event_trace.h"
 #include "nt/guest_ptr.h"
+#include "nt/trace_ring.h"
 #include "trace/trace_dfg.h"
 #include "driver/log.h"
 #include <stdlib.h>
@@ -165,8 +166,9 @@ void* g_failsink_pool_caller = NULL;
 __attribute__((ms_abi))
 void* ExAllocatePoolWithTag(int PoolType, size_t NumberOfBytes, unsigned long Tag) {
     (void)PoolType;
+    TRACE_STUB_ENTER(STUB_EXALLOC, (uint64_t)NumberOfBytes, (uint64_t)Tag);
 
-    if (NumberOfBytes == 0) return NULL;
+    if (NumberOfBytes == 0) { TRACE_STUB_EXIT(STUB_EXALLOC, 0); return NULL; }
 
     // Legacy mode: use host heap calloc (set LWK_POOL_LEGACY_HOST_ADDR=1)
     const char* legacy_env = getenv("LWK_POOL_LEGACY_HOST_ADDR");
@@ -178,12 +180,14 @@ void* ExAllocatePoolWithTag(int PoolType, size_t NumberOfBytes, unsigned long Ta
                  p, NumberOfBytes, (unsigned long)Tag);
         runtime_trace_event("POOL_ALLOC",
             (uintptr_t)NumberOfBytes, (uintptr_t)Tag, 0, 0, (uintptr_t)p, 0, txt);
+        TRACE_POOL_ALLOC(p, NumberOfBytes, Tag, __builtin_return_address(0));
+        TRACE_STUB_EXIT(STUB_EXALLOC, (uint64_t)(uintptr_t)p);
         return p;
     }
 
     // Default: allocate from kernel pool (mapped or fallback)
     void* kaddr = kernel_pool_alloc(NumberOfBytes);
-    if (!kaddr) return NULL;
+    if (!kaddr) { TRACE_STUB_EXIT(STUB_EXALLOC, 0); return NULL; }
 
     uint64_t guest = (uint64_t)(uintptr_t)kaddr;
 
@@ -197,6 +201,7 @@ void* ExAllocatePoolWithTag(int PoolType, size_t NumberOfBytes, unsigned long Ta
              (unsigned long)guest, host, NumberOfBytes, (unsigned long)Tag, g_pool_mapped);
     runtime_trace_event("POOL_ALLOC",
         (uintptr_t)NumberOfBytes, (uintptr_t)Tag, 0, 0, (uintptr_t)kaddr, 0, txt);
+    TRACE_POOL_ALLOC(kaddr, NumberOfBytes, Tag, __builtin_return_address(0));
 
     if (g_dfg_enabled) {
         char label[96], details[256];
@@ -233,11 +238,13 @@ void* ExAllocatePoolWithTag(int PoolType, size_t NumberOfBytes, unsigned long Ta
         g_failsink_pool_ptr = kaddr;
         g_failsink_pool_size = NumberOfBytes;
         g_failsink_pool_tag = Tag;
-        g_failsink_pool_caller = __builtin_return_address(0);
-        fprintf(stderr, "[FAILSINK_POOL_TRACK] ptr=%p size=%zu tag=0x%lx caller=%p\n",
-                kaddr, (size_t)NumberOfBytes, (unsigned long)Tag, g_failsink_pool_caller);
+            g_failsink_pool_caller = __builtin_return_address(0);
+        if (getenv("LWK_DIAG"))
+            fprintf(stderr, "[FAILSINK_POOL_TRACK] ptr=%p size=%zu tag=0x%lx caller=%p\n",
+                    kaddr, (size_t)NumberOfBytes, (unsigned long)Tag, g_failsink_pool_caller);
     }
 
+    TRACE_STUB_EXIT(STUB_EXALLOC, (uint64_t)(uintptr_t)kaddr);
     return kaddr;
 }
 
@@ -249,8 +256,10 @@ void* ExAllocatePool(int PoolType, size_t NumberOfBytes) {
 __attribute__((ms_abi))
 void ExFreePoolWithTag(void* P, unsigned long Tag) {
     (void)Tag;
+    TRACE_STUB_ENTER(STUB_EXFREE, (uint64_t)(uintptr_t)P, (uint64_t)Tag);
 
-    if (!P) return;
+    if (!P) { TRACE_STUB_EXIT(STUB_EXFREE, 0); return; }
+    TRACE_POOL_FREE(P, __builtin_return_address(0));
 
     uint64_t gp = (uint64_t)(uintptr_t)P;
 
@@ -262,6 +271,7 @@ void ExFreePoolWithTag(void* P, unsigned long Tag) {
     if (host) {
         memset(host, 0, 64);
     }
+    TRACE_STUB_EXIT(STUB_EXFREE, 0);
 }
 
 __attribute__((ms_abi))

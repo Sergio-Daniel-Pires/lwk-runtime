@@ -310,12 +310,12 @@ int pe_resolve_imports_ex(
     IMAGE_DATA_DIRECTORY import_dir =
         nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
 
-    LOG_INFO("Import dir: RVA=0x%lx Size=0x%lx (image_sz=0x%zx)",
+    LOG_DEBUG("Import dir: RVA=0x%lx Size=0x%lx (image_sz=0x%zx)",
              (unsigned long)import_dir.VirtualAddress,
              (unsigned long)import_dir.Size, image_sz);
 
     if (import_dir.VirtualAddress == 0 || import_dir.Size == 0) {
-        LOG_INFO("No import table found.");
+        if (log_dev_enabled()) LOG_INFO("No import table found.");
         if (report) report->SafeToCallDriverEntry = 1;
         return 0;
     }
@@ -326,7 +326,7 @@ int pe_resolve_imports_ex(
     }
 
     // Check if slot 0x99168 exists in image range for debug logging
-    int trace_slot = (0x99168 < image_sz);
+    int trace_slot = log_dev_enabled() && (0x99168 < image_sz);
     uint64_t pre_val = 0;
     if (trace_slot) {
         memcpy(&pre_val, base + 0x99168, sizeof(pre_val));
@@ -350,9 +350,10 @@ int pe_resolve_imports_ex(
             name_valid = 0;
         }
 
-        LOG_INFO("[IMPORT] desc[%d] Name=0x%lx DLL=%s FirstThunk=0x%lx OrigFirstThunk=0x%lx",
-                 desc_idx, (unsigned long)desc->Name, name_valid ? dll_name : "INVALID",
-                 (unsigned long)desc->FirstThunk, (unsigned long)desc->OriginalFirstThunk);
+        if (log_dev_enabled())
+            LOG_INFO("[IMPORT] desc[%d] Name=0x%lx DLL=%s FirstThunk=0x%lx OrigFirstThunk=0x%lx",
+                     desc_idx, (unsigned long)desc->Name, name_valid ? dll_name : "INVALID",
+                     (unsigned long)desc->FirstThunk, (unsigned long)desc->OriginalFirstThunk);
 
         uint64_t* thunk = NULL;
         if (desc->OriginalFirstThunk) {
@@ -395,7 +396,7 @@ int pe_resolve_imports_ex(
                 }
 
                 // Log IAT slot before writing
-                if (iat && (uintptr_t)iat >= (uintptr_t)base &&
+                if (log_dev_enabled() && iat && (uintptr_t)iat >= (uintptr_t)base &&
                     (uintptr_t)iat < (uintptr_t)base + image_sz) {
                     uintptr_t iat_rva = (uintptr_t)iat - (uintptr_t)base;
                     uint64_t iat_before = *iat;
@@ -480,7 +481,7 @@ int pe_resolve_imports_ex(
                  post_val != pre_val ? "" : "un");
     }
 
-    LOG_INFO("Import resolution completed (%d descriptors processed).", desc_idx);
+    if (log_dev_enabled()) LOG_INFO("Import resolution completed (%d descriptors processed).", desc_idx);
 
     if (fail_on_unresolved && has_unsafe) {
         LOG_ERROR("Unresolved or blocker imports detected");

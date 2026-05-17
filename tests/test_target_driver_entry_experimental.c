@@ -49,13 +49,14 @@ static void print_dispatch_entries(PDRIVER_DISPATCH* table) {
     };
 
     for (MAJOR_NAME* n = names; n->name != NULL; n++) {
-        LOG_INFO("  IRP_MJ_%-22s = %s",
+        LOG_DEBUG("  IRP_MJ_%-22s = %s",
                  n->name,
                  table[n->code] ? "registered" : "empty");
     }
 }
 
 static void print_driver_object_summary(PDRIVER_OBJECT driver) {
+    if (!log_dev_enabled() && !getenv("LWK_DIAG")) return;
     LOG_INFO("=== DriverObject Summary ===");
     LOG_INFO("  DriverStart:    %p", driver->DriverStart);
     LOG_INFO("  DriverSize:     %lu", (unsigned long)driver->DriverSize);
@@ -161,7 +162,8 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
     static int g_ss_entry_count = 0;
     g_ss_entry_count++;
     if (rip == 0x1402a98ef || rip == (uintptr_t)g_bp_return_addr || rip == 0x1402a98ef + 1) {
-        LOG_ERROR("[SS-BP-HIT] singlestep handler entered after KeDereg! entry=%d rip=0x%lx g_bp_installed=%d ss_active=%d",
+        if (getenv("LWK_DIAG"))
+            fprintf(stderr, "[SS-BP-HIT] singlestep handler entered after KeDereg! entry=%d rip=0x%lx g_bp_installed=%d ss_active=%d\n",
                  g_ss_entry_count, (unsigned long)rip, g_bp_installed, g_singlestep_active);
     }
 
@@ -184,14 +186,15 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
 
             target = final_target;
 
-            LOG_ERROR(
-                "[INDIRECT_CALL] image+0x%lx -> [0x%lx] = 0x%lx",
-                rip - g_ss_image_base,
-                mem_target,
-                final_target
-            );
+            if (getenv("LWK_DIAG"))
+                fprintf(stderr,
+                    "[INDIRECT_CALL] image+0x%lx -> [0x%lx] = 0x%lx\n",
+                    rip - g_ss_image_base,
+                    mem_target,
+                    final_target
+                );
             uintptr_t off = rip - g_ss_image_base;
-            if (off == 0x8634e) {
+            if (getenv("LWK_DIAG") && off == 0x8634e) {
                 uintptr_t rsp = (uintptr_t)r[REG_RSP];
 
                 uint64_t a2 = *(uint64_t*)(rsp + 0x20);
@@ -233,32 +236,35 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
         g_singlestep_skip_first = 1;
         r[REG_RIP] = g_bp_return_addr;
         r[REG_EFL] |= 0x100;
-        LOG_ERROR("[BP] SIGTRAP hit at bp return_addr; restored byte, RIP set to image+0x%lx",
+        if (getenv("LWK_DIAG"))
+            LOG_ERROR("[BP] SIGTRAP hit at bp return_addr; restored byte, RIP set to image+0x%lx",
                  (unsigned long)(g_bp_return_addr - g_ss_image_base));
 
         uintptr_t off = rip - g_ss_image_base;
-        LOG_ERROR("[POST_KEDEREG_STEP] step=%d off=image+0x%lx "
-                "rax=%016lx rbx=%016lx rcx=%016lx rdx=%016lx "
-                "rdi=%016lx rsi=%016lx r8=%016lx r9=%016lx "
-                "r10=%016lx r11=%016lx r14=%016lx r15=%016lx",
-                g_singlestep_count,
-                (unsigned long)off,
-                (unsigned long)r[REG_RAX],
-                (unsigned long)r[REG_RBX],
-                (unsigned long)r[REG_RCX],
-                (unsigned long)r[REG_RDX],
-                (unsigned long)r[REG_RDI],
-                (unsigned long)r[REG_RSI],
-                (unsigned long)r[REG_R8],
-                (unsigned long)r[REG_R9],
-                (unsigned long)r[REG_R10],
-                (unsigned long)r[REG_R11],
-                (unsigned long)r[REG_R14],
-                (unsigned long)r[REG_R15]);
+        if (getenv("LWK_DIAG")) {
+            LOG_ERROR("[POST_KEDEREG_STEP] step=%d off=image+0x%lx "
+                    "rax=%016lx rbx=%016lx rcx=%016lx rdx=%016lx "
+                    "rdi=%016lx rsi=%016lx r8=%016lx r9=%016lx "
+                    "r10=%016lx r11=%016lx r14=%016lx r15=%016lx",
+                    g_singlestep_count,
+                    (unsigned long)off,
+                    (unsigned long)r[REG_RAX],
+                    (unsigned long)r[REG_RBX],
+                    (unsigned long)r[REG_RCX],
+                    (unsigned long)r[REG_RDX],
+                    (unsigned long)r[REG_RDI],
+                    (unsigned long)r[REG_RSI],
+                    (unsigned long)r[REG_R8],
+                    (unsigned long)r[REG_R9],
+                    (unsigned long)r[REG_R10],
+                    (unsigned long)r[REG_R11],
+                    (unsigned long)r[REG_R14],
+                    (unsigned long)r[REG_R15]);
 
-        uint8_t* p = (uint8_t*)rip;
-        LOG_ERROR("[POST_KEDEREG_BYTES] %02x %02x %02x %02x %02x %02x %02x %02x",
-                p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+            uint8_t* p = (uint8_t*)rip;
+            LOG_ERROR("[POST_KEDEREG_BYTES] %02x %02x %02x %02x %02x %02x %02x %02x",
+                    p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+        }
 
         return;
     }
@@ -340,7 +346,7 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
         // SUCCESS_STATE_DIFF + register copy at 0x31e103 (convergence point)
         {
             uintptr_t ioff = rip - g_ss_image_base;
-            if (ioff == 0x31e103) {
+            if (getenv("LWK_DIAG") && ioff == 0x31e103) {
                 LOG_ERROR("[STATE_0x31e103] step=%d RAX=0x%lx RBX=0x%lx RCX=0x%lx RDX=0x%lx R8=0x%lx R9=0x%lx R10=0x%lx R11=0x%lx",
                          g_singlestep_count,
                          (unsigned long)r[REG_RAX], (unsigned long)r[REG_RBX],
@@ -353,7 +359,6 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                 LOG_ERROR("[STATE_0x31e103] [RSP+0x60]=0x%lx",
                          *(uint64_t*)((uintptr_t)r[REG_RSP] + 0x60));
 
-                // Register copy mutations
                 const char* crdx = getenv("LWK_COPY_EXIT_RDX");
                 if (crdx) { r[REG_RDX] = (greg_t)strtoull(crdx, NULL, 0); LOG_ERROR("[COPY_EXIT] RDX=0x%lx", (unsigned long)r[REG_RDX]); }
                 const char* cr8 = getenv("LWK_COPY_EXIT_R8");
@@ -3033,15 +3038,16 @@ static int kuser_try_redirect_fault(siginfo_t* info, ucontext_t* ctx) {
             uint64_t reg_offset = rval - kuser_base;
             regs[reg_names[i]] = new_addr - offset + reg_offset;
             fixed++;
-            // Log the actual KUSER value being accessed
-            uint64_t kuser_val = 0;
-            uint8_t* kuser_page = (uint8_t*)runtime_kuser_shared_data_address();
-            if (reg_offset + 8 <= KUSER_SHARED_DATA_SIZE) {
-                memcpy(&kuser_val, kuser_page + reg_offset, sizeof(kuser_val));
+            if (getenv("LWK_DIAG")) {
+                uint64_t kuser_val = 0;
+                uint8_t* kuser_page = (uint8_t*)runtime_kuser_shared_data_address();
+                if (reg_offset + 8 <= KUSER_SHARED_DATA_SIZE) {
+                    memcpy(&kuser_val, kuser_page + reg_offset, sizeof(kuser_val));
+                }
+                fprintf(stderr, "[KUSER_READ] offset=0x%04lx reg=%s value=0x%016lx fault=0x%lx rip=0x%lx\n",
+                        (unsigned long)reg_offset, reg_name_str[i], (unsigned long)kuser_val,
+                        (unsigned long)fault, (unsigned long)regs[REG_RIP]);
             }
-            fprintf(stderr, "[KUSER_READ] offset=0x%04lx reg=%s value=0x%016lx fault=0x%lx rip=0x%lx\n",
-                    (unsigned long)reg_offset, reg_name_str[i], (unsigned long)kuser_val,
-                    (unsigned long)fault, (unsigned long)regs[REG_RIP]);
         }
     }
 
@@ -3093,7 +3099,8 @@ static int imagebase_try_redirect_fault(siginfo_t* info, ucontext_t* ctx, uintpt
     }
 
     if (fixed > 0) {
-        fprintf(stderr, "[IMAGEBASE_REDIR] redirected %d reg(s) for fault at 0x%lx\n", fixed, (unsigned long)fault);
+        if (getenv("LWK_DIAG"))
+            fprintf(stderr, "[IMAGEBASE_REDIR] redirected %d reg(s) for fault at 0x%lx\n", fixed, (unsigned long)fault);
         return 1;
     }
 
@@ -3101,17 +3108,17 @@ static int imagebase_try_redirect_fault(siginfo_t* info, ucontext_t* ctx, uintpt
 }
 
 static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
-    write(STDERR_FILENO, "SIG\n", 4);
+    if (getenv("LWK_DIAG")) write(STDERR_FILENO, "SIG\n", 4);
     g_crash_info.Signal = sig;
     g_crash_info.FaultAddress = info ? info->si_addr : NULL;
     memset(&g_crash_info.Rip, 0, sizeof(g_crash_info) - offsetof(CRASH_INFO, Rip));
 
-    write(STDERR_FILENO, "BT\n", 3);
+    if (getenv("LWK_DIAG")) write(STDERR_FILENO, "BT\n", 3);
     g_bt_count = 0;
 
 #if defined(__x86_64__)
     if (ucontext) {
-        write(STDERR_FILENO, "CTX\n", 4);
+        if (getenv("LWK_DIAG")) write(STDERR_FILENO, "CTX\n", 4);
         ucontext_t* ctx = (ucontext_t*)ucontext;
         greg_t* r = ctx->uc_mcontext.gregs;
 
@@ -3134,11 +3141,11 @@ static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
         g_crash_info.R15 = (uintptr_t)r[REG_R15];
 
         if (imagebase_try_redirect_fault(info, ctx, g_ss_image_base, g_ss_image_end - g_ss_image_base)) {
-            write(STDERR_FILENO, "IMGREDIR\n", 9);
+            if (getenv("LWK_DIAG")) write(STDERR_FILENO, "IMGREDIR\n", 9);
             return;
         }
         if (kuser_try_redirect_fault(info, ctx)) {
-            write(STDERR_FILENO, "REDIR\n", 6);
+            if (getenv("LWK_DIAG")) write(STDERR_FILENO, "REDIR\n", 6);
             return;
         }
         // KERNEL POOL redirect: translate guest addresses via runtime_guest_to_host
@@ -3160,9 +3167,10 @@ static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
                     }
                 }
                 if (fixed > 0) {
-                    fprintf(stderr, "[POOL_REDIR] redirected %d reg(s) via runtime_guest_to_host "
-                            "(fault=0x%lx region=%s)\n",
-                            fixed, (unsigned long)fa, gr.region_name);
+                    if (getenv("LWK_DIAG"))
+                        fprintf(stderr, "[POOL_REDIR] redirected %d reg(s) via runtime_guest_to_host "
+                                "(fault=0x%lx region=%s)\n",
+                                fixed, (unsigned long)fa, gr.region_name);
                     return;
                 }
             }
@@ -3240,7 +3248,7 @@ static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
                 }
             }
         }
-        write(STDERR_FILENO, "NOREDIR\n", 8);
+        if (getenv("LWK_DIAG")) write(STDERR_FILENO, "NOREDIR\n", 8);
     }
 #endif
 
@@ -3574,8 +3582,10 @@ int main(void) {
     }
 
     if (!report.SafeToCallDriverEntry) {
-        LOG_WARN("audit says SafeToCallDriverEntry == false");
-        LOG_WARN("continuing in EXPERIMENTAL MODE -- outcome is not guaranteed");
+        if (log_dev_enabled()) {
+            LOG_WARN("audit says SafeToCallDriverEntry == false");
+            LOG_WARN("continuing in EXPERIMENTAL MODE -- outcome is not guaranteed");
+        }
     }
 
     DRIVER_OBJECT driver = {0};
@@ -3687,11 +3697,13 @@ int main(void) {
         log_mute(1);
         status = driver_entry(&driver, &registry_path);
         log_mute(0);
-        LOG_INFO("DriverEntry returned: 0x%08X (%s)",
-                 status, ntstatus_to_string(status));
-        LOG_INFO("  last stub called:   %s", runtime_trace_last_stub());
-        LOG_INFO("  last failure stub:  %s", runtime_trace_last_failure_stub());
-        LOG_INFO("  last failure status: 0x%08X", runtime_trace_last_failure_status());
+        fprintf(stderr, "DriverEntry returned: 0x%08X (%s)\n",
+                status, ntstatus_to_string(status));
+        fprintf(stderr, "  last stub called:   %s\n", runtime_trace_last_stub());
+        fprintf(stderr, "  last failure stub:  %s\n", runtime_trace_last_failure_stub());
+        fprintf(stderr, "  last failure status: 0x%08X\n", runtime_trace_last_failure_status());
+
+        trace_ring_dump(64);
     } else {
         g_bt_count = backtrace(g_bt_frames, BT_MAX);
         uintptr_t base = (uintptr_t)img.base_address;
@@ -3704,8 +3716,15 @@ int main(void) {
             offset = rip - base;
         }
 
-        // === TRACE RING DUMP (before any LOG_ERROR, full dump) ===
-        trace_ring_dump(TRACE_RING_SIZE);
+        // === TRACE RING DUMP (before any LOG_ERROR, prevents contamination) ===
+        {
+            int dump_n = getenv("LWK_TRACE_DUMP_FULL") ? TRACE_RING_SIZE : 256;
+            trace_ring_dump(dump_n);
+
+            // Disable further ring recording during crash emission
+            // to avoid new HOST_LIBC_CALL events from LOG_ERROR contaminating the ring
+            trace_ring_set_enabled(0);
+        }
 
         LOG_ERROR("DriverEntry caused signal %d during init", g_crash_info.Signal);
         LOG_ERROR("  fault_addr:  %p", g_crash_info.FaultAddress);
@@ -3866,7 +3885,7 @@ int main(void) {
         LOG_ERROR("  r10: %p  r11: %p  r12: %p", (void*)g_crash_info.R10, (void*)g_crash_info.R11, (void*)g_crash_info.R12);
         LOG_ERROR("  r13: %p  r14: %p  r15: %p", (void*)g_crash_info.R13, (void*)g_crash_info.R14, (void*)g_crash_info.R15);
 
-        runtime_trace_dump_recent(2047);
+        if (getenv("LWK_DIAG")) runtime_trace_dump_recent(2047);
 
         {
             void* kuser_addr = runtime_kuser_shared_data_address();
@@ -3922,7 +3941,7 @@ int main(void) {
         // print_iat_first_entries(5);
 
         // === BP STATE DIAGNOSTIC ===
-        {
+        if (getenv("LWK_DIAG")) {
             uint8_t* image_base = (uint8_t*)img.base_address;
             uintptr_t ke_dereg_ret_offset = 0x2a98ef;
             uint8_t* ke_dereg_ret_addr = image_base + ke_dereg_ret_offset;
@@ -3962,7 +3981,7 @@ int main(void) {
         }
 
         // === TRUNCATION DIAGNOSTIC: fault_addr vs low32 of registers and stack ===
-        {
+        if (getenv("LWK_DIAG")) {
             uintptr_t fa = (uintptr_t)g_crash_info.FaultAddress;
             uint32_t fa_low = (uint32_t)fa;
 
@@ -4222,20 +4241,24 @@ int main(void) {
     print_driver_object_summary(&driver);
 
     if (crashed) {
-        LOG_WARN("=== Harness result: driver crashed during DriverEntry ===");
-        LOG_INFO("This is expected for an incomplete runtime -- the crash location");
-        LOG_INFO("pinpoints the next stub or model that needs implementation.");
+        fprintf(stderr, "=== Harness result: driver crashed during DriverEntry ===\n");
+        if (log_dev_enabled()) {
+            fprintf(stderr, "This is expected for an incomplete runtime -- the crash location\n");
+            fprintf(stderr, "pinpoints the next stub or model that needs implementation.\n");
+        }
         return 0;
     }
 
     if (NT_SUCCESS(status)) {
-        LOG_INFO("=== Harness PASS ===");
-        LOG_INFO("DriverEntry completed successfully without crashing the host process");
+        fprintf(stderr, "=== Harness PASS ===\n");
+        if (log_dev_enabled()) fprintf(stderr, "DriverEntry completed successfully without crashing the host process\n");
     } else {
-        LOG_INFO("=== Harness result: DriverEntry completed but returned failure ===");
-        LOG_INFO("DriverEntry returned: 0x%08X (%s)", status, ntstatus_to_string(status));
-        LOG_INFO("This is expected -- stubs returning controlled failures cause this.");
-        LOG_INFO("The driver ran without crashing, which is the current goal.");
+        fprintf(stderr, "=== Harness result: DriverEntry completed but returned failure ===\n");
+        fprintf(stderr, "DriverEntry returned: 0x%08X (%s)\n", status, ntstatus_to_string(status));
+        if (log_dev_enabled()) {
+            fprintf(stderr, "This is expected -- stubs returning controlled failures cause this.\n");
+            fprintf(stderr, "The driver ran without crashing, which is the current goal.\n");
+        }
     }
 
     return 0;

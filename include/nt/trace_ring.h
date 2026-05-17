@@ -47,11 +47,15 @@ typedef struct {
     uint64_t a0;         // arg0
     uint64_t a1;         // arg1
     uint64_t a2;         // arg2
-    uint64_t a3;         // arg3 (or libc fn id for HOST_LIBC_CALL)
+    uint64_t a3;         // arg3 (or libc fn id / stub id)
     uint64_t caller;     // return address
 } trace_event_t;
 
 // === API ===
+
+// Enable/disable ring recording (default: on, unless LWK_TRACE=0)
+void trace_ring_set_enabled(int enabled);
+int  trace_ring_is_enabled(void);
 
 // Insert event into ring buffer
 void trace_ring_put(uint32_t type, uint32_t flags,
@@ -96,6 +100,26 @@ extern uint32_t g_trace_step;
                    0); \
 } while(0)
 
+#define TRACE_INDIRECT_CALL(target, rip, caller) do { \
+    trace_ring_put(TRACE_INDIRECT_CALL, 0, \
+                   (uint64_t)(uintptr_t)(target), (uint64_t)(rip), \
+                   0, 0, \
+                   (uint64_t)(uintptr_t)(caller), 0); \
+} while(0)
+
+#define TRACE_POOL_ALLOC(ptr, size, tag, caller) do { \
+    trace_ring_put(TRACE_POOL_ALLOC, 0, \
+                   (uint64_t)(uintptr_t)(ptr), (uint64_t)(size), \
+                   (uint64_t)(tag), 0, \
+                   (uint64_t)(uintptr_t)(caller), 0); \
+} while(0)
+
+#define TRACE_POOL_FREE(ptr, caller) do { \
+    trace_ring_put(TRACE_POOL_FREE, 0, \
+                   (uint64_t)(uintptr_t)(ptr), 0, 0, 0, \
+                   (uint64_t)(uintptr_t)(caller), 0); \
+} while(0)
+
 // Stub IDs for TRACE_STUB_ENTER/EXIT
 #define STUB_SWPRINTF_S    1
 #define STUB_VSWPRINTF_S   2
@@ -113,6 +137,19 @@ extern uint32_t g_trace_step;
 #define STUB_EXFREE        14
 #define STUB_KEREGCB       15
 #define STUB_KEDEREGCB     16
+#define STUB_MEMCPY        17
+#define STUB_MEMSET        18
+#define STUB_BCRYPTOPEN    19
+#define STUB_BCRYPTGET     20
+#define STUB_BCRYPTCREATE  21
+#define STUB_BCRYPTHASH    22
+#define STUB_BCRYPTFINISH  23
+#define STUB_BCRYPTDESTROY 24
+#define STUB_BCRYPTCLOSE   25
+#define STUB_BCRYPTVERIFY  26
+#define STUB_BCRYPTIMPORT  27
+#define STUB_ZWOPENFILE    28
+#define STUB_ZWQUERYINFO   29
 
 #ifdef __cplusplus
 }

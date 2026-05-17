@@ -3,6 +3,7 @@
 #include "nt/runtime_event_trace.h"
 #include "nt/object_manager.h"
 #include "nt/data_exports.h"
+#include "nt/trace_ring.h"
 #include "trace/trace_dfg.h"
 #include "driver/log.h"
 
@@ -246,11 +247,13 @@ unsigned KeRegisterBugCheckReasonCallback(
         (uintptr_t)CallbackRecord, (uintptr_t)CallbackRoutine,
         (uintptr_t)Reason, (uintptr_t)Component,
         1, 0, NULL);
+    TRACE_STUB_ENTER(STUB_KEREGCB, (uint64_t)(uintptr_t)CallbackRecord, (uint64_t)(uintptr_t)CallbackRoutine);
     (void)CallbackRecord;
     (void)CallbackRoutine;
     (void)Reason;
     (void)Component;
 
+    TRACE_STUB_EXIT(STUB_KEREGCB, 1);
     return 1;
 }
 
@@ -258,7 +261,9 @@ __attribute__((ms_abi))
 unsigned KeDeregisterBugCheckReasonCallback(
     void* CallbackRecord
 ) {
+    TRACE_STUB_ENTER(STUB_KEDEREGCB, (uint64_t)(uintptr_t)CallbackRecord, 0);
     (void)CallbackRecord;
+    TRACE_STUB_EXIT(STUB_KEDEREGCB, 1);
     return 1;
 }
 

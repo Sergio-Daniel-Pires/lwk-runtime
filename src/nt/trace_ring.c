@@ -1,4 +1,5 @@
 #include "nt/trace_ring.h"
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -6,6 +7,9 @@
 static trace_event_t g_ring[TRACE_RING_SIZE];
 static uint32_t g_head = 0;
 uint32_t g_trace_step = 0;
+
+// Trace enable (default: on; LWK_TRACE=0 disables)
+static int g_trace_enabled = -1;
 
 // Write a single char to stderr (signal-safe)
 static void ring_putc(char c) {
@@ -60,11 +64,27 @@ static void ring_putdec(uint32_t v) {
     ring_puts(&buf[i + 1]);
 }
 
+// === Ring enable/disable ===
+
+void trace_ring_set_enabled(int enabled) {
+    g_trace_enabled = enabled ? 1 : 0;
+}
+
+int trace_ring_is_enabled(void) {
+    if (g_trace_enabled < 0) {
+        const char* v = getenv("LWK_TRACE");
+        g_trace_enabled = (v && v[0] == '0') ? 0 : 1;
+    }
+    return g_trace_enabled;
+}
+
 // === API ===
 
 void trace_ring_put(uint32_t type, uint32_t flags,
                     uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
                     uint64_t caller, uint32_t ptr_class) {
+    if (!trace_ring_is_enabled()) return;
+
     uint32_t idx = g_head % TRACE_RING_SIZE;
     g_head++;
 
@@ -92,6 +112,7 @@ static const char* ring_type_name(uint32_t type) {
         case TRACE_SINGLESTEP:     return "SINGLESTEP";
         case TRACE_POOL_ALLOC:     return "POOL_ALLOC";
         case TRACE_POOL_FREE:      return "POOL_FREE";
+        case TRACE_MEM_WRITE_PTR:  return "MEM_WRITE_PTR";
         default:                   return "?";
     }
 }
@@ -130,6 +151,19 @@ static const char* ring_stub_name(uint32_t stub_id) {
         case STUB_EXFREE:      return "ExFreePool";
         case STUB_KEREGCB:     return "KeRegBugChkCB";
         case STUB_KEDEREGCB:   return "KeDeregBugChkCB";
+        case STUB_MEMCPY:      return "memcpy";
+        case STUB_MEMSET:      return "memset";
+        case STUB_BCRYPTOPEN:  return "BCryptOpenAlg";
+        case STUB_BCRYPTGET:   return "BCryptGetProp";
+        case STUB_BCRYPTCREATE:return "BCryptCreateHash";
+        case STUB_BCRYPTHASH:  return "BCryptHashData";
+        case STUB_BCRYPTFINISH:return "BCryptFinishHash";
+        case STUB_BCRYPTDESTROY:return "BCryptDestroyHash";
+        case STUB_BCRYPTCLOSE: return "BCryptCloseAlg";
+        case STUB_BCRYPTVERIFY:return "BCryptVerifySig";
+        case STUB_BCRYPTIMPORT:return "BCryptImportKey";
+        case STUB_ZWOPENFILE:  return "ZwOpenFile";
+        case STUB_ZWQUERYINFO: return "ZwQueryInfo";
         default:               return "?";
     }
 }
@@ -171,7 +205,37 @@ static void ring_dump_event(const trace_event_t* e) {
         ring_puts(" ret=0x");
         ring_puthex64(e->a0);
         break;
+    case TRACE_INDIRECT_CALL:
+        ring_puts("target=");
+        ring_puthex64(e->a0);
+        ring_puts(" rip=");
+        ring_puthex64(e->a1);
+        ring_puts(" caller=");
+        ring_puthex64(e->caller);
+        break;
+    case TRACE_POOL_ALLOC:
+        ring_puts("ptr=");
+        ring_puthex64(e->a0);
+        ring_puts(" sz=");
+        ring_putdec((uint32_t)e->a1);
+        ring_puts(" tag=0x");
+        ring_puthex32((uint32_t)e->a2);
+        ring_puts(" caller=");
+        ring_puthex64(e->caller);
+        break;
+    case TRACE_POOL_FREE:
+        ring_puts("ptr=");
+        ring_puthex64(e->a0);
+        ring_puts(" caller=");
+        ring_puthex64(e->caller);
+        break;
     default:
+        ring_puts("a0=");
+        ring_puthex64(e->a0);
+        ring_puts(" a1=");
+        ring_puthex64(e->a1);
+        ring_puts(" a2=");
+        ring_puthex64(e->a2);
         break;
     }
     ring_putc('\n');

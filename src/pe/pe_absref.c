@@ -47,7 +47,8 @@ static void* get_or_create_fake_page(uint64_t original_addr) {
     g_absref_mappings[g_absref_count].fake_page = fake;
     g_absref_count++;
 
-    LOG_INFO("[ABSREF] mapped fake page %p for Windows VA 0x%012lx",
+    if (log_dev_enabled())
+        LOG_INFO("[ABSREF] mapped fake page %p for Windows VA 0x%012lx",
              fake, page_base);
 
     return fake;
@@ -123,7 +124,7 @@ void pe_scan_and_remap_absolute_refs(PE_IMAGE* image) {
         memcpy(sec_name, sec->Name, 8);
 
         if (!should_scan_section(sec_name)) {
-            LOG_INFO("[ABSREF] skipping section %s", sec_name);
+            if (log_dev_enabled()) LOG_INFO("[ABSREF] skipping section %s", sec_name);
             continue;
         }
 
@@ -144,7 +145,8 @@ void pe_scan_and_remap_absolute_refs(PE_IMAGE* image) {
             if (val == 0) continue;
 
             if (is_kuser_range(val)) {
-                LOG_INFO("[ABSREF] skipping KUSER ref at %s+0x%lx (delegated to kuser module)",
+                if (log_dev_enabled())
+                    LOG_INFO("[ABSREF] skipping KUSER ref at %s+0x%lx (delegated to kuser module)",
                          sec_name, (unsigned long)(p - (base + scan_start)));
                 continue;
             }
@@ -169,11 +171,13 @@ void pe_scan_and_remap_absolute_refs(PE_IMAGE* image) {
         }
     }
 
-    LOG_INFO("[ABSREF] scanned %d sections: %d refs found, %d remapped to fake pages (aggressive=%d)",
+    if (log_dev_enabled())
+        LOG_INFO("[ABSREF] scanned %d sections: %d refs found, %d remapped to fake pages (aggressive=%d)",
              sections_scanned, total_found, total_remapped, g_absref_aggressive);
 }
 
 void pe_absref_diag_scan_text(PE_IMAGE* image, uintptr_t crash_fault_addr, uintptr_t crash_rip) {
+    if (!getenv("LWK_DIAG")) return;
     if (!image || !image->base_address) return;
 
     uint8_t* base = (uint8_t*)image->base_address;
@@ -253,6 +257,7 @@ void pe_absref_diag_scan_text(PE_IMAGE* image, uintptr_t crash_fault_addr, uintp
 }
 
 void pe_scan_external_branches(PE_IMAGE* image, uintptr_t focus_offset) {
+    if (!getenv("LWK_DIAG")) return;
     if (!image || !image->base_address) return;
     uint8_t* base = (uint8_t*)image->base_address;
     size_t sz = image->image_size;
@@ -326,6 +331,7 @@ void pe_scan_external_branches(PE_IMAGE* image, uintptr_t focus_offset) {
 }
 
 void pe_scan_callers_of(PE_IMAGE* image, const uintptr_t* targets, int ntargets) {
+    if (!getenv("LWK_DIAG")) return;
     if (!image || !image->base_address || !targets || ntargets <= 0) return;
     uint8_t* base = (uint8_t*)image->base_address;
     size_t sz = image->image_size;

@@ -2,6 +2,7 @@
 #include "nt/runtime_trace.h"
 #include "nt/runtime_event_trace.h"
 #include "driver/log.h"
+#include "nt/trace_ring.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>

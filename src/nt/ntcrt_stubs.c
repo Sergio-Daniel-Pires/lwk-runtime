@@ -596,15 +596,16 @@ int _vsnwprintf(uint16_t* buffer, size_t count, const uint16_t* format, ms_va_li
 
     char fmt_preview[256];
     w16_format_preview(format, fmt_preview, sizeof(fmt_preview));
-    LOG_INFO("[_vsnwprintf] buf=%p count=%zu fmt='%s'", (void*)buffer, count, fmt_preview);
+    LOG_DEBUG("[_vsnwprintf] buf=%p count=%zu fmt='%s'", (void*)buffer, count, fmt_preview);
 
     // Catch C0000365 trace
     if (args && fmt_preview[0] == '%' && (fmt_preview[1] == 'X' || fmt_preview[1] == 'x')) {
         uintptr_t first_arg = *(uintptr_t*)args;
         if (first_arg == 0xC0000365ULL || first_arg == 0xC0000365) {
             void* caller2 = __builtin_return_address(0);
-            LOG_ERROR("[C0000365_TRACE] _vsnwprintf fmt='%s' first_arg=0x%lx buf=%p count=%zu caller=%p",
-                      fmt_preview, (unsigned long)first_arg, (void*)buffer, count, caller2);
+            if (getenv("LWK_DIAG") || log_dev_enabled())
+                LOG_ERROR("[C0000365_TRACE] _vsnwprintf fmt='%s' first_arg=0x%lx buf=%p count=%zu caller=%p",
+                          fmt_preview, (unsigned long)first_arg, (void*)buffer, count, caller2);
 
             if (g_dfg_enabled) {
                 uint64_t n = dfg_add_node(DFG_NODE_STATUS, 0, 0,
@@ -675,84 +676,106 @@ NTSTATUS RtlDuplicateUnicodeString(
 
 __attribute__((ms_abi))
 int runtime_strcmp(const char* a, const char* b) {
+    TRACE_STUB_ENTER(STUB_STRCMP, (uint64_t)(uintptr_t)a, (uint64_t)(uintptr_t)b);
     const char* ha = safe_str_ptr(a);
     const char* hb = safe_str_ptr(b);
-    LOG_INFO("[strcmp] a=%p->%p b=%p->%p", a, ha, b, hb);
+    LOG_DEBUG("[strcmp] a=%p->%p b=%p->%p", a, ha, b, hb);
 
     if (!ha || !hb) {
         LOG_WARN("[strcmp] NULL after translate: a=%p(%s) b=%p(%s)",
                  a, classify_arg((uintptr_t)a), b, classify_arg((uintptr_t)b));
+        TRACE_STUB_EXIT(STUB_STRCMP, 1);
         return 1;
     }
 
     runtime_trace_event("strcmp", (uintptr_t)ha, (uintptr_t)hb, 0, 0, 0, 0, NULL);
-    return strcmp(ha, hb);
+    int ret = strcmp(ha, hb);
+    TRACE_STUB_EXIT(STUB_STRCMP, (uint64_t)ret);
+    return ret;
 }
 
 __attribute__((ms_abi))
 size_t runtime_strlen(const char* s) {
+    TRACE_STUB_ENTER(STUB_STRLEN, (uint64_t)(uintptr_t)s, 0);
     const char* hs = safe_str_ptr(s);
-    LOG_INFO("[strlen] s=%p->%p", s, hs);
+    LOG_DEBUG("[strlen] s=%p->%p", s, hs);
 
     if (!hs) {
         LOG_WARN("[strlen] NULL after translate: s=%p(%s)",
                  s, classify_arg((uintptr_t)s));
+        TRACE_STUB_EXIT(STUB_STRLEN, 0);
         return 0;
     }
 
     runtime_trace_event("strlen", (uintptr_t)hs, 0, 0, 0, 0, 0, NULL);
-    return strlen(hs);
+    size_t ret = strlen(hs);
+    TRACE_STUB_EXIT(STUB_STRLEN, (uint64_t)ret);
+    return ret;
 }
 
 __attribute__((ms_abi))
 void* runtime_memcpy(void* dst, const void* src, size_t n) {
-    LOG_INFO("[memcpy] dst=%p src=%p n=%zu", dst, src, n);
+    TRACE_STUB_ENTER(STUB_MEMCPY, (uint64_t)(uintptr_t)dst, (uint64_t)n);
+    LOG_DEBUG("[memcpy] dst=%p src=%p n=%zu", dst, src, n);
 
     if (!dst || !src) {
         LOG_WARN("[memcpy] NULL argument: dst=%p src=%p", dst, src);
+        TRACE_STUB_EXIT(STUB_MEMCPY, (uint64_t)(uintptr_t)dst);
         return dst;
     }
 
     if ((uintptr_t)src < 0x10000) {
         LOG_WARN("[memcpy] suspicious src pointer: %p", src);
+        TRACE_STUB_EXIT(STUB_MEMCPY, (uint64_t)(uintptr_t)dst);
         return dst;
     }
 
     runtime_trace_event("memcpy", (uintptr_t)dst, (uintptr_t)src, n, 0, 0, 0, NULL);
-    return memcpy(dst, src, n);
+    void* ret = memcpy(dst, src, n);
+    TRACE_STUB_EXIT(STUB_MEMCPY, (uint64_t)(uintptr_t)ret);
+    return ret;
 }
 
 __attribute__((ms_abi))
 void* runtime_memset(void* dst, int c, size_t n) {
-    LOG_INFO("[memset] dst=%p c=%d n=%zu", dst, c, n);
+    TRACE_STUB_ENTER(STUB_MEMSET, (uint64_t)(uintptr_t)dst, (uint64_t)n);
+    LOG_DEBUG("[memset] dst=%p c=%d n=%zu", dst, c, n);
 
     if (!dst) {
         LOG_WARN("[memset] NULL dst");
+        TRACE_STUB_EXIT(STUB_MEMSET, 0);
         return NULL;
     }
 
     if ((uintptr_t)dst < 0x10000) {
         LOG_WARN("[memset] suspicious dst pointer: %p", dst);
+        TRACE_STUB_EXIT(STUB_MEMSET, 0);
         return NULL;
     }
 
     runtime_trace_event("memset", (uintptr_t)dst, c, n, 0, 0, 0, NULL);
-    return memset(dst, c, n);
+    void* ret = memset(dst, c, n);
+    TRACE_STUB_EXIT(STUB_MEMSET, (uint64_t)(uintptr_t)ret);
+    return ret;
 }
 
 __attribute__((ms_abi))
 char* runtime_strchr(const char* s, int c) {
+    TRACE_STUB_ENTER(STUB_STRCHR, (uint64_t)(uintptr_t)s, (uint64_t)c);
     const char* hs = safe_str_ptr(s);
-    LOG_INFO("[strchr] s=%p->%p c=%d", s, hs, c);
+    LOG_DEBUG("[strchr] s=%p->%p c=%d", s, hs, c);
 
     if (!hs) {
         LOG_WARN("[strchr] NULL after translate: s=%p(%s)",
                  s, classify_arg((uintptr_t)s));
+        TRACE_STUB_EXIT(STUB_STRCHR, 0);
         return NULL;
     }
 
     runtime_trace_event("strchr", (uintptr_t)hs, c, 0, 0, 0, 0, NULL);
-    return strchr(hs, c);
+    char* ret = strchr(hs, c);
+    TRACE_STUB_EXIT(STUB_STRCHR, (uint64_t)(uintptr_t)ret);
+    return ret;
 }
 
 __attribute__((ms_abi))
