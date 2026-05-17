@@ -23,7 +23,36 @@ typedef enum {
     TRACE_POOL_ALLOC       = 8,
     TRACE_POOL_FREE        = 9,
     TRACE_MEM_WRITE_PTR    = 10,
+    TRACE_CONTROL_TRANSFER = 11,
+    TRACE_ESCAPE           = 12,
+    TRACE_RET              = 13,
+    TRACE_TRUNC_CANDIDATE  = 14,
 } trace_event_type_t;
+
+// === Opcode category flags for TRACE_SINGLESTEP (stored in a3 low byte) ===
+#define SS_OP_CALL        1
+#define SS_OP_JMP         2
+#define SS_OP_RET         3
+#define SS_OP_INDIRECT    4
+#define SS_OP_COND_BR     5
+#define SS_OP_OTHER       0
+
+// === Escape kinds for TRACE_ESCAPE (stored in a2) ===
+#define ESCAPE_VIA_CALL   1
+#define ESCAPE_VIA_JMP    2
+#define ESCAPE_VIA_RET    3
+#define ESCAPE_VIA_INDIR  4
+#define ESCAPE_VIA_OTHER  5
+
+// === Target classes for pointer classification ===
+#define PTR_CLASS_IMAGE   1
+#define PTR_CLASS_POOL    2
+#define PTR_CLASS_STACK   3
+#define PTR_CLASS_KUSER   4
+#define PTR_CLASS_HOST    5
+#define PTR_CLASS_LIBC    6
+#define PTR_CLASS_UNKNOWN 7
+#define PTR_CLASS_LOW32   8
 
 // === Libc function IDs (stored in a3 for TRACE_HOST_LIBC_CALL) ===
 #define TRACE_HOST_STRSTR    1

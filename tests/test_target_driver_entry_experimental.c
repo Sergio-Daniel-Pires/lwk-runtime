@@ -144,12 +144,28 @@ static int g_prev_valid = 0;
 static int g_trace_subcall = 0;
 static int g_trace_depth = 0;
 
+// Post-KeDereg single-step window
+static int g_post_kedereg_active = 0;
+static int g_post_kedereg_step = 0;
+static int g_post_kedereg_max = 256;
+static int g_post_kedereg_trace = 1;
+
 #define RIP_TRACE_N 64
 
 static uintptr_t g_rip_trace[RIP_TRACE_N];
 static uintptr_t g_rip_target_trace[RIP_TRACE_N];
 static uint8_t   g_rip_op_trace[RIP_TRACE_N];
 static int       g_rip_trace_idx = 0;
+
+static uint32_t post_kedereg_classify_ptr(uintptr_t p, uintptr_t rsp) {
+    if (p >= g_ss_image_base && p < g_ss_image_end) return PTR_CLASS_IMAGE;
+    if (p >= (uintptr_t)kernel_pool_guest_base() && p < (uintptr_t)kernel_pool_guest_base() + kernel_pool_total_size())
+        return PTR_CLASS_POOL;
+    if (p >= rsp - 0x10000 && p < rsp + 0x10000) return PTR_CLASS_STACK;
+    if (p >= 0xFFFFF78000000000ULL && p < 0xFFFFF78000001000ULL) return PTR_CLASS_KUSER;
+    if (p < 0x10000) return PTR_CLASS_LOW32;
+    return PTR_CLASS_UNKNOWN;
+}
 
 static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
     ucontext_t* ctx = (ucontext_t*)ucontext;
@@ -172,11 +188,23 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
             const char* kr = getenv("LWK_KEDEREG_RET");
             if (kr) {
                 uintptr_t kedereg_off = (uintptr_t)strtoull(kr, NULL, 0);
-                if (g_bp_return_addr == g_ss_image_base + kedereg_off)
+                if (g_bp_return_addr == g_ss_image_base + kedereg_off) {
                     fprintf(stderr, "[KEDEREG_RET] driver returned from KeDereg, resume at image+0x%lx sp=%p rax=0x%lx\n",
                             (unsigned long)kedereg_off,
                             (void*)(uintptr_t)r[REG_RSP],
                             (unsigned long)r[REG_RAX]);
+
+                    // Start post-KeDereg single-step window
+                    g_post_kedereg_active = 1;
+                    g_post_kedereg_step = 0;
+                    g_last_in_image_rip = (uintptr_t)r[REG_RIP];
+                    g_first_outside_rip = 0;
+
+                    const char* steps = getenv("LWK_POST_KEDEREG_STEPS");
+                    g_post_kedereg_max = steps ? atoi(steps) : 256;
+                    const char* t = getenv("LWK_POST_KEDEREG_TRACE");
+                    g_post_kedereg_trace = (t && t[0] == '0') ? 0 : 1;
+                }
             }
         }
 
@@ -208,6 +236,114 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
             }
         }
 
+        return;
+    }
+
+    // === Post-KeDereg single-step window ===
+    if (g_post_kedereg_active) {
+        uintptr_t rsp = (uintptr_t)r[REG_RSP];
+        uintptr_t img_off = (rip >= g_ss_image_base && rip < g_ss_image_end) ? rip - g_ss_image_base : ~(uintptr_t)0;
+        uint8_t* p = (uint8_t*)rip;
+
+        // Record step to trace ring
+        if (g_post_kedereg_trace) {
+            uint32_t op_cat = SS_OP_OTHER;
+            if (p[0] == 0xE8) op_cat = SS_OP_CALL;
+            else if (p[0] == 0xE9) op_cat = SS_OP_JMP;
+            else if (p[0] == 0xC3 || p[0] == 0xC2 || p[0] == 0xCB || p[0] == 0xCA) op_cat = SS_OP_RET;
+            else if (p[0] == 0xFF && (p[1] == 0x25 || ((p[1] & 0xF8) == 0xD0) || ((p[1] & 0xF8) == 0xE0)))
+                op_cat = SS_OP_INDIRECT;
+            else if ((p[0] >= 0x70 && p[0] <= 0x7F) || p[0] == 0x0F) op_cat = SS_OP_COND_BR;
+
+            uint64_t b1 = 0, b2 = 0;
+            memcpy(&b1, p, 8);
+            memcpy(&b2, p + 8, 8);
+
+            trace_ring_put(TRACE_SINGLESTEP, 0,
+                (uint64_t)(rip >= g_ss_image_base ? img_off : 0),
+                b1, b2,
+                (uint64_t)(op_cat | (g_post_kedereg_step << 8)),
+                (uint64_t)rsp, 0);
+        }
+
+        // Detect escape: RIP outside image
+        int in_image = (rip >= g_ss_image_base && rip < g_ss_image_end);
+        if (!in_image) {
+            g_first_outside_rip = rip;
+            uint32_t esc_kind = ESCAPE_VIA_OTHER;
+            uint8_t prev_op = 0;
+            if (g_last_in_image_rip >= g_ss_image_base && g_last_in_image_rip < g_ss_image_end) {
+                prev_op = *(uint8_t*)g_last_in_image_rip;
+                if (prev_op == 0xE8) esc_kind = ESCAPE_VIA_CALL;
+                else if (prev_op == 0xE9) esc_kind = ESCAPE_VIA_JMP;
+                else if (prev_op == 0xC3 || prev_op == 0xC2) esc_kind = ESCAPE_VIA_RET;
+                else if (prev_op == 0xFF) esc_kind = ESCAPE_VIA_INDIR;
+            }
+
+            trace_ring_put(TRACE_ESCAPE, 0,
+                (uint64_t)(g_last_in_image_rip >= g_ss_image_base ? g_last_in_image_rip - g_ss_image_base : 0),
+                (uint64_t)rip, (uint64_t)esc_kind, 0, 0, 0);
+
+            fprintf(stderr, "[POST_KEDEREG_ESCAPE] step=%d last_img=image+0x%lx -> 0x%lx (via=%d)\n",
+                    g_post_kedereg_step,
+                    (unsigned long)(g_last_in_image_rip >= g_ss_image_base ? g_last_in_image_rip - g_ss_image_base : 0),
+                    (unsigned long)rip, esc_kind);
+            g_post_kedereg_active = 0;
+            return;
+        }
+
+        // Record last in-image RIP
+        g_last_in_image_rip = rip;
+
+        // Special event: direct CALL/JMP
+        if (p[0] == 0xE8 || p[0] == 0xE9) {
+            int32_t rel = *(int32_t*)(p + 1);
+            uintptr_t target = rip + 5 + (intptr_t)rel;
+            trace_ring_put(TRACE_CONTROL_TRANSFER, 0,
+                (uint64_t)(img_off), (uint64_t)target,
+                (uint64_t)post_kedereg_classify_ptr(target, rsp), 0,
+                0, 0);
+        }
+
+        // Special event: RET
+        if (p[0] == 0xC3 || p[0] == 0xC2 || p[0] == 0xCB || p[0] == 0xCA) {
+            uintptr_t ret_target = *(uintptr_t*)rsp;
+            uint32_t tclass = post_kedereg_classify_ptr(ret_target, rsp);
+            trace_ring_put(TRACE_RET, 0,
+                (uint64_t)(img_off), (uint64_t)ret_target,
+                (uint64_t)tclass, 0, 0, 0);
+            if (getenv("LWK_POST_KEDEREG_STOP_ON_ESCAPE") && tclass != PTR_CLASS_IMAGE && tclass != PTR_CLASS_POOL) {
+                fprintf(stderr, "[POST_KEDEREG_ESCAPE] step=%d RET from image+0x%lx -> 0x%lx class=%d\n",
+                        g_post_kedereg_step, (unsigned long)img_off, (unsigned long)ret_target, tclass);
+                g_post_kedereg_active = 0;
+                return;
+            }
+        }
+
+        // Special event: indirect CALL/JMP (FF /2, FF /4, FF 25)
+        if (p[0] == 0xFF) {
+            uintptr_t target = 0;
+            uint32_t tclass = PTR_CLASS_UNKNOWN;
+            if (p[1] == 0x25) {
+                int32_t disp = *(int32_t*)(p + 2);
+                uintptr_t mem_target = rip + 6 + (intptr_t)disp;
+                target = *(uintptr_t*)mem_target;
+                tclass = post_kedereg_classify_ptr(target, rsp);
+            }
+            trace_ring_put(TRACE_INDIRECT_CALL, 0,
+                (uint64_t)target, (uint64_t)rip, 0, 0, 0, 0);
+            if (getenv("LWK_POST_KEDEREG_STOP_ON_ESCAPE") && tclass != PTR_CLASS_IMAGE) {
+                fprintf(stderr, "[POST_KEDEREG_ESCAPE] step=%d INDIR from image+0x%lx -> 0x%lx class=%d\n",
+                        g_post_kedereg_step, (unsigned long)img_off, (unsigned long)target, tclass);
+                g_post_kedereg_active = 0;
+                return;
+            }
+        }
+
+        g_post_kedereg_step++;
+        if (g_post_kedereg_step >= g_post_kedereg_max) {
+            g_post_kedereg_active = 0;
+        }
         return;
     }
 

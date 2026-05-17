@@ -103,17 +103,21 @@ void trace_ring_put(uint32_t type, uint32_t flags,
 
 static const char* ring_type_name(uint32_t type) {
     switch (type) {
-        case TRACE_HOST_LIBC_CALL: return "HOST_LIBC_CALL";
-        case TRACE_STUB_ENTER:     return "STUB_ENTER";
-        case TRACE_STUB_EXIT:      return "STUB_EXIT";
-        case TRACE_BAD_PTR:        return "BAD_PTR";
-        case TRACE_PTR_ARG:        return "PTR_ARG";
-        case TRACE_INDIRECT_CALL:  return "INDIRECT_CALL";
-        case TRACE_SINGLESTEP:     return "SINGLESTEP";
-        case TRACE_POOL_ALLOC:     return "POOL_ALLOC";
-        case TRACE_POOL_FREE:      return "POOL_FREE";
-        case TRACE_MEM_WRITE_PTR:  return "MEM_WRITE_PTR";
-        default:                   return "?";
+        case TRACE_HOST_LIBC_CALL:   return "HOST_LIBC_CALL";
+        case TRACE_STUB_ENTER:       return "STUB_ENTER";
+        case TRACE_STUB_EXIT:        return "STUB_EXIT";
+        case TRACE_BAD_PTR:          return "BAD_PTR";
+        case TRACE_PTR_ARG:          return "PTR_ARG";
+        case TRACE_INDIRECT_CALL:    return "INDIRECT_CALL";
+        case TRACE_SINGLESTEP:       return "SINGLESTEP";
+        case TRACE_POOL_ALLOC:       return "POOL_ALLOC";
+        case TRACE_POOL_FREE:        return "POOL_FREE";
+        case TRACE_MEM_WRITE_PTR:    return "MEM_WRITE_PTR";
+        case TRACE_CONTROL_TRANSFER: return "CTRL_TRANSFER";
+        case TRACE_ESCAPE:           return "ESCAPE";
+        case TRACE_RET:              return "RET";
+        case TRACE_TRUNC_CANDIDATE:  return "TRUNC_CAND";
+        default:                     return "?";
     }
 }
 
@@ -228,6 +232,42 @@ static void ring_dump_event(const trace_event_t* e) {
         ring_puthex64(e->a0);
         ring_puts(" caller=");
         ring_puthex64(e->caller);
+        break;
+    case TRACE_SINGLESTEP:
+        ring_puts("off=0x");
+        ring_puthex32((uint32_t)e->a0);
+        ring_puts(" bytes=");
+        ring_puthex64(e->a1);
+        ring_puts(" rsp=");
+        ring_puthex64(e->caller);
+        break;
+    case TRACE_CONTROL_TRANSFER:
+        ring_puts("from=0x");
+        ring_puthex32((uint32_t)e->a0);
+        ring_puts(" -> 0x");
+        ring_puthex64(e->a1);
+        break;
+    case TRACE_ESCAPE:
+        ring_puts("last_img=0x");
+        ring_puthex32((uint32_t)e->a0);
+        ring_puts(" -> 0x");
+        ring_puthex64(e->a1);
+        ring_puts(" via=");
+        ring_putdec((uint32_t)e->a2);
+        break;
+    case TRACE_RET:
+        ring_puts("from=0x");
+        ring_puthex32((uint32_t)e->a0);
+        ring_puts(" -> [rsp]=0x");
+        ring_puthex64(e->a1);
+        break;
+    case TRACE_TRUNC_CANDIDATE:
+        ring_puts("fault=0x");
+        ring_puthex64(e->a0);
+        ring_puts(" reg_lo=0x");
+        ring_puthex32((uint32_t)e->a1);
+        ring_puts(" delta=0x");
+        ring_puthex32((uint32_t)e->a2);
         break;
     default:
         ring_puts("a0=");
