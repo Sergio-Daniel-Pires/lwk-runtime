@@ -177,10 +177,17 @@ static intptr_t  g_block_entry_slot_off = 0x160;
 static int g_block_entry_hit = 0;
 
 // Last control transfer tracking
-static uintptr_t g_last_ctrl_xfer_from = 0;
-static uintptr_t g_last_ctrl_xfer_to = 0;
-static uint32_t  g_last_ctrl_xfer_type = 0; // 1=CALL, 2=JMP, 3=RET
-static int        g_ctrl_xfer_count = 0;
+// Control-flow backtrace
+#define CTRACE_MAX 64
+typedef struct {
+    uintptr_t from_rva;
+    uintptr_t to_rva;
+    uint32_t  kind;   // 1=CALL, 2=JMP, 3=RET, 4=JCC_taken, 5=JCC_not_taken
+    int       stub;   // 1 if CALL target was outside image
+    uint32_t  step;
+} cftrace_t;
+static cftrace_t g_cftrace[CTRACE_MAX];
+static int g_cftrace_idx = 0;
 
 #define RIP_TRACE_N 64
 
@@ -323,16 +330,26 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                 }
 
                 // Report last control transfer
-                if (g_last_ctrl_xfer_from) {
-                    uintptr_t lfro = g_last_ctrl_xfer_from - g_ss_image_base;
-                    uintptr_t lfto = g_last_ctrl_xfer_to;
-                    int in_img = (lfto >= g_ss_image_base && lfto < g_ss_image_end);
-                    const char* xtype = g_last_ctrl_xfer_type == 1 ? "CALL" :
-                                        g_last_ctrl_xfer_type == 2 ? "JMP" : "RET";
-                    fprintf(stderr, "  last_ctrl_xfer: %s image+0x%lx -> 0x%lx (in_img=%d) count=%d\n",
-                            xtype, (unsigned long)lfro, (unsigned long)lfto, in_img, g_ctrl_xfer_count);
-                } else {
-                    fprintf(stderr, "  last_ctrl_xfer: none (count=%d)\n", g_ctrl_xfer_count);
+                // Walk control-flow backtrace
+                int bt_count = (g_cftrace_idx < CTRACE_MAX) ? g_cftrace_idx : CTRACE_MAX;
+                fprintf(stderr, "  ctrl_backtrace (last %d):\n", bt_count);
+                int first_decision = -1;
+                for (int bi = 0; bi < bt_count; bi++) {
+                    int idx = (g_cftrace_idx - 1 - bi + CTRACE_MAX * 2) % CTRACE_MAX;
+                    uint32_t k = g_cftrace[idx].kind;
+                    const char* kn = k == 1 ? (g_cftrace[idx].stub ? "STUB" : "CALL") :
+                                     k == 2 ? "JMP" : k == 3 ? "RET" :
+                                     k == 4 ? "JCC_TAKEN" : k == 5 ? "JCC_NOT" : "?";
+                    fprintf(stderr, "    B%d: image+0x%x %s -> 0x%x step=%d%s\n",
+                            bi, g_cftrace[idx].from_rva, kn, g_cftrace[idx].to_rva,
+                            g_cftrace[idx].step, g_cftrace[idx].stub ? " (stub)" : "");
+                    if (first_decision < 0 && (k == 1 || k == 4 || k == 5 || g_cftrace[idx].stub))
+                        first_decision = bi;
+                }
+                if (first_decision >= 0) {
+                    int idx = (g_cftrace_idx - 1 - first_decision + CTRACE_MAX * 2) % CTRACE_MAX;
+                    fprintf(stderr, "  FIRST_DECISION: B%d (image+0x%x step=%d)\n",
+                            first_decision, g_cftrace[idx].from_rva, g_cftrace[idx].step);
                 }
 
                 // Activate stack slot tracking from this point
@@ -349,22 +366,38 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
         if (g_prev_step_rip && g_prev_step_rip >= g_ss_image_base && g_prev_step_rip < g_ss_image_end) {
             uint8_t* pp = (uint8_t*)g_prev_step_rip;
             uintptr_t prev_off = g_prev_step_rip - g_ss_image_base;
-            int is_xfer = 0; uint32_t xfer_type = 0;
+            int is_xfer = 0, xfer_kind = 0, is_stub = 0;
 
-            if (pp[0] == 0xE8) { is_xfer = 1; xfer_type = 1; }      // CALL direct
-            else if (pp[0] == 0xE9) { is_xfer = 1; xfer_type = 2; }  // JMP direct
-            else if (pp[0] == 0xC3 || pp[0] == 0xC2) { is_xfer = 1; xfer_type = 3; }  // RET
+            if (pp[0] == 0xE8) {                                 // CALL direct
+                is_xfer = 1; xfer_kind = 1;
+                if (rip < g_ss_image_base || rip >= g_ss_image_end) is_stub = 1;
+            }
+            else if (pp[0] == 0xE9) { is_xfer = 1; xfer_kind = 2; }  // JMP direct
+            else if (pp[0] == 0xC3 || pp[0] == 0xC2) { is_xfer = 1; xfer_kind = 3; }  // RET
             else if (pp[0] == 0xFF) {
-                int rm = pp[1] & 7, reg = (pp[1] >> 3) & 7;
-                if (reg == 2) { is_xfer = 1; xfer_type = 1; }        // CALL indirect
-                else if (reg == 4) { is_xfer = 1; xfer_type = 2; }   // JMP indirect
+                int reg = (pp[1] >> 3) & 7;
+                if (reg == 2) { is_xfer = 1; xfer_kind = 1;            // CALL indirect
+                    if (rip < g_ss_image_base || rip >= g_ss_image_end) is_stub = 1;
+                }
+                else if (reg == 4) { is_xfer = 1; xfer_kind = 2; }     // JMP indirect
+            }
+            // Conditional branches
+            else if (pp[0] >= 0x70 && pp[0] <= 0x7F) {                // Jcc rel8
+                int8_t rel = (int8_t)pp[1];
+                is_xfer = 1; xfer_kind = (rip == g_prev_step_rip + 2 + (intptr_t)rel) ? 4 : 5;
+            }
+            else if (pp[0] == 0x0F && pp[1] >= 0x80 && pp[1] <= 0x8F) {  // Jcc rel32
+                int32_t rel = *(int32_t*)(pp + 2);
+                is_xfer = 1; xfer_kind = (rip == g_prev_step_rip + 6 + (intptr_t)rel) ? 4 : 5;
             }
 
             if (is_xfer) {
-                g_last_ctrl_xfer_from = g_prev_step_rip;
-                g_last_ctrl_xfer_to = rip;
-                g_last_ctrl_xfer_type = xfer_type;
-                g_ctrl_xfer_count++;
+                g_cftrace[g_cftrace_idx % CTRACE_MAX] = (cftrace_t){
+                    .from_rva = (uint32_t)prev_off,
+                    .to_rva = (uint32_t)((rip >= g_ss_image_base && rip < g_ss_image_end) ? rip - g_ss_image_base : 0),
+                    .kind = xfer_kind, .stub = is_stub, .step = g_post_kedereg_step
+                };
+                g_cftrace_idx++;
             }
         }
 
