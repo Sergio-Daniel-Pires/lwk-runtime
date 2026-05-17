@@ -4,19 +4,25 @@
 #include <time.h>
 
 static log_level_t g_log_level = LOG_LEVEL_DEBUG;
+static int g_log_muted = 0;
+
+static const char* level_strings[] = {
+    "\033[34mDEBUG\033[0m",
+    "\033[32mINFO\033[0m",
+    "\033[33mWARN\033[0m",
+    "\033[31mERROR\033[0m"
+};
 
 void log_set_level(log_level_t level) {
     g_log_level = level;
 }
 
-static const char* level_strings[] = {
-    "\033[34mDEBUG\033[0m", // Blue
-    "\033[32mINFO\033[0m",  // Green
-    "\033[33mWARN\033[0m",  // Yellow
-    "\033[31mERROR\033[0m"  // Red
-};
+void log_mute(int muted) {
+    g_log_muted = muted;
+}
 
 void log_internal(log_level_t level, const char* file, int line, const char* fmt, ...) {
+    if (g_log_muted) return;
     if (level < g_log_level) return;
 
     // Trace: every LOG call goes through fprintf/vfprintf (libc)

@@ -17,5 +17,6 @@ typedef enum {
 
 void log_set_level(log_level_t level);
 void log_internal(log_level_t level, const char* file, int line, const char* fmt, ...);
+void log_mute(int muted);  // 1 = suppress ALL log output (no fprintf, no TRACE_HOST_CALL)
 
 #endif

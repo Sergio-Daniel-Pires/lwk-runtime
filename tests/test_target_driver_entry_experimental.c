@@ -3682,11 +3682,11 @@ int main(void) {
     NTSTATUS status;
     int crashed = 0;
     if (sigsetjmp(g_sigjmp, 1) == 0) {
-        // Suppress LOG_INFO/LOG_WARN during driver execution to avoid
-        // self-crash from logging contaminated data through libc fprintf.
-        log_set_level(LOG_LEVEL_ERROR);
+        // Mute all LOG output during driver execution — only write() + trace_ring survive.
+        // This prevents fprintf/libc from being called with potentially contaminated data.
+        log_mute(1);
         status = driver_entry(&driver, &registry_path);
-        log_set_level(LOG_LEVEL_INFO);
+        log_mute(0);
         LOG_INFO("DriverEntry returned: 0x%08X (%s)",
                  status, ntstatus_to_string(status));
         LOG_INFO("  last stub called:   %s", runtime_trace_last_stub());
