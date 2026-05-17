@@ -151,6 +151,11 @@ static int g_post_kedereg_max = 0;  // 0 = unlimited
 static int g_post_kedereg_trace = 1;
 static int g_post_kedereg_stop_on_escape = 1;
 
+// R8 write tracking
+static uintptr_t g_last_r8 = 0;
+static uintptr_t g_prev_step_rip = 0;
+static int g_r8_writes = 0;
+
 #define RIP_TRACE_N 64
 
 static uintptr_t g_rip_trace[RIP_TRACE_N];
@@ -203,6 +208,9 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                     g_post_kedereg_step = 0;
                     g_last_in_image_rip = (uintptr_t)r[REG_RIP];
                     g_first_outside_rip = 0;
+                    g_last_r8 = (uintptr_t)r[REG_R8];
+                    g_prev_step_rip = g_bp_return_addr;
+                    g_r8_writes = 0;
 
                     const char* steps = getenv("LWK_POST_KEDEREG_STEPS");
                     g_post_kedereg_max = steps ? atoi(steps) : 0;  // 0 = unlimited
@@ -250,6 +258,83 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
         uintptr_t rsp = (uintptr_t)r[REG_RSP];
         uintptr_t img_off = (rip >= g_ss_image_base && rip < g_ss_image_end) ? rip - g_ss_image_base : ~(uintptr_t)0;
         uint8_t* p = (uint8_t*)rip;
+
+        // Track R8 writes
+        {
+            uintptr_t cur_r8 = (uintptr_t)r[REG_R8];
+            if (cur_r8 != g_last_r8) {
+                g_r8_writes++;
+                uint8_t* prev_p = (uint8_t*)g_prev_step_rip;
+                char write_desc[128] = "?";
+                uintptr_t src_ea = 0;
+                uint32_t src_class = PTR_CLASS_UNKNOWN;
+                int is_mem_load = 0;
+
+                // Decode instruction at previous RIP that wrote R8
+                // Common R8-writing instructions:
+                // REX.WR + 8B /r: mov r64, r/m64
+                // REX.WR + 8D /r: lea r64, m
+                // 45 31 C0: xor r8d, r8d
+                // 45 33 C0: xor r8d, r8d (alt)
+                // 45 29 C0: sub r8d, r8d
+                // 41 58: pop r8
+                uint8_t b0 = prev_p[0], b1 = prev_p[1], b2 = prev_p[2];
+
+                if (b0 == 0x41 && b1 == 0x58) {
+                    // pop r8
+                    snprintf(write_desc, sizeof(write_desc), "pop r8 from stack (rsp_was=0x%lx)", (unsigned long)g_prev_step_rip);
+                } else if ((b0 & 0xF8) == 0x48 && b1 == 0x8B) {
+                    // REX.W + mov r64, r/m64 — check if dest=r8 (reg=0 in MODRM)
+                    int modrm_reg = (b2 >> 3) & 7;
+                    if (modrm_reg == 0) {
+                        // Destination is r8/r8d — decode source
+                        int mod = (b2 >> 6) & 3, rm = b2 & 7;
+                        if (mod == 3) {
+                            // mov r8, reg
+                            static const char* rn[16] = {"rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi","r8","r9","r10","r11","r12","r13","r14","r15"};
+                            snprintf(write_desc, sizeof(write_desc), "mov r8, %s (value=0x%lx)", rn[rm], (unsigned long)cur_r8);
+                        } else {
+                            // mov r8, [mem]
+                            is_mem_load = 1;
+                            snprintf(write_desc, sizeof(write_desc), "mov r8, [mem:0x%lx]", (unsigned long)g_prev_step_rip);
+                        }
+                    }
+                } else if ((b0 & 0xF8) == 0x48 && b1 == 0x8D) {
+                    // REX.W + lea r64, m
+                    int modrm_reg = (b2 >> 3) & 7;
+                    if (modrm_reg == 0) {
+                        snprintf(write_desc, sizeof(write_desc), "lea r8, [mem] (ea_at=0x%lx)", (unsigned long)g_prev_step_rip);
+                    }
+                } else if (b0 == 0x45 && b1 == 0x31 && b2 == 0xC0) {
+                    snprintf(write_desc, sizeof(write_desc), "xor r8d, r8d  ← EXPLICIT ZERO");
+                } else if (b0 == 0x45 && b1 == 0x33 && b2 == 0xC0) {
+                    snprintf(write_desc, sizeof(write_desc), "xor r8d, r8d (alt) ← EXPLICIT ZERO");
+                } else if (b0 == 0x45 && b1 == 0x29 && b2 == 0xC0) {
+                    snprintf(write_desc, sizeof(write_desc), "sub r8d, r8d ← EXPLICIT ZERO");
+                } else {
+                    snprintf(write_desc, sizeof(write_desc), "R8 changed via %02x %02x %02x at image+0x%lx",
+                             b0, b1, b2, (unsigned long)(g_prev_step_rip - g_ss_image_base));
+                }
+
+                fprintf(stderr, "[R8_WRITE #%d] step=%d image+0x%lx %s old=0x%lx new=0x%lx class=%d\n",
+                        g_r8_writes, g_post_kedereg_step,
+                        (unsigned long)(g_prev_step_rip - g_ss_image_base),
+                        write_desc, (unsigned long)g_last_r8, (unsigned long)cur_r8,
+                        post_kedereg_classify_ptr(cur_r8, rsp));
+
+                if (is_mem_load && cur_r8 == 0) {
+                    fprintf(stderr, "[R8_WRITE #%d] *** R8 loaded NULL from memory at image+0x%lx ***\n",
+                            g_r8_writes, (unsigned long)(g_prev_step_rip - g_ss_image_base));
+                    fprintf(stderr, "[R8_WRITE #%d]    regs: rbx=0x%lx rcx=0x%lx rdx=0x%lx\n",
+                            g_r8_writes, (unsigned long)r[REG_RBX], (unsigned long)r[REG_RCX], (unsigned long)r[REG_RDX]);
+                    fprintf(stderr, "[R8_WRITE #%d]          rsi=0x%lx rdi=0x%lx r9=0x%lx\n",
+                            g_r8_writes, (unsigned long)r[REG_RSI], (unsigned long)r[REG_RDI], (unsigned long)r[REG_R9]);
+                }
+
+                g_last_r8 = cur_r8;
+            }
+            g_prev_step_rip = rip;
+        }
 
         // Record step to trace ring
         if (g_post_kedereg_trace) {
