@@ -4,6 +4,7 @@
 #include "driver/log.h"
 #include <string.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include "trace/trace_dfg.h"
 #include <stdarg.h>
 
@@ -251,9 +252,13 @@ int wcscat_s(uint16_t* dst, size_t dst_count, const uint16_t* src) {
     return 0;
 }
 
+__attribute__((ms_abi))
 int _snprintf_s(char* buffer, size_t sizeOfBuffer, size_t count, const char* format, ...) {
     if (!buffer || sizeOfBuffer == 0) return 22;
     if (!format) return 22;
+    write(STDERR_FILENO, "[_snprintf_s]\n", 14);
+    LOG_INFO("[_snprintf_s] CALLED buf=%p size=%zu count=%zu fmt=%p class=%s",
+             (void*)buffer, sizeOfBuffer, count, (void*)format, classify_arg((uintptr_t)format));
 
     // Diagnostic: detect truncated/host pointers
     {
@@ -281,10 +286,10 @@ int _snprintf_s(char* buffer, size_t sizeOfBuffer, size_t count, const char* for
         limit = sizeOfBuffer;
     }
 
-    va_list args;
-    va_start(args, format);
+    ms_va_list args;
+    __builtin_ms_va_start(args, format);
     int written = vsnprintf(buffer, limit, format, args);
-    va_end(args);
+    __builtin_ms_va_end(args);
 
     buffer[sizeOfBuffer - 1] = '\0';
 
