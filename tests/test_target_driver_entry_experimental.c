@@ -274,6 +274,52 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
         uintptr_t img_off = (rip >= g_ss_image_base && rip < g_ss_image_end) ? rip - g_ss_image_base : ~(uintptr_t)0;
         uint8_t* p = (uint8_t*)rip;
 
+        // Branch tracking: detect JCC taken/not-taken from previous instruction
+        if (g_prev_step_rip && g_prev_step_rip >= g_ss_image_base && g_prev_step_rip < g_ss_image_end) {
+            uint8_t* pp = (uint8_t*)g_prev_step_rip;
+            uintptr_t prev_off = g_prev_step_rip - g_ss_image_base;
+
+            // Jcc rel8: 0x70-0x7F
+            if (pp[0] >= 0x70 && pp[0] <= 0x7F) {
+                int8_t rel = (int8_t)pp[1];
+                uintptr_t fall = g_prev_step_rip + 2;
+                uintptr_t taken = g_prev_step_rip + 2 + (intptr_t)rel;
+                int was_taken = (rip == taken);
+                if (prev_off >= 0x77bd00 && prev_off <= 0x77bd60) {
+                    fprintf(stderr, "[BRANCH] image+0x%lx Jcc8 op=%02x %s -> 0x%lx (rip=0x%lx fall=0x%lx)\n",
+                            (unsigned long)prev_off, pp[0],
+                            was_taken ? "TAKEN" : "NOT_TAKEN",
+                            (unsigned long)(was_taken ? taken : fall),
+                            (unsigned long)(g_prev_step_rip + 2), (unsigned long)fall);
+                }
+            }
+            // Jcc rel32: 0F 8x
+            else if (pp[0] == 0x0F && pp[1] >= 0x80 && pp[1] <= 0x8F) {
+                int32_t rel = *(int32_t*)(pp + 2);
+                uintptr_t fall = g_prev_step_rip + 6;
+                uintptr_t taken = g_prev_step_rip + 6 + (intptr_t)rel;
+                int was_taken = (rip == taken);
+                if (prev_off >= 0x77bd00 && prev_off <= 0x77bd60) {
+                    fprintf(stderr, "[BRANCH] image+0x%lx Jcc32 op=%02x%02x %s -> 0x%lx\n",
+                            (unsigned long)prev_off, pp[0], pp[1],
+                            was_taken ? "TAKEN" : "NOT_TAKEN",
+                            (unsigned long)(was_taken ? taken : fall));
+                }
+            }
+            // JMP direct: E9
+            else if (pp[0] == 0xE9 && prev_off >= 0x77bd00 && prev_off <= 0x77bd60) {
+                int32_t rel = *(int32_t*)(pp + 1);
+                fprintf(stderr, "[BRANCH] image+0x%lx JMP -> 0x%lx\n",
+                        (unsigned long)prev_off, (unsigned long)(g_prev_step_rip + 5 + (intptr_t)rel));
+            }
+            // CALL direct: E8
+            else if (pp[0] == 0xE8 && prev_off >= 0x77bd00 && prev_off <= 0x77bd60) {
+                int32_t rel = *(int32_t*)(pp + 1);
+                fprintf(stderr, "[BRANCH] image+0x%lx CALL -> 0x%lx\n",
+                        (unsigned long)prev_off, (unsigned long)(g_prev_step_rip + 5 + (intptr_t)rel));
+            }
+        }
+
         // Track R8 writes
         {
             uintptr_t cur_r8 = (uintptr_t)r[REG_R8];
@@ -695,6 +741,17 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                             (unsigned long)(g_tracked_slot_last_write_rip - g_ss_image_base),
                             (unsigned long)g_tracked_slot_last_write_old,
                             (unsigned long)g_tracked_slot_last_write_new);
+                    // Classify the written value
+                    uint64_t wval = g_tracked_slot_last_write_new;
+                    int is_canonical = ((wval >> 47) & 1) ? ((wval >> 48) == 0xFFFF) : ((wval >> 48) == 0);
+                    fprintf(stderr, "  written_value_class: canonical=%d image=%d pool=%d stack=%d liwc=%d\n",
+                            is_canonical,
+                            (int)(wval >= g_ss_image_base && wval < g_ss_image_end),
+                            0, 0, 0);
+                    // Check relationship to register values at escape
+                    fprintf(stderr, "  regs_at_escape: rdx=0x%lx rcx=0x%lx rbx=0x%lx rdi=0x%lx\n",
+                            (unsigned long)r[REG_RDX], (unsigned long)r[REG_RCX],
+                            (unsigned long)r[REG_RBX], (unsigned long)r[REG_RDI]);
                 } else {
                     fprintf(stderr, "  *** slot was NEVER written after NULL load ***\n");
                 }
