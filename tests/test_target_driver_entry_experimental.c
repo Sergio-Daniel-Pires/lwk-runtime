@@ -171,6 +171,11 @@ static uintptr_t g_tracked_slot_last_write_rip = 0;
 static uint64_t g_tracked_slot_last_write_old = 0;
 static uint64_t g_tracked_slot_last_write_new = 0;
 
+// Block entry tracing
+static uintptr_t g_block_entry_rva = 0;
+static intptr_t  g_block_entry_slot_off = 0x160;
+static int g_block_entry_hit = 0;
+
 #define RIP_TRACE_N 64
 
 static uintptr_t g_rip_trace[RIP_TRACE_N];
@@ -227,6 +232,12 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                     g_prev_step_rip = g_bp_return_addr;
                     g_r8_writes = 0;
 
+                    const char* be = getenv("LWK_TRACE_BLOCK_ENTRY");
+                    g_block_entry_rva = be ? (uintptr_t)strtoull(be, NULL, 0) : 0;
+                    const char* so = getenv("LWK_TRACE_SLOT_OFFSET");
+                    g_block_entry_slot_off = so ? (intptr_t)strtoull(so, NULL, 0) : 0x160;
+                    g_block_entry_hit = 0;
+
                     const char* steps = getenv("LWK_POST_KEDEREG_STEPS");
                     g_post_kedereg_max = steps ? atoi(steps) : 0;  // 0 = unlimited
                     const char* soe = getenv("LWK_POST_KEDEREG_STOP_ON_ESCAPE");
@@ -273,6 +284,47 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
         uintptr_t rsp = (uintptr_t)r[REG_RSP];
         uintptr_t img_off = (rip >= g_ss_image_base && rip < g_ss_image_end) ? rip - g_ss_image_base : ~(uintptr_t)0;
         uint8_t* p = (uint8_t*)rip;
+
+        // Block entry detection: trace when RIP enters the target block
+        if (g_block_entry_rva && !g_block_entry_hit && rip >= g_ss_image_base && rip < g_ss_image_end) {
+            uintptr_t rva = rip - g_ss_image_base;
+            if (rva == g_block_entry_rva) {
+                g_block_entry_hit = 1;
+                uintptr_t rsp = (uintptr_t)r[REG_RSP];
+                uintptr_t slot_ea = rsp + g_block_entry_slot_off;
+                uint64_t slot_val = (slot_ea >= 0x1000) ? *(volatile uint64_t*)slot_ea : 0;
+                uintptr_t from = g_prev_step_rip;
+                uintptr_t from_off = (from >= g_ss_image_base && from < g_ss_image_end) ? from - g_ss_image_base : 0;
+
+                fprintf(stderr, "[BLOCK_ENTRY] image+0x%lx  from=image+0x%lx\n",
+                        (unsigned long)rva, (unsigned long)from_off);
+                fprintf(stderr, "  rsp=0x%lx\n", (unsigned long)rsp);
+                fprintf(stderr, "  slot_ea=0x%lx  slot_off=0x%lx\n",
+                        (unsigned long)slot_ea, (unsigned long)g_block_entry_slot_off);
+                fprintf(stderr, "  slot_value=0x%016lx\n", (unsigned long)slot_val);
+                fprintf(stderr, "  regs: rax=0x%lx rbx=0x%lx rcx=0x%lx rdx=0x%lx\n",
+                        (unsigned long)r[REG_RAX], (unsigned long)r[REG_RBX],
+                        (unsigned long)r[REG_RCX], (unsigned long)r[REG_RDX]);
+                fprintf(stderr, "        rdi=0x%lx rsi=0x%lx rbp=0x%lx r8=0x%lx\n",
+                        (unsigned long)r[REG_RDI], (unsigned long)r[REG_RSI],
+                        (unsigned long)r[REG_RBP], (unsigned long)r[REG_R8]);
+                // Stack dump around the slot
+                fprintf(stderr, "  stack_dump [rsp+0x120..rsp+0x180]:\n");
+                for (intptr_t d = 0x120; d <= 0x180; d += 8) {
+                    uint64_t* sp = (uint64_t*)(rsp + d);
+                    fprintf(stderr, "    rsp+0x%03lx: 0x%016lx%s\n", (unsigned long)d, (unsigned long)*sp,
+                            (d == g_block_entry_slot_off) ? "  <-- slot" : "");
+                }
+
+                // Activate stack slot tracking from this point
+                g_tracked_slot_ea = slot_ea;
+                g_tracked_slot_last_val = slot_val;
+                g_tracked_slot_active = 1;
+                g_tracked_slot_rsp_delta = g_block_entry_slot_off;
+                g_tracked_slot_rbp_delta = (intptr_t)(slot_ea - (uintptr_t)r[REG_RBP]);
+                g_tracked_slot_writes = 0;
+            }
+        }
 
         // Branch tracking: detect JCC taken/not-taken from previous instruction
         if (g_prev_step_rip && g_prev_step_rip >= g_ss_image_base && g_prev_step_rip < g_ss_image_end) {
@@ -668,6 +720,13 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                     fprintf(stderr, "  last_mov_r8_mem at image+0x%lx\n", (unsigned long)(load_rip - g_ss_image_base));
                     fprintf(stderr, "  slot_ea=0x%lx\n", (unsigned long)slot_ea);
                     fprintf(stderr, "  slot_current_qword=0x%016lx\n", (unsigned long)slot_val);
+
+                    if (g_block_entry_hit) {
+                        fprintf(stderr, "  block_entry_hit=yes  from=image+0x%lx\n",
+                                (unsigned long)(g_prev_step_rip >= g_ss_image_base && g_prev_step_rip < g_ss_image_end ? g_prev_step_rip - g_ss_image_base : 0));
+                    } else {
+                        fprintf(stderr, "  block_entry_hit=no  (BLOCK_ENTRY not captured - block entered before single-step window)\n");
+                    }
 
                     int in_image = (slot_ea >= g_ss_image_base && slot_ea < g_ss_image_end);
                     if (in_image) {
