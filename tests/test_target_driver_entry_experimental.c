@@ -189,6 +189,17 @@ typedef struct {
 static cftrace_t g_cftrace[CTRACE_MAX];
 static int g_cftrace_idx = 0;
 
+// Flag-writer + instruction trace for JCC analysis
+#define INSTRACE_N 16
+static uintptr_t g_instr_rip[INSTRACE_N];
+static uint64_t  g_instr_bytes[INSTRACE_N];  // first 8 bytes
+static int g_instr_idx = 0;
+static uintptr_t g_last_flag_writer_rip = 0;
+static uint64_t  g_last_flag_writer_bytes = 0;
+static uintptr_t g_last_flag_writer_ea = 0;
+static uint64_t  g_last_flag_writer_src_val = 0;
+static uint64_t  g_last_flag_writer_dst_val = 0;
+
 #define RIP_TRACE_N 64
 
 static uintptr_t g_rip_trace[RIP_TRACE_N];
@@ -399,12 +410,54 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                 };
                 g_cftrace_idx++;
             }
+
+            // Track flag-modifying instructions
+            int is_flag_mod = 0;
+            uintptr_t fw_ea = 0;
+            uint64_t fw_src = 0, fw_dst = 0;
+            uint8_t b = pp[0];
+            if (b == 0x3B || b == 0x3D || b == 0x39 || b == 0x3A) is_flag_mod = 1;  // CMP
+            else if (b == 0x85 || b == 0x84) is_flag_mod = 1;  // TEST
+            else if (b == 0x2B || b == 0x2D) is_flag_mod = 1;  // SUB
+            else if (b == 0x03 || b == 0x05) is_flag_mod = 1;  // ADD
+            else if (b == 0x23 || b == 0x25) is_flag_mod = 1;  // AND
+            else if (b == 0x0B || b == 0x0D) is_flag_mod = 1;  // OR
+            else if (b == 0x33 || b == 0x35) is_flag_mod = 1;  // XOR
+            else if (b == 0xFF && pp[1] == 0xC0) is_flag_mod = 1;  // INC (FF C0+)
+            else if (b == 0xFF && pp[1] == 0xC8) is_flag_mod = 1;  // DEC (FF C8+)
+
+            if (is_flag_mod) {
+                g_last_flag_writer_rip = g_prev_step_rip;
+                g_last_flag_writer_bytes = *(uint64_t*)pp;
+                // Try to resolve memory operand values if applicable
+                int mod = (pp[1] >> 6) & 3;
+                if (mod != 3 && pp[1] != 0) {
+                    // Memory operand present — save EA and value at that EA
+                    // Simplify: just note it's a memory operand
+                    g_last_flag_writer_ea = 0;
+                    g_last_flag_writer_src_val = 0;
+                    g_last_flag_writer_dst_val = 0;
+                }
+            }
+        }
+
+        // Save instruction bytes for trace
+        {
+            int i = g_instr_idx++ % INSTRACE_N;
+            g_instr_rip[i] = rip;
+            g_instr_bytes[i] = *(uint64_t*)p;
         }
 
         // Branch tracking: detect JCC taken/not-taken from previous instruction
         if (g_prev_step_rip && g_prev_step_rip >= g_ss_image_base && g_prev_step_rip < g_ss_image_end) {
             uint8_t* pp = (uint8_t*)g_prev_step_rip;
             uintptr_t prev_off = g_prev_step_rip - g_ss_image_base;
+
+            // Raw debug: print any step at the decision point
+            if (prev_off == 0x77ae79) {
+                fprintf(stderr, "[JCC_RAW] g_prev_step_rip=image+0x77ae79 bytes=%02x%02x%02x rip=image+0x%lx\n",
+                        pp[0], pp[1], pp[2], (unsigned long)(rip - g_ss_image_base));
+            }
 
             // Jcc rel8: 0x70-0x7F
             if (pp[0] >= 0x70 && pp[0] <= 0x7F) {
@@ -419,6 +472,70 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                             (unsigned long)(was_taken ? taken : fall),
                             (unsigned long)(g_prev_step_rip + 2), (unsigned long)fall);
                 }
+
+                // Full JCC analysis for the known decision point
+                if (prev_off == 0x77ae79) {
+                    uint64_t efl = (uint64_t)r[REG_EFL];
+                    int zf = (efl >> 6) & 1, sf = (efl >> 7) & 1, of = (efl >> 11) & 1;
+                    int cf = efl & 1, pf = (efl >> 2) & 1, af = (efl >> 4) & 1;
+
+                    static const char* jcc_mn[16] = { "JO","JNO","JB","JAE","JE","JNE","JBE","JA","JS","JNS","JP","JNP","JL","JGE","JLE","JG" };
+                    const char* mn = (pp[0] >= 0x70 && pp[0] <= 0x7F) ? jcc_mn[pp[0] & 0xF] : "?";
+
+                    fprintf(stderr, "\n=== FIRST_DECISION ANALYSIS ===\n");
+                    fprintf(stderr, "rip=image+0x%lx\n", (unsigned long)prev_off);
+                    fprintf(stderr, "instr=%s (%02x)\n", mn, pp[0]);
+                    fprintf(stderr, "taken=%s\n", was_taken ? "YES" : "NO");
+                    fprintf(stderr, "target=image+0x%lx\n", (unsigned long)(taken - g_ss_image_base));
+                    fprintf(stderr, "fallthrough=image+0x%lx\n", (unsigned long)(fall - g_ss_image_base));
+                    fprintf(stderr, "\nFLAGS: CF=%d ZF=%d SF=%d OF=%d PF=%d AF=%d\n", cf, zf, sf, of, pf, af);
+                    fprintf(stderr, "EFL: 0x%lx\n", (unsigned long)efl);
+                    fprintf(stderr, "\nREGS:\n");
+                    fprintf(stderr, "  rax=0x%lx rbx=0x%lx rcx=0x%lx rdx=0x%lx\n",
+                            (unsigned long)r[REG_RAX], (unsigned long)r[REG_RBX],
+                            (unsigned long)r[REG_RCX], (unsigned long)r[REG_RDX]);
+                    fprintf(stderr, "  rdi=0x%lx rsi=0x%lx r8=0x%lx r9=0x%lx\n",
+                            (unsigned long)r[REG_RDI], (unsigned long)r[REG_RSI],
+                            (unsigned long)r[REG_R8], (unsigned long)r[REG_R9]);
+                    fprintf(stderr, "  r10=0x%lx r11=0x%lx r12=0x%lx r13=0x%lx\n",
+                            (unsigned long)r[REG_R10], (unsigned long)r[REG_R11],
+                            (unsigned long)r[REG_R12], (unsigned long)r[REG_R13]);
+                    fprintf(stderr, "  r14=0x%lx r15=0x%lx rsp=0x%lx rbp=0x%lx\n",
+                            (unsigned long)r[REG_R14], (unsigned long)r[REG_R15],
+                            (unsigned long)r[REG_RSP], (unsigned long)r[REG_RBP]);
+
+                    fprintf(stderr, "\nLAST_FLAG_WRITER:\n");
+                    if (g_last_flag_writer_rip) {
+                        uintptr_t fwoff = g_last_flag_writer_rip - g_ss_image_base;
+                        uint8_t* fwb = (uint8_t*)g_last_flag_writer_rip;
+                        fprintf(stderr, "  rip=image+0x%lx\n", (unsigned long)fwoff);
+                        fprintf(stderr, "  bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+                                fwb[0], fwb[1], fwb[2], fwb[3], fwb[4], fwb[5], fwb[6], fwb[7]);
+                        // Decode CMP/TEST operand
+                        if (fwb[0] == 0x3B || fwb[0] == 0x3D || fwb[0] == 0x39) {
+                            fprintf(stderr, "  mnemonic=CMP\n");
+                        } else if (fwb[0] == 0x85 || fwb[0] == 0x84) {
+                            fprintf(stderr, "  mnemonic=TEST\n");
+                        } else if (fwb[0] == 0x2B || fwb[0] == 0x2D) {
+                            fprintf(stderr, "  mnemonic=SUB\n");
+                        } else if (fwb[0] == 0x33 || fwb[0] == 0x35) {
+                            fprintf(stderr, "  mnemonic=XOR\n");
+                        }
+                    } else {
+                        fprintf(stderr, "  none detected in window (flags set before KEDEREG_RET?)\n");
+                    }
+
+                    fprintf(stderr, "\nLAST_INSTRUCTIONS:\n");
+                    int icount = (g_instr_idx < INSTRACE_N) ? g_instr_idx : INSTRACE_N;
+                    for (int ii = 0; ii < icount && ii < 12; ii++) {
+                        int id = (g_instr_idx - 1 - ii + INSTRACE_N * 2) % INSTRACE_N;
+                        uintptr_t io = g_instr_rip[id] - g_ss_image_base;
+                        uint8_t* ib = (uint8_t*)&g_instr_bytes[id];
+                        fprintf(stderr, "  image+0x%lx  %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                                (unsigned long)io, ib[0], ib[1], ib[2], ib[3], ib[4], ib[5], ib[6], ib[7]);
+                    }
+                    fprintf(stderr, "=== END ANALYSIS ===\n\n");
+                }
             }
             // Jcc rel32: 0F 8x
             else if (pp[0] == 0x0F && pp[1] >= 0x80 && pp[1] <= 0x8F) {
@@ -431,6 +548,42 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                             (unsigned long)prev_off, pp[0], pp[1],
                             was_taken ? "TAKEN" : "NOT_TAKEN",
                             (unsigned long)(was_taken ? taken : fall));
+                }
+                // Common JCC analysis for decision point
+                if (prev_off == 0x77ae79) {
+                    uint64_t efl = (uint64_t)r[REG_EFL];
+                    int zf = (efl >> 6) & 1, sf = (efl >> 7) & 1, of = (efl >> 11) & 1;
+                    int cf = efl & 1, pf = (efl >> 2) & 1, af = (efl >> 4) & 1;
+                    static const char* jcc32_mn[16] = { "JO","JNO","JB","JAE","JE","JNE","JBE","JA","JS","JNS","JP","JNP","JL","JGE","JLE","JG" };
+                    const char* mn = jcc32_mn[pp[1] & 0xF];
+                    fprintf(stderr, "\n=== FIRST_DECISION ANALYSIS ===\n");
+                    fprintf(stderr, "rip=image+0x%lx\n", (unsigned long)prev_off);
+                    fprintf(stderr, "instr=%s (0F %02x rel32) bytes=%02x%02x%02x%02x%02x%02x\n", mn, pp[1],
+                            pp[0],pp[1],pp[2],pp[3],pp[4],pp[5]);
+                    fprintf(stderr, "taken=%s\n", was_taken ? "YES" : "NO");
+                    fprintf(stderr, "target=image+0x%lx\n", (unsigned long)(taken - g_ss_image_base));
+                    fprintf(stderr, "fallthrough=image+0x%lx\n", (unsigned long)(fall - g_ss_image_base));
+                    fprintf(stderr, "\nFLAGS: CF=%d ZF=%d SF=%d OF=%d PF=%d AF=%d\n", cf, zf, sf, of, pf, af);
+                    fprintf(stderr, "EFL: 0x%lx\n", (unsigned long)efl);
+                    fprintf(stderr, "\nREGS: rax=0x%lx rbx=0x%lx rcx=0x%lx rdx=0x%lx\n",
+                            (unsigned long)r[REG_RAX], (unsigned long)r[REG_RBX], (unsigned long)r[REG_RCX], (unsigned long)r[REG_RDX]);
+                    fprintf(stderr, "      rdi=0x%lx rsi=0x%lx r8=0x%lx r9=0x%lx rsp=0x%lx rbp=0x%lx\n",
+                            (unsigned long)r[REG_RDI], (unsigned long)r[REG_RSI], (unsigned long)r[REG_R8], (unsigned long)r[REG_R9],
+                            (unsigned long)r[REG_RSP], (unsigned long)r[REG_RBP]);
+                    fprintf(stderr, "\nLAST_FLAG_WRITER: rip=image+0x%lx bytes=%02x%02x%02x%02x\n",
+                            (unsigned long)(g_last_flag_writer_rip ? g_last_flag_writer_rip - g_ss_image_base : 0),
+                            (unsigned)(g_last_flag_writer_bytes & 0xFF), (unsigned)((g_last_flag_writer_bytes>>8) & 0xFF),
+                            (unsigned)((g_last_flag_writer_bytes>>16) & 0xFF), (unsigned)((g_last_flag_writer_bytes>>24) & 0xFF));
+                    fprintf(stderr, "LAST_INSTRUCTIONS:\n");
+                    int icount = (g_instr_idx < INSTRACE_N) ? g_instr_idx : INSTRACE_N;
+                    for (int ii = 0; ii < icount && ii < 10; ii++) {
+                        int id = (g_instr_idx - 1 - ii + INSTRACE_N * 2) % INSTRACE_N;
+                        uintptr_t io = g_instr_rip[id] - g_ss_image_base;
+                        uint8_t* ib = (uint8_t*)&g_instr_bytes[id];
+                        fprintf(stderr, "  image+0x%lx  %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                                (unsigned long)io, ib[0], ib[1], ib[2], ib[3], ib[4], ib[5], ib[6], ib[7]);
+                    }
+                    fprintf(stderr, "=== END ANALYSIS ===\n\n");
                 }
             }
             // JMP direct: E9
