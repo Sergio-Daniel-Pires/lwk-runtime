@@ -1008,6 +1008,10 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                 g_last_rax_write_new = cur_rax;
                 uint8_t* pp = (uint8_t*)g_prev_step_rip;
                 char desc[64] = "?";
+                uint32_t old_eax = (uint32_t)g_last_rax, cur_eax = (uint32_t)cur_rax;
+                int eax_only = (uint32_t)(g_last_rax >> 32) == (uint32_t)(cur_rax >> 32);  // upper 32 unchanged?
+                int ax_only   = (uint16_t)g_last_rax == (uint16_t)cur_rax;
+
                 if (pp[0] == 0x48 && pp[1] == 0x8B) { int reg = (pp[2]>>3)&7; int rm = pp[2]&7;
                     if (reg == 0) snprintf(desc, sizeof(desc), "mov rax,%s", (const char*[]){"rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi"}[rm]);
                     else if (reg == 0 && (rm==4||rm==5)) snprintf(desc, sizeof(desc), "mov rax,[mem]");
@@ -1018,25 +1022,29 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                 else if (pp[0] == 0x48 && pp[1] == 0xF7 && pp[2] == 0xD0) snprintf(desc, sizeof(desc), "not rax");
                 else if (pp[0] == 0x58) snprintf(desc, sizeof(desc), "pop rax");
                 else if (pp[0] == 0x50) snprintf(desc, sizeof(desc), "push rax");
+                // EAX writes (32-bit, zero-extend to RAX)
+                else if (pp[0] == 0xB8) snprintf(desc, sizeof(desc), "mov eax,0x%x", *(uint32_t*)(pp+1));
+                else if (pp[0] == 0x66 && pp[1] == 0xB8) snprintf(desc, sizeof(desc), "mov ax,0x%x", *(uint16_t*)(pp+2));
+                else if (pp[0] == 0x31 && pp[1] == 0xC0) snprintf(desc, sizeof(desc), "xor eax,eax");
                 else snprintf(desc, sizeof(desc), "%02x%02x%02x", pp[0], pp[1], pp[2]);
+
                 snprintf(g_last_rax_desc, sizeof(g_last_rax_desc), "%s image+0x%lx old=0x%lx new=0x%lx class=%d",
                     desc, (unsigned long)(g_prev_step_rip - g_ss_image_base),
                     (unsigned long)g_last_rax, (unsigned long)cur_rax,
                     post_kedereg_classify_ptr(cur_rax, (uintptr_t)r[REG_RSP]));
-                // Trigger on 0xC0000365 regardless of address range
-                if ((uint32_t)cur_rax == 0xC0000365) {
-                    fprintf(stderr, "[RAX_0xC0000365] step=%d image+0x%lx %s\n",
-                            g_post_kedereg_step, (unsigned long)(g_prev_step_rip - g_ss_image_base),
-                            g_last_rax_desc);
-                    uint8_t* rp = (uint8_t*)g_prev_step_rip;
-                    fprintf(stderr, "  rip_bytes: %02x %02x %02x %02x %02x %02x %02x %02x\n",
-                            rp[0], rp[1], rp[2], rp[3], rp[4], rp[5], rp[6], rp[7]);
-                    fprintf(stderr, "  regs: rbx=0x%lx rcx=0x%lx rdx=0x%lx rdi=0x%lx rsi=0x%lx\n",
-                            (unsigned long)r[REG_RBX], (unsigned long)r[REG_RCX], (unsigned long)r[REG_RDX],
-                            (unsigned long)r[REG_RDI], (unsigned long)r[REG_RSI]);
-                    g_post_kedereg_active = 0;  // stop window
+
+                // Micro-window trace: capture all RAX changes near 0x779ce0-0x779d00
+                uintptr_t off = g_prev_step_rip - g_ss_image_base;
+                if (off >= 0x779ce0 && off <= 0x779d00) {
+                    fprintf(stderr, "[RAX_MICRO] step=%d %s eax_only=%d ax_only=%d\n",
+                            g_post_kedereg_step, g_last_rax_desc, eax_only, ax_only);
+                    if (eax_only && cur_eax == 0xC0000365) {
+                        fprintf(stderr, "[RAX_MICRO] *** EAX=0xC0000365 with zero-extend at image+0x%lx ***\n", off);
+                        uint8_t* rp = pp;
+                        fprintf(stderr, "  bytes: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                                rp[0], rp[1], rp[2], rp[3], rp[4], rp[5], rp[6], rp[7]);
+                    }
                 }
-                if (((g_prev_step_rip - g_ss_image_base) >= 0x77bd00 && (g_prev_step_rip - g_ss_image_base) <= 0x77bd60))
                     fprintf(stderr, "[RAX_WRITE #%d] step=%d %s\n", g_rax_writes, g_post_kedereg_step, g_last_rax_desc);
                 g_last_rax = cur_rax;
             }
