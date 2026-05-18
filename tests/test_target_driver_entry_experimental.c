@@ -933,6 +933,15 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
         // Detect escape: RIP outside image
         int in_image = (rip >= g_ss_image_base && rip < g_ss_image_end);
         if (!in_image) {
+            // If RIP is in a known symbol (stub/libc), it's not a real escape
+            if (rip > 0x10000) {
+                Dl_info stub_info;
+                if (dladdr((void*)rip, &stub_info) && stub_info.dli_fname) {
+                    // Inside stub/libc code — skip, let single-step continue
+                    g_last_in_image_rip = rip;
+                    return;
+                }
+            }
             g_first_outside_rip = rip;
             uint32_t esc_kind = ESCAPE_VIA_OTHER;
             uint8_t prev_op = 0;
@@ -956,10 +965,8 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                             (unsigned long)rip,
                             info.dli_sname ? info.dli_sname : "?",
                             info.dli_fname ? info.dli_fname : "?");
-                    // Keep track of last in-image RIP but don't disable window
-                    // The stub will run and may call back into more stubs
-                    g_post_kedereg_step++;
-                    r[REG_EFL] &= ~0x100ULL;  // disable single-step while in stub
+                    // Don't disable TF — let single-step continue through stub code
+                    // But set flag so we know we're in a stub (skip false ESCAPE)
                     return;
                 }
             }
