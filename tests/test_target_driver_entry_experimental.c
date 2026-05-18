@@ -936,12 +936,32 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
             g_first_outside_rip = rip;
             uint32_t esc_kind = ESCAPE_VIA_OTHER;
             uint8_t prev_op = 0;
+            int is_stub_dispatch = 0;
             if (g_last_in_image_rip >= g_ss_image_base && g_last_in_image_rip < g_ss_image_end) {
                 prev_op = *(uint8_t*)g_last_in_image_rip;
-                if (prev_op == 0xE8) esc_kind = ESCAPE_VIA_CALL;
+                if (prev_op == 0xE8) { esc_kind = ESCAPE_VIA_CALL; is_stub_dispatch = 1; }
                 else if (prev_op == 0xE9) esc_kind = ESCAPE_VIA_JMP;
                 else if (prev_op == 0xC3 || prev_op == 0xC2) esc_kind = ESCAPE_VIA_RET;
-                else if (prev_op == 0xFF) esc_kind = ESCAPE_VIA_INDIR;
+                else if (prev_op == 0xFF) { esc_kind = ESCAPE_VIA_INDIR; is_stub_dispatch = 1; }
+                else if (prev_op == 0x0F && (*(uint8_t*)(g_last_in_image_rip+1) & 1) == 0) esc_kind = ESCAPE_VIA_INDIR;
+            }
+
+            // Legitimate stub dispatch? (CALL or indirect that targets test binary/libc)
+            if (is_stub_dispatch && rip > 0x10000) {
+                Dl_info info;
+                if (dladdr((void*)rip, &info)) {
+                    fprintf(stderr, "[POST_KEDEREG_STUB_CALL] step=%d last_img=image+0x%lx -> 0x%lx %s (%s)\n",
+                            g_post_kedereg_step,
+                            (unsigned long)(g_last_in_image_rip >= g_ss_image_base ? g_last_in_image_rip - g_ss_image_base : 0),
+                            (unsigned long)rip,
+                            info.dli_sname ? info.dli_sname : "?",
+                            info.dli_fname ? info.dli_fname : "?");
+                    // Keep track of last in-image RIP but don't disable window
+                    // The stub will run and may call back into more stubs
+                    g_post_kedereg_step++;
+                    r[REG_EFL] &= ~0x100ULL;  // disable single-step while in stub
+                    return;
+                }
             }
 
             trace_ring_put(TRACE_ESCAPE, 0,
@@ -1084,6 +1104,15 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                 (uint64_t)target, (uint64_t)rip, (uint64_t)ea, (uint64_t)(base_reg >= 0 ? r[base_reg] : 0), 0, 0);
 
             if (g_post_kedereg_stop_on_escape && tclass != PTR_CLASS_IMAGE) {
+                // Allow legitimate IAT/stub targets (resolved imports, stub calls)
+                int is_iat_dispatch = 0;
+                if (ea >= g_ss_image_base && ea < g_ss_image_end) {
+                    // EA is in-image — this is an IAT read. The target value is a resolved stub pointer.
+                    is_iat_dispatch = 1;
+                }
+                if (target >= 0x550000000000ULL && target < 0x560000000000ULL) is_iat_dispatch = 1;
+                if (target >= 0x7f0000000000ULL && target < 0x800000000000ULL) is_iat_dispatch = 1;
+                if (!is_iat_dispatch) {
                 fprintf(stderr, "[POST_KEDEREG_ESCAPE]\n");
                 fprintf(stderr, "  from=image+0x%lx\n", (unsigned long)img_off);
                 fprintf(stderr, "  instr=\"%s\"\n", instr_desc[0] ? instr_desc : reg_or_mem);
@@ -1284,6 +1313,7 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                 return;
             }
         }
+        }  // close INDIRECT handler
 
         // Track writes to the stack slot that fed NULL to R8
         if (g_tracked_slot_active && g_tracked_slot_ea >= 0x1000) {
