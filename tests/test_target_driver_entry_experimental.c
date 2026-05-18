@@ -5083,73 +5083,35 @@ int main(void) {
         runtime_crt_set_libc_allowed(1);
         log_mute(0);
 
-        if (getenv("LWK_MINIMAL_CRASH")) {
-            write(STDERR_FILENO, "\nOK: driver returned status=", 28);
-            uint64_t st = (uint64_t)(uint32_t)status; char sb[16]; int si = 0;
-            do { sb[si++] = "0123456789abcdef"[st & 0xF]; st >>= 4; } while (st);
-            while (si > 0) write(STDERR_FILENO, &sb[--si], 1);
-            write(STDERR_FILENO, "\n", 1);
-            _exit(0);
+        // 100% signal-safe success output: no snprintf, pure write()
+        {
+            const char* ns = ntstatus_to_string((uint32_t)status);
+            write(STDERR_FILENO, "OK status=", 10);
+            // Manual hex: 8 digits
+            uint32_t s = (uint32_t)status; char hx[9]; hx[8] = 0;
+            for (int i = 7; i >= 0; i--) { hx[i] = "0123456789ABCDEF"[s & 0xF]; s >>= 4; }
+            write(STDERR_FILENO, hx, 8);
+            write(STDERR_FILENO, " (", 2);
+            size_t nl = 0; while (ns[nl]) nl++;
+            write(STDERR_FILENO, ns, nl);
+            write(STDERR_FILENO, ")\n", 2);
         }
 
-        if (getenv("LWK_EXIT_AFTER_DRIVERENTRY")) {
-            fprintf(stderr, "DriverEntry returned: 0x%08X (%s) — exiting immediately\n",
-                    status, ntstatus_to_string(status));
-            _exit(0);
+        if (getenv("LWK_VERBOSE_SUCCESS")) {
+            fprintf(stderr, "  last stub called:   %s\n", runtime_trace_last_stub());
+            fprintf(stderr, "  last failure stub:  %s\n", runtime_trace_last_failure_stub());
+            fprintf(stderr, "  last failure status: 0x%08X\n", runtime_trace_last_failure_status());
         }
-
-        if (getenv("LWK_EXIT_AFTER_DRIVERENTRY")) {
-            fprintf(stderr, "DriverEntry returned: 0x%08X (%s) — exiting immediately\n",
-                    status, ntstatus_to_string(status));
-            _exit(0);
-        }
-
-        fprintf(stderr, "DriverEntry returned: 0x%08X (%s)\n",
-                status, ntstatus_to_string(status));
-        fprintf(stderr, "  last stub called:   %s\n", runtime_trace_last_stub());
-        fprintf(stderr, "  last failure stub:  %s\n", runtime_trace_last_failure_stub());
-        fprintf(stderr, "  last failure status: 0x%08X\n", runtime_trace_last_failure_status());
 
         trace_ring_dump(64);
     } else {
-        // Minimal crash handler: pure write(), no fprintf, no backtrace_symbols, no LOG_ERROR
-        if (getenv("LWK_MINIMAL_CRASH")) {
-            write(STDERR_FILENO, "\nCRASH: rip=0x", 14);
-            // Signal-safe hex for rip
-            uint64_t v = g_crash_info.Rip; char hb[17]; int hi = 16; hb[hi--] = 0;
-            if (v == 0) hb[hi--] = '0';
-            else while (v) { hb[hi--] = "0123456789abcdef"[v & 0xF]; v >>= 4; }
-            write(STDERR_FILENO, hb + hi + 1, 16 - hi);
-            write(STDERR_FILENO, " fault=0x", 9);
-            v = (uintptr_t)g_crash_info.FaultAddress; hi = 16;
-            if (v == 0) hb[hi--] = '0';
-            else while (v) { hb[hi--] = "0123456789abcdef"[v & 0xF]; v >>= 4; }
-            write(STDERR_FILENO, hb + hi + 1, 16 - hi);
-            write(STDERR_FILENO, " sig=", 5);
-            hb[0] = '0' + (g_crash_info.Signal % 10); hb[1] = '\n'; write(STDERR_FILENO, hb, 2);
-            // Dump regs
-            static const char* rn[] = {"\n  rip=0x","\n  rsp=0x","\n  rbp=0x","\n  rax=0x","\n  rbx=0x","\n  rcx=0x","\n  rdx=0x"};
-            uintptr_t rv[] = {g_crash_info.Rip, g_crash_info.Rsp, g_crash_info.Rbp,
-                              g_crash_info.Rax, g_crash_info.Rbx, g_crash_info.Rcx, g_crash_info.Rdx};
-            for (int ri = 0; ri < 7; ri++) {
-                write(STDERR_FILENO, rn[ri], 9);
-                v = rv[ri]; hi = 16;
-                if (v == 0) hb[hi--] = '0';
-                else while (v) { hb[hi--] = "0123456789abcdef"[v & 0xF]; v >>= 4; }
-                write(STDERR_FILENO, hb + hi + 1, 16 - hi);
-            }
-            write(STDERR_FILENO, "\n", 1);
+        // Crash handler: verbose LOG_ERROR behind LWK_CRASH_VERBOSE, pure write() by default
+        if (!getenv("LWK_CRASH_VERBOSE")) {
+            write(STDERR_FILENO, "\nCRASH: signal=", 15);
+            char sb[2]; sb[0] = '0' + (g_crash_info.Signal % 10); sb[1] = '\n';
+            write(STDERR_FILENO, sb, 2);
             _exit(139);
         }
-
-        // Normal crash handler continues below
-        // Save original RIP from driver crash BEFORE any LOG_ERROR corrupts it
-        uintptr_t original_rip = g_crash_info.Rip;
-        uintptr_t original_fault = (uintptr_t)g_crash_info.FaultAddress;
-        write(STDERR_FILENO, "\n=== ORIGINAL_CRASH (inside driver_entry) ===\n", 46);
-        char obuf[256];
-        int olen = snprintf(obuf, sizeof(obuf), "  rip=0x%lx  fault_addr=0x%lx\n", original_rip, original_fault);
-        write(STDERR_FILENO, obuf, olen);
 
         g_bt_count = getenv("LWK_NO_BACKTRACE") ? 0 : backtrace(g_bt_frames, BT_MAX);
         uintptr_t base = (uintptr_t)img.base_address;
