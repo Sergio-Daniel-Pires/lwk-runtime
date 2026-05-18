@@ -20,6 +20,9 @@ int    runtime_strncmp_safe(const char* a, const char* b, size_t n);
 char*  runtime_strchr_safe(const char* s, int c);
 int    runtime_vsnprintf_safe(char* buf, size_t sz, const char* fmt, va_list args);
 
+// Control libc usage: 0 = no libc during driver_entry (manual loops only)
+void   runtime_crt_set_libc_allowed(int allowed);
+
 #ifdef __cplusplus
 }
 #endif

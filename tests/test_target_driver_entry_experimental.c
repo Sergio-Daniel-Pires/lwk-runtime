@@ -14,6 +14,7 @@
 #include "nt/runtime_event_trace.h"
 #include "nt/trace_ring.h"
 #include "nt/pointer_provenance.h"
+#include "nt/runtime_crt_isolated.h"
 #include "nt/data_exports.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -5076,8 +5077,20 @@ int main(void) {
         // Mute all LOG output during driver execution — only write() + trace_ring survive.
         // This prevents fprintf/libc from being called with potentially contaminated data.
         log_mute(1);
-        status = driver_entry(&driver, &registry_path);
+        if (getenv("LWK_NO_LIBC_DURING_DRIVERENTRY"))
+            runtime_crt_set_libc_allowed(0);
+        status = getenv("LWK_SKIP_DRIVERENTRY") ? 0 : driver_entry(&driver, &registry_path);
+        runtime_crt_set_libc_allowed(1);
         log_mute(0);
+
+        if (getenv("LWK_MINIMAL_CRASH")) {
+            write(STDERR_FILENO, "\nOK: driver returned status=", 28);
+            uint64_t st = (uint64_t)(uint32_t)status; char sb[16]; int si = 0;
+            do { sb[si++] = "0123456789abcdef"[st & 0xF]; st >>= 4; } while (st);
+            while (si > 0) write(STDERR_FILENO, &sb[--si], 1);
+            write(STDERR_FILENO, "\n", 1);
+            _exit(0);
+        }
 
         if (getenv("LWK_EXIT_AFTER_DRIVERENTRY")) {
             fprintf(stderr, "DriverEntry returned: 0x%08X (%s) — exiting immediately\n",
