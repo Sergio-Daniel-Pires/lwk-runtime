@@ -4599,6 +4599,20 @@ int main(void) {
     g_singlestep_skip_first = 1;
     g_singlestep_count = 0;
 
+    // === Experimental branch patch ===
+    const char* jno_patch = getenv("LWK_PATCH_JNO_77AE79");
+    if (jno_patch && !strcmp(jno_patch, "fallthrough")) {
+        uint8_t* code = (uint8_t*)img.base_address + 0x77ae79;
+        uintptr_t page = (uintptr_t)code & ~0xFFFULL;
+        mprotect((void*)page, 0x1000, PROT_READ|PROT_WRITE|PROT_EXEC);
+        uint8_t orig[6]; memcpy(orig, code, 6);
+        memset(code, 0x90, 6);  // NOP the JNO (6 bytes)
+        mprotect((void*)page, 0x1000, PROT_READ|PROT_EXEC);
+        fprintf(stderr, "[PATCH] JNO at image+0x77ae79 NOPped (was %02x%02x%02x%02x%02x%02x → NOP6)\n",
+                orig[0],orig[1],orig[2],orig[3],orig[4],orig[5]);
+        fprintf(stderr, "[PATCH] fallthrough at 0x77ae7f will execute: JMP 0x7794e4\n");
+    }
+
     NTSTATUS status;
     int crashed = 0;
     if (sigsetjmp(g_sigjmp, 1) == 0) {
