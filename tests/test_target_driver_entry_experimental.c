@@ -4583,14 +4583,6 @@ static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
 #endif
 
     write(STDERR_FILENO, "SIGLONGJMP\n", 11);
-
-    // Capture crash backtrace BEFORE siglongjmp (unsafe but worth it for debugging)
-    {
-        void* bt[32];
-        int n = backtrace(bt, 32);
-        backtrace_symbols_fd(bt, n, STDERR_FILENO);
-    }
-
     siglongjmp(g_sigjmp, 1);
 }
 
@@ -5077,6 +5069,14 @@ int main(void) {
 
         trace_ring_dump(64);
     } else {
+        // Save original RIP from driver crash BEFORE any LOG_ERROR corrupts it
+        uintptr_t original_rip = g_crash_info.Rip;
+        uintptr_t original_fault = (uintptr_t)g_crash_info.FaultAddress;
+        write(STDERR_FILENO, "\n=== ORIGINAL_CRASH (inside driver_entry) ===\n", 46);
+        char obuf[256];
+        int olen = snprintf(obuf, sizeof(obuf), "  rip=0x%lx  fault_addr=0x%lx\n", original_rip, original_fault);
+        write(STDERR_FILENO, obuf, olen);
+
         g_bt_count = backtrace(g_bt_frames, BT_MAX);
         uintptr_t base = (uintptr_t)img.base_address;
         uintptr_t end = base + img.image_size;

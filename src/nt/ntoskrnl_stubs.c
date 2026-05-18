@@ -9,6 +9,7 @@
 #include "driver/irp.h"
 #include "driver/mdl.h"
 #include "nt/runtime_event_trace.h"
+#include "driver/log.h"
 
 // DbgPrint stub
 __attribute__((ms_abi))
@@ -19,6 +20,8 @@ int DbgPrint(const char* fmt) {
         (fmt[0] == '%' && fmt[1] == 'c' && fmt[2] == '\0')) {
         return 0;
     }
+
+    if (!log_dev_enabled()) return 0;
 
     fprintf(stderr, "[DbgPrint] fmt=%p text=\"", (void*)fmt);
 

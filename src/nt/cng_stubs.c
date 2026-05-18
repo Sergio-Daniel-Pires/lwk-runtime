@@ -157,7 +157,7 @@ NTSTATUS BCryptGetProperty(
 
     if (!hObject || !pszProperty) return STATUS_INVALID_PARAMETER;
 
-    fprintf(stderr, "[BCryptGetProperty] hObject=%p prop='%c%c%c%c%c%c%c%c' cbOut=%lu\n",
+    if (log_dev_enabled()) fprintf(stderr, "[BCryptGetProperty] hObject=%p prop='%c%c%c%c%c%c%c%c' cbOut=%lu\n",
             hObject,
             pszProperty[0] ? (char)pszProperty[0] : '?',
             pszProperty[1] ? (char)pszProperty[1] : '?',
@@ -243,24 +243,24 @@ NTSTATUS BCryptHashData(
         (uintptr_t)cbInput, (uintptr_t)dwFlags, 0, 0, NULL);
 
     if (!hHash) {
-        fprintf(stderr, "[BCryptHashData] NULL hHash\n");
+        if (log_dev_enabled()) fprintf(stderr, "[BCryptHashData] NULL hHash\n");
         return STATUS_INVALID_PARAMETER;
     }
 
     LWK_CNG_HASH* hash = (LWK_CNG_HASH*)hHash;
     if (hash->Magic != LWK_CNG_HASH_MAGIC) {
-        fprintf(stderr, "[BCryptHashData] bad magic\n");
+        if (log_dev_enabled()) fprintf(stderr, "[BCryptHashData] bad magic\n");
         return STATUS_INVALID_PARAMETER;
     }
     if (cbInput > 0 && !pbInput) {
-        fprintf(stderr, "[BCryptHashData] NULL input with len=%lu\n", (unsigned long)cbInput);
+        if (log_dev_enabled()) fprintf(stderr, "[BCryptHashData] NULL input with len=%lu\n", (unsigned long)cbInput);
         return STATUS_INVALID_PARAMETER;
     }
 
     char hex_preview[129]; int ho = 0;
     for (ULONG i = 0; i < cbInput && i < 64; i++)
         ho += snprintf(hex_preview+ho, sizeof(hex_preview)-ho, "%02x", pbInput[i]);
-    fprintf(stderr, "[BCryptHashData] hHash=%p input=%p len=%lu hex=%s\n",
+    if (log_dev_enabled()) fprintf(stderr, "[BCryptHashData] hHash=%p input=%p len=%lu hex=%s\n",
             hHash, pbInput, (unsigned long)cbInput, hex_preview);
 
     fake_hash_mix(hash, pbInput, cbInput);
@@ -280,22 +280,22 @@ NTSTATUS BCryptFinishHash(
         (uintptr_t)cbOutput, (uintptr_t)dwFlags, 0, 0, NULL);
 
     if (!hHash || !pbOutput) {
-        fprintf(stderr, "[BCryptFinishHash] NULL param: hHash=%p out=%p\n", hHash, pbOutput);
+        if (log_dev_enabled()) fprintf(stderr, "[BCryptFinishHash] NULL param: hHash=%p out=%p\n", hHash, pbOutput);
         return STATUS_INVALID_PARAMETER;
     }
 
     LWK_CNG_HASH* hash = (LWK_CNG_HASH*)hHash;
     if (hash->Magic != LWK_CNG_HASH_MAGIC) {
-        fprintf(stderr, "[BCryptFinishHash] bad magic\n");
+        if (log_dev_enabled()) fprintf(stderr, "[BCryptFinishHash] bad magic\n");
         return STATUS_INVALID_PARAMETER;
     }
 
-    fprintf(stderr, "[BCryptFinishHash] hHash=%p out=%p cbOutput=%lu hashLen=%lu flags=0x%lx totalBytes=%lu\n",
+    if (log_dev_enabled()) fprintf(stderr, "[BCryptFinishHash] hHash=%p out=%p cbOutput=%lu hashLen=%lu flags=0x%lx totalBytes=%lu\n",
             hHash, pbOutput, (unsigned long)cbOutput, (unsigned long)hash->HashLength,
             (unsigned long)dwFlags, (unsigned long)hash->TotalBytes);
 
     if (cbOutput < hash->HashLength) {
-        fprintf(stderr, "[BCryptFinishHash] buffer too small: %lu < %lu\n",
+        if (log_dev_enabled()) fprintf(stderr, "[BCryptFinishHash] buffer too small: %lu < %lu\n",
                 (unsigned long)cbOutput, (unsigned long)hash->HashLength);
         return STATUS_BUFFER_TOO_SMALL;
     }
@@ -307,7 +307,7 @@ NTSTATUS BCryptFinishHash(
     char hex_out[129]; int ho2 = 0;
     for (ULONG i = 0; i < hash->HashLength && i < 64; i++)
         ho2 += snprintf(hex_out+ho2, sizeof(hex_out)-ho2, "%02x", pbOutput[i]);
-    fprintf(stderr, "[BCryptFinishHash] output hex (first %lu): %s\n",
+    if (log_dev_enabled()) fprintf(stderr, "[BCryptFinishHash] output hex (first %lu): %s\n",
             (unsigned long)hash->HashLength, hex_out);
 
     return STATUS_SUCCESS;
@@ -381,7 +381,7 @@ NTSTATUS BCryptImportKeyPair(
         blob_type_ascii[bi] = 0;
     }
 
-    fprintf(stderr, "[BCryptImportKeyPair] alg=%p blobType=%s blobSize=%lu -> key=%p\n",
+    if (log_dev_enabled()) fprintf(stderr, "[BCryptImportKeyPair] alg=%p blobType=%s blobSize=%lu -> key=%p\n",
             hAlgorithm, blob_type_ascii, (unsigned long)cbInput, (void*)key);
 
     *phKey = key;
