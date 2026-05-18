@@ -1,87 +1,59 @@
 # LWK Architectural Hardening Roadmap
 ## Inspired by QEMU/Wine maturity patterns
 
-### HIGH PRIORITY
+### PHASE 1: FOUNDATION (DONE)
+- [x] Border formal guest↔host: ptr_classify, ASSERT_HOST_PTR, ASSERT_GUEST_TRANSLATED
+- [x] CRT isolation: runtime_*_safe wrappers, wired into stubs
+- [x] Fail-fast: ptr_die() signal-safe crash on violation
+- [x] Calling convention firewall: ASSERT_ARG_TRANSLATED/GUEST
+- [x] Object liveness: ASSERT_OBJECT_LIVE via handle table
+- [x] All fprintf/printf gateados, vsprintf_s guest→host fix
+- [x] Pointer provenance: IMAGE/POOL/STACK/KUSER/HOST/LIBC/LOW32/UNKNOWN
 
-#### 1. Fail-fast asserts [DONE]
-- `ASSERT_HOST_PTR(ptr, stub)`: crash if guest ptr reaches host boundary
-- `ASSERT_GUEST_TRANSLATED(ptr, stub)`: crash if untranslated guest ptr used
-- `ptr_classify()`: IMAGE/POOL/STACK/HOST/LOW32/LIBC/UNKNOWN
-- `ptr_die()`: signal-safe diagnostic + abort
+### PHASE 2: ABI & STACK INTEGRITY (NEXT)
+- [ ] ABI integrity: snapshot nonvolatile regs before/after stub
+- [ ] ASSERT_STACK_ALIGNED() — 16-byte boundary
+- [ ] Shadow space validation (32 bytes below RSP)
+- [ ] Redzone validation (128 bytes above RSP, SysV)
+- [ ] Guest stack hardening: frame provenance, canaries
+- [ ] Stack ownership tracking (guest frame vs host frame)
 
-#### 2. CRT isolation layer
-- [x] `runtime_memcpy_safe()`: validates src/dst, classifies pointers
-- [x] `runtime_memmove_safe()`: same
-- [x] `runtime_memset_safe()`: validates ptr
-- [x] `runtime_strlen_safe()`: validates string ptr before libc call
-- [x] `runtime_strcmp_safe()`: validates both ptrs
-- [x] `runtime_strchr_safe()`: validates ptr
-- [x] `runtime_vsnprintf_safe()`: validates guest fmt/buf before libc
-- [ ] Replace all direct libc calls in stubs with runtime_* wrappers
-- Rule: NO stub calls libc directly
+### PHASE 3: LIFETIME & FUZZING
+- [ ] Object ownership enum: BORROWED/OWNED/PINNED/TEMP/COPIED
+- [ ] Stub fuzzing framework (CRT, CNG, UNICODE_STRING, IRP paths)
+- [ ] ASSERT_OWNED / ASSERT_BORROWED
+- [ ] Double-free detection in pool allocator
+- [ ] Fuzz inputs: LOW32 ptr, freed ptr, NULL, misaligned, unterminated strings
 
-#### 3. Signal-safe crash handler
-- [ ] Remove all `fprintf`/`printf`/`backtrace_symbols` from signal paths
-- [ ] Replace with `write()` + safe formatters (safe_hex, safe_dec, safe_str)
-- [ ] `trace_ring_dump()` already signal-safe ✓
-- [ ] Crash summary: pure write() only
-- Rule: signal handler calls ONLY async-signal-safe functions
+### PHASE 4: SIGNAL-SAFE DEBUGGER
+- [ ] Full signal-safe crash handler (pure write(), no fprintf/malloc)
+- [ ] safe_hex/safe_dec/safe_str formatters in crash path
+- [ ] Guest stack classifier in crash dump
+- [ ] ABI_CROSS tracing in trace_ring
 
-#### 4. Guest↔host boundary API
-- [x] `guest_ptr_read(guest, len, out)` — already in guest_ptr.h
-- [x] `guest_ptr_string(guest, out)` — already in guest_ptr.h
-- [x] `guest_ptr_wstring(guest, out)` — already in guest_ptr.h
-- [x] `guest_ptr_write(guest, src, len)` — already in guest_ptr.h
-- [ ] Deprecate identity-mapped assumption
+### PHASE 5: ADVANCED (FUTURE)
+- [ ] Separate guest stack from host stack
+- [ ] Deterministic replay
+- [ ] Full IRQL model
+- [ ] APC/DPC support
+- [ ] Scheduler/runtime parallelism
 
-### MEDIUM PRIORITY
+### NOT IN SCOPE (DEFERRED)
+- [ ] Deterministic replay engine
+- [ ] Full scheduler emulation
+- [ ] Hypervisor-level isolation
+- [ ] WOW64 compatibility layer
 
-#### 5. Calling convention firewall
-- [x] `ASSERT_ARG_TRANSLATED(arg, stub, name)` — fail-fast on untranslated ptrs
-- [x] `ASSERT_ARG_GUEST(arg, stub, name)` — verify IMAGE/POOL/KUSER range
-- [x] Shadow space constant (32 bytes)
-- [ ] Full ms_abi/SysV boundary audit of all stubs
-
-#### 6. Loader hardening
-- [x] IAT bounds checking (import_audit.c:391-396)
-- [x] Image-range validation before IAT write (import_audit.c:399-400)
-- [ ] mprotect audit: no overlap with libc data/bss
-- [ ] Section alignment validation
-- [ ] Relocation bounds checking
-
-#### 7. Object model
-- [x] `ASSERT_OBJECT_LIVE(obj)` — fail-fast via handle table
-- [ ] Reference counting for DEVICE_OBJECT, IRP, MDL
-- [ ] Typed handles with validation
-- [ ] Ownership tracking per object
-
-#### 8. Memory ownership
-- [ ] Ownership enum: BORROWED, OWNED, PINNED, TEMP, COPIED
-- [ ] Track per pool allocation
-- [ ] `ASSERT_OWNED(ptr)` / `ASSERT_BORROWED(ptr)`
-- [ ] Double-free detection
-
-### LOW PRIORITY
-
-#### 9. Deterministic tracing
-- [ ] Binary ring-buffer already exists (trace_ring) ✓
-- [ ] Add structured events: GUEST_TO_HOST, HOST_TO_GUEST, ABI_CROSS, LIBC_CALL
-- [ ] Zero-allocation event recording
-- [ ] Lock-free producer
-
-#### 10. VM-aware execution
-- [ ] Detect obfuscated VM patterns (TEST reg,0 + JNO, etc.)
-- [ ] Auto-classify invariant branches
-- [ ] VM entry/exit tracking
-- [ ] Anti-analysis counter-detection (POPFQ, TF clear)
-
-### COMPLETED
+### COMPLETED (Phase 1)
 - ✓ Pointer provenance: ptr_classify, ASSERT_HOST_PTR, ASSERT_GUEST_TRANSLATED
-- ✓ DbgPrint: gateado atrás de log_dev_enabled()
-- ✓ BCrypt*: 11 fprintfs gateados atrás de log_dev_enabled()
-- ✓ ntoskrnl_stubs: 14 printf gateados atrás de log_dev_enabled()
-- ✓ dispatch: 12 printf gateados atrás de LWK_DIAG
+- ✓ CRT isolation: runtime_*_safe wrappers wired into ntcrt_stubs
+- ✓ Calling convention firewall: ASSERT_ARG_TRANSLATED/GUEST
+- ✓ Object liveness: ASSERT_OBJECT_LIVE
+- ✓ All fprintf/printf gateados (DbgPrint, BCrypt, ntoskrnl_stubs, dispatch)
 - ✓ vsprintf_s: guest→host translation before libc vsnprintf
 - ✓ CRT stubs audit: all verified, only vsprintf_s had libc leak
 - ✓ post-KeDereg single-step window with anti-analysis bypass
 - ✓ trace_ring: central event stream, signal-safe dump
+- ✓ Loader bounds: IAT, reloc, image-range checks
+- ✓ Guest ptr API: guest_ptr_read/string/wstring/write
+
