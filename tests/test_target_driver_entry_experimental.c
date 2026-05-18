@@ -360,6 +360,17 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                             (d == g_block_entry_slot_off) ? "  <-- slot" : "");
                 }
 
+                // Experimental slot patch: write a value into [rsp+slot_off] before it's read
+                {
+                    const char* sp_val = getenv("LWK_PATCH_SLOT_RSP_160");
+                    if (sp_val && slot_ea >= 0x1000) {
+                        uint64_t patch_val = strtoull(sp_val, NULL, 0);
+                        *(volatile uint64_t*)slot_ea = patch_val;
+                        fprintf(stderr, "  [PATCH_SLOT] [rsp+0x%lx] := 0x%lx (was NULL, now patched before mov r8,[rsp+...] executes)\n",
+                                (unsigned long)g_block_entry_slot_off, (unsigned long)patch_val);
+                    }
+                }
+
                 // Report last control transfer
                 // Walk control-flow backtrace
                 int bt_count = (g_cftrace_idx < CTRACE_MAX) ? g_cftrace_idx : CTRACE_MAX;
@@ -935,10 +946,8 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
             const char *base_name = "?", *reg_or_mem = "?";
 
             uint8_t rex = 0;
-            for (int ri = 1; ri <= 4; ri++) {
-                uint8_t pb = p[-ri];
-                if ((pb & 0xF0) == 0x40) { rex = pb; break; }
-            }
+            // Only look at the byte immediately before FF
+            if (p[-1] >= 0x40 && p[-1] <= 0x4F) rex = p[-1];
             int rex_b = (rex & 1) ? 8 : 0;
             int rex_x = (rex & 2) ? 8 : 0;
             int modrm_byte = p[1];
@@ -4717,6 +4726,13 @@ int main(void) {
 
     NTSTATUS status;
     int crashed = 0;
+    int runs = getenv("LWK_RUN_TWICE") ? 2 : 1;
+
+    for (int run = 0; run < runs; run++) {
+        if (run > 0) {
+            fprintf(stderr, "\n=== RUN %d ===\n", run + 1);
+            status = 0; crashed = 0;
+        }
     if (sigsetjmp(g_sigjmp, 1) == 0) {
         // Mute all LOG output during driver execution — only write() + trace_ring survive.
         // This prevents fprintf/libc from being called with potentially contaminated data.
@@ -5272,6 +5288,7 @@ int main(void) {
             fprintf(stderr, "This is expected for an incomplete runtime -- the crash location\n");
             fprintf(stderr, "pinpoints the next stub or model that needs implementation.\n");
         }
+        if (runs > 1 && run + 1 < runs) continue;
         return 0;
     }
 
@@ -5286,6 +5303,7 @@ int main(void) {
             fprintf(stderr, "The driver ran without crashing, which is the current goal.\n");
         }
     }
+    } // end for(run)
 
     return 0;
 }
