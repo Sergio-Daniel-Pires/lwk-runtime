@@ -5068,6 +5068,12 @@ int main(void) {
             _exit(0);
         }
 
+        if (getenv("LWK_EXIT_AFTER_DRIVERENTRY")) {
+            fprintf(stderr, "DriverEntry returned: 0x%08X (%s) — exiting immediately\n",
+                    status, ntstatus_to_string(status));
+            _exit(0);
+        }
+
         fprintf(stderr, "DriverEntry returned: 0x%08X (%s)\n",
                 status, ntstatus_to_string(status));
         fprintf(stderr, "  last stub called:   %s\n", runtime_trace_last_stub());
