@@ -13,6 +13,7 @@
 #include "nt/object_manager.h"
 #include "nt/runtime_event_trace.h"
 #include "nt/trace_ring.h"
+#include "nt/pointer_provenance.h"
 #include "nt/data_exports.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -5015,6 +5016,12 @@ int main(void) {
     g_ss_image_end   = (uintptr_t)img.base_address + img.image_size;
     g_bp_image_base  = (uintptr_t)img.base_address;
     g_bp_image_end    = (uintptr_t)img.base_address + img.image_size;
+
+    // Initialize the global pointer classifier
+    ptr_classify_init(
+        g_ss_image_base, g_ss_image_end,
+        kernel_pool_guest_base(), kernel_pool_guest_base() + kernel_pool_total_size(),
+        KUSER_SHARED_DATA_ADDRESS, KUSER_SHARED_DATA_ADDRESS + KUSER_SHARED_DATA_SIZE);
     g_singlestep_active = 1;
     g_singlestep_skip_first = 1;
     g_singlestep_count = 0;

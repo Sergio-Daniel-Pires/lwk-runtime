@@ -3,22 +3,22 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "nt/trace_ring.h"  // PTR_CLASS_* defines
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// === Pointer classes ===
-typedef enum {
-    PTR_CLASS_IMAGE    = 1,  // Driver PE image [g_image_base, g_image_end)
-    PTR_CLASS_POOL     = 2,  // Kernel pool [pool_base, pool_end)
-    PTR_CLASS_STACK    = 3,  // Guest stack (near RSP)
-    PTR_CLASS_KUSER    = 4,  // KUSER_SHARED_DATA
-    PTR_CLASS_HOST     = 5,  // Host/runtime/test binary
-    PTR_CLASS_LIBC     = 6,  // libc / system libraries
-    PTR_CLASS_LOW32    = 7,  // Suspiciously low (< 0x10000) — likely truncated
-    PTR_CLASS_UNKNOWN  = 8,  // Unclassified / potentially dangerous
-} ptr_class_t;
+// === Pointer classes (values from trace_ring.h) ===
+// PTR_CLASS_IMAGE    = 1
+// PTR_CLASS_POOL     = 2
+// PTR_CLASS_STACK    = 3
+// PTR_CLASS_KUSER    = 4
+// PTR_CLASS_HOST     = 5
+// PTR_CLASS_LIBC     = 6
+// PTR_CLASS_UNKNOWN  = 7
+// PTR_CLASS_LOW32    = 8
+typedef uint32_t ptr_class_t;
 
 // === Provenance tracking ===
 typedef struct {

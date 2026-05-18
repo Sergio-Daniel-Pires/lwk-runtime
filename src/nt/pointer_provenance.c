@@ -35,8 +35,6 @@ ptr_class_t ptr_classify(uintptr_t p) {
         return PTR_CLASS_KUSER;
     if (p < 0x10000)
         return PTR_CLASS_LOW32;
-    // Heuristic: stack is near RSP (caller should pass current RSP for accuracy)
-    // HOST vs LIBC vs UNKNOWN — conservative: unclassified is UNKNOWN
     return PTR_CLASS_UNKNOWN;
 }
 
