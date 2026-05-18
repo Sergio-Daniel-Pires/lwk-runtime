@@ -376,8 +376,46 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                     if (sp_val && slot_ea >= 0x1000) {
                         uint64_t patch_val = strtoull(sp_val, NULL, 0);
                         *(volatile uint64_t*)slot_ea = patch_val;
-                        fprintf(stderr, "  [PATCH_SLOT] [rsp+0x%lx] := 0x%lx (was NULL, now patched before mov r8,[rsp+...] executes)\n",
+                        fprintf(stderr, "  [PATCH_SLOT] [rsp+0x%lx] := 0x%lx\n",
                                 (unsigned long)g_block_entry_slot_off, (unsigned long)patch_val);
+                    }
+                }
+                // Generic slot patch: LWK_PATCH_SLOT_RSP_<hex_offset>=<hex_value>
+                {
+                    const char* p1f8 = getenv("LWK_PATCH_SLOT_RSP_1F8");
+                    if (p1f8) {
+                        uintptr_t ea1f8 = (uintptr_t)rsp + 0x1F8;
+                        uint64_t v1f8 = strtoull(p1f8, NULL, 0);
+                        *(volatile uint64_t*)ea1f8 = v1f8;
+                        fprintf(stderr, "  [PATCH_SLOT] [rsp+0x1F8] := 0x%lx (was 0x%lx)\n",
+                                (unsigned long)v1f8, (unsigned long)slot_val);
+                    }
+                }
+
+                // Activate stack slot tracking for [rsp+0x1F8] (the real escape slot)
+                {
+                    uintptr_t esc_ea = rsp + 0x1F8;
+                    uint64_t  esc_val = *(volatile uint64_t*)esc_ea;
+                    if (esc_val == 0x202 || esc_val < 0x10000) {
+                        fprintf(stderr, "  [TRACK_SLOT_1F8] activating write tracking for rsp+0x1F8 = 0x%lx val=0x%lx\n",
+                                (unsigned long)esc_ea, (unsigned long)esc_val);
+                        g_tracked_slot_ea = esc_ea;
+                        g_tracked_slot_last_val = esc_val;
+                        g_tracked_slot_active = 1;
+                        g_tracked_slot_rsp_delta = 0x1F8;
+                        g_tracked_slot_rbp_delta = (intptr_t)(esc_ea - (uintptr_t)r[REG_RBP]);
+                        g_tracked_slot_writes = 0;
+                    }
+                }
+
+                // Expanded stack dump at escape point
+                if (rva == 0x1a9f2e) {
+                    fprintf(stderr, "  stack_dump [rsp-0x80..rsp+0x280]:\n");
+                    for (intptr_t d = -0x80; d <= 0x280; d += 8) {
+                        uint64_t* sp = (uint64_t*)(rsp + d);
+                        fprintf(stderr, "    rsp%+0lx: 0x%016lx%s%s\n", (unsigned long)d, (unsigned long)*sp,
+                                (d == 0x1F8) ? " ← ESCAPE_SLOT" : "",
+                                (d == 0x160) ? " ← R8_SLOT" : "");
                     }
                 }
 
