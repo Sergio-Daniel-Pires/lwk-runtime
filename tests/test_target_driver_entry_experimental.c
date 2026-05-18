@@ -1521,6 +1521,49 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
         }
 skip_ff:  // skip FF instructions that aren't CALL/JMP (e.g. PUSH /6)
 
+        // Payload write tracking: monitor first write to bootstatus buffer
+        {
+            static uint64_t g_payload_saved[8] = {0};
+            static int g_payload_tracking = 0;
+            static uint64_t g_payload_prev_ea = 0;
+
+            uint64_t p_ea; size_t p_len;
+            if (trace_ring_get_payload_track(&p_ea, &p_len) && !g_payload_tracking) {
+                // New payload buffer set — translate to host and snapshot
+                guest_ptr_result_t r = runtime_guest_to_host(p_ea, p_len < 64 ? p_len : 64, GUEST_ACCESS_READ);
+                if (r.host_ptr && r.exact) {
+                    memcpy(g_payload_saved, r.host_ptr, 64);
+                    g_payload_prev_ea = p_ea;
+                    g_payload_tracking = 1;
+                    fprintf(stderr, "[PAYLOAD_TRACK] monitoring guest=0x%lx len=%zu host=%p\n",
+                            (unsigned long)p_ea, p_len, r.host_ptr);
+                }
+            }
+            if (g_payload_tracking && rip >= g_ss_image_base && rip < g_ss_image_end) {
+                // On each step, check if payload buffer was modified
+                guest_ptr_result_t r = runtime_guest_to_host(g_payload_prev_ea, 64, GUEST_ACCESS_READ);
+                if (r.host_ptr && r.exact) {
+                    if (memcmp(g_payload_saved, r.host_ptr, 64) != 0) {
+                        // Payload was modified! Log the writer
+                        fprintf(stderr, "[PAYLOAD_WRITE] step=%d image+0x%lx wrote to payload at +0x%lx\n",
+                                g_post_kedereg_step, (unsigned long)(g_prev_step_rip - g_ss_image_base),
+                                (unsigned long)(p_ea - g_payload_prev_ea));
+                        // Show first modified bytes
+                        uint8_t* hp = (uint8_t*)r.host_ptr;
+                        for (int bi = 0; bi < 64; bi++) {
+                            if (hp[bi] != ((uint8_t*)g_payload_saved)[bi]) {
+                                fprintf(stderr, "  byte[%d]: was %02x now %02x\n", bi,
+                                        ((uint8_t*)g_payload_saved)[bi], hp[bi]);
+                            }
+                        }
+                        // Save new state for next check
+                        memcpy(g_payload_saved, r.host_ptr, 64);
+                        g_payload_tracking = 0;  // only track first write
+                    }
+                }
+            }
+        }
+
         g_post_kedereg_step++;
         if (g_post_kedereg_max > 0 && g_post_kedereg_step >= g_post_kedereg_max) {
             g_post_kedereg_active = 0;

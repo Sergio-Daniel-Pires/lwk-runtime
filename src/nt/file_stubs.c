@@ -363,6 +363,9 @@ NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
 
         // Dump data written to log file (bootstatus tracing)
         if ((uintptr_t)Handle == g_vgk_log_handle && getenv("LWK_DUMP_SWPRINTF")) {
+            // Save payload buffer for write tracking in single-step window
+            extern void trace_ring_set_payload_track(uint64_t guest_ea, size_t len);
+            trace_ring_set_payload_track((uint64_t)(uintptr_t)Buffer, actual_len);
             write(STDERR_FILENO, "[ZwWriteFile LOG] len=", 21);
             char lbuf[16]; int li = 0; unsigned long tl = actual_len;
             do { lbuf[li++] = '0' + (tl % 10); tl /= 10; } while (tl);

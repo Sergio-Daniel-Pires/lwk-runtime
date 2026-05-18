@@ -183,6 +183,10 @@ extern uint32_t g_trace_step;
 // Scan ring for last STUB_EXIT with given stub_id, returns 0 if params not found
 int trace_ring_find_stub_exit(uint32_t stub_id, uint64_t* out_retval);
 
+// Payload write tracking for bootstatus buffer
+void trace_ring_set_payload_track(uint64_t guest_ea, size_t len);
+int  trace_ring_get_payload_track(uint64_t* out_ea, size_t* out_len);
+
 #ifdef __cplusplus
 }
 #endif

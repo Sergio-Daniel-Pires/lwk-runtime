@@ -313,3 +313,19 @@ int trace_ring_find_stub_exit(uint32_t stub_id, uint64_t* out_retval) {
     }
     return 0;
 }
+
+// Payload write tracking
+static uint64_t g_payload_ea = 0;
+static size_t   g_payload_len = 0;
+
+void trace_ring_set_payload_track(uint64_t guest_ea, size_t len) {
+    g_payload_ea = guest_ea;
+    g_payload_len = len;
+}
+
+int trace_ring_get_payload_track(uint64_t* out_ea, size_t* out_len) {
+    if (!g_payload_ea || !g_payload_len) return 0;
+    if (out_ea) *out_ea = g_payload_ea;
+    if (out_len) *out_len = g_payload_len;
+    return 1;
+}
