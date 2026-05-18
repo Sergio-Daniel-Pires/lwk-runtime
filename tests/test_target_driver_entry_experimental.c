@@ -1229,6 +1229,57 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                 }
                 }  // close NULL-slot diagnosis
 
+                // === RIP-relative target slot diagnosis (for FF 25 / jmp [rip+disp]) ===
+                {
+                    int is_rip_rel = (mod == 0 && rm == 5 && ea >= g_ss_image_base && ea < g_ss_image_end);
+                    static int rip_slot_done = 0;
+                    if (is_rip_rel && !rip_slot_done) {
+                        rip_slot_done = 1;
+                        int64_t s_off = (int64_t)(ea - g_ss_image_base);
+                        uint64_t s_val = *(volatile uint64_t*)ea;
+                        fprintf(stderr, "  --- RIPREL_SLOT at image+0x%lx ---\n", (unsigned long)s_off);
+                        fprintf(stderr, "  slot_ea=0x%lx  value=0x%016lx\n", (unsigned long)ea, (unsigned long)s_val);
+                        uint8_t* ib = (uint8_t*)g_ss_image_base;
+                        DOS_HEADER* dos = (DOS_HEADER*)ib;
+                        if (dos && dos->e_magic == IMAGE_DOS_SIGNATURE) {
+                            NT_HEADERS64* nt = (NT_HEADERS64*)(ib + dos->e_lfanew);
+                            SECTION_HEADER* sec = (SECTION_HEADER*)((uint8_t*)&nt->OptionalHeader + nt->FileHeader.SizeOfOptionalHeader);
+                            int ns = nt->FileHeader.NumberOfSections;
+                            for (int si = 0; si < ns; si++)
+                                if ((uint64_t)s_off >= sec[si].VirtualAddress && (uint64_t)s_off < sec[si].VirtualAddress + sec[si].VirtualSize) {
+                                    char sn[9]={0}; memcpy(sn, sec[si].Name, 8);
+                                    fprintf(stderr, "  section=%s+0x%x  ch=%08x\n", sn, (uint32_t)(s_off-sec[si].VirtualAddress), sec[si].Characteristics);
+                                    break;
+                                }
+                            uint32_t rr = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress;
+                            uint32_t rs = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size;
+                            if (rr && rs) {
+                                IMAGE_BASE_RELOCATION* br = (IMAGE_BASE_RELOCATION*)(ib+rr);
+                                uintptr_t be = (uintptr_t)br+rs; int hr=0,rt=0;
+                                while ((uintptr_t)br<be && br->SizeOfBlock) {
+                                    uint32_t n=(br->SizeOfBlock-sizeof(IMAGE_BASE_RELOCATION))/2; uint16_t* ent=(uint16_t*)(br+1);
+                                    for (uint32_t j=0;j<n;j++) if (br->VirtualAddress+(ent[j]&0xFFF)==(uint32_t)s_off){hr=1;rt=ent[j]>>12;break;}
+                                    if (hr) break; br=(IMAGE_BASE_RELOCATION*)((uint8_t*)br+br->SizeOfBlock);
+                                }
+                                fprintf(stderr, "  reloc=%d type=%d\n", hr, rt);
+                            }
+                            uint32_t ir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+                            uint32_t isz = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size;
+                            if (ir && isz) {
+                                IMAGE_IMPORT_DESCRIPTOR* iid = (IMAGE_IMPORT_DESCRIPTOR*)(ib+ir);
+                                for (int di=0; iid[di].Name&&iid[di].FirstThunk; di++) {
+                                    uint32_t iat = iid[di].FirstThunk;
+                                    if (iat && (uint32_t)s_off>=iat && (uint32_t)s_off<iat+0x1000)
+                                        fprintf(stderr, "  iat: DLL=%s IAT+0x%x\n", (char*)(ib+iid[di].Name), (uint32_t)s_off-iat);
+                                }
+                            }
+                        }
+                        Dl_info info;
+                        if (dladdr((void*)s_val, &info))
+                            fprintf(stderr, "  symbol: %s (%s)\n", info.dli_sname?info.dli_sname:"?", info.dli_fname?info.dli_fname:"?");
+                    }
+                }
+
                 g_post_kedereg_active = 0;
                 return;
             }
