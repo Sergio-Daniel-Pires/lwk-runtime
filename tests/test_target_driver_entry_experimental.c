@@ -253,6 +253,30 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
     if (g_bp_installed) {
         *(uint8_t*)g_bp_return_addr = g_bp_original_byte;
         g_bp_installed = 0;
+
+        // RET BP mode: capture transition, NO single-step
+        if (getenv("LWK_RET_BP") && g_bp_return_addr == g_ss_image_base + 0x1dd553) {
+            uintptr_t rsp_at_ret = (uintptr_t)r[REG_RSP];
+            uint64_t ret_target = *(volatile uint64_t*)rsp_at_ret;
+            fprintf(stderr, "\n=== RET_BP_HIT at image+0x1dd553 ===\n");
+            fprintf(stderr, "  ret_target=0x%lx\n", (unsigned long)ret_target);
+            Dl_info ri;
+            if (dladdr((void*)ret_target, &ri))
+                fprintf(stderr, "  target_symbol: %s (%s)\n", ri.dli_sname?ri.dli_sname:"?", ri.dli_fname?ri.dli_fname:"?");
+            fprintf(stderr, "  regs: rdi=0x%lx rsi=0x%lx rdx=0x%lx rcx=0x%lx\n",
+                    (unsigned long)r[REG_RDI],(unsigned long)r[REG_RSI],(unsigned long)r[REG_RDX],(unsigned long)r[REG_RCX]);
+            fprintf(stderr, "        r8=0x%lx r9=0x%lx rax=0x%lx rbx=0x%lx rsp=0x%lx\n",
+                    (unsigned long)r[REG_R8],(unsigned long)r[REG_R9],(unsigned long)r[REG_RAX],(unsigned long)r[REG_RBX],
+                    (unsigned long)r[REG_RSP]);
+            fprintf(stderr, "  stack [rsp-0x20..rsp+0x10]:\n");
+            for (intptr_t d = -0x20; d <= 0x10; d += 8)
+                fprintf(stderr, "    rsp%+0lx: 0x%016lx\n", (unsigned long)d, *(volatile uint64_t*)(rsp_at_ret+d));
+            fprintf(stderr, "=== Continuing without TF (no single-step) ===\n\n");
+            r[REG_RIP] = g_bp_return_addr;
+            r[REG_EFL] &= ~0x100;  // clear TF
+            return;
+        }
+
         g_singlestep_skip_first = 1;
         r[REG_RIP] = g_bp_return_addr;
         r[REG_EFL] |= 0x100;
@@ -324,7 +348,55 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                         (unsigned long)r[REG_R14],
                         (unsigned long)r[REG_R15]);
 
-                uint8_t* p = (uint8_t*)rip;
+        uint8_t* p = (uint8_t*)rip;
+
+        // Capture RET at image+0x1dd553 — the image→host transition
+        {
+            static int g_ret_captured = 0;
+            if (!g_ret_captured && !(rip >= g_ss_image_base && rip < g_ss_image_end) && g_prev_step_rip) {
+                uintptr_t prev_off = g_prev_step_rip - g_ss_image_base;
+                uint8_t* pp = (uint8_t*)g_prev_step_rip;
+                fprintf(stderr, "[RET_CHECK] step=%d prev_off=0x%lx pp0=%02x rip=0x%lx\n",
+                        g_post_kedereg_step, (unsigned long)prev_off, pp[0], (unsigned long)rip);
+                if (pp[0] == 0xC3 && prev_off >= 0x1dd000 && prev_off <= 0x1de000) {
+                    g_ret_captured = 1;
+                    uintptr_t rsp_at_ret = (uintptr_t)r[REG_RSP] + 8;  // RSP before RET pop
+                    uint64_t ret_target = *(volatile uint64_t*)rsp_at_ret;
+                    fprintf(stderr, "\n=== RET_TRANSITION at image+0x1dd553 ===\n");
+                    fprintf(stderr, "  step=%d\n", g_post_kedereg_step);
+                    fprintf(stderr, "  ret_target=0x%lx\n", (unsigned long)ret_target);
+                    Dl_info rti;
+                    if (dladdr((void*)ret_target, &rti))
+                        fprintf(stderr, "  target_symbol: %s (%s)\n", rti.dli_sname?rti.dli_sname:"?", rti.dli_fname?rti.dli_fname:"?");
+                    fprintf(stderr, "  regs_at_ret:\n");
+                    fprintf(stderr, "    rdi=0x%lx rsi=0x%lx rdx=0x%lx rcx=0x%lx\n",
+                            (unsigned long)r[REG_RDI],(unsigned long)r[REG_RSI],(unsigned long)r[REG_RDX],(unsigned long)r[REG_RCX]);
+                    fprintf(stderr, "    r8=0x%lx r9=0x%lx rax=0x%lx rbx=0x%lx\n",
+                            (unsigned long)r[REG_R8],(unsigned long)r[REG_R9],(unsigned long)r[REG_RAX],(unsigned long)r[REG_RBX]);
+                    fprintf(stderr, "    r10=0x%lx r11=0x%lx r12=0x%lx r13=0x%lx\n",
+                            (unsigned long)r[REG_R10],(unsigned long)r[REG_R11],(unsigned long)r[REG_R12],(unsigned long)r[REG_R13]);
+                    fprintf(stderr, "    r14=0x%lx r15=0x%lx rsp=0x%lx rbp=0x%lx\n",
+                            (unsigned long)r[REG_R14],(unsigned long)r[REG_R15],(unsigned long)r[REG_RSP],(unsigned long)r[REG_RBP]);
+                    // Stack dump
+                    fprintf(stderr, "  stack [rsp-0x40..rsp+0x20]:\n");
+                    uintptr_t rspb = (uintptr_t)r[REG_RSP];
+                    for (intptr_t d = -0x40; d <= 0x20; d += 8)
+                        fprintf(stderr, "    rsp%+0lx: 0x%016lx\n", (unsigned long)d, *(volatile uint64_t*)(rspb+d));
+                    // Classify key regs for guest pointers
+                    uintptr_t cregs[]={(uintptr_t)r[REG_RDI],(uintptr_t)r[REG_RSI],(uintptr_t)r[REG_RDX],(uintptr_t)r[REG_RCX],(uintptr_t)r[REG_R8],(uintptr_t)r[REG_R9]};
+                    const char*crn[]={"rdi","rsi","rdx","rcx","r8","r9"};
+                    for(int cri=0;cri<6;cri++){
+                        uint32_t c=post_kedereg_classify_ptr(cregs[cri],(uintptr_t)r[REG_RSP]);
+                        fprintf(stderr,"    %s=0x%lx class=%d %s\n",crn[cri],(unsigned long)cregs[cri],c,
+                            cregs[cri]<0x10000?"LOW":cregs[cri]>=g_ss_image_base&&cregs[cri]<g_ss_image_end?"IMAGE":cregs[cri]>=0x700000000000ULL&&cregs[cri]<0x800000000000ULL?"POOL":"?");
+                    }
+                    fprintf(stderr, "=== END RET_TRANSITION ===\n\n");
+                    g_post_kedereg_active = 0;
+                    return;
+                }
+            }
+        }
+
                 fprintf(stderr, "[POST_KEDEREG_BYTES] %02x %02x %02x %02x %02x %02x %02x %02x\n",
                         p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
             }
@@ -4959,6 +5031,12 @@ int main(void) {
         fprintf(stderr, "[PATCH] JNO at image+0x77ae79 NOPped (was %02x%02x%02x%02x%02x%02x → NOP6)\n",
                 orig[0],orig[1],orig[2],orig[3],orig[4],orig[5]);
         fprintf(stderr, "[PATCH] fallthrough at 0x77ae7f will execute: JMP 0x7794e4\n");
+    }
+
+    // RET BP mode: install BP at image+0x1dd553, no single-step
+    if (getenv("LWK_RET_BP")) {
+        fprintf(stderr, "[RET_BP] installing breakpoint at image+0x1dd553\n");
+        runtime_bp_install_at_image_offset(0x1dd553);
     }
 
     NTSTATUS status;
