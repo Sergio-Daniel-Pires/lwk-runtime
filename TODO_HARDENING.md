@@ -50,9 +50,9 @@
 - [ ] Relocation bounds checking
 
 #### 7. Object model
+- [x] `ASSERT_OBJECT_LIVE(obj)` — fail-fast via handle table
 - [ ] Reference counting for DEVICE_OBJECT, IRP, MDL
 - [ ] Typed handles with validation
-- [ ] `ASSERT_OBJECT_LIVE(obj)`
 - [ ] Ownership tracking per object
 
 #### 8. Memory ownership
