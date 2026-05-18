@@ -6,6 +6,7 @@
 #include "driver/log.h"
 #include <string.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include "trace/trace_dfg.h"
 #include <stdarg.h>
 
@@ -564,6 +565,21 @@ int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ..
 
     int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, args);
     __builtin_ms_va_end(args);
+
+    // Dump driver log messages (behind env var for debugging)
+    if (getenv("LWK_DUMP_SWPRINTF") && ret > 0 && buffer) {
+        guest_ptr_result_t r = runtime_guest_to_host((uint64_t)(uintptr_t)buffer, (size_t)(ret+1)*2, GUEST_ACCESS_READ);
+        if (r.host_ptr && r.exact) {
+            write(STDERR_FILENO, "[SWPRINTF] ", 11);
+            for (int wi = 0; wi < ret && wi < 256; wi++) {
+                uint16_t wc = ((const uint16_t*)r.host_ptr)[wi];
+                if (wc == 0) break;
+                if (wc < 128) { char c = (char)wc; write(STDERR_FILENO, &c, 1); }
+                else { write(STDERR_FILENO, "?", 1); }
+            }
+            write(STDERR_FILENO, "\n", 1);
+        }
+    }
 
     TRACE_STUB_EXIT(STUB_SWPRINTF_S, ret);
     return ret;
