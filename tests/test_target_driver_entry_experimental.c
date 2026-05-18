@@ -160,6 +160,14 @@ static uint64_t  g_last_r8_mem_load_ea  = 0;   // effective address of that load
 static uintptr_t g_last_r8_null_load_rip = 0;   // RIP of last 'mov r8, [mem]' that loaded 0
 static uint64_t  g_last_r8_null_load_ea  = 0;   // EA of that NULL load
 
+// RAX write tracking (RAX is the actual jmp target, not R8)
+static uintptr_t g_last_rax = 0;
+static int g_rax_writes = 0;
+static uintptr_t g_last_rax_write_rip = 0;
+static uint64_t  g_last_rax_write_old = 0;
+static uint64_t  g_last_rax_write_new = 0;
+static char     g_last_rax_desc[128] = {0};
+
 // Stack slot tracking — watch writes to the EA that fed NULL to R8
 static uint64_t g_tracked_slot_ea = 0;
 static uint64_t g_tracked_slot_last_val = 0;
@@ -271,6 +279,8 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                     g_last_r8 = (uintptr_t)r[REG_R8];
                     g_prev_step_rip = g_bp_return_addr;
                     g_r8_writes = 0;
+                    g_last_rax = (uintptr_t)r[REG_RAX];
+                    g_rax_writes = 0;
 
                     const char* be = getenv("LWK_TRACE_BLOCK_ENTRY");
                     g_block_entry_rva = be ? (uintptr_t)strtoull(be, NULL, 0) : 0;
@@ -868,6 +878,37 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
             g_prev_step_rip = rip;
         }
 
+        // Track RAX writes (RAX is the actual jmp target)
+        {
+            uintptr_t cur_rax = (uintptr_t)r[REG_RAX];
+            if (cur_rax != g_last_rax) {
+                g_rax_writes++;
+                g_last_rax_write_rip = g_prev_step_rip;
+                g_last_rax_write_old = g_last_rax;
+                g_last_rax_write_new = cur_rax;
+                uint8_t* pp = (uint8_t*)g_prev_step_rip;
+                char desc[64] = "?";
+                if (pp[0] == 0x48 && pp[1] == 0x8B) { int reg = (pp[2]>>3)&7; int rm = pp[2]&7;
+                    if (reg == 0) snprintf(desc, sizeof(desc), "mov rax,%s", (const char*[]){"rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi"}[rm]);
+                    else if (reg == 0 && (rm==4||rm==5)) snprintf(desc, sizeof(desc), "mov rax,[mem]");
+                } else if (pp[0] == 0x48 && pp[1] == 0x8D) snprintf(desc, sizeof(desc), "lea rax");
+                else if (pp[0] == 0x48 && pp[1] == 0x89 && (pp[2]>>3)==0) snprintf(desc, sizeof(desc), "mov rax,%s", (const char*[]){"rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi"}[pp[2]&7]);
+                else if (pp[0] == 0x48 && pp[1] == 0x31 && pp[2] == 0xC0) snprintf(desc, sizeof(desc), "xor rax,rax");
+                else if (pp[0] == 0x48 && pp[1] >= 0x01 && pp[1] <= 0x05) snprintf(desc, sizeof(desc), "arith rax");
+                else if (pp[0] == 0x48 && pp[1] == 0xF7 && pp[2] == 0xD0) snprintf(desc, sizeof(desc), "not rax");
+                else if (pp[0] == 0x58) snprintf(desc, sizeof(desc), "pop rax");
+                else if (pp[0] == 0x50) snprintf(desc, sizeof(desc), "push rax");
+                else snprintf(desc, sizeof(desc), "%02x%02x%02x", pp[0], pp[1], pp[2]);
+                snprintf(g_last_rax_desc, sizeof(g_last_rax_desc), "%s image+0x%lx old=0x%lx new=0x%lx class=%d",
+                    desc, (unsigned long)(g_prev_step_rip - g_ss_image_base),
+                    (unsigned long)g_last_rax, (unsigned long)cur_rax,
+                    post_kedereg_classify_ptr(cur_rax, (uintptr_t)r[REG_RSP]));
+                if (((g_prev_step_rip - g_ss_image_base) >= 0x77bd00 && (g_prev_step_rip - g_ss_image_base) <= 0x77bd60))
+                    fprintf(stderr, "[RAX_WRITE #%d] step=%d %s\n", g_rax_writes, g_post_kedereg_step, g_last_rax_desc);
+                g_last_rax = cur_rax;
+            }
+        }
+
         // Record step to trace ring
         if (g_post_kedereg_trace) {
             uint32_t op_cat = SS_OP_OTHER;
@@ -1058,6 +1099,11 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                     fprintf(stderr, "  index=%s value=0x%lx scale=%d\n", grn[(index_reg < 8 ? index_reg : index_reg - 8) + (index_reg < 8 ? 0 : 8)], (unsigned long)index_val, scale);
                 fprintf(stderr, "  target=0x%lx\n", (unsigned long)target);
                 fprintf(stderr, "  target_class=%d\n", tclass);
+                fprintf(stderr, "  rax_provenance: %d writes since KEDEREG_RET  initial=0x%lx\n", g_rax_writes, (unsigned long)g_window_start_rsp);
+                if (g_rax_writes > 0)
+                    fprintf(stderr, "  rax_last_write: %s\n", g_last_rax_desc);
+                else
+                    fprintf(stderr, "  rax_last_write: never modified (value came from caller frame)\n");
                 fprintf(stderr, "  regs: rax=0x%lx rbx=0x%lx rcx=0x%lx rdx=0x%lx\n",
                     (unsigned long)r[REG_RAX], (unsigned long)r[REG_RBX], (unsigned long)r[REG_RCX], (unsigned long)r[REG_RDX]);
                 fprintf(stderr, "        rdi=0x%lx rsi=0x%lx r8=0x%lx r9=0x%lx\n",
