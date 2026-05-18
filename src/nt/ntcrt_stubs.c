@@ -388,9 +388,16 @@ int vsprintf_s(char* buffer, size_t sizeOfBuffer, const char* format, va_list ar
         }
     }
 
-    int written = vsnprintf(buffer, sizeOfBuffer, format, args);
+    // Translate guest pointers to host before calling libc vsnprintf
+    guest_ptr_result_t br = runtime_guest_to_host((uint64_t)(uintptr_t)buffer, sizeOfBuffer, GUEST_ACCESS_WRITE);
+    guest_ptr_result_t fr = runtime_guest_to_host((uint64_t)(uintptr_t)format, sizeOfBuffer, GUEST_ACCESS_READ);
+    if (!br.host_ptr || !fr.host_ptr) return 22;
+    char* host_buf = (char*)br.host_ptr;
+    const char* host_fmt = (const char*)fr.host_ptr;
 
-    buffer[sizeOfBuffer - 1] = '\0';
+    int written = vsnprintf(host_buf, sizeOfBuffer, host_fmt, args);
+
+    host_buf[sizeOfBuffer - 1] = '\0';
 
     if ((size_t)written >= sizeOfBuffer) {
         return 34;
