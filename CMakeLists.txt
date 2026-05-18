@@ -184,6 +184,9 @@ target_link_libraries(test_abi_integrity runtime m)
 add_executable(test_object_ownership tests/test_object_ownership.c)
 target_link_libraries(test_object_ownership runtime m)
 
+add_executable(test_stub_fuzzing tests/test_stub_fuzzing.c)
+target_link_libraries(test_stub_fuzzing runtime m)
+
 set(TARGET_DRIVER_PATH "${CMAKE_SOURCE_DIR}/data/drivers/target_driver.sys")
 if(EXISTS "${TARGET_DRIVER_PATH}")
     add_executable(test_import_audit_target_driver tests/test_import_audit_target_driver.c)

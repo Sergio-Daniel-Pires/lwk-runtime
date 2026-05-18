@@ -25,17 +25,17 @@ void ptr_classify_init(uintptr_t image_base, uintptr_t image_end,
 }
 
 ptr_class_t ptr_classify(uintptr_t p) {
-    if (!g_ptr_ctx.initialized) return PTR_CLASS_UNKNOWN;
-
-    if (p >= g_ptr_ctx.image_base && p < g_ptr_ctx.image_end)
-        return PTR_CLASS_IMAGE;
-    if (p >= g_ptr_ctx.pool_base && p < g_ptr_ctx.pool_end)
-        return PTR_CLASS_POOL;
-    if (p >= g_ptr_ctx.kuser_base && p < g_ptr_ctx.kuser_end)
-        return PTR_CLASS_KUSER;
-    if (p < 0x10000)
-        return PTR_CLASS_LOW32;
-    return PTR_CLASS_UNKNOWN;
+    if (!g_ptr_ctx.initialized) {
+        // No guest regions registered yet — assume host pointer (safe)
+        // Once ptr_classify_init is called, guest regions become active
+        if (p < 0x10000) return PTR_CLASS_LOW32;
+        return PTR_CLASS_HOST;
+    }
+    if (p >= g_ptr_ctx.image_base && p < g_ptr_ctx.image_end) return PTR_CLASS_IMAGE;
+    if (p >= g_ptr_ctx.pool_base && p < g_ptr_ctx.pool_end)   return PTR_CLASS_POOL;
+    if (p >= g_ptr_ctx.kuser_base && p < g_ptr_ctx.kuser_end) return PTR_CLASS_KUSER;
+    if (p < 0x10000) return PTR_CLASS_LOW32;
+    return PTR_CLASS_HOST;
 }
 
 // Signal-safe write of a message to stderr
