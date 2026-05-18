@@ -978,6 +978,31 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
         // Detect escape: RIP outside image
         int in_image = (rip >= g_ss_image_base && rip < g_ss_image_end);
         if (!in_image) {
+            // One-time transition capture: first off-image RIP
+            static int g_first_off_image = 0;
+            if (!g_first_off_image) {
+                g_first_off_image = 1;
+                fprintf(stderr, "\n=== FIRST_OFF_IMAGE ===\n");
+                fprintf(stderr, "  step=%d\n", g_post_kedereg_step);
+                fprintf(stderr, "  last_in_image: image+0x%lx\n",
+                        (unsigned long)(g_last_in_image_rip >= g_ss_image_base ? g_last_in_image_rip - g_ss_image_base : 0));
+                fprintf(stderr, "  first_off_image: rip=0x%lx\n", (unsigned long)rip);
+                Dl_info ti;
+                if (dladdr((void*)rip, &ti))
+                    fprintf(stderr, "  symbol: %s (%s)\n", ti.dli_sname?ti.dli_sname:"?", ti.dli_fname?ti.dli_fname:"?");
+                fprintf(stderr, "  regs: rdi=0x%lx rsi=0x%lx rdx=0x%lx rcx=0x%lx\n",
+                        (unsigned long)r[REG_RDI],(unsigned long)r[REG_RSI],(unsigned long)r[REG_RDX],(unsigned long)r[REG_RCX]);
+                fprintf(stderr, "        r8=0x%lx r9=0x%lx rax=0x%lx rbx=0x%lx\n",
+                        (unsigned long)r[REG_R8],(unsigned long)r[REG_R9],(unsigned long)r[REG_RAX],(unsigned long)r[REG_RBX]);
+                uintptr_t regs[]={(uintptr_t)r[REG_RDI],(uintptr_t)r[REG_RSI],(uintptr_t)r[REG_RCX],(uintptr_t)r[REG_RDX],(uintptr_t)r[REG_R8],(uintptr_t)r[REG_R9]};
+                const char*rn[]={"rdi","rsi","rcx","rdx","r8","r9"};
+                for(int ri=0;ri<6;ri++){uint32_t c=post_kedereg_classify_ptr(regs[ri],rsp);
+                fprintf(stderr,"  %s=0x%lx class=%d %s\n",rn[ri],(unsigned long)regs[ri],c,
+                        regs[ri]<0x10000?"LOW/NULL":regs[ri]>=g_ss_image_base&&regs[ri]<g_ss_image_end?"IMAGE":"?");
+                }
+                // Don't stop — just capture the event. Continue single-step.
+                // The real crash happens much deeper in host code.
+            }
             // If RIP is in a known symbol (stub/libc), it's not a real escape
             if (rip > 0x10000) {
                 Dl_info stub_info;
