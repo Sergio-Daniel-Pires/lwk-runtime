@@ -570,14 +570,25 @@ int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ..
     if (getenv("LWK_DUMP_SWPRINTF") && ret > 0 && buffer) {
         guest_ptr_result_t r = runtime_guest_to_host((uint64_t)(uintptr_t)buffer, (size_t)(ret+1)*2, GUEST_ACCESS_READ);
         if (r.host_ptr && r.exact) {
-            write(STDERR_FILENO, "[SWPRINTF] ", 11);
-            for (int wi = 0; wi < ret && wi < 256; wi++) {
+            char msgbuf[512]; int mpos = 0;
+            for (int wi = 0; wi < ret && wi < 256 && mpos < 500; wi++) {
                 uint16_t wc = ((const uint16_t*)r.host_ptr)[wi];
                 if (wc == 0) break;
-                if (wc < 128) { char c = (char)wc; write(STDERR_FILENO, &c, 1); }
-                else { write(STDERR_FILENO, "?", 1); }
+                if (wc < 128) msgbuf[mpos++] = (char)wc;
+                else msgbuf[mpos++] = '?';
             }
+            msgbuf[mpos] = 0;
+            write(STDERR_FILENO, "[SWPRINTF] ", 11);
+            write(STDERR_FILENO, msgbuf, mpos);
             write(STDERR_FILENO, "\n", 1);
+
+            // Log the last stub calls when error appears
+            if (strstr(msgbuf, "E0000050") || strstr(msgbuf, "E000006C")) {
+                write(STDERR_FILENO, ">>> ", 4);
+                write(STDERR_FILENO, msgbuf, mpos);
+                write(STDERR_FILENO, "\n", 1);
+                trace_ring_dump(64);
+            }
         }
     }
 
