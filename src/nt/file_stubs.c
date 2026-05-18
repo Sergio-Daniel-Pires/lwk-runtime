@@ -176,8 +176,11 @@ NTSTATUS ZwClose(void* Handle) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    // PERSISTENCE BRIDGE: at close, write cached bootstatus to /tmp if handle is bootstatus
+    // PERSISTENCE BRIDGE: save log file content to /tmp on close
     FS_HANDLE* fh = fs_lookup_handle((uintptr_t)Handle);
+    if (fh && fh->file && fh->file->size > 0 && (uintptr_t)Handle == g_vgk_log_handle) {
+        dump_buffer_to_tmp("/tmp/vgk_runtime_log_persist.bin", fh->file->data, fh->file->size);
+    }
     fs_close_handle((uintptr_t)Handle);
     TRACE_STUB_EXIT(STUB_ZWCLOSE, STATUS_SUCCESS);
     return STATUS_SUCCESS;
@@ -510,6 +513,22 @@ NTSTATUS IoCreateFileEx(
 
     if (path[0] && strstr(path, "Logs") && strstr(path, "vgk_")) {
         g_vgk_log_handle = handle_val;
+        // PERSISTENCE BRIDGE: preload from previous run
+        {
+            FILE* pf = fopen("/tmp/vgk_runtime_log_persist.bin", "rb");
+            if (pf) {
+                fseek(pf, 0, SEEK_END); long sz = ftell(pf); rewind(pf);
+                if (sz > 0) {
+                    FS_FILE* f = fs_open_or_create(path, &(int){0});
+                    if (f) {
+                        f->exists = 1; f->size = (size_t)sz;
+                        f->data = realloc(f->data, sz);
+                        fread(f->data, 1, sz, pf);
+                    }
+                }
+                fclose(pf);
+            }
+        }
         if (getenv("LWK_DUMP") || getenv("LWK_DIAG"))
             LOG_ERROR("[DUMP_ARM] vgk log handle=0x%lx path='%s'",
                       (unsigned long)g_vgk_log_handle, path);
