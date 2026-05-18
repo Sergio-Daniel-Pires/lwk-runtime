@@ -5045,24 +5045,16 @@ int main(void) {
     g_singlestep_skip_first = 1;
     g_singlestep_count = 0;
 
-    // === Experimental branch patch ===
-    const char* jno_patch = getenv("LWK_PATCH_JNO_77AE79");
-    if (jno_patch && !strcmp(jno_patch, "fallthrough")) {
-        uint8_t* code = (uint8_t*)img.base_address + 0x77ae79;
+    // === Experimental branch patches ===
+    // Patch B2: NOP the JCC at 0x29a8d7 (forces loop exit)
+    if (getenv("LWK_PATCH_JCC_29A8D7")) {
+        uint8_t* code = (uint8_t*)img.base_address + 0x29a8d7;
         uintptr_t page = (uintptr_t)code & ~0xFFFULL;
         mprotect((void*)page, 0x1000, PROT_READ|PROT_WRITE|PROT_EXEC);
-        uint8_t orig[6]; memcpy(orig, code, 6);
-        memset(code, 0x90, 6);  // NOP the JNO (6 bytes)
+        uint8_t orig[2]; memcpy(orig, code, 2);
+        code[0] = 0x90; code[1] = 0x90;  // NOP2
         mprotect((void*)page, 0x1000, PROT_READ|PROT_EXEC);
-        fprintf(stderr, "[PATCH] JNO at image+0x77ae79 NOPped (was %02x%02x%02x%02x%02x%02x → NOP6)\n",
-                orig[0],orig[1],orig[2],orig[3],orig[4],orig[5]);
-        fprintf(stderr, "[PATCH] fallthrough at 0x77ae7f will execute: JMP 0x7794e4\n");
-    }
-
-    // RET BP mode: install BP at image+0x1dd553, no single-step
-    if (getenv("LWK_RET_BP")) {
-        fprintf(stderr, "[RET_BP] installing breakpoint at image+0x1dd553\n");
-        runtime_bp_install_at_image_offset(0x1dd553);
+        fprintf(stderr, "[PATCH] JCC at image+0x29a8d7 NOPped (was %02x%02x → NOP2)\n", orig[0], orig[1]);
     }
 
     NTSTATUS status;
