@@ -1023,6 +1023,19 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                     desc, (unsigned long)(g_prev_step_rip - g_ss_image_base),
                     (unsigned long)g_last_rax, (unsigned long)cur_rax,
                     post_kedereg_classify_ptr(cur_rax, (uintptr_t)r[REG_RSP]));
+                // Trigger on 0xC0000365 regardless of address range
+                if ((uint32_t)cur_rax == 0xC0000365) {
+                    fprintf(stderr, "[RAX_0xC0000365] step=%d image+0x%lx %s\n",
+                            g_post_kedereg_step, (unsigned long)(g_prev_step_rip - g_ss_image_base),
+                            g_last_rax_desc);
+                    uint8_t* rp = (uint8_t*)g_prev_step_rip;
+                    fprintf(stderr, "  rip_bytes: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                            rp[0], rp[1], rp[2], rp[3], rp[4], rp[5], rp[6], rp[7]);
+                    fprintf(stderr, "  regs: rbx=0x%lx rcx=0x%lx rdx=0x%lx rdi=0x%lx rsi=0x%lx\n",
+                            (unsigned long)r[REG_RBX], (unsigned long)r[REG_RCX], (unsigned long)r[REG_RDX],
+                            (unsigned long)r[REG_RDI], (unsigned long)r[REG_RSI]);
+                    g_post_kedereg_active = 0;  // stop window
+                }
                 if (((g_prev_step_rip - g_ss_image_base) >= 0x77bd00 && (g_prev_step_rip - g_ss_image_base) <= 0x77bd60))
                     fprintf(stderr, "[RAX_WRITE #%d] step=%d %s\n", g_rax_writes, g_post_kedereg_step, g_last_rax_desc);
                 g_last_rax = cur_rax;
