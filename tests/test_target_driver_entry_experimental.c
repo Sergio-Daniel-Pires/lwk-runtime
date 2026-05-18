@@ -1298,8 +1298,24 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                                 IMAGE_IMPORT_DESCRIPTOR* iid = (IMAGE_IMPORT_DESCRIPTOR*)(ib+ir);
                                 for (int di=0; iid[di].Name&&iid[di].FirstThunk; di++) {
                                     uint32_t iat = iid[di].FirstThunk;
-                                    if (iat && (uint32_t)s_off>=iat && (uint32_t)s_off<iat+0x1000)
-                                        fprintf(stderr, "  iat: DLL=%s IAT+0x%x\n", (char*)(ib+iid[di].Name), (uint32_t)s_off-iat);
+                                    if (iat && (uint32_t)s_off>=iat && (uint32_t)s_off<iat+0x1000) {
+                                        int entry_idx = ((uint32_t)s_off - iat) / 8;
+                                        char* dll = (char*)(ib+iid[di].Name);
+                                        fprintf(stderr, "  iat: DLL=%s entry=%d IAT+0x%x", dll, entry_idx, (uint32_t)s_off-iat);
+                                        // Try to resolve the import name from INT
+                                        uint32_t int_rva = iid[di].OriginalFirstThunk ? iid[di].OriginalFirstThunk : iat;
+                                        if (int_rva) {
+                                            uintptr_t* int_slot = (uintptr_t*)(ib + int_rva + entry_idx * 8);
+                                            if ((uintptr_t)int_slot >= (uintptr_t)ib && (uintptr_t)int_slot < (uintptr_t)ib + 0x3000000) {
+                                                uintptr_t hint = *int_slot;
+                                                if (hint && !(hint & 0x8000000000000000ULL) && hint >= (uintptr_t)ib && hint < (uintptr_t)ib + 0x3000000) {
+                                                    uint16_t* hn = (uint16_t*)((uint8_t*)hint + 2);
+                                                    fprintf(stderr, " fn=%s", (char*)hn);
+                                                }
+                                            }
+                                        }
+                                        fprintf(stderr, "\n");
+                                    }
                                 }
                             }
                         }
