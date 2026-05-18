@@ -1009,7 +1009,8 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                 uint8_t* pp = (uint8_t*)g_prev_step_rip;
                 char desc[64] = "?";
                 uint32_t old_eax = (uint32_t)g_last_rax, cur_eax = (uint32_t)cur_rax;
-                int eax_only = (uint32_t)(g_last_rax >> 32) == (uint32_t)(cur_rax >> 32);  // upper 32 unchanged?
+                // eax_zero_ext: the new RAX was produced by a 32-bit op that zero-extended
+                int eax_zero_ext = (cur_rax == (uint64_t)cur_eax && (uint32_t)(g_last_rax >> 32) != 0);
                 int ax_only   = (uint16_t)g_last_rax == (uint16_t)cur_rax;
 
                 if (pp[0] == 0x48 && pp[1] == 0x8B) { int reg = (pp[2]>>3)&7; int rm = pp[2]&7;
@@ -1033,17 +1034,39 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                     (unsigned long)g_last_rax, (unsigned long)cur_rax,
                     post_kedereg_classify_ptr(cur_rax, (uintptr_t)r[REG_RSP]));
 
-                // Micro-window trace: capture all RAX changes near 0x779ce0-0x779d00
-                uintptr_t off = g_prev_step_rip - g_ss_image_base;
-                if (off >= 0x779ce0 && off <= 0x779d00) {
-                    fprintf(stderr, "[RAX_MICRO] step=%d %s eax_only=%d ax_only=%d\n",
-                            g_post_kedereg_step, g_last_rax_desc, eax_only, ax_only);
-                    if (eax_only && cur_eax == 0xC0000365) {
-                        fprintf(stderr, "[RAX_MICRO] *** EAX=0xC0000365 with zero-extend at image+0x%lx ***\n", off);
-                        uint8_t* rp = pp;
-                        fprintf(stderr, "  bytes: %02x %02x %02x %02x %02x %02x %02x %02x\n",
-                                rp[0], rp[1], rp[2], rp[3], rp[4], rp[5], rp[6], rp[7]);
+                // Trigger when RAX (or EAX) becomes 0xC0000365
+                if ((uint32_t)cur_rax == 0xC0000365 || cur_eax == 0xC0000365) {
+                    uintptr_t off = g_prev_step_rip - g_ss_image_base;
+                    fprintf(stderr, "[STATUS_SOURCE] step=%d image+0x%lx RAX=0x%lx old=0x%lx\n",
+                            g_post_kedereg_step, (unsigned long)off, (unsigned long)cur_rax, (unsigned long)g_last_rax);
+                    uint8_t* rp = pp;
+                    fprintf(stderr, "  bytes: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                            rp[0],rp[1],rp[2],rp[3],rp[4],rp[5],rp[6],rp[7],rp[8],rp[9],rp[10],rp[11]);
+                    uint32_t low32[] = {
+                        cur_eax, (uint32_t)r[REG_RBX], (uint32_t)r[REG_RCX], (uint32_t)r[REG_RDX],
+                        (uint32_t)r[REG_RSI], (uint32_t)r[REG_RDI], (uint32_t)r[REG_RBP],
+                        (uint32_t)r[REG_R8], (uint32_t)r[REG_R9], (uint32_t)r[REG_R10], (uint32_t)r[REG_R11],
+                        (uint32_t)r[REG_R12], (uint32_t)r[REG_R13], (uint32_t)r[REG_R14], (uint32_t)r[REG_R15],
+                    };
+                    const char* ln[] = {"eax","ebx","ecx","edx","esi","edi","ebp",
+                                        "r8d","r9d","r10d","r11d","r12d","r13d","r14d","r15d"};
+                    int found = 0;
+                    for (int li = 0; li < 15; li++) {
+                        if (low32[li] == 0xC0000365) {
+                            fprintf(stderr, "  SOURCE: %s=0xC0000365\n", ln[li]);
+                            found = 1;
+                        }
                     }
+                    if (!found) {
+                        fprintf(stderr, "  NO_REG_SOURCE: 0xC0000365 from memory or immediate\n");
+                        uintptr_t sp = (uintptr_t)r[REG_RSP];
+                        for (int si = -4; si <= 4; si++) {
+                            uint64_t* ms = (uint64_t*)(sp + si*8);
+                            fprintf(stderr, "    [rsp%+d]=0x%016lx%s\n", si*8, *ms,
+                                    (uint32_t)(*ms)==0xC0000365?" MATCH":"");
+                        }
+                    }
+                    g_post_kedereg_active = 0;
                 }
                     fprintf(stderr, "[RAX_WRITE #%d] step=%d %s\n", g_rax_writes, g_post_kedereg_step, g_last_rax_desc);
                 g_last_rax = cur_rax;
