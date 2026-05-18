@@ -4584,6 +4584,20 @@ static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
 #endif
 
     write(STDERR_FILENO, "SIGLONGJMP\n", 11);
+
+    // Raw host backtrace capture (no libc symbolization)
+    if (getenv("LWK_RAW_BT")) {
+        void* bt_raw[32];
+        int n = backtrace(bt_raw, 32);
+        write(STDERR_FILENO, "\nRAW_BT:", 8);
+        for (int i = 0; i < n; i++) {
+            char buf[32];
+            int l = snprintf(buf, sizeof(buf), " %p", bt_raw[i]);
+            write(STDERR_FILENO, buf, l);
+        }
+        write(STDERR_FILENO, "\n", 1);
+    }
+
     siglongjmp(g_sigjmp, 1);
 }
 
@@ -5082,6 +5096,29 @@ int main(void) {
 
         trace_ring_dump(64);
     } else {
+        // Minimal crash handler: pure write(), no fprintf, no backtrace_symbols, no LOG_ERROR
+        if (getenv("LWK_MINIMAL_CRASH")) {
+            write(STDERR_FILENO, "\nCRASH:", 7);
+            char minibuf[128];
+            int ml = snprintf(minibuf, sizeof(minibuf), " rip=0x%lx fault=0x%lx sig=%d\n",
+                              (unsigned long)g_crash_info.Rip,
+                              (unsigned long)(uintptr_t)g_crash_info.FaultAddress,
+                              g_crash_info.Signal);
+            write(STDERR_FILENO, minibuf, ml);
+
+            // Dump regs from crash info (raw)
+            uintptr_t regs[] = {g_crash_info.Rip, g_crash_info.Rsp, g_crash_info.Rbp,
+                                g_crash_info.Rax, g_crash_info.Rbx, g_crash_info.Rcx, g_crash_info.Rdx};
+            const char* rn[] = {"rip","rsp","rbp","rax","rbx","rcx","rdx"};
+            for (int ri = 0; ri < 7; ri++) {
+                char rb[64];
+                int rl = snprintf(rb, sizeof(rb), "  %s=0x%lx\n", rn[ri], (unsigned long)regs[ri]);
+                write(STDERR_FILENO, rb, rl);
+            }
+            _exit(139);
+        }
+
+        // Normal crash handler continues below
         // Save original RIP from driver crash BEFORE any LOG_ERROR corrupts it
         uintptr_t original_rip = g_crash_info.Rip;
         uintptr_t original_fault = (uintptr_t)g_crash_info.FaultAddress;
