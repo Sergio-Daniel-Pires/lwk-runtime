@@ -1070,6 +1070,7 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
             int insn_len = 2;
 
             if (reg_op == 2) reg_or_mem = "call"; else if (reg_op == 4) reg_or_mem = "jmp";
+            if (reg_op != 2 && reg_op != 4) goto skip_ff;  // not a control transfer
 
             if (mod == 3) {
                 int reg_idx = gr[rm] + rex_b;
@@ -1411,6 +1412,7 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                 g_tracked_slot_last_val = cur_val;
             }
         }
+skip_ff:  // skip FF instructions that aren't CALL/JMP (e.g. PUSH /6)
 
         g_post_kedereg_step++;
         if (g_post_kedereg_max > 0 && g_post_kedereg_step >= g_post_kedereg_max) {
