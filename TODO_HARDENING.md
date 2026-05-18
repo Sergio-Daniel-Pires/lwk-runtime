@@ -10,12 +10,13 @@
 - `ptr_die()`: signal-safe diagnostic + abort
 
 #### 2. CRT isolation layer
-- [ ] `runtime_memcpy()`: validates src/dst, classifies pointers
-- [ ] `runtime_memmove()`: same
-- [ ] `runtime_strlen()`: validates string ptr before libc call
-- [ ] `runtime_strcmp()`: validates both ptrs
-- [ ] `runtime_strchr()`: validates ptr
-- [ ] `runtime_vsnprintf()`: translates guest fmt/buf before libc
+- [x] `runtime_memcpy_safe()`: validates src/dst, classifies pointers
+- [x] `runtime_memmove_safe()`: same
+- [x] `runtime_memset_safe()`: validates ptr
+- [x] `runtime_strlen_safe()`: validates string ptr before libc call
+- [x] `runtime_strcmp_safe()`: validates both ptrs
+- [x] `runtime_strchr_safe()`: validates ptr
+- [x] `runtime_vsnprintf_safe()`: validates guest fmt/buf before libc
 - [ ] Replace all direct libc calls in stubs with runtime_* wrappers
 - Rule: NO stub calls libc directly
 
@@ -27,22 +28,23 @@
 - Rule: signal handler calls ONLY async-signal-safe functions
 
 #### 4. Guest↔host boundary API
-- [ ] `runtime_guest_cstr(guest_ptr, maxlen, out_host_ptr)`
-- [ ] `runtime_guest_wstr(guest_ptr, maxlen, out_host_ptr)`
-- [ ] `runtime_guest_memread(guest_ptr, len, host_buf)`
-- [ ] `runtime_guest_memwrite(host_ptr, len, guest_buf)`
+- [x] `guest_ptr_read(guest, len, out)` — already in guest_ptr.h
+- [x] `guest_ptr_string(guest, out)` — already in guest_ptr.h
+- [x] `guest_ptr_wstring(guest, out)` — already in guest_ptr.h
+- [x] `guest_ptr_write(guest, src, len)` — already in guest_ptr.h
 - [ ] Deprecate identity-mapped assumption
 
 ### MEDIUM PRIORITY
 
 #### 5. Calling convention firewall
-- [ ] All ms_abi stubs must translate args before touching host
-- [ ] `guest_to_host_args()` helper for RCX,RDX,R8,R9 → host equivalents
-- [ ] Shadow space validation
-- [ ] SysV/ms_abi boundary audit
+- [x] `ASSERT_ARG_TRANSLATED(arg, stub, name)` — fail-fast on untranslated ptrs
+- [x] `ASSERT_ARG_GUEST(arg, stub, name)` — verify IMAGE/POOL/KUSER range
+- [x] Shadow space constant (32 bytes)
+- [ ] Full ms_abi/SysV boundary audit of all stubs
 
 #### 6. Loader hardening
-- [ ] IAT bounds checking (no writes outside allocated IAT)
+- [x] IAT bounds checking (import_audit.c:391-396)
+- [x] Image-range validation before IAT write (import_audit.c:399-400)
 - [ ] mprotect audit: no overlap with libc data/bss
 - [ ] Section alignment validation
 - [ ] Relocation bounds checking
