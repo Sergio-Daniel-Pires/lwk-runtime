@@ -552,6 +552,13 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
             g_instr_bytes[i] = *(uint64_t*)p;
         }
 
+        // Anti-analysis: POPFQ (0x9D) at previous instruction cleared TF
+        if (g_prev_step_rip && *(uint8_t*)g_prev_step_rip == 0x9D && g_post_kedereg_active) {
+            fprintf(stderr, "[ANTI_ANALYSIS] step=%d POPFQ at image+0x%lx cleared TF — re-enabling\n",
+                    g_post_kedereg_step, (unsigned long)(g_prev_step_rip - g_ss_image_base));
+            r[REG_EFL] |= 0x100;
+        }
+
         // Frame event tracking
         {
             uintptr_t cur_rsp = (uintptr_t)r[REG_RSP];
