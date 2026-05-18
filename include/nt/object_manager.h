@@ -2,9 +2,19 @@
 #define OBJECT_MANAGER_H
 
 #include "nt/ntdef.h"
+#include "nt/pointer_provenance.h"
 
 #define LWK_OBJECT_TYPE_FILE    1
 #define LWK_MAX_HANDLES         256
+
+// Fail-fast: assert that an object pointer is in the handle table and alive
+#define ASSERT_OBJECT_LIVE(ptr, stub) do { \
+    uintptr_t _p = (uintptr_t)(ptr); \
+    const char* _d = lwk_object_manager_describe_pointer((const void*)_p); \
+    if (!_d || _d[0] == '?') { \
+        ptr_die(_p, PTR_CLASS_UNKNOWN, stub, __FILE__, __LINE__, "ASSERT_OBJECT_LIVE"); \
+    } \
+} while(0)
 
 typedef struct _LWK_OBJECT_TYPE {
     const char* Name;
