@@ -300,3 +300,16 @@ void trace_ring_dump(int last_n) {
 
     ring_puts("=== END TRACE RING ===\n\n");
 }
+
+int trace_ring_find_stub_exit(uint32_t stub_id, uint64_t* out_retval) {
+    uint32_t total = g_head;
+    uint32_t limit = total < 1024 ? total : 1024;
+    for (uint32_t i = total - 1; i > total - limit; i--) {
+        const trace_event_t* e = &g_ring[i % TRACE_RING_SIZE];
+        if (e->type == TRACE_STUB_EXIT && (uint32_t)e->a3 == stub_id) {
+            if (out_retval) *out_retval = e->a0;
+            return 1;
+        }
+    }
+    return 0;
+}

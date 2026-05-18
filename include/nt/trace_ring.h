@@ -180,6 +180,9 @@ extern uint32_t g_trace_step;
 #define STUB_ZWOPENFILE    28
 #define STUB_ZWQUERYINFO   29
 
+// Scan ring for last STUB_EXIT with given stub_id, returns 0 if params not found
+int trace_ring_find_stub_exit(uint32_t stub_id, uint64_t* out_retval);
+
 #ifdef __cplusplus
 }
 #endif

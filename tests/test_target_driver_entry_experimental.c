@@ -1149,7 +1149,22 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                 fprintf(stderr, "        r14=0x%lx r15=0x%lx rsp=0x%lx rbp=0x%lx\n",
                     (unsigned long)r[REG_R14], (unsigned long)r[REG_R15], (unsigned long)rsp, (unsigned long)r[REG_RBP]);
 
-                // If EA is pool/object, dump it
+                // Check for STATUS_INVALID_PARAMETER in recent stub returns
+                {
+                    uint64_t last_exit_val = 0;
+                    static uint32_t stubs[] = { STUB_EXALLOC, STUB_EXFREE, STUB_ZWCLOSE, STUB_ZWWRITEFILE,
+                        STUB_ZWREADFILE, STUB_IOCREATEFILE, STUB_KEREGCB, STUB_KEDEREGCB,
+                        STUB_STRCMP, STUB_STRLEN, STUB_MEMCPY, STUB_MEMSET, STUB_STRCHR, 0 };
+                    for (int si = 0; stubs[si]; si++) {
+                        if (trace_ring_find_stub_exit(stubs[si], &last_exit_val)) {
+                            if (last_exit_val == 0xC0000365) {
+                                static const char* snames[] = {"ExAlloc","ExFree","ZwClose","ZwWrite",
+                                    "ZwRead","IoCreate","KeReg","KeDereg","strcmp","strlen","memcpy","memset","strchr"};
+                                fprintf(stderr, "  STATUS_0xC0000365 from stub: %s -> 0xC0000365\n", snames[si]);
+                            }
+                        }
+                    }
+                }
                 if (ea_class == PTR_CLASS_POOL && ea >= 0x1000) {
                     fprintf(stderr, "  pool_ea_dump: ea=0x%lx\n", (unsigned long)ea);
                     volatile uint64_t* dp = (volatile uint64_t*)((ea & ~63ULL) - 64);
