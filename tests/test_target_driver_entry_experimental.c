@@ -171,6 +171,22 @@ static uintptr_t g_tracked_slot_last_write_rip = 0;
 static uint64_t g_tracked_slot_last_write_old = 0;
 static uint64_t g_tracked_slot_last_write_new = 0;
 
+// Frame tracking
+#define FRAME_TRACE_N 32
+typedef struct {
+    uintptr_t rip_rva;
+    uintptr_t old_rsp;
+    uintptr_t new_rsp;
+    intptr_t  delta;
+    uintptr_t rbp;
+    uint32_t  kind;  // 1=sub_rsp, 2=add_rsp, 3=push, 4=pop, 5=mov_rbp_rsp, 6=call, 7=ret
+    uint32_t  step;
+    int       in_image;
+} frame_event_t;
+static frame_event_t g_frame_events[FRAME_TRACE_N];
+static int g_frame_idx = 0;
+static uintptr_t g_window_start_rsp = 0;
+
 // Block entry tracing
 static uintptr_t g_block_entry_rva = 0;
 static intptr_t  g_block_entry_slot_off = 0x160;
@@ -261,6 +277,10 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                     const char* so = getenv("LWK_TRACE_SLOT_OFFSET");
                     g_block_entry_slot_off = so ? (intptr_t)strtoull(so, NULL, 0) : 0x160;
                     g_block_entry_hit = 0;
+
+                    // Save window start RSP for frame tracking
+                    g_window_start_rsp = (uintptr_t)r[REG_RSP];
+                    g_frame_idx = 0;
 
                     const char* steps = getenv("LWK_POST_KEDEREG_STEPS");
                     g_post_kedereg_max = steps ? atoi(steps) : 0;  // 0 = unlimited
@@ -363,6 +383,31 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                             first_decision, g_cftrace[idx].from_rva, g_cftrace[idx].step);
                 }
 
+                // Frame provenance
+                {
+                    int fc = (g_frame_idx < FRAME_TRACE_N) ? g_frame_idx : FRAME_TRACE_N;
+                    fprintf(stderr, "  frame_history (last %d, window_start_rsp=0x%lx):\n",
+                            fc, (unsigned long)g_window_start_rsp);
+                    static const char* fkn[] = {"?","sub","add","push","pop","movbp","call","ret"};
+                    for (int fi = 0; fi < fc && fi < 12; fi++) {
+                        int idx = (g_frame_idx - 1 - fi + FRAME_TRACE_N * 2) % FRAME_TRACE_N;
+                        frame_event_t* fe = &g_frame_events[idx];
+                        fprintf(stderr, "    F%d: step=%d +0x%x %4s rsp %+ld rbp=%p\n",
+                                fi, fe->step, fe->rip_rva, fkn[fe->kind<8?fe->kind:0],
+                                (long)fe->delta, (void*)fe->rbp);
+                    }
+                    // find first large sub_rsp
+                    for (int fi = 0; fi < fc; fi++) {
+                        int idx = (g_frame_idx-1-fi+FRAME_TRACE_N*2)%FRAME_TRACE_N;
+                        if (g_frame_events[idx].kind==1 && g_frame_events[idx].delta<=-0x100) {
+                            fprintf(stderr, "  frame_sub_rsp: F%d (+0x%x d=%+ld)  slot_off_from_window_start=0x%lx\n",
+                                    fi, g_frame_events[idx].rip_rva, (long)g_frame_events[idx].delta,
+                                    (unsigned long)(slot_ea - g_window_start_rsp));
+                            break;
+                        }
+                    }
+                }
+
                 // Activate stack slot tracking from this point
                 g_tracked_slot_ea = slot_ea;
                 g_tracked_slot_last_val = slot_val;
@@ -446,6 +491,63 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
             int i = g_instr_idx++ % INSTRACE_N;
             g_instr_rip[i] = rip;
             g_instr_bytes[i] = *(uint64_t*)p;
+        }
+
+        // Frame event tracking
+        {
+            uintptr_t cur_rsp = (uintptr_t)r[REG_RSP];
+            uintptr_t cur_rbp = (uintptr_t)r[REG_RBP];
+            intptr_t rsp_delta = (intptr_t)cur_rsp - (intptr_t)g_window_start_rsp;
+            static uintptr_t g_prev_rsp = 0;
+            static uintptr_t g_prev_rbp = 0;
+            int is_frame = 0; uint32_t fkind = 0; uintptr_t fold = 0, fnew = 0;
+
+            if (g_prev_rsp) {
+                intptr_t diff = (intptr_t)cur_rsp - (intptr_t)g_prev_rsp;
+                uint8_t* pp = (uint8_t*)g_prev_step_rip;
+                int in_img = (g_prev_step_rip >= g_ss_image_base && g_prev_step_rip < g_ss_image_end);
+
+                // sub rsp, imm or add rsp, imm
+                if ((pp[0] == 0x48 && pp[1] == 0x81 && (pp[2] == 0xEC || pp[2] == 0xEC)) ||
+                    (pp[0] == 0x48 && pp[1] == 0x83 && (pp[2] == 0xEC || pp[2] == 0xC4))) {
+                    is_frame = 1; fkind = diff < 0 ? 1 : 2; fold = g_prev_rsp; fnew = cur_rsp;
+                }
+                // push
+                else if (pp[0] >= 0x50 && pp[0] <= 0x57) {
+                    is_frame = 1; fkind = 3; fold = g_prev_rsp; fnew = cur_rsp;
+                }
+                // pop
+                else if (pp[0] >= 0x58 && pp[0] <= 0x5F) {
+                    is_frame = 1; fkind = 4; fold = g_prev_rsp; fnew = cur_rsp;
+                }
+                // mov rbp, rsp
+                else if (pp[0] == 0x48 && pp[1] == 0x89 && pp[2] == 0xE5) {
+                    is_frame = 1; fkind = 5; fold = g_prev_rbp; fnew = cur_rbp;
+                }
+                // call (direct)
+                else if (pp[0] == 0xE8 && diff < 0) {
+                    is_frame = 1; fkind = 6; fold = g_prev_rsp; fnew = cur_rsp;
+                }
+                // ret
+                else if ((pp[0] == 0xC3 || pp[0] == 0xC2) && diff > 0) {
+                    is_frame = 1; fkind = 7; fold = g_prev_rsp; fnew = cur_rsp;
+                }
+                // sub rsp via 4c/4d (REX-prefixed)
+                else if (in_img && diff != 0 && (diff < -0x40 || diff > 0x40)) {
+                    is_frame = 1; fkind = diff < 0 ? 1 : 2; fold = g_prev_rsp; fnew = cur_rsp;
+                }
+
+                if (is_frame) {
+                    int fi = g_frame_idx++ % FRAME_TRACE_N;
+                    g_frame_events[fi] = (frame_event_t){
+                        .rip_rva = (uint32_t)(g_prev_step_rip - g_ss_image_base),
+                        .old_rsp = fold, .new_rsp = fnew, .delta = (int32_t)(fnew - fold),
+                        .rbp = cur_rbp, .kind = fkind, .step = g_post_kedereg_step, .in_image = in_img
+                    };
+                }
+            }
+            g_prev_rsp = cur_rsp;
+            g_prev_rbp = cur_rbp;
         }
 
         // Branch tracking: detect JCC taken/not-taken from previous instruction
