@@ -329,3 +329,19 @@ int trace_ring_get_payload_track(uint64_t* out_ea, size_t* out_len) {
     if (out_len) *out_len = g_payload_len;
     return 1;
 }
+
+// Read tracking for bootstatus buffer
+static uint64_t g_read_ea = 0;
+static size_t   g_read_len = 0;
+
+void trace_ring_set_read_track(uint64_t guest_ea, size_t len) {
+    g_read_ea = guest_ea;
+    g_read_len = len;
+}
+
+int trace_ring_get_read_track(uint64_t* out_ea, size_t* out_len) {
+    if (!g_read_ea || !g_read_len) return 0;
+    if (out_ea) *out_ea = g_read_ea;
+    if (out_len) *out_len = g_read_len;
+    return 1;
+}

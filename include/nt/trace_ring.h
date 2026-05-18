@@ -186,6 +186,8 @@ int trace_ring_find_stub_exit(uint32_t stub_id, uint64_t* out_retval);
 // Payload write tracking for bootstatus buffer
 void trace_ring_set_payload_track(uint64_t guest_ea, size_t len);
 int  trace_ring_get_payload_track(uint64_t* out_ea, size_t* out_len);
+void trace_ring_set_read_track(uint64_t guest_ea, size_t len);
+int  trace_ring_get_read_track(uint64_t* out_ea, size_t* out_len);
 
 #ifdef __cplusplus
 }

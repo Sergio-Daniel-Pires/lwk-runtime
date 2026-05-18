@@ -240,6 +240,9 @@ NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
         FS_HANDLE* log_fh = fs_lookup_handle(0x1004);
         if (log_fh && log_fh->file && log_fh->file->size > 0) {
             fh = log_fh;
+            // Save read buffer for payload tracking
+            extern void trace_ring_set_read_track(uint64_t guest_ea, size_t len);
+            trace_ring_set_read_track((uint64_t)(uintptr_t)Buffer, Length);
             if (log_dev_enabled()) {
                 fprintf(stderr, "[FS:BOOTSTATUS] echoing log file content (%zu bytes)\n", log_fh->file->size);
                 fprintf(stderr, "[BOOTSTATUS_DUMP] size=%zu sha256=", log_fh->file->size);
@@ -266,6 +269,21 @@ NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
             actual = req_len < 64 ? req_len : 64;
             memset(host_buf, 0, actual);
         }
+    }
+
+    // Dump bootstatus read data for analysis
+    if ((uintptr_t)Handle == 0x1008 && getenv("LWK_DUMP_SWPRINTF") && host_buf) {
+        write(STDERR_FILENO, "[BS_READ] actual=", 17);
+        unsigned long t = actual; char tb[16]; int ti = 0;
+        do { tb[ti++] = '0' + (t % 10); t /= 10; } while (t);
+        while (ti > 0) write(STDERR_FILENO, &tb[--ti], 1);
+        write(STDERR_FILENO, " hex=", 5);
+        for (size_t i = 0; i < actual && i < 72; i++) {
+            char hc[3]; hc[0] = "0123456789abcdef"[(host_buf[i]>>4)&0xF];
+            hc[1] = "0123456789abcdef"[host_buf[i]&0xF]; hc[2] = 0;
+            write(STDERR_FILENO, hc, 2);
+        }
+        write(STDERR_FILENO, "\n", 1);
     }
 
     if (IoStatusBlock) {
@@ -400,6 +418,9 @@ NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
             fh && fh->file ? fh->file->size : 0UL,
             (void*)fh);
 
+    if (fh && fh->file && (uintptr_t)Handle == g_vgk_log_handle) {
+        dump_buffer_to_tmp("/tmp/vgk_runtime_log_persist.bin", fh->file->data, fh->file->size);
+    }
     if (fh && fh->file && (uintptr_t)Handle == g_vgk_log_handle) {
         dump_buffer_to_tmp(
             "/tmp/vgk_runtime_log.bin",
