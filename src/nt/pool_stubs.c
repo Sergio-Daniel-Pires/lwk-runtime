@@ -3,6 +3,7 @@
 #include "nt/guest_ptr.h"
 #include "nt/trace_ring.h"
 #include "nt/calling_convention_firewall.h"
+#include "nt/object_manager.h"
 #include "trace/trace_dfg.h"
 #include "driver/log.h"
 #include <stdlib.h>
@@ -203,6 +204,7 @@ void* ExAllocatePoolWithTag(int PoolType, size_t NumberOfBytes, unsigned long Ta
     runtime_trace_event("POOL_ALLOC",
         (uintptr_t)NumberOfBytes, (uintptr_t)Tag, 0, 0, (uintptr_t)kaddr, 0, txt);
     TRACE_POOL_ALLOC(kaddr, NumberOfBytes, Tag, __builtin_return_address(0));
+    lwk_pool_mark_allocated(kaddr);
 
     if (g_dfg_enabled) {
         char label[96], details[256];
@@ -261,6 +263,14 @@ void ExFreePoolWithTag(void* P, unsigned long Tag) {
     TRACE_STUB_ENTER(STUB_EXFREE, (uint64_t)(uintptr_t)P, (uint64_t)Tag);
 
     if (!P) { TRACE_STUB_EXIT(STUB_EXFREE, 0); return; }
+
+    // Double-free detection
+    if (lwk_pool_is_freed(P)) {
+        ptr_die((uintptr_t)P, PTR_CLASS_POOL, "ExFreePoolWithTag[DOUBLE_FREE]",
+                __FILE__, __LINE__, "ASSERT_OWNED");
+    }
+    lwk_pool_mark_freed(P);
+
     TRACE_POOL_FREE(P, __builtin_return_address(0));
 
     uint64_t gp = (uint64_t)(uintptr_t)P;

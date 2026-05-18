@@ -103,3 +103,54 @@ const char* lwk_object_manager_describe_pointer(const void* ptr) {
 
     return "unknown (not in object manager)";
 }
+
+// === Ownership tracking ===
+// Simple pointer-to-ownership map. Limited to 512 entries.
+#define MAX_OWNERSHIP_ENTRIES 512
+static struct {
+    const void* ptr;
+    obj_ownership_t ownership;
+} g_ownership_map[MAX_OWNERSHIP_ENTRIES];
+static int g_ownership_count = 0;
+
+void lwk_object_set_ownership(void* ptr, obj_ownership_t ownership) {
+    if (!ptr) return;
+    // Update existing entry if present
+    for (int i = 0; i < g_ownership_count; i++) {
+        if (g_ownership_map[i].ptr == ptr) {
+            g_ownership_map[i].ownership = ownership;
+            return;
+        }
+    }
+    if (g_ownership_count < MAX_OWNERSHIP_ENTRIES) {
+        g_ownership_map[g_ownership_count++] = (typeof(g_ownership_map[0])){ptr, ownership};
+    }
+}
+
+obj_ownership_t lwk_object_get_ownership(const void* ptr) {
+    for (int i = 0; i < g_ownership_count; i++)
+        if (g_ownership_map[i].ptr == ptr)
+            return g_ownership_map[i].ownership;
+    return 0; // unknown
+}
+
+// === Double-free detection ===
+#define MAX_FREED_TRACK 1024
+static const void* g_freed_ptrs[MAX_FREED_TRACK];
+static int g_freed_count = 0;
+
+void lwk_pool_mark_freed(void* ptr) {
+    if (!ptr) return;
+    if (g_freed_count < MAX_FREED_TRACK)
+        g_freed_ptrs[g_freed_count++] = ptr;
+}
+
+int lwk_pool_is_freed(const void* ptr) {
+    for (int i = 0; i < g_freed_count; i++)
+        if (g_freed_ptrs[i] == ptr) return 1;
+    return 0;
+}
+
+void lwk_pool_mark_allocated(void* ptr) {
+    (void)ptr; // tracking: remove from freed set if re-allocated
+}

@@ -178,6 +178,12 @@ target_link_libraries(test_pe_delay_imports_fallback_scan runtime m)
 add_executable(test_delay_import_diag tests/test_delay_import_diag.c)
 target_link_libraries(test_delay_import_diag runtime m)
 
+add_executable(test_abi_integrity tests/test_abi_integrity.c)
+target_link_libraries(test_abi_integrity runtime m)
+
+add_executable(test_object_ownership tests/test_object_ownership.c)
+target_link_libraries(test_object_ownership runtime m)
+
 set(TARGET_DRIVER_PATH "${CMAKE_SOURCE_DIR}/data/drivers/target_driver.sys")
 if(EXISTS "${TARGET_DRIVER_PATH}")
     add_executable(test_import_audit_target_driver tests/test_import_audit_target_driver.c)
