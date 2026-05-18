@@ -410,6 +410,8 @@ int vsprintf_s(char* buffer, size_t sizeOfBuffer, const char* format, va_list ar
 
 // ---- WCHAR16 minimal format parser ----
 
+static int g_s_track_count = 0;
+
 static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
                                const WCHAR16* format, ms_va_list args) {
     size_t pos = 0;
@@ -463,7 +465,33 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
             }
             case 's': {
                 const WCHAR16* s = __builtin_va_arg(args, const WCHAR16*);
+                g_s_track_count++;  // track which %s this is
                 if (!s) s = (const WCHAR16*)L"(null)";
+
+                // Capture 3rd %s value (the E000006C/E000006B/E0000050 value field)
+                if (g_s_track_count == 3 && getenv("LWK_DUMP_SWPRINTF")) {
+                    write(STDERR_FILENO, "[SWPRINTF_ARG4] ptr=0x", 21);
+                    uint64_t pv = (uint64_t)(uintptr_t)s; char hb[17]; int hi = 16; hb[hi] = 0;
+                    if (pv == 0) hb[--hi] = '0';
+                    else while (pv && hi > 0) { hb[hi] = "0123456789abcdef"[pv & 0xF]; pv >>= 4; hi--; }
+                    write(STDERR_FILENO, hb + hi + 1, 16 - hi - 1);
+                    // Read first chars from the value buffer
+                    if (s && s != L"(null)") {
+                        guest_ptr_result_t gr = runtime_guest_to_host((uintptr_t)s, 128, GUEST_ACCESS_WSTRING);
+                        if (gr.host_ptr) {
+                            write(STDERR_FILENO, " val=", 5);
+                            const uint16_t* vp = (const uint16_t*)gr.host_ptr;
+                            for (int vi = 0; vi < 128 && vp[vi]; vi++) {
+                                if (vp[vi] < 128) { char c = (char)vp[vi]; write(STDERR_FILENO, &c, 1); }
+                                else write(STDERR_FILENO, "?", 1);
+                            }
+                        }
+                    } else {
+                        if (!s) write(STDERR_FILENO, " NULL", 5);
+                        else write(STDERR_FILENO, " (null)", 7);
+                    }
+                    write(STDERR_FILENO, "\n", 1);
+                }
                 {
                     uintptr_t sp = (uintptr_t)s;
                     if (sp != (uintptr_t)L"(null)" && sp > 0x10000) {
@@ -562,6 +590,8 @@ int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ..
 
     ms_va_list args;
     __builtin_ms_va_start(args, format);
+
+    if (getenv("LWK_DUMP_SWPRINTF")) g_s_track_count = 0;  // reset for new format call
 
     int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, args);
     __builtin_ms_va_end(args);
