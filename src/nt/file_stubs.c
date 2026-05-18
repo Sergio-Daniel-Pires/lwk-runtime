@@ -6,6 +6,7 @@
 #include "driver/log.h"
 #include "nt/trace_ring.h"
 #include "trace/trace_dfg.h"
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -359,6 +360,35 @@ NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
 
     if (fh && fh->file && host_buf && actual_len > 0) {
         fs_write_data(fh->file, host_buf, actual_len);
+
+        // Dump data written to log file (bootstatus tracing)
+        if ((uintptr_t)Handle == g_vgk_log_handle && getenv("LWK_DUMP_SWPRINTF")) {
+            write(STDERR_FILENO, "[ZwWriteFile LOG] len=", 21);
+            char lbuf[16]; int li = 0; unsigned long tl = actual_len;
+            do { lbuf[li++] = '0' + (tl % 10); tl /= 10; } while (tl);
+            while (li > 0) write(STDERR_FILENO, &lbuf[--li], 1);
+            write(STDERR_FILENO, " total_sz=", 10);
+            size_t ts = fh->file->size;
+            tl = ts; li = 0;
+            do { lbuf[li++] = '0' + (tl % 10); tl /= 10; } while (tl);
+            while (li > 0) write(STDERR_FILENO, &lbuf[--li], 1);
+            write(STDERR_FILENO, " first_bytes: ", 14);
+            for (size_t i = 0; i < actual_len && i < 64; i += 2) {
+                uint16_t wc = ((uint16_t*)host_buf)[i/2];
+                if (wc >= 32 && wc < 128 && wc != '\\') { char c = (char)wc; write(STDERR_FILENO, &c, 1); }
+                else if (wc == 0) { write(STDERR_FILENO, ".", 1); break; }
+                else { write(STDERR_FILENO, "?", 1); }
+            }
+            write(STDERR_FILENO, "\n", 1);
+            // Also dump raw hex of first 128 bytes
+            write(STDERR_FILENO, "  hex: ", 7);
+            for (size_t i = 0; i < actual_len && i < 128; i++) {
+                char hc[3]; hc[0] = "0123456789abcdef"[(host_buf[i]>>4)&0xF];
+                hc[1] = "0123456789abcdef"[host_buf[i]&0xF]; hc[2] = 0;
+                write(STDERR_FILENO, hc, 2);
+            }
+            write(STDERR_FILENO, "\n", 1);
+        }
     }
 
     LOG_DEBUG("[ZwWriteFile] h=0x%lx len=%lu fs_sz=%zu fh=%p",
