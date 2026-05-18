@@ -470,6 +470,16 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
 
                 // Capture 3rd %s value (the E000006C/E000006B/E0000050 value field)
                 if (g_s_track_count == 3 && getenv("LWK_DUMP_SWPRINTF")) {
+                    // Patch-probe: write value to buffer before format reads it
+                    const char* patch = getenv("LWK_PATCH_E000006C");
+                    if (patch && s && s != L"(null)") {
+                        guest_ptr_result_t gr = runtime_guest_to_host((uintptr_t)s, 32, GUEST_ACCESS_WRITE);
+                        if (gr.host_ptr && gr.exact) {
+                            uint16_t* wp = (uint16_t*)gr.host_ptr;
+                            size_t wl = 0; while (patch[wl] && wl < 15) { wp[wl] = (uint16_t)(unsigned char)patch[wl]; wl++; }
+                            wp[wl] = 0;
+                        }
+                    }
                     write(STDERR_FILENO, "[SWPRINTF_ARG4] ptr=0x", 21);
                     uint64_t pv = (uint64_t)(uintptr_t)s; char hb[17]; int hi = 16; hb[hi] = 0;
                     if (pv == 0) hb[--hi] = '0';
