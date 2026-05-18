@@ -4585,15 +4585,18 @@ static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
 
     write(STDERR_FILENO, "SIGLONGJMP\n", 11);
 
-    // Raw host backtrace capture (no libc symbolization)
-    if (getenv("LWK_RAW_BT")) {
-        void* bt_raw[32];
-        int n = backtrace(bt_raw, 32);
-        write(STDERR_FILENO, "\nRAW_BT:", 8);
-        for (int i = 0; i < n; i++) {
-            char buf[32];
-            int l = snprintf(buf, sizeof(buf), " %p", bt_raw[i]);
-            write(STDERR_FILENO, buf, l);
+    // Capture crash RIP from ucontext (100% signal-safe, no backtrace)
+    if (getenv("LWK_SAFE_RIP")) {
+        uintptr_t crash_rip = (uintptr_t)((ucontext_t*)ucontext)->uc_mcontext.gregs[REG_RIP];
+        uintptr_t crash_fault = (uintptr_t)info->si_addr;
+        write(STDERR_FILENO, "\nSAFE_RIP=0x", 12);
+        for (int pass = 0; pass < 2; pass++) {
+            uint64_t v = pass ? crash_fault : crash_rip;
+            char h[17]; int i = 16; h[i--] = 0;
+            if (v == 0) h[i--] = '0';
+            else while (v) { h[i--] = "0123456789abcdef"[v & 0xF]; v >>= 4; }
+            write(STDERR_FILENO, h + i + 1, 16 - i);
+            if (pass == 0) write(STDERR_FILENO, " fault=0x", 9);
         }
         write(STDERR_FILENO, "\n", 1);
     }
@@ -5098,23 +5101,31 @@ int main(void) {
     } else {
         // Minimal crash handler: pure write(), no fprintf, no backtrace_symbols, no LOG_ERROR
         if (getenv("LWK_MINIMAL_CRASH")) {
-            write(STDERR_FILENO, "\nCRASH:", 7);
-            char minibuf[128];
-            int ml = snprintf(minibuf, sizeof(minibuf), " rip=0x%lx fault=0x%lx sig=%d\n",
-                              (unsigned long)g_crash_info.Rip,
-                              (unsigned long)(uintptr_t)g_crash_info.FaultAddress,
-                              g_crash_info.Signal);
-            write(STDERR_FILENO, minibuf, ml);
-
-            // Dump regs from crash info (raw)
-            uintptr_t regs[] = {g_crash_info.Rip, g_crash_info.Rsp, g_crash_info.Rbp,
-                                g_crash_info.Rax, g_crash_info.Rbx, g_crash_info.Rcx, g_crash_info.Rdx};
-            const char* rn[] = {"rip","rsp","rbp","rax","rbx","rcx","rdx"};
+            write(STDERR_FILENO, "\nCRASH: rip=0x", 14);
+            // Signal-safe hex for rip
+            uint64_t v = g_crash_info.Rip; char hb[17]; int hi = 16; hb[hi--] = 0;
+            if (v == 0) hb[hi--] = '0';
+            else while (v) { hb[hi--] = "0123456789abcdef"[v & 0xF]; v >>= 4; }
+            write(STDERR_FILENO, hb + hi + 1, 16 - hi);
+            write(STDERR_FILENO, " fault=0x", 9);
+            v = (uintptr_t)g_crash_info.FaultAddress; hi = 16;
+            if (v == 0) hb[hi--] = '0';
+            else while (v) { hb[hi--] = "0123456789abcdef"[v & 0xF]; v >>= 4; }
+            write(STDERR_FILENO, hb + hi + 1, 16 - hi);
+            write(STDERR_FILENO, " sig=", 5);
+            hb[0] = '0' + (g_crash_info.Signal % 10); hb[1] = '\n'; write(STDERR_FILENO, hb, 2);
+            // Dump regs
+            static const char* rn[] = {"\n  rip=0x","\n  rsp=0x","\n  rbp=0x","\n  rax=0x","\n  rbx=0x","\n  rcx=0x","\n  rdx=0x"};
+            uintptr_t rv[] = {g_crash_info.Rip, g_crash_info.Rsp, g_crash_info.Rbp,
+                              g_crash_info.Rax, g_crash_info.Rbx, g_crash_info.Rcx, g_crash_info.Rdx};
             for (int ri = 0; ri < 7; ri++) {
-                char rb[64];
-                int rl = snprintf(rb, sizeof(rb), "  %s=0x%lx\n", rn[ri], (unsigned long)regs[ri]);
-                write(STDERR_FILENO, rb, rl);
+                write(STDERR_FILENO, rn[ri], 9);
+                v = rv[ri]; hi = 16;
+                if (v == 0) hb[hi--] = '0';
+                else while (v) { hb[hi--] = "0123456789abcdef"[v & 0xF]; v >>= 4; }
+                write(STDERR_FILENO, hb + hi + 1, 16 - hi);
             }
+            write(STDERR_FILENO, "\n", 1);
             _exit(139);
         }
 
