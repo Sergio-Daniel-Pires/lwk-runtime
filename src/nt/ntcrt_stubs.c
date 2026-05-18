@@ -2,6 +2,7 @@
 #include "nt/runtime_event_trace.h"
 #include "nt/guest_ptr.h"
 #include "nt/trace_ring.h"
+#include "nt/runtime_crt_isolated.h"
 #include "driver/log.h"
 #include <string.h>
 #include <stdlib.h>
@@ -696,7 +697,7 @@ int runtime_strcmp(const char* a, const char* b) {
     }
 
     runtime_trace_event("strcmp", (uintptr_t)ha, (uintptr_t)hb, 0, 0, 0, 0, NULL);
-    int ret = strcmp(ha, hb);
+    int ret = runtime_strcmp_safe(ha, hb);
     TRACE_STUB_EXIT(STUB_STRCMP, (uint64_t)ret);
     return ret;
 }
@@ -715,7 +716,7 @@ size_t runtime_strlen(const char* s) {
     }
 
     runtime_trace_event("strlen", (uintptr_t)hs, 0, 0, 0, 0, 0, NULL);
-    size_t ret = strlen(hs);
+    size_t ret = runtime_strlen_safe(hs);
     TRACE_STUB_EXIT(STUB_STRLEN, (uint64_t)ret);
     return ret;
 }
@@ -738,7 +739,7 @@ void* runtime_memcpy(void* dst, const void* src, size_t n) {
     }
 
     runtime_trace_event("memcpy", (uintptr_t)dst, (uintptr_t)src, n, 0, 0, 0, NULL);
-    void* ret = memcpy(dst, src, n);
+    void* ret = runtime_memcpy_safe(dst, src, n);
     TRACE_STUB_EXIT(STUB_MEMCPY, (uint64_t)(uintptr_t)ret);
     return ret;
 }
@@ -761,7 +762,7 @@ void* runtime_memset(void* dst, int c, size_t n) {
     }
 
     runtime_trace_event("memset", (uintptr_t)dst, c, n, 0, 0, 0, NULL);
-    void* ret = memset(dst, c, n);
+    void* ret = runtime_memset_safe(dst, c, n);
     TRACE_STUB_EXIT(STUB_MEMSET, (uint64_t)(uintptr_t)ret);
     return ret;
 }
@@ -780,7 +781,7 @@ char* runtime_strchr(const char* s, int c) {
     }
 
     runtime_trace_event("strchr", (uintptr_t)hs, c, 0, 0, 0, 0, NULL);
-    char* ret = strchr(hs, c);
+    char* ret = runtime_strchr_safe(hs, c);
     TRACE_STUB_EXIT(STUB_STRCHR, (uint64_t)(uintptr_t)ret);
     return ret;
 }

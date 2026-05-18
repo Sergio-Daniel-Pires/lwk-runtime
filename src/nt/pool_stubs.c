@@ -2,6 +2,7 @@
 #include "nt/runtime_event_trace.h"
 #include "nt/guest_ptr.h"
 #include "nt/trace_ring.h"
+#include "nt/calling_convention_firewall.h"
 #include "trace/trace_dfg.h"
 #include "driver/log.h"
 #include <stdlib.h>
@@ -256,6 +257,7 @@ void* ExAllocatePool(int PoolType, size_t NumberOfBytes) {
 __attribute__((ms_abi))
 void ExFreePoolWithTag(void* P, unsigned long Tag) {
     (void)Tag;
+    ASSERT_ARG_GUEST(P, "ExFreePoolWithTag", "P");
     TRACE_STUB_ENTER(STUB_EXFREE, (uint64_t)(uintptr_t)P, (uint64_t)Tag);
 
     if (!P) { TRACE_STUB_EXIT(STUB_EXFREE, 0); return; }
