@@ -4583,6 +4583,14 @@ static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
 #endif
 
     write(STDERR_FILENO, "SIGLONGJMP\n", 11);
+
+    // Capture crash backtrace BEFORE siglongjmp (unsafe but worth it for debugging)
+    {
+        void* bt[32];
+        int n = backtrace(bt, 32);
+        backtrace_symbols_fd(bt, n, STDERR_FILENO);
+    }
+
     siglongjmp(g_sigjmp, 1);
 }
 
