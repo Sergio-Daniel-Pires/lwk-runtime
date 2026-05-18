@@ -83,7 +83,7 @@ int IoCreateDevice(
     int Exclusive,           // IN: Exclusive device
     void** DeviceObject      // OUT: Created device object
 ) {
-    printf("[IoCreateDevice] Creating device object (Type: 0x%lx, Char: 0x%lx)\n",
+    if (log_dev_enabled()) printf("[IoCreateDevice] Creating device object (Type: 0x%lx, Char: 0x%lx)\n",
            DeviceType, DeviceCharacteristics);
     runtime_trace_event("IoCreateDevice",
         (uintptr_t)DriverObject, DeviceType, DeviceCharacteristics,
@@ -112,7 +112,7 @@ int IoCreateDevice(
         *DeviceObject = device;
     }
 
-    printf("[IoCreateDevice] Device created at %p (Extension: %p)\n",
+    if (log_dev_enabled()) printf("[IoCreateDevice] Device created at %p (Extension: %p)\n",
            device, device->DeviceExtension);
 
     return STATUS_SUCCESS;
@@ -125,7 +125,7 @@ int IoCreateSymbolicLink(
     void* SymbolicLinkName,  // IN: Symbolic link name
     void* DeviceName         // IN: Device name
 ) {
-    printf("[IoCreateSymbolicLink] Creating modeled symbolic link\n");
+    if (log_dev_enabled()) printf("[IoCreateSymbolicLink] Creating modeled symbolic link\n");
     return 0; // STATUS_SUCCESS
 }
 
@@ -136,7 +136,7 @@ void IofCompleteRequest(
     void* Irp,               // IN: I/O request packet
     unsigned char PriorityBoost // IN: Priority boost
 ) {
-    printf("[IofCompleteRequest] Completing IRP %p (PriorityBoost: %u)\n",
+    if (log_dev_enabled()) printf("[IofCompleteRequest] Completing IRP %p (PriorityBoost: %u)\n",
            Irp, PriorityBoost);
 
     // Complete the IRP using our IRP management system
@@ -150,7 +150,7 @@ void IofCompleteRequest(
 // Returns STATUS_SUCCESS (0)
 __attribute__((ms_abi))
 int IoDeleteDevice(void* DeviceObject) {
-    printf("[IoDeleteDevice] Deleting device object %p\n", DeviceObject);
+    if (log_dev_enabled()) printf("[IoDeleteDevice] Deleting device object %p\n", DeviceObject);
 
     // Use device management system to properly destroy the device
     if (DeviceObject) {
@@ -164,7 +164,7 @@ int IoDeleteDevice(void* DeviceObject) {
 // Returns STATUS_SUCCESS (0)
 __attribute__((ms_abi))
 int IoDeleteSymbolicLink(void* SymbolicLinkName) {
-    printf("[IoDeleteSymbolicLink] Deleting modeled symbolic link\n");
+    if (log_dev_enabled()) printf("[IoDeleteSymbolicLink] Deleting modeled symbolic link\n");
     return 0; // STATUS_SUCCESS
 }
 
@@ -175,7 +175,7 @@ void ProbeForRead(
     unsigned long Length,    // IN: Length to probe
     unsigned long Alignment  // IN: Required alignment
 ) {
-    printf("[ProbeForRead] Probing address %p (length: %lu, alignment: %lu)\n", Address, Length, Alignment);
+    if (log_dev_enabled()) printf("[ProbeForRead] Probing address %p (length: %lu, alignment: %lu)\n", Address, Length, Alignment);
     fflush(stdout);
     // No-op for compatibility layer
 }
@@ -188,7 +188,7 @@ int __C_specific_handler(
     void* ContextRecord,     // IN: Context record
     void* DispatcherContext  // IN: Dispatcher context
 ) {
-    printf("[__C_specific_handler] Handling exception\n");
+    if (log_dev_enabled()) printf("[__C_specific_handler] Handling exception\n");
     return 0; // ExceptionContinueExecution
 }
 
@@ -208,7 +208,7 @@ void* IoAllocateMdl(
 
     mdl_runtime_init(mdl, VirtualAddress, Length);
 
-    printf("[IoAllocateMdl] VA=%p Length=%lu MDL=%p\n",
+    if (log_dev_enabled()) printf("[IoAllocateMdl] VA=%p Length=%lu MDL=%p\n",
            VirtualAddress, Length, mdl);
 
     return mdl;
@@ -217,7 +217,7 @@ void* IoAllocateMdl(
 // IoFreeMdl stub
 __attribute__((ms_abi))
 void IoFreeMdl(void* Mdl) {
-    printf("[IoFreeMdl] Freeing MDL %p\n", Mdl);
+    if (log_dev_enabled()) printf("[IoFreeMdl] Freeing MDL %p\n", Mdl);
     if (Mdl) free(Mdl);
 }
 
@@ -228,7 +228,7 @@ int MmProbeAndLockPages(
     int AccessMode,          // IN: Access mode
     int Operation            // IN: Operation
 ) {
-    printf("[MmProbeAndLockPages] MDL=%p, Mode=%d, Op=%d\n", Mdl, AccessMode, Operation);
+    if (log_dev_enabled()) printf("[MmProbeAndLockPages] MDL=%p, Mode=%d, Op=%d\n", Mdl, AccessMode, Operation);
     mdl_runtime_set_pages_locked(Mdl);
     return 0;  // STATUS_SUCCESS
 }
@@ -236,7 +236,7 @@ int MmProbeAndLockPages(
 // MmUnlockPages stub
 __attribute__((ms_abi))
 void MmUnlockPages(void* Mdl) {
-    printf("[MmUnlockPages] Unlocking MDL %p\n", Mdl);
+    if (log_dev_enabled()) printf("[MmUnlockPages] Unlocking MDL %p\n", Mdl);
     mdl_runtime_clear_pages_locked(Mdl);
 }
 
@@ -254,7 +254,7 @@ void* MmMapLockedPagesSpecifyCache(
     if (Mdl) {
         void* va = mdl_runtime_get_mapped_system_va(Mdl);
         ULONG byte_count = mdl_runtime_get_byte_count(Mdl);
-        printf("[MmMapLockedPagesSpecifyCache] MDL=%p Returning VA=%p ByteCount=%lu\n",
+        if (log_dev_enabled()) printf("[MmMapLockedPagesSpecifyCache] MDL=%p Returning VA=%p ByteCount=%lu\n",
                Mdl, va, (unsigned long)byte_count);
         return va;
     }

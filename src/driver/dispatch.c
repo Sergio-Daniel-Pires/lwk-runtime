@@ -90,24 +90,24 @@ NTSTATUS dispatch_irp(PDRIVER_OBJECT DriverObject,
     // Dump stack location for debugging
     if (Irp->Tail.Overlay.CurrentStackLocation) {
         PIO_STACK_LOCATION sp = Irp->Tail.Overlay.CurrentStackLocation;
-        printf("[DBG] CurrentStackLocation = %p\n", (void*)sp);
-        printf("[DBG]   MajorFunction    = %d\n", sp->MajorFunction);
-        printf("[DBG]   OutputBufferLen  = %u (0x%X)\n", sp->OutputBufferLength, sp->OutputBufferLength);
-        printf("[DBG]   InputBufferLen   = %u (0x%X)\n", sp->InputBufferLength, sp->InputBufferLength);
-        printf("[DBG]   IoControlCode    = 0x%08X\n", sp->IoControlCode);
-        printf("[DBG]   IOCTL Method     = %s (%lu)\n",
+        if (getenv("LWK_DIAG")) printf("[DBG] CurrentStackLocation = %p\n", (void*)sp);
+        if (getenv("LWK_DIAG")) printf("[DBG]   MajorFunction    = %d\n", sp->MajorFunction);
+        if (getenv("LWK_DIAG")) printf("[DBG]   OutputBufferLen  = %u (0x%X)\n", sp->OutputBufferLength, sp->OutputBufferLength);
+        if (getenv("LWK_DIAG")) printf("[DBG]   InputBufferLen   = %u (0x%X)\n", sp->InputBufferLength, sp->InputBufferLength);
+        if (getenv("LWK_DIAG")) printf("[DBG]   IoControlCode    = 0x%08X\n", sp->IoControlCode);
+        if (getenv("LWK_DIAG")) printf("[DBG]   IOCTL Method     = %s (%lu)\n",
                ioctl_method_to_string(IOCTL_METHOD(sp->IoControlCode)),
                (unsigned long)IOCTL_METHOD(sp->IoControlCode));
-        printf("[DBG]   IOCTL Function   = 0x%03lX\n",
+        if (getenv("LWK_DIAG")) printf("[DBG]   IOCTL Function   = 0x%03lX\n",
                (unsigned long)IOCTL_FUNCTION(sp->IoControlCode));
-        printf("[DBG]   IOCTL DeviceType = 0x%04lX\n",
+        if (getenv("LWK_DIAG")) printf("[DBG]   IOCTL DeviceType = 0x%04lX\n",
                (unsigned long)IOCTL_DEVICE_TYPE(sp->IoControlCode));
-        printf("[DBG]   IOCTL Access     = %s (%lu)\n",
+        if (getenv("LWK_DIAG")) printf("[DBG]   IOCTL Access     = %s (%lu)\n",
                ioctl_access_to_string(IOCTL_ACCESS(sp->IoControlCode)),
                (unsigned long)IOCTL_ACCESS(sp->IoControlCode));
-        printf("[DBG]   DeviceObject     = %p\n", (void*)sp->DeviceObject);
-        printf("[DBG]   SystemBuffer     = %p\n", Irp->AssociatedIrp.SystemBuffer);
-        printf("[DBG]   MdlAddress       = %p\n", Irp->MdlAddress);
+        if (getenv("LWK_DIAG")) printf("[DBG]   DeviceObject     = %p\n", (void*)sp->DeviceObject);
+        if (getenv("LWK_DIAG")) printf("[DBG]   SystemBuffer     = %p\n", Irp->AssociatedIrp.SystemBuffer);
+        if (getenv("LWK_DIAG")) printf("[DBG]   MdlAddress       = %p\n", Irp->MdlAddress);
         fflush(stdout);
     }
 

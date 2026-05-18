@@ -5077,7 +5077,7 @@ int main(void) {
         int olen = snprintf(obuf, sizeof(obuf), "  rip=0x%lx  fault_addr=0x%lx\n", original_rip, original_fault);
         write(STDERR_FILENO, obuf, olen);
 
-        g_bt_count = backtrace(g_bt_frames, BT_MAX);
+        g_bt_count = getenv("LWK_NO_BACKTRACE") ? 0 : backtrace(g_bt_frames, BT_MAX);
         uintptr_t base = (uintptr_t)img.base_address;
         uintptr_t end = base + img.image_size;
         uintptr_t rip = g_crash_info.Rip;
@@ -5202,7 +5202,7 @@ int main(void) {
             }
 
             print_proc_self_maps_for_addr(rip);
-            print_host_backtrace();
+            if (!getenv("LWK_NO_BACKTRACE")) print_host_backtrace();
 
             {
                 uintptr_t guard_before_start = (uintptr_t)img.guard_before;
