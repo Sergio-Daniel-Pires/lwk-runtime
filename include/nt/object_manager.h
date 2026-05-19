@@ -71,6 +71,7 @@ typedef struct _LWK_HANDLE_ENTRY {
     void* Object;
     uint32_t ObjectType;
     bool InUse;
+    void* NativeHandle;  /* real NT HANDLE when backend is native */
 } LWK_HANDLE_ENTRY;
 
 void lwk_object_manager_init(void);
@@ -78,6 +79,10 @@ void* lwk_object_table_create_handle(void* object, uint32_t object_type, uint64_
 NTSTATUS lwk_object_table_reference_by_handle(uint64_t handle, uint32_t expected_type, void** out_object);
 void lwk_object_table_close_handle(uint64_t handle);
 const char* lwk_object_manager_describe_pointer(const void* ptr);
+
+/* Native NT backend: store/retrieve the real NT HANDLE */
+void  lwk_object_table_set_native_handle(uint64_t lwk_handle, void* native_handle);
+void* lwk_object_table_get_native_handle(uint64_t lwk_handle);
 
 // Ownership tracking
 void        lwk_object_set_ownership(void* ptr, obj_ownership_t ownership);

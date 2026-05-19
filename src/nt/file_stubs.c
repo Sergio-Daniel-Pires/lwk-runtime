@@ -1,4 +1,5 @@
 #include "nt/file_stubs.h"
+#include "pe/import_registry.h"
 #include "nt/runtime_trace.h"
 #include "nt/runtime_event_trace.h"
 #include "nt/object_manager.h"
@@ -6,7 +7,11 @@
 #include "driver/log.h"
 #include "nt/trace_ring.h"
 #include "trace/trace_dfg.h"
+#include "nt/backends/native_nt.h"
+#ifndef _WIN32
 #include <unistd.h>
+#endif
+#include "nt/platform/platform.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -167,6 +172,10 @@ static size_t fs_read_data(FS_FILE* file, FS_HANDLE* h, uint8_t* buf, size_t len
 
 __attribute__((ms_abi))
 NTSTATUS ZwClose(void* Handle) {
+    if (g_import_backend != IMPORT_BACKEND_EMULATED) {
+        return native_nt_ZwClose(Handle);
+    }
+
     runtime_trace_stub_call("ZwClose");
     runtime_trace_event("ZwClose", (uintptr_t)Handle, 0, 0, 0, 0, 0, NULL);
     TRACE_STUB_ENTER(STUB_ZWCLOSE, (uint64_t)(uintptr_t)Handle, 0);
@@ -202,6 +211,12 @@ NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
                     void* ApcContext, void* IoStatusBlock,
                     void* Buffer, unsigned long Length,
                     void* ByteOffset, void* Key) {
+    if (g_import_backend != IMPORT_BACKEND_EMULATED) {
+        return native_nt_ZwReadFile(Handle, Event, ApcRoutine,
+                                    ApcContext, IoStatusBlock,
+                                    Buffer, Length, ByteOffset, Key);
+    }
+
     runtime_trace_stub_call("ZwReadFile");
     TRACE_STUB_ENTER(STUB_ZWREADFILE, (uint64_t)(uintptr_t)Handle, (uint64_t)Length);
 
@@ -326,6 +341,12 @@ NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
                      void* ApcContext, void* IoStatusBlock,
                      void* Buffer, unsigned long Length,
                      void* ByteOffset, void* Key) {
+    if (g_import_backend != IMPORT_BACKEND_EMULATED) {
+        return native_nt_ZwWriteFile(Handle, Event, ApcRoutine,
+                                     ApcContext, IoStatusBlock,
+                                     Buffer, Length, ByteOffset, Key);
+    }
+
     runtime_trace_stub_call("ZwWriteFile");
     TRACE_STUB_ENTER(STUB_ZWWRITEFILE, (uint64_t)(uintptr_t)Handle, (uint64_t)Length);
 
@@ -473,6 +494,14 @@ NTSTATUS IoCreateFileEx(
 {
     runtime_trace_stub_call("IoCreateFileEx");
     TRACE_STUB_ENTER(STUB_IOCREATEFILE, (uint64_t)(uintptr_t)FileHandle, 0);
+
+    if (g_import_backend != IMPORT_BACKEND_EMULATED) {
+        return native_nt_IoCreateFileEx(
+            FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
+            AllocationSize, FileAttributes, ShareAccess, Disposition,
+            CreateOptions, EaBuffer, EaLength, CreateFileType,
+            ExtraCreateParameters, Options, DriverContext);
+    }
 
     LOG_DEBUG("[IO_CREATE_FILE_EX_CALLED] FileHandle=%p IoStatusBlock=%p Access=0x%lx Disp=%lu Opt=0x%lx",
             (void*)FileHandle, IoStatusBlock, DesiredAccess,
@@ -694,6 +723,13 @@ NTSTATUS ZwQueryInformationFile(
     unsigned long Length, unsigned long FileInformationClass)
 {
     TRACE_STUB_ENTER(STUB_ZWQUERYINFO, (uint64_t)(uintptr_t)FileHandle, (uint64_t)FileInformationClass);
+
+    if (g_import_backend != IMPORT_BACKEND_EMULATED) {
+        return native_nt_ZwQueryInformationFile(
+            FileHandle, IoStatusBlock, FileInformation,
+            Length, FileInformationClass);
+    }
+
     LOG_DEBUG("[ZwQueryInformationFile] handle=%p buf=%p len=%lu class=%lu",
             FileHandle, FileInformation, Length, FileInformationClass);
     if (IoStatusBlock) {

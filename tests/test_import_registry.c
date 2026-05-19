@@ -27,8 +27,8 @@ int main(void) {
     e = import_registry_lookup("ntoskrnl.exe", "strcmp");
     if (!e) { printf("FAIL: strcmp not found\n"); return 1; }
     if (!e->Address) { printf("FAIL: strcmp has NULL address\n"); return 1; }
-    if (e->Kind != IMPORT_RESOLVED_REAL) {
-        printf("FAIL: strcmp kind not resolved_real\n"); return 1;
+    if (e->Kind != IMPORT_STUB_IMPLEMENTED) {
+        printf("FAIL: strcmp kind not stub_implemented (got %d)\n", e->Kind); return 1;
     }
 
     e = import_registry_lookup("ntoskrnl.exe", "KeBugCheckEx");

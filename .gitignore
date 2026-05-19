@@ -30,3 +30,4 @@ core.*
 *.swp
 *~
 .DS_Store
+build-mingw/

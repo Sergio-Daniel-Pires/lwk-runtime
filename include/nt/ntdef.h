@@ -5,15 +5,30 @@
 #include <stddef.h>
 #include <stdbool.h>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <winternl.h>  /* UNICODE_STRING, NTSTATUS */
+/* MinGW may define UNICODE_STRING as a struct, not a macro */
+#endif
+
 // ============================================
 // Base NT Types
 // ============================================
 typedef void* PVOID;
+#ifndef _WIN32
 typedef uint32_t ULONG;
 typedef uint16_t USHORT;
 typedef uint8_t  UCHAR;
 typedef int32_t  LONG;
 typedef int32_t  NTSTATUS;
+typedef struct _UNICODE_STRING {
+    USHORT Length;
+    USHORT MaximumLength;
+    uint16_t* Buffer;
+} UNICODE_STRING, *PUNICODE_STRING;
+#endif
 typedef uint64_t UINT64;
 typedef uint64_t SIZE_T;
 
@@ -41,11 +56,6 @@ typedef uint64_t SIZE_T;
 // ============================================
 // NT Strings (UTF-16)
 // ============================================
-typedef struct _UNICODE_STRING {
-    USHORT Length;
-    USHORT MaximumLength;
-    uint16_t* Buffer;
-} UNICODE_STRING, *PUNICODE_STRING;
 
 // ============================================
 // IRP Major Function Codes
@@ -73,11 +83,13 @@ typedef struct _UNICODE_STRING {
 // ============================================
 // I/O Status Block
 // ============================================
+#ifndef _WIN32
 typedef struct _IO_STATUS_BLOCK {
     NTSTATUS Status;                     // +0x00 (4 bytes)
     // 4 bytes padding
     uint64_t Information;                // +0x08 (ULONG_PTR on x64)
 } IO_STATUS_BLOCK, *PIO_STATUS_BLOCK;
+#endif
 
 // Forward declarations for mutual references
 struct _DEVICE_OBJECT;

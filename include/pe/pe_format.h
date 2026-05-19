@@ -13,11 +13,47 @@
 #define IMAGE_REL_BASED_ABSOLUTE 0
 #define IMAGE_REL_BASED_DIR64    10
 
+#ifdef _WIN32
+/* Use MinGW's windows.h types, aliased to LWK naming */
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+
+typedef IMAGE_DOS_HEADER        DOS_HEADER;
+typedef IMAGE_FILE_HEADER       FILE_HEADER;
+typedef IMAGE_OPTIONAL_HEADER64 OPTIONAL_HEADER64;
+typedef IMAGE_NT_HEADERS64      NT_HEADERS64;
+
+/* MinGW's IMAGE_SECTION_HEADER uses Misc.VirtualSize, LWK code uses .VirtualSize */
+typedef struct {
+    char     Name[8];
+    uint32_t VirtualSize;
+    uint32_t VirtualAddress;
+    uint32_t SizeOfRawData;
+    uint32_t PointerToRawData;
+    uint32_t PointerToRelocations;
+    uint32_t PointerToLinenumbers;
+    uint16_t NumberOfRelocations;
+    uint16_t NumberOfLinenumbers;
+    uint32_t Characteristics;
+} SECTION_HEADER;
+
+/* IMAGE_DATA_DIRECTORY — MinGW defines it in winnt.h, LWK uses same name */
+/* IMAGE_BASE_RELOCATION, IMAGE_IMPORT_DESCRIPTOR, IMAGE_IMPORT_BY_NAME — ditto */
+
+#else
+/* Linux: define PE types manually */
+
 typedef struct {
     uint16_t e_magic;
     uint8_t  padding[58];
     int32_t  e_lfanew;
 } DOS_HEADER;
+
+typedef struct {
+    uint32_t VirtualAddress;
+    uint32_t Size;
+} IMAGE_DATA_DIRECTORY;
 
 typedef struct {
     uint16_t Machine;
@@ -28,11 +64,6 @@ typedef struct {
     uint16_t SizeOfOptionalHeader;
     uint16_t Characteristics;
 } FILE_HEADER;
-
-typedef struct {
-    uint32_t VirtualAddress;
-    uint32_t Size;
-} IMAGE_DATA_DIRECTORY;
 
 typedef struct {
     uint16_t Magic;
@@ -91,8 +122,6 @@ typedef struct {
     uint32_t SizeOfBlock;
 } IMAGE_BASE_RELOCATION;
 
-#endif
-
 typedef struct {
     uint32_t OriginalFirstThunk;
     uint32_t TimeDateStamp;
@@ -106,6 +135,10 @@ typedef struct {
     char Name[1];
 } IMAGE_IMPORT_BY_NAME;
 
+#endif /* _WIN32 / !_WIN32 */
+
+/* Common types (both platforms) */
+
 typedef struct {
     uint32_t grAttrs;
     uint32_t rvaDLLName;
@@ -116,3 +149,5 @@ typedef struct {
     uint32_t rvaUnloadIAT;
     uint32_t dwTimeStamp;
 } IMG_DELAY_DESCRIPTOR;
+
+#endif /* PE_FORMAT_H */

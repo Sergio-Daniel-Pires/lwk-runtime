@@ -1,7 +1,10 @@
 #include "nt/trace_ring.h"
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
+#include "nt/platform/platform.h"
 
 // === Ring buffer state ===
 static trace_event_t g_ring[TRACE_RING_SIZE];

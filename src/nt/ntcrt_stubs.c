@@ -365,7 +365,7 @@ int _snprintf_s(char* buffer, size_t sizeOfBuffer, size_t count, const char* for
 
     buffer[sizeOfBuffer - 1] = '\0';
 
-    if ((size_t)written >= limit && !allow_truncate) {
+    if ((size_t)written + 1 >= limit && !allow_truncate) {
         return 34;
     }
 
@@ -393,9 +393,8 @@ int vsprintf_s(char* buffer, size_t sizeOfBuffer, const char* format, va_list ar
     // Translate guest pointers to host before calling libc vsnprintf
     guest_ptr_result_t br = runtime_guest_to_host((uint64_t)(uintptr_t)buffer, sizeOfBuffer, GUEST_ACCESS_WRITE);
     guest_ptr_result_t fr = runtime_guest_to_host((uint64_t)(uintptr_t)format, sizeOfBuffer, GUEST_ACCESS_READ);
-    if (!br.host_ptr || !fr.host_ptr) return 22;
-    char* host_buf = (char*)br.host_ptr;
-    const char* host_fmt = (const char*)fr.host_ptr;
+    char* host_buf = br.host_ptr ? (char*)br.host_ptr : buffer;
+    const char* host_fmt = fr.host_ptr ? (const char*)fr.host_ptr : format;
 
     int written = vsnprintf(host_buf, sizeOfBuffer, host_fmt, args);
 
@@ -423,7 +422,7 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
     while (format[i] != 0) {
         uint16_t ch = format[i];
         if (ch != '%') {
-            if (ch <= 0x7f) { w16_putc(buffer, sizeOfBuffer, &pos, (char)ch); }
+            if (ch <= 0x7f) { if (w16_putc(buffer, sizeOfBuffer, &pos, (char)ch) != 0) return -1; }
             else {
                 if (pos + 1 >= sizeOfBuffer) { buffer[sizeOfBuffer - 1] = 0; return -1; }
                 buffer[pos++] = ch; buffer[pos] = 0;
@@ -431,7 +430,7 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
             i++; continue;
         }
         i++;
-        if (format[i] == '%') { w16_putc(buffer, sizeOfBuffer, &pos, '%'); i++; continue; }
+        if (format[i] == '%') { if (w16_putc(buffer, sizeOfBuffer, &pos, '%') != 0) return -1; i++; continue; }
 
         int zero_pad = 0, width = 0, length_h = 0, length_l = 0, length_ll = 0;
         if (format[i] == '0') { zero_pad = 1; i++; }
@@ -559,7 +558,7 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
                 break;
             }
             case 'c':
-                w16_putc(buffer, sizeOfBuffer, &pos, (char)__builtin_va_arg(args, int));
+                if (w16_putc(buffer, sizeOfBuffer, &pos, (char)__builtin_va_arg(args, int)) != 0) return -1;
                 break;
             default:
                 buffer[0] = 0;
@@ -580,6 +579,7 @@ int vswprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, m
     w16_format_preview(format, fmt_preview, sizeof(fmt_preview));
 
     int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, args);
+    if (ret < 0) ret = 34;
     TRACE_STUB_EXIT(STUB_VSWPRINTF_S, ret);
     return ret;
 }
@@ -605,6 +605,8 @@ int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ..
 
     int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, args);
     __builtin_ms_va_end(args);
+
+    if (ret < 0) ret = 34;
 
     // Dump driver log messages (behind env var for debugging)
     if (getenv("LWK_DUMP_SWPRINTF") && ret > 0 && buffer) {
@@ -853,12 +855,14 @@ char* runtime_strchr(const char* s, int c) {
     return ret;
 }
 
+#ifndef _WIN32
 __attribute__((ms_abi))
 int RtlPrefixUnicodeString(const void* String1, const void* String2, int CaseInSensitive) {
     if (!String1 || !String2) return 0;
     (void)CaseInSensitive;
     return 0;
 }
+#endif
 
 __attribute__((ms_abi))
 NTSTATUS RtlMultiByteToUnicodeN(void* UnicodeString, unsigned long MaxBytesInUnicodeString, unsigned long* BytesInUnicodeString, const char* MultiByteString, unsigned long BytesInMultiByteString) {

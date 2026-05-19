@@ -3,6 +3,10 @@
 
 #include <stdint.h>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 typedef union _LARGE_INTEGER {
     struct {
         uint32_t LowPart;
@@ -10,6 +14,7 @@ typedef union _LARGE_INTEGER {
     };
     int64_t QuadPart;
 } LARGE_INTEGER, *PLARGE_INTEGER;
+#endif
 
 typedef struct _TIME_FIELDS {
     short Year;

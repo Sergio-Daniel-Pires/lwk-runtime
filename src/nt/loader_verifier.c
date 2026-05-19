@@ -3,8 +3,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
+#include "nt/platform/platform.h"
 
 int loader_verify_region(uint8_t* base, size_t img_size,
                          uint8_t* guard_before, uint8_t* guard_after,

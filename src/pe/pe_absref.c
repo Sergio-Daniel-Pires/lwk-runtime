@@ -4,8 +4,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
+#include "nt/platform/platform.h"
 
 #define ABSREF_PAGE_SIZE      0x1000
 #define ABSREF_MAX_PAGES      256

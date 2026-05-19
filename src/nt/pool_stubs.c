@@ -9,8 +9,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#ifndef _WIN32
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
+#include "nt/platform/platform.h"
 
 int g_dfg_enabled = 0;
 
@@ -259,10 +262,9 @@ void* ExAllocatePool(int PoolType, size_t NumberOfBytes) {
 __attribute__((ms_abi))
 void ExFreePoolWithTag(void* P, unsigned long Tag) {
     (void)Tag;
+    if (!P) return;
     ASSERT_ARG_GUEST(P, "ExFreePoolWithTag", "P");
     TRACE_STUB_ENTER(STUB_EXFREE, (uint64_t)(uintptr_t)P, (uint64_t)Tag);
-
-    if (!P) { TRACE_STUB_EXIT(STUB_EXFREE, 0); return; }
 
     // Double-free detection
     if (lwk_pool_is_freed(P)) {

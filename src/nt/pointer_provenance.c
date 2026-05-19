@@ -1,7 +1,10 @@
 #include "nt/pointer_provenance.h"
 #include <stdio.h>
 #include <stdlib.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
+#include "nt/platform/platform.h"
 #include <string.h>
 
 // === Classification context ===

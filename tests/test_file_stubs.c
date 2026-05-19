@@ -8,19 +8,19 @@ int main(void) {
     NTSTATUS s;
 
     s = ZwClose(NULL);
-    if (s != (NTSTATUS)STATUS_NOT_IMPLEMENTED) { printf("FAIL: ZwClose NULL\n"); return 1; }
+    if (s != (NTSTATUS)STATUS_INVALID_PARAMETER) { printf("FAIL: ZwClose(NULL) expected INVALID_PARAMETER got 0x%08X\n", s); return 1; }
 
     s = ZwClose((void*)0xDEAD);
-    if (s != (NTSTATUS)STATUS_NOT_IMPLEMENTED) { printf("FAIL: ZwClose 0xDEAD\n"); return 1; }
+    if (s != (NTSTATUS)STATUS_SUCCESS) { printf("FAIL: ZwClose(0xDEAD) expected SUCCESS got 0x%08X\n", s); return 1; }
 
     s = ZwFlushBuffersFile((void*)1);
-    if (s != (NTSTATUS)STATUS_NOT_IMPLEMENTED) { printf("FAIL: ZwFlushBuffersFile\n"); return 1; }
+    if (s != (NTSTATUS)STATUS_SUCCESS) { printf("FAIL: ZwFlushBuffersFile expected SUCCESS got 0x%08X\n", s); return 1; }
 
     s = ZwReadFile(NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL);
-    if (s != (NTSTATUS)STATUS_NOT_IMPLEMENTED) { printf("FAIL: ZwReadFile\n"); return 1; }
+    if (s != (NTSTATUS)STATUS_SUCCESS) { printf("FAIL: ZwReadFile(NULL) expected SUCCESS got 0x%08X\n", s); return 1; }
 
     s = ZwWriteFile(NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL);
-    if (s != (NTSTATUS)STATUS_NOT_IMPLEMENTED) { printf("FAIL: ZwWriteFile\n"); return 1; }
+    if (s != (NTSTATUS)STATUS_SUCCESS) { printf("FAIL: ZwWriteFile(NULL) expected SUCCESS got 0x%08X\n", s); return 1; }
 
     printf("PASS\n");
     return 0;

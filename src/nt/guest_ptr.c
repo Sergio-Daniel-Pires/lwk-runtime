@@ -3,6 +3,15 @@
 #include "driver/log.h"
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
+
+void lwk_watch_activate(uintptr_t pool_page) {
+    (void)pool_page; /* mprotect approach blocked by kernel; dummy */
+}
+
+int      lwk_watch_is_active(void)  { return 0; }
+uintptr_t lwk_watch_page(void)       { return 0; }
+void     lwk_watch_deactivate(void)  {}
 
 // Backing table accessors (defined in pool_stubs.c)
 extern void*    kernel_pool_backing_ptr(void);

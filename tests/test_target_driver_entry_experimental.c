@@ -136,10 +136,28 @@ static uint64_t g_singlestep_eflags[SINGLESTEP_MAX];
 static int g_singlestep_count = 0;
 static int g_singlestep_active = 0;
 static int g_singlestep_skip_first = 1;
+
+/* Memory read tracking: capture every mov reg,[mem] within the target window */
+#define MEMREAD_TRACK_N 256
+static uintptr_t g_memread_rip[MEMREAD_TRACK_N];
+static uint64_t  g_memread_ea[MEMREAD_TRACK_N];
+static uint64_t  g_memread_val[MEMREAD_TRACK_N];
+static int       g_memread_dst_reg[MEMREAD_TRACK_N]; /* destination register index (REG_RAX etc) */
+static int       g_memread_count = 0;
+
 static uintptr_t g_last_in_image_rip = 0;
 static uintptr_t g_first_outside_rip = 0;
 static uintptr_t g_ss_image_base = 0;
 static uintptr_t g_ss_image_end = 0;
+
+/* Second BP channel for LWK_SINGLESTEP_FROM, independent of pool-alloc BP */
+static uintptr_t g_ssf_bp_addr = 0;
+static uint8_t  g_ssf_bp_original_byte = 0;
+static int      g_ssf_bp_installed = 0;
+
+/* Pool watchpoint hit tracking (activation lives in guest_ptr.c) */
+static int       g_watch_hit = 0;
+static uintptr_t g_watch_fault_rip = 0;
 static uintptr_t* g_known_stub_addrs = NULL;
 static int g_known_stub_count = 0;
 static int g_callout_allowed_count = 0;
@@ -217,9 +235,12 @@ static cftrace_t g_cftrace[CTRACE_MAX];
 static int g_cftrace_idx = 0;
 
 // Flag-writer + instruction trace for JCC analysis
-#define INSTRACE_N 16
+#define INSTRACE_N 64
 static uintptr_t g_instr_rip[INSTRACE_N];
-static uint64_t  g_instr_bytes[INSTRACE_N];  // first 8 bytes
+static uint64_t  g_instr_bytes[INSTRACE_N];    // first 8 bytes
+static uint64_t  g_instr_mem_ea[INSTRACE_N];   // effective address of memory operand, 0 if none
+static uint64_t  g_instr_mem_val[INSTRACE_N];  // value loaded from memory
+static int       g_instr_mem_is_write[INSTRACE_N]; // 0=read, 1=write
 static int g_instr_idx = 0;
 static uintptr_t g_last_flag_writer_rip = 0;
 static uint64_t  g_last_flag_writer_bytes = 0;
@@ -236,6 +257,10 @@ static int       g_rip_trace_idx = 0;
 
 extern uint64_t kernel_pool_guest_base(void);
 extern size_t   kernel_pool_total_size(void);
+extern void     lwk_watch_activate(uintptr_t);
+extern int      lwk_watch_is_active(void);
+extern uintptr_t lwk_watch_page(void);
+extern void     lwk_watch_deactivate(void);
 
 static uint32_t post_kedereg_classify_ptr(uintptr_t p, uintptr_t rsp) {
     if (p >= g_ss_image_base && p < g_ss_image_end) return PTR_CLASS_IMAGE;
@@ -253,6 +278,41 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
     uintptr_t rip = (uintptr_t)r[REG_RIP];
 
     // Handle breakpoint hits (INT3 / 0xCC) — always, even when single-step is off
+    if (g_ssf_bp_installed && rip == g_ssf_bp_addr) {
+        *(uint8_t*)g_ssf_bp_addr = g_ssf_bp_original_byte;
+        g_ssf_bp_installed = 0;
+
+        g_singlestep_skip_first = 1;
+        r[REG_RIP] = g_ssf_bp_addr;
+        r[REG_EFL] |= 0x100;
+
+        fprintf(stderr, "[SINGLESTEP_FROM] BP hit at image+0x%lx, starting singlestep (rax=0x%lx)\n",
+                (unsigned long)(g_ssf_bp_addr - g_ss_image_base), (unsigned long)r[REG_RAX]);
+        fprintf(stderr, "  rbx=0x%lx rcx=0x%lx rdx=0x%lx r8=0x%lx r9=0x%lx\n",
+                (unsigned long)r[REG_RBX], (unsigned long)r[REG_RCX],
+                (unsigned long)r[REG_RDX], (unsigned long)r[REG_R8],
+                (unsigned long)r[REG_R9]);
+
+        g_post_kedereg_active = 1;
+        g_post_kedereg_step = 0;
+        g_last_in_image_rip = rip;
+        g_first_outside_rip = 0;
+        g_prev_step_rip = g_ssf_bp_addr;
+        g_last_rax = (uintptr_t)r[REG_RAX];
+        g_rax_writes = 0;
+        g_window_start_rsp = (uintptr_t)r[REG_RSP];
+        g_frame_idx = 0;
+        g_block_entry_hit = 0;
+        g_post_kedereg_max = 0;
+        g_post_kedereg_stop_on_escape = 0;  /* DON'T stop on escape — we want to follow VM code */
+        g_post_kedereg_trace = 1;
+        g_instr_idx = 0;
+        g_memread_count = 0;
+        g_last_r8 = (uintptr_t)r[REG_R8];
+        g_r8_writes = 0;
+        return;
+    }
+
     if (g_bp_installed) {
         *(uint8_t*)g_bp_return_addr = g_bp_original_byte;
         g_bp_installed = 0;
@@ -325,6 +385,46 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                     g_post_kedereg_stop_on_escape = soe ? (soe[0] != '0') : 1;
                     const char* t = getenv("LWK_POST_KEDEREG_TRACE");
                     g_post_kedereg_trace = (t && t[0] == '0') ? 0 : 1;
+                }
+            }
+
+            /* LWK_KEDEREG_RET specific: start post-KeDereg singlestep */
+            {
+                const char* kr = getenv("LWK_KEDEREG_RET");
+                if (kr) {
+                    uintptr_t kedereg_off = (uintptr_t)strtoull(kr, NULL, 0);
+                    if (g_bp_return_addr == g_ss_image_base + kedereg_off) {
+                        fprintf(stderr, "[KEDEREG_RET] driver returned from KeDereg, resume at image+0x%lx sp=%p rax=0x%lx\n",
+                                (unsigned long)kedereg_off,
+                                (void*)(uintptr_t)r[REG_RSP],
+                                (unsigned long)r[REG_RAX]);
+
+                        g_post_kedereg_active = 1;
+                        g_post_kedereg_step = 0;
+                        g_last_in_image_rip = (uintptr_t)r[REG_RIP];
+                        g_first_outside_rip = 0;
+                        g_last_r8 = (uintptr_t)r[REG_R8];
+                        g_prev_step_rip = g_bp_return_addr;
+                        g_r8_writes = 0;
+                        g_last_rax = (uintptr_t)r[REG_RAX];
+                        g_rax_writes = 0;
+
+                        const char* be = getenv("LWK_TRACE_BLOCK_ENTRY");
+                        g_block_entry_rva = be ? (uintptr_t)strtoull(be, NULL, 0) : 0;
+                        const char* so = getenv("LWK_TRACE_SLOT_OFFSET");
+                        g_block_entry_slot_off = so ? (intptr_t)strtoull(so, NULL, 0) : 0x160;
+                        g_block_entry_hit = 0;
+
+                        g_window_start_rsp = (uintptr_t)r[REG_RSP];
+                        g_frame_idx = 0;
+
+                        const char* steps = getenv("LWK_POST_KEDEREG_STEPS");
+                        g_post_kedereg_max = steps ? atoi(steps) : 0;
+                        const char* soe = getenv("LWK_POST_KEDEREG_STOP_ON_ESCAPE");
+                        g_post_kedereg_stop_on_escape = soe ? (soe[0] != '0') : 1;
+                        const char* t = getenv("LWK_POST_KEDEREG_TRACE");
+                        g_post_kedereg_trace = (t && t[0] == '0') ? 0 : 1;
+                    }
                 }
             }
         }
@@ -406,6 +506,44 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
         }
 
         return;
+    }
+
+    /* Range trigger: activate microtrace when RIP enters target range */
+    {
+        const char* rng = getenv("LWK_RANGE_TRIGGER");
+        if (rng && !g_post_kedereg_active && rip >= g_ss_image_base && rip < g_ss_image_end) {
+            uintptr_t r_start = 0, r_end = 0;
+            if (sscanf(rng, "0x%lx-0x%lx", (unsigned long*)&r_start, (unsigned long*)&r_end) == 2 ||
+                sscanf(rng, "%lx-%lx", (unsigned long*)&r_start, (unsigned long*)&r_end) == 2) {
+                uintptr_t rva = rip - g_ss_image_base;
+                if (rva >= r_start && rva <= r_end) {
+                    fprintf(stderr, "\n=== RANGE_TRIGGER hit at image+0x%lx ===\n", (unsigned long)rva);
+                    fprintf(stderr, "  rax=0x%lx rbx=0x%lx rcx=0x%lx rdx=0x%lx\n",
+                            (unsigned long)r[REG_RAX], (unsigned long)r[REG_RBX],
+                            (unsigned long)r[REG_RCX], (unsigned long)r[REG_RDX]);
+                    fprintf(stderr, "  r8=0x%lx r9=0x%lx rdi=0x%lx rsi=0x%lx\n",
+                            (unsigned long)r[REG_R8], (unsigned long)r[REG_R9],
+                            (unsigned long)r[REG_RDI], (unsigned long)r[REG_RSI]);
+
+                    g_post_kedereg_active = 1;
+                    g_post_kedereg_step = 0;
+                    g_last_in_image_rip = rip;
+                    g_first_outside_rip = 0;
+                    g_last_r8 = (uintptr_t)r[REG_R8];
+                    g_prev_step_rip = rip;
+                    g_r8_writes = 0;
+                    g_last_rax = (uintptr_t)r[REG_RAX];
+                    g_rax_writes = 0;
+                    g_window_start_rsp = (uintptr_t)r[REG_RSP];
+                    g_frame_idx = 0;
+                    g_post_kedereg_max = 0;
+                    g_post_kedereg_stop_on_escape = 0;
+                    g_post_kedereg_trace = 1;
+                    g_instr_idx = 0;
+                    g_memread_count = 0;
+                }
+            }
+        }
     }
 
     // === Post-KeDereg single-step window ===
@@ -625,6 +763,112 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
             int i = g_instr_idx++ % INSTRACE_N;
             g_instr_rip[i] = rip;
             g_instr_bytes[i] = *(uint64_t*)p;
+            g_instr_mem_ea[i] = 0;
+            g_instr_mem_val[i] = 0;
+            g_instr_mem_is_write[i] = 0;
+
+            /* Detect memory operands: mov reg,[mem] or mov [mem],reg */
+            int is_write = 0;
+            int has_rex_w = (p[0] & 0x48) == 0x48;  /* REX.W prefix */
+            int has_rex_r = (p[0] & 0x44) == 0x44;
+            int op_off = (p[0] >= 0x40 && p[0] <= 0x4F) ? 1 : 0;
+            uint8_t op = p[op_off];
+            uint8_t op2 = p[op_off + 1];
+            uint8_t mod = (op2 >> 6) & 3;
+            uint8_t reg = (op2 >> 3) & 7;
+            uint8_t rm  = op2 & 7;
+            int dst_reg = -1;
+
+            /* mov r64,r/m64: 48 8B  or  4C 8B (REX.R) */
+            if (op == 0x8B && (p[0] == 0x48 || p[0] == 0x4C || (p[op_off-1] == 0x48 || p[op_off-1] == 0x4C))) {
+                if (mod != 3) { /* memory source */
+                    dst_reg = reg + (has_rex_r ? 8 : 0);
+                }
+            }
+            /* mov r32,r/m32: 8B (or 44 8B for REX.R) */
+            else if (op == 0x8B && !has_rex_w) {
+                if (mod != 3) {
+                    dst_reg = reg + (has_rex_r ? 8 : 0);
+                }
+            }
+            /* mov r/m64,r64: 48 89 or 4C 89 */
+            else if (op == 0x89 && (p[0] == 0x48 || p[0] == 0x4C)) {
+                if (mod != 3) { is_write = 1; }
+            }
+            /* mov r/m32,r32: 89 or 44 89 */
+            else if (op == 0x89 && !has_rex_w) {
+                if (mod != 3) { is_write = 1; }
+            }
+
+            if (mod != 3 && (dst_reg >= 0 || is_write)) {
+                /* Compute effective address */
+                uint64_t ea = 0;
+                int ea_off = op_off + 2;
+                int has_sib = (rm == 4 && mod != 3);
+                int has_disp8  = (mod == 1);
+                int has_disp32 = (mod == 0 && rm == 5) || (mod == 2);
+                uint64_t base_val = 0, index_val = 0;
+                int scale = 1;
+
+                if (has_sib) {
+                    uint8_t sib = p[ea_off]; ea_off++;
+                    uint8_t sib_base = sib & 7;
+                    uint8_t sib_index = (sib >> 3) & 7;
+                    uint8_t sib_scale = (sib >> 6) & 3;
+                    scale = 1 << sib_scale;
+
+                    /* REX.B extends base */
+                    int rex_b = (p[0] & 1);
+                    sib_base += (rex_b ? 8 : 0);
+                    /* REX.X extends index */
+                    int rex_x = (p[0] & 2);
+                    sib_index += (rex_x ? 8 : 0);
+
+                    static const int REG_REGS[] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI};
+                    if (sib_base != 5 || mod != 0) {
+                        base_val = (sib_base < 8) ? (uintptr_t)r[REG_REGS[sib_base]]
+                                     : (uintptr_t)r[REG_R8 + sib_base - 8];
+                    }
+                    if (sib_index != 4) {
+                        index_val = (sib_index < 8) ? (uintptr_t)r[REG_REGS[sib_index]]
+                                       : (uintptr_t)r[REG_R8 + sib_index - 8];
+                    }
+                } else if (mod != 3) {
+                    /* Direct register base */
+                    static const int REG_REGS[] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI};
+                    int rex_b = (p[0] & 1);
+                    int rm_ext = rm + (rex_b ? 8 : 0);
+                    base_val = (rm_ext < 8) ? (uintptr_t)r[REG_REGS[rm_ext]]
+                                 : (uintptr_t)r[REG_R8 + rm_ext - 8];
+                }
+
+                uint64_t disp = 0;
+                if (has_disp8)  { disp = (int64_t)(int8_t)p[ea_off]; ea_off += 1; }
+                if (has_disp32) { disp = (int64_t)(int32_t)(p[ea_off] | (p[ea_off+1]<<8) | (p[ea_off+2]<<16) | (p[ea_off+3]<<24)); ea_off += 4; }
+
+                /* RIP-relative */
+                if (mod == 0 && rm == 5 && !(p[0] & 0x40)) {
+                    int32_t rel = (p[op_off + 2]) | (p[op_off + 3] << 8) | (p[op_off + 4] << 16) | (p[op_off + 5] << 24);
+                    ea = rip + op_off + 6 + rel;
+                } else {
+                    ea = base_val + index_val * scale + disp;
+                }
+
+                g_instr_mem_ea[i] = ea;
+                if (ea >= g_ss_image_base && ea < g_ss_image_end) {
+                    memcpy(&g_instr_mem_val[i], (void*)ea, 8);
+                }
+                g_instr_mem_is_write[i] = is_write;
+
+                /* Track in the dedicated memory-read buffer */
+                if (!is_write && dst_reg >= 0 && g_memread_count < MEMREAD_TRACK_N) {
+                    g_memread_rip[g_memread_count] = rip;
+                    g_memread_ea[g_memread_count] = ea;
+                    g_memread_val[g_memread_count] = g_instr_mem_val[i];
+                    g_memread_dst_reg[g_memread_count] = dst_reg;
+                    g_memread_count++;
+                }
+            }
         }
 
         // Anti-analysis: POPFQ (0x9D) at previous instruction cleared TF
@@ -1066,6 +1310,53 @@ static void singlestep_trap_handler(int sig, siginfo_t* info, void* ucontext) {
                                     (uint32_t)(*ms)==0xC0000365?" MATCH":"");
                         }
                     }
+
+                    /* Dump pre-trigger instruction ring with memory operands */
+                    fprintf(stderr, "  === STATUS_SOURCE micro-trace (last %d instructions) ===\n",
+                            INSTRACE_N);
+                    int start_i = (g_instr_idx - INSTRACE_N);
+                    if (start_i < 0) start_i = 0;
+                    int end_i = g_instr_idx;
+                    for (int di = start_i; di < end_i; di++) {
+                        int mi = di % INSTRACE_N;
+                        uintptr_t io = g_instr_rip[mi] - g_ss_image_base;
+                        uint8_t* ib = (uint8_t*)&g_instr_bytes[mi];
+                        fprintf(stderr, "    image+0x%06lx: %02x %02x %02x %02x %02x %02x %02x %02x",
+                                (unsigned long)io, ib[0],ib[1],ib[2],ib[3],ib[4],ib[5],ib[6],ib[7]);
+                        if (g_instr_mem_ea[mi]) {
+                            fprintf(stderr, "  [%s ea=0x%lx val=0x%lx]",
+                                    g_instr_mem_is_write[mi] ? "WR" : "RD",
+                                    (unsigned long)g_instr_mem_ea[mi],
+                                    (unsigned long)g_instr_mem_val[mi]);
+                        }
+                        fprintf(stderr, "\n");
+                    }
+
+                    /* Dump all captured memory reads */
+                    if (g_memread_count > 0) {
+                        fprintf(stderr, "  === Memory reads (%d total, last 30) ===\n", g_memread_count);
+                        int mr_start = g_memread_count > 30 ? g_memread_count - 30 : 0;
+                        for (int mi = mr_start; mi < g_memread_count; mi++) {
+                            uintptr_t mo = g_memread_rip[mi] - g_ss_image_base;
+                            fprintf(stderr, "    [%d] image+0x%lx mov r%d,[0x%lx] = 0x%016lx%s\n",
+                                    mi, (unsigned long)mo,
+                                    g_memread_dst_reg[mi],
+                                    (unsigned long)g_memread_ea[mi],
+                                    (unsigned long)g_memread_val[mi],
+                                    (uint32_t)g_memread_val[mi] == 0xC0000365 ? " *MATCH*" : "");
+                        }
+                        /* Scan for any memory load that contained 0xC0000365 */
+                        for (int mi = 0; mi < g_memread_count; mi++) {
+                            if ((uint32_t)g_memread_val[mi] == 0xC0000365) {
+                                uintptr_t mo = g_memread_rip[mi] - g_ss_image_base;
+                                fprintf(stderr, "  MEM_SOURCE: step[%d] image+0x%lx loaded 0xC0000365 from ea=0x%lx into reg r%d\n",
+                                        mi, (unsigned long)mo,
+                                        (unsigned long)g_memread_ea[mi],
+                                        g_memread_dst_reg[mi]);
+                            }
+                        }
+                    }
+
                     g_post_kedereg_active = 0;
                 }
                     fprintf(stderr, "[RAX_WRITE #%d] step=%d %s\n", g_rax_writes, g_post_kedereg_step, g_last_rax_desc);
@@ -1794,6 +2085,9 @@ skip_ff:  // skip FF instructions that aren't CALL/JMP (e.g. PUSH /6)
         g_last_in_image_rip = rip;
         r[REG_EFL] |= 0x100;
     }
+
+    /* Keep TF active even when not in post-KeDereg window (for range trigger) */
+    r[REG_EFL] |= 0x100;
 }
 
 static void collect_iat_entries(PE_IMAGE* image) {
@@ -4528,6 +4822,61 @@ static int imagebase_try_redirect_fault(siginfo_t* info, ucontext_t* ctx, uintpt
 }
 
 static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
+    /* Pool write watchpoint: catch write to status buffer */
+    if (sig == SIGSEGV && lwk_watch_is_active() && info && info->si_addr) {
+        uintptr_t fault_addr = (uintptr_t)info->si_addr;
+        uintptr_t page = fault_addr & ~0xFFFULL;
+        if (page == lwk_watch_page()) {
+            g_watch_hit = 1;
+            if (ucontext) {
+                ucontext_t* ctx = (ucontext_t*)ucontext;
+                greg_t* r = ctx->uc_mcontext.gregs;
+                g_watch_fault_rip = (uintptr_t)r[REG_RIP];
+                uintptr_t rsp = (uintptr_t)r[REG_RSP];
+                /* Read the value being written from the instruction */
+                uint8_t* ip = (uint8_t*)g_watch_fault_rip;
+                /* Determine write size from instruction */
+                int write_size = 4;
+                if (ip[0] == 0x48 && ip[1] == 0x89) write_size = 8;
+                else if (ip[0] == 0x89) write_size = 4;
+                else if (ip[0] == 0x66 && ip[1] == 0x89) write_size = 2;
+                else if (ip[0] == 0x88) write_size = 1;
+                else if (ip[0] == 0xC7) write_size = 4;
+
+                fprintf(stderr, "\n=== WATCHPOINT_HIT ===\n");
+                fprintf(stderr, "  fault_addr=0x%lx  rip=0x%lx (image+0x%lx)  size=%d\n",
+                        (unsigned long)fault_addr,
+                        (unsigned long)g_watch_fault_rip,
+                        (unsigned long)(g_watch_fault_rip >= g_ss_image_base ? g_watch_fault_rip - g_ss_image_base : 0),
+                        write_size);
+                fprintf(stderr, "  regs: rax=0x%lx rbx=0x%lx rcx=0x%lx rdx=0x%lx\n",
+                        (unsigned long)r[REG_RAX], (unsigned long)r[REG_RBX],
+                        (unsigned long)r[REG_RCX], (unsigned long)r[REG_RDX]);
+                fprintf(stderr, "        rdi=0x%lx rsi=0x%lx r8=0x%lx r9=0x%lx\n",
+                        (unsigned long)r[REG_RDI], (unsigned long)r[REG_RSI],
+                        (unsigned long)r[REG_R8], (unsigned long)r[REG_R9]);
+                fprintf(stderr, "        r10=0x%lx r11=0x%lx r12=0x%lx r13=0x%lx\n",
+                        (unsigned long)r[REG_R10], (unsigned long)r[REG_R11],
+                        (unsigned long)r[REG_R12], (unsigned long)r[REG_R13]);
+                fprintf(stderr, "        r14=0x%lx r15=0x%lx rsp=0x%lx rbp=0x%lx\n",
+                        (unsigned long)r[REG_R14], (unsigned long)r[REG_R15],
+                        (unsigned long)rsp, (unsigned long)r[REG_RBP]);
+                fprintf(stderr, "  instr bytes: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                        ip[0],ip[1],ip[2],ip[3],ip[4],ip[5],ip[6],ip[7]);
+                /* Stack dump around RSP */
+                fprintf(stderr, "  stack [rsp-0x20..rsp+0x20]:\n");
+                for (intptr_t d = -0x20; d <= 0x20; d += 8)
+                    fprintf(stderr, "    rsp%+0lx: 0x%016lx\n", (unsigned long)d, *(volatile uint64_t*)(rsp+d));
+
+                /* Restore write permission and single-step past the write */
+                mprotect((void*)page, 0x1000, PROT_READ | PROT_WRITE);
+                r[REG_EFL] |= 0x100;  /* set TF to single-step */
+                lwk_watch_deactivate();
+                return;
+            }
+        }
+    }
+
     if (getenv("LWK_DIAG")) write(STDERR_FILENO, "SIG\n", 4);
     g_crash_info.Signal = sig;
     g_crash_info.FaultAddress = info ? info->si_addr : NULL;
@@ -5131,6 +5480,20 @@ int main(void) {
     g_singlestep_active = 1;
     g_singlestep_skip_first = 1;
     g_singlestep_count = 0;
+
+    /* LWK_SINGLESTEP_FROM: second BP channel, independent of pool-alloc BP */
+    {
+        const char* ssf = getenv("LWK_SINGLESTEP_FROM");
+        if (ssf) {
+            uintptr_t ssf_off = (uintptr_t)strtoull(ssf, NULL, 0);
+            g_ssf_bp_addr = g_ss_image_base + ssf_off;
+            g_ssf_bp_original_byte = *(uint8_t*)g_ssf_bp_addr;
+            *(uint8_t*)g_ssf_bp_addr = 0xCC;
+            g_ssf_bp_installed = 1;
+            fprintf(stderr, "[SINGLESTEP_FROM] BP installed at image+0x%lx (orig=0x%02x), will singlestep on hit\n",
+                    (unsigned long)ssf_off, (unsigned)g_ssf_bp_original_byte);
+        }
+    }
 
     // === Experimental branch patches ===
     // Patch B2: NOP the JCC at 0x29a8d7 (forces loop exit)

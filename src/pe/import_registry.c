@@ -12,12 +12,16 @@
 #include <string.h>
 #include <wchar.h>
 
+IMPORT_BACKEND_KIND g_import_backend = IMPORT_BACKEND_EMULATED;
+
 extern int DbgPrint(const char* fmt);
+#ifndef _WIN32
 extern void RtlInitUnicodeString(void* dst, const void* src);
 extern unsigned int RtlCopyUnicodeString(void* dest, const void* src);
 extern unsigned int RtlAppendUnicodeStringToString(void* dest, const void* src);
 extern void RtlFreeUnicodeString(void* us);
 extern unsigned int RtlAnsiStringToUnicodeString(void* dest, const void* src, int allocate);
+#endif
 extern int KeGetCurrentIrql(void);
 extern int IoCreateDevice(void* DriverObject, unsigned long DeviceExtensionSize,
                           void* DeviceName, unsigned long DeviceType,
@@ -27,9 +31,11 @@ extern int IoCreateSymbolicLink(void* SymbolicLinkName, void* DeviceName);
 extern void IofCompleteRequest(void* Irp, unsigned char PriorityBoost);
 extern int IoDeleteDevice(void* DeviceObject);
 extern int IoDeleteSymbolicLink(void* SymbolicLinkName);
+#ifndef _WIN32
 extern void ProbeForRead(const void* Address, unsigned long Length, unsigned long Alignment);
 extern int __C_specific_handler(void* ExceptionRecord, void* EstablisherFrame,
                                 void* ContextRecord, void* DispatcherContext);
+#endif
 extern void* IoAllocateMdl(void* VirtualAddress, unsigned long Length,
                             int SecondaryBuffer, int ChargeQuota, void* Irp);
 extern void IoFreeMdl(void* Mdl);
@@ -42,19 +48,23 @@ extern void* MmMapLockedPagesSpecifyCache(void* Mdl, int AccessMode, void* Memor
 
 static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "DbgPrint", NULL, IMPORT_STUB_IMPLEMENTED},
+#ifndef _WIN32
     {"ntoskrnl.exe", "RtlInitUnicodeString", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "RtlCopyUnicodeString", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "RtlAppendUnicodeStringToString", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "RtlFreeUnicodeString", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "RtlAnsiStringToUnicodeString", NULL, IMPORT_STUB_IMPLEMENTED},
+#endif
     {"ntoskrnl.exe", "KeGetCurrentIrql", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "IoCreateDevice", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "IoCreateSymbolicLink", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "IofCompleteRequest", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "IoDeleteDevice", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "IoDeleteSymbolicLink", NULL, IMPORT_STUB_IMPLEMENTED},
+#ifndef _WIN32
     {"ntoskrnl.exe", "ProbeForRead", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "__C_specific_handler", NULL, IMPORT_STUB_IMPLEMENTED},
+#endif
     {"ntoskrnl.exe", "IoAllocateMdl", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "IoFreeMdl", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "MmProbeAndLockPages", NULL, IMPORT_STUB_IMPLEMENTED},
@@ -111,7 +121,9 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "KeInitializeTimer", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "KeSetTimer", NULL, IMPORT_STUB_IMPLEMENTED},
 
+#ifndef _WIN32
     {"ntoskrnl.exe", "RtlTimeToTimeFields", NULL, IMPORT_STUB_IMPLEMENTED},
+#endif
     {"ntoskrnl.exe", "ExSystemTimeToLocalTime", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "KeQuerySystemTimePrecise", NULL, IMPORT_STUB_IMPLEMENTED},
 
@@ -158,6 +170,7 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
     if (e->DllName && strcmp(e->DllName, "ntoskrnl.exe") == 0 && e->SymbolName) {
         if (strcmp(e->SymbolName, "DbgPrint") == 0)
             e->Address = (void*)&DbgPrint;
+#ifndef _WIN32
         else if (strcmp(e->SymbolName, "RtlInitUnicodeString") == 0)
             e->Address = (void*)&RtlInitUnicodeString;
         else if (strcmp(e->SymbolName, "RtlCopyUnicodeString") == 0)
@@ -168,6 +181,7 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&RtlFreeUnicodeString;
         else if (strcmp(e->SymbolName, "RtlAnsiStringToUnicodeString") == 0)
             e->Address = (void*)&RtlAnsiStringToUnicodeString;
+#endif
         else if (strcmp(e->SymbolName, "KeGetCurrentIrql") == 0)
             e->Address = (void*)&KeGetCurrentIrql;
         else if (strcmp(e->SymbolName, "IoCreateDevice") == 0)
@@ -180,10 +194,12 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&IoDeleteDevice;
         else if (strcmp(e->SymbolName, "IoDeleteSymbolicLink") == 0)
             e->Address = (void*)&IoDeleteSymbolicLink;
+#ifndef _WIN32
         else if (strcmp(e->SymbolName, "ProbeForRead") == 0)
             e->Address = (void*)&ProbeForRead;
         else if (strcmp(e->SymbolName, "__C_specific_handler") == 0)
             e->Address = (void*)&__C_specific_handler;
+#endif
         else if (strcmp(e->SymbolName, "IoAllocateMdl") == 0)
             e->Address = (void*)&IoAllocateMdl;
         else if (strcmp(e->SymbolName, "IoFreeMdl") == 0)
@@ -284,8 +300,10 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&KeInitializeTimer;
         else if (strcmp(e->SymbolName, "KeSetTimer") == 0)
             e->Address = (void*)&KeSetTimer;
+#ifndef _WIN32
         else if (strcmp(e->SymbolName, "RtlTimeToTimeFields") == 0)
             e->Address = (void*)&RtlTimeToTimeFields;
+#endif
         else if (strcmp(e->SymbolName, "ExSystemTimeToLocalTime") == 0)
             e->Address = (void*)&ExSystemTimeToLocalTime;
         else if (strcmp(e->SymbolName, "KeQuerySystemTimePrecise") == 0)

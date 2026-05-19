@@ -262,6 +262,7 @@ __attribute__((ms_abi))
 unsigned KeDeregisterBugCheckReasonCallback(
     void* CallbackRecord
 ) {
+    runtime_trace_stub_call("KeDeregisterBugCheckReasonCallback");
     TRACE_STUB_ENTER(STUB_KEDEREGCB, (uint64_t)(uintptr_t)CallbackRecord, 0);
     (void)CallbackRecord;
     TRACE_STUB_EXIT(STUB_KEDEREGCB, 1);

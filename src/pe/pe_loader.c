@@ -4,8 +4,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
+#include "nt/platform/platform.h"
 
 static int map_pe_sections(FILE* file, void* base) {
     DOS_HEADER* mdos = (DOS_HEADER*)base;

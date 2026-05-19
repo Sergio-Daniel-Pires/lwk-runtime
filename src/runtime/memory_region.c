@@ -2,8 +2,11 @@
 #include "driver/log.h"
 #include <string.h>
 #include <stdlib.h>
+#ifndef _WIN32
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
+#include "nt/platform/platform.h"
 
 #define MAX_REGIONS 128
 #define DYNAMIC_REGION_SIZE 0x100000 // 1MB per dynamic region

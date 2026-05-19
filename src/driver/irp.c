@@ -5,7 +5,10 @@
 #include "driver/mdl.h"
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/mman.h>
+#endif
+#include "nt/platform/platform.h"
 
 static void* alloc_low32(size_t size) {
     void* ptr = mmap(NULL, size, PROT_READ | PROT_WRITE,

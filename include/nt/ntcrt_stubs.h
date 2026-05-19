@@ -45,7 +45,9 @@ void* runtime_memset(void* dst, int c, size_t n);
 __attribute__((ms_abi))
 char* runtime_strchr(const char* s, int c);
 
+#ifndef _WIN32
 __attribute__((ms_abi)) int RtlPrefixUnicodeString(const void* String1, const void* String2, int CaseInSensitive);
+#endif
 __attribute__((ms_abi)) NTSTATUS RtlMultiByteToUnicodeN(void* UnicodeString, unsigned long MaxBytesInUnicodeString, unsigned long* BytesInUnicodeString, const char* MultiByteString, unsigned long BytesInMultiByteString);
 
 #endif

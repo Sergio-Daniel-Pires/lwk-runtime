@@ -18,6 +18,7 @@ add_compile_options(
     -fvisibility=hidden
     -g
     -D_DEFAULT_SOURCE
+    -D_GNU_SOURCE
 )
 
 # ========================
@@ -25,6 +26,8 @@ add_compile_options(
 # ========================
 file(GLOB_RECURSE PE_SRC "src/pe/*.c")
 file(GLOB_RECURSE NT_SRC "src/nt/*.c")
+file(GLOB_RECURSE NT_BACKEND_SRC "src/nt/backends/*.c")
+file(GLOB_RECURSE PLATFORM_SRC "src/nt/platform/*.c")
 file(GLOB_RECURSE DRIVER_SRC "src/driver/*.c")
 file(GLOB_RECURSE TRACE_SRC "src/trace/*.c")
 file(GLOB_RECURSE RUNTIME_SRC "src/runtime/*.c")
@@ -35,6 +38,8 @@ file(GLOB_RECURSE RUNTIME_SRC "src/runtime/*.c")
 add_library(runtime
     ${PE_SRC}
     ${NT_SRC}
+    ${NT_BACKEND_SRC}
+    ${PLATFORM_SRC}
     ${DRIVER_SRC}
     ${TRACE_SRC}
     ${RUNTIME_SRC}

@@ -181,16 +181,18 @@ void ProbeForRead(
 }
 
 // __C_specific_handler stub (Priority 3 - safe to stub)
+#ifndef _WIN32
 __attribute__((ms_abi))
 int __C_specific_handler(
-    void* ExceptionRecord,   // IN: Exception record
-    void* EstablisherFrame,  // IN: Establisher frame
-    void* ContextRecord,     // IN: Context record
-    void* DispatcherContext  // IN: Dispatcher context
+    void* ExceptionRecord,
+    void* EstablisherFrame,
+    void* ContextRecord,
+    void* DispatcherContext
 ) {
     if (log_dev_enabled()) printf("[__C_specific_handler] Handling exception\n");
-    return 0; // ExceptionContinueExecution
+    return 0;
 }
+#endif
 
 // Priority 2 stubs (memory / MDL)
 
@@ -317,9 +319,10 @@ void RtlFreeUnicodeString(PUNICODE_STRING us) {
     us->MaximumLength = 0;
 }
 
+#ifndef _WIN32
 __attribute__((ms_abi))
 NTSTATUS RtlAnsiStringToUnicodeString(PUNICODE_STRING dest, const void* src, int allocate) {
     (void)dest; (void)src; (void)allocate;
-    // TODO: implement properly
-    return 0xC00000BB;  // STATUS_NOT_SUPPORTED
+    return 0xC00000BB;
 }
+#endif

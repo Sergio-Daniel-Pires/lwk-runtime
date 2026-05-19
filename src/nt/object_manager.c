@@ -63,6 +63,24 @@ NTSTATUS lwk_object_table_reference_by_handle(uint64_t handle, uint32_t expected
     return STATUS_INVALID_HANDLE;
 }
 
+void lwk_object_table_set_native_handle(uint64_t lwk_handle, void* native_handle) {
+    for (int i = 0; i < LWK_MAX_HANDLES; i++) {
+        if (g_handle_table[i].InUse && g_handle_table[i].HandleValue == lwk_handle) {
+            g_handle_table[i].NativeHandle = native_handle;
+            return;
+        }
+    }
+}
+
+void* lwk_object_table_get_native_handle(uint64_t lwk_handle) {
+    for (int i = 0; i < LWK_MAX_HANDLES; i++) {
+        if (g_handle_table[i].InUse && g_handle_table[i].HandleValue == lwk_handle) {
+            return g_handle_table[i].NativeHandle;
+        }
+    }
+    return NULL;
+}
+
 void lwk_object_table_close_handle(uint64_t handle) {
     if (!handle) return;
 
