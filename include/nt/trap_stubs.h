@@ -20,4 +20,6 @@ __attribute__((ms_abi)) void KeBugCheckEx(ULONG BugCheckCode, uint64_t BugCheckP
                                           uint64_t BugCheckParameter4);
 __attribute__((ms_abi)) NTSTATUS ZwTerminateProcess(void* ProcessHandle, NTSTATUS ExitStatus);
 
+__attribute__((ms_abi)) void runtime_unresolved_import_trap(void);
+
 #endif

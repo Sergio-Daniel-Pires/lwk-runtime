@@ -43,7 +43,7 @@ int DbgPrint(const char* fmt) {
 
 // RtlInitUnicodeString stub
 __attribute__((ms_abi))
-void RtlInitUnicodeString(PUNICODE_STRING dst, const uint16_t* src) {
+void lwk_stub_RtlInitUnicodeString(PUNICODE_STRING dst, const uint16_t* src) {
     if (!dst) return;
 
     if (!src) {
@@ -170,12 +170,12 @@ int IoDeleteSymbolicLink(void* SymbolicLinkName) {
 
 // ProbeForRead stub (Priority 3 - safe to stub as no-op)
 __attribute__((ms_abi))
-void ProbeForRead(
+void lwk_stub_ProbeForRead(
     const void* Address,     // IN: Address to probe
-    unsigned long Length,    // IN: Length to probe
+    unsigned long long Length,    // IN: Length to probe
     unsigned long Alignment  // IN: Required alignment
 ) {
-    if (log_dev_enabled()) printf("[ProbeForRead] Probing address %p (length: %lu, alignment: %lu)\n", Address, Length, Alignment);
+    if (log_dev_enabled()) printf("[ProbeForRead] Probing address %p (length: %llu, alignment: %lu)\n", Address, (unsigned long long)Length, Alignment);
     fflush(stdout);
     // No-op for compatibility layer
 }
@@ -266,7 +266,7 @@ void* MmMapLockedPagesSpecifyCache(
 // ---- RTL UNICODE_STRING helpers ----
 
 __attribute__((ms_abi))
-NTSTATUS RtlCopyUnicodeString(PUNICODE_STRING dest, const UNICODE_STRING* src) {
+NTSTATUS lwk_stub_RtlCopyUnicodeString(PUNICODE_STRING dest, const UNICODE_STRING* src) {
     if (!dest || !src) return 0xC000000D;  // STATUS_INVALID_PARAMETER
     if (dest->MaximumLength == 0) return 0xC0000023;  // STATUS_BUFFER_TOO_SMALL
 
@@ -286,7 +286,7 @@ NTSTATUS RtlCopyUnicodeString(PUNICODE_STRING dest, const UNICODE_STRING* src) {
 }
 
 __attribute__((ms_abi))
-NTSTATUS RtlAppendUnicodeStringToString(PUNICODE_STRING dest, const UNICODE_STRING* src) {
+NTSTATUS lwk_stub_RtlAppendUnicodeStringToString(PUNICODE_STRING dest, const UNICODE_STRING* src) {
     if (!dest || !src) return 0xC000000D;
 
     USHORT dest_bytes = dest->Length;
@@ -309,7 +309,7 @@ NTSTATUS RtlAppendUnicodeStringToString(PUNICODE_STRING dest, const UNICODE_STRI
 }
 
 __attribute__((ms_abi))
-void RtlFreeUnicodeString(PUNICODE_STRING us) {
+void lwk_stub_RtlFreeUnicodeString(PUNICODE_STRING us) {
     if (!us) return;
     if (us->Buffer) {
         free(us->Buffer);
@@ -321,8 +321,93 @@ void RtlFreeUnicodeString(PUNICODE_STRING us) {
 
 #ifndef _WIN32
 __attribute__((ms_abi))
-NTSTATUS RtlAnsiStringToUnicodeString(PUNICODE_STRING dest, const void* src, int allocate) {
+NTSTATUS lwk_stub_RtlAnsiStringToUnicodeString(PUNICODE_STRING dest, const void* src, int allocate) {
     (void)dest; (void)src; (void)allocate;
     return 0xC00000BB;
 }
 #endif
+
+// -- Patch 2: stubs for unresolved imports --
+
+__attribute__((ms_abi))
+int lwk_stub_C_specific_handler(void* ExceptionRecord, void* EstablisherFrame,
+                                  void* ContextRecord, void* DispatcherContext) {
+    (void)ExceptionRecord; (void)EstablisherFrame;
+    (void)ContextRecord; (void)DispatcherContext;
+    return 0;
+}
+
+#ifndef _WIN32
+__attribute__((ms_abi))
+int __C_specific_handler(void* ExceptionRecord, void* EstablisherFrame,
+                          void* ContextRecord, void* DispatcherContext) {
+    (void)ExceptionRecord; (void)EstablisherFrame;
+    (void)ContextRecord; (void)DispatcherContext;
+    return 0;
+}
+#endif
+
+__attribute__((ms_abi))
+void* RtlPcToFileHeader(void* PcValue, void** BaseOfImage) {
+    (void)PcValue;
+    if (BaseOfImage) *BaseOfImage = NULL;
+    return NULL;
+}
+
+__attribute__((ms_abi))
+void KeInitializeGuardedMutex(void* Mutex) {
+    (void)Mutex;
+}
+
+__attribute__((ms_abi))
+void KeAcquireGuardedMutex(void* Mutex) {
+    (void)Mutex;
+}
+
+__attribute__((ms_abi))
+void KeReleaseGuardedMutex(void* Mutex) {
+    (void)Mutex;
+}
+
+__attribute__((ms_abi))
+char ExGetPreviousMode(void) {
+    return 1;
+}
+
+__attribute__((ms_abi))
+void ExInitializeRundownProtection(void* RunRef) {
+    (void)RunRef;
+}
+
+__attribute__((ms_abi))
+void ExWaitForRundownProtectionRelease(void* RunRef) {
+    (void)RunRef;
+}
+
+__attribute__((ms_abi))
+int strcpy_s(char* dst, uint64_t dst_size, const char* src) {
+    if (!dst || dst_size == 0 || !src) return 22;
+    size_t i;
+    for (i = 0; i < dst_size && src[i]; i++)
+        dst[i] = src[i];
+    if (i == dst_size) { dst[--i] = 0; return 34; }
+    dst[i] = 0;
+    return 0;
+}
+
+__attribute__((ms_abi))
+void MmUnmapLockedPages(void* BaseAddress, void* Mdl) {
+    (void)BaseAddress; (void)Mdl;
+}
+
+__attribute__((ms_abi))
+uint64_t MmAllocatePagesForMdl(int64_t LowAddress, int64_t HighAddress,
+                                int64_t SkipBytes, uint64_t TotalBytes) {
+    (void)LowAddress; (void)HighAddress; (void)SkipBytes;
+    return TotalBytes;
+}
+
+__attribute__((ms_abi))
+void MmFreePagesFromMdl(void* MemoryDescriptorList) {
+    (void)MemoryDescriptorList;
+}

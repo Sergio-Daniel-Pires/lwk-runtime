@@ -40,7 +40,7 @@ void ExSystemTimeToLocalTime(
 );
 
 __attribute__((ms_abi))
-void RtlTimeToTimeFields(
+void lwk_stub_RtlTimeToTimeFields(
     const LARGE_INTEGER* Time,
     PTIME_FIELDS TimeFields
 );

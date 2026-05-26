@@ -23,15 +23,19 @@
 #include <signal.h>
 #include <unistd.h>
 #include <setjmp.h>
+#ifndef _WIN32
 #include <ucontext.h>
-#include <inttypes.h>
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <sys/mman.h>
+#endif
+#include <inttypes.h>
 
 #ifndef TARGET_DRIVER_PATH
 #define TARGET_DRIVER_PATH "data/drivers/target_driver.sys"
 #endif
+
+#ifndef _WIN32
 
 typedef struct _MAJOR_NAME {
     int code;
@@ -5255,6 +5259,9 @@ static void print_rsp_12c_origin_trace(void) {
     }
 }
 
+#endif /* _WIN32 — end of Linux-specific code */
+
+#ifndef _WIN32
 int main(void) {
     struct sigaction sa;
     struct sigaction old_sa;
@@ -6098,21 +6105,27 @@ int main(void) {
             fprintf(stderr, "pinpoints the next stub or model that needs implementation.\n");
         }
         if (runs > 1 && run + 1 < runs) continue;
-        return 0;
-    }
-
-    if (NT_SUCCESS(status)) {
-        fprintf(stderr, "=== Harness PASS ===\n");
-        if (log_dev_enabled()) fprintf(stderr, "DriverEntry completed successfully without crashing the host process\n");
-    } else {
-        fprintf(stderr, "=== Harness result: DriverEntry completed but returned failure ===\n");
-        fprintf(stderr, "DriverEntry returned: 0x%08X (%s)\n", status, ntstatus_to_string(status));
-        if (log_dev_enabled()) {
-            fprintf(stderr, "This is expected -- stubs returning controlled failures cause this.\n");
-            fprintf(stderr, "The driver ran without crashing, which is the current goal.\n");
-        }
-    }
-    } // end for(run)
-
     return 0;
 }
+#endif /* _WIN32 — end of Linux main */
+
+#ifdef _WIN32
+int main(void) {
+    const char* path = TARGET_DRIVER_PATH;
+    fprintf(stderr, "=== LWK Windows minimal DriverEntry test ===\n");
+    fprintf(stderr, "Target: %s\n", path);
+
+    DRIVER_RUNTIME runtime = {0};
+    NTSTATUS status = driver_runtime_load(&runtime, path);
+    if (!NT_SUCCESS(status)) {
+        fprintf(stderr, "FAIL: driver_runtime_load returned 0x%08X\n", status);
+        return 1;
+    }
+
+    fprintf(stderr, "OK: DriverEntry at %p succeeded, DeviceObject=%p\n",
+            runtime.Image.entry_point, runtime.DriverObject.DeviceObject);
+    driver_runtime_unload(&runtime);
+    fprintf(stderr, "=== DONE ===\n");
+    return 0;
+}
+#endif

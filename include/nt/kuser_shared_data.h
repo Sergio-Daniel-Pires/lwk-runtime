@@ -17,6 +17,10 @@ typedef enum _KUSER_SHARED_DATA_MAP_RESULT {
 int runtime_map_kuser_shared_data(void);
 int runtime_map_kuser_shared_data_low(void);
 
+// Windows-friendly init: try fixed mapping at 0xFFFFF78000000000 first,
+// otherwise fall back to a shadow page (low mapping).
+int lwk_kuser_shared_data_init(void);
+
 void runtime_unmap_kuser_shared_data(void);
 
 int runtime_kuser_shared_data_is_mapped(void);

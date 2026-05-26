@@ -1,6 +1,7 @@
 #include "pe/pe_loader.h"
 #include "pe/pe_format.h"
 #include "driver/log.h"
+#include "nt/runtime_event_trace.h" // g_bp_image_base/end for crash classification
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,7 +41,14 @@ static void patch_security_cookie(void* base) {
 
 PE_IMAGE pe_load(const char* file_path) {
     PE_IMAGE image = {0};
+#ifdef _WIN32
+    wchar_t wpath[1024];
+    MultiByteToWideChar(CP_UTF8, 0, file_path, -1, wpath, 1024);
+    wchar_t wmode[] = L"rb";
+    FILE* file = _wfopen(wpath, wmode);
+#else
     FILE* file = fopen(file_path, "rb");
+#endif
     if (!file) { LOG_ERROR("Failed to open file: %s", file_path); return image; }
 
     DOS_HEADER dos;
@@ -113,6 +121,10 @@ PE_IMAGE pe_load(const char* file_path) {
     image.base_address = base;
     image.image_size = img_size;
     image.entry_point = (uint8_t*)base + mnt->OptionalHeader.AddressOfEntryPoint;
+
+    // Make guest image bounds available globally (used by Windows crash capture)
+    g_bp_image_base = (uintptr_t)base;
+    g_bp_image_end  = (uintptr_t)base + img_size;
 
     patch_security_cookie(base);
 

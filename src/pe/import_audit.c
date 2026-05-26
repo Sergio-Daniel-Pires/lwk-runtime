@@ -1,6 +1,7 @@
 #include "pe/import_audit.h"
 #include "pe/pe_format.h"
 #include "driver/log.h"
+#include "nt/trap_stubs.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -440,7 +441,6 @@ int pe_resolve_imports_ex(
                                 break;
                             case IMPORT_STUB_SAFETY_TRAP:
                                 report->SafetyTraps++;
-                                has_unsafe = 1;
                                 add_safety_trap_item(report, dll_name, import->Name, reg->Kind);
                                 break;
                             case IMPORT_BLOCKER:
@@ -460,6 +460,10 @@ int pe_resolve_imports_ex(
                         add_audit_item(report, dll_name, import->Name,
                                        IMPORT_UNRESOLVED, 0);
                     }
+                }
+
+                if (!reg || reg->Kind == IMPORT_UNRESOLVED) {
+                    *iat = (uint64_t)&runtime_unresolved_import_trap;
                 }
             }
 

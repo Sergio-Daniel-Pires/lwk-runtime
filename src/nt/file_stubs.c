@@ -8,9 +8,7 @@
 #include "nt/trace_ring.h"
 #include "trace/trace_dfg.h"
 #include "nt/backends/native_nt.h"
-#ifndef _WIN32
 #include <unistd.h>
-#endif
 #include "nt/platform/platform.h"
 #include <stdlib.h>
 #include <string.h>

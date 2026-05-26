@@ -2,15 +2,18 @@
 
 #include "nt/kuser_shared_data.h"
 #include "driver/log.h"
+#include "nt/structured_log.h"
 
 #include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifndef _WIN32
 #include <sys/mman.h>
-#include <time.h>
 #include <unistd.h>
+#else
+#include <windows.h>
 #endif
 #include "nt/platform/platform.h"
 
@@ -87,12 +90,108 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
     // 0x2D4: NtBuildNumber (Win10 22H2 = 19045)
     *(uint32_t*)(page + 0x02D4) = 19045;
 
+    // 0x320: field read by vgk early on Windows (unknown exact semantic here)
+    // Provide a stable synthetic value to avoid uninitialized reads.
+    *(uint64_t*)(page + 0x0320) = (uint64_t)interrupt_time;
+
     LOG_INFO("KUSER fill: SystemTime=%016lx SharedTime=%016lx Interrupt=%016lx Tick=%u Build=%u",
              (unsigned long)*(uint64_t*)(page + 0x014),
              (unsigned long)*(uint64_t*)(page + 0x030),
              (unsigned long)*(uint64_t*)(page + 0x008),
              *(uint32_t*)(page + 0x000),
              *(uint32_t*)(page + 0x02D4));
+}
+
+int lwk_kuser_shared_data_init(void) {
+    if (g_kuser_page != NULL) {
+        return KUSER_SHARED_DATA_MAP_ALREADY_MAPPED;
+    }
+
+    lwk_structured_emit("KUSER_INIT", NULL);
+
+#ifdef _WIN32
+    void* desired = (void*)(uintptr_t)KUSER_SHARED_DATA_ADDRESS;
+
+    // Attempt to map the real KUSER address on Windows.
+    void* base = VirtualAlloc(
+        desired,
+        (SIZE_T)KUSER_SHARED_DATA_SIZE,
+        MEM_RESERVE | MEM_COMMIT,
+        PAGE_READWRITE);
+
+    if (base == NULL) {
+        DWORD err = GetLastError();
+        LOG_WARN("VirtualAlloc fixed KUSER at %p failed: GetLastError=%lu", desired, (unsigned long)err);
+
+        {
+            char kv[256];
+            snprintf(kv, sizeof(kv), "\"desired\":\"0x%llx\",\"winerr\":%lu",
+                     (unsigned long long)(uintptr_t)desired, (unsigned long)err);
+            lwk_structured_emit("KUSER_FIXED_MAP_FAIL", kv);
+        }
+
+        // Fallback: shadow KUSER at arbitrary address (requires patching absolute refs).
+        int rc = runtime_map_kuser_shared_data_low();
+        if (rc < 0) {
+            return rc;
+        }
+
+        if (lwk_vm_protect(g_kuser_page, (SIZE_T)KUSER_SHARED_DATA_SIZE, PROT_READ) != 0) {
+            LOG_WARN("VirtualProtect(READONLY) on shadow KUSER failed: GetLastError=%lu",
+                     (unsigned long)GetLastError());
+        }
+
+        LOG_INFO("KUSER init: using shadow page at %p", g_kuser_page);
+
+        {
+            char kv2[256];
+            snprintf(kv2, sizeof(kv2), "\"shadow\":\"0x%llx\",\"size\":%lu",
+                     (unsigned long long)(uintptr_t)g_kuser_page,
+                     (unsigned long)KUSER_SHARED_DATA_SIZE);
+            lwk_structured_emit("KUSER_SHADOW_MAP", kv2);
+        }
+        return KUSER_SHARED_DATA_MAP_UNSUPPORTED;
+    }
+
+    if (base != desired) {
+        LOG_WARN("VirtualAlloc returned unexpected address %p (expected %p)", base, desired);
+        VirtualFree(base, 0, MEM_RELEASE);
+        return KUSER_SHARED_DATA_MAP_FAILED;
+    }
+
+    g_kuser_page = base;
+    g_kuser_page_size = KUSER_SHARED_DATA_SIZE;
+
+    runtime_fill_kuser_shared_data((uint8_t*)g_kuser_page);
+
+    if (lwk_vm_protect(g_kuser_page, (SIZE_T)KUSER_SHARED_DATA_SIZE, PROT_READ) != 0) {
+        LOG_WARN("VirtualProtect(READONLY) on fixed KUSER failed: GetLastError=%lu",
+                 (unsigned long)GetLastError());
+    }
+
+    LOG_INFO("KUSER init: mapped at fixed address %p (%lu bytes)",
+             g_kuser_page, (unsigned long)g_kuser_page_size);
+
+    {
+        char kv3[256];
+        snprintf(kv3, sizeof(kv3), "\"fixed\":true,\"base\":\"0x%llx\",\"size\":%lu",
+                 (unsigned long long)(uintptr_t)g_kuser_page,
+                 (unsigned long)g_kuser_page_size);
+        lwk_structured_emit("KUSER_FIXED_MAP_OK", kv3);
+    }
+    return KUSER_SHARED_DATA_MAP_OK;
+#else
+    // On POSIX, keep existing behavior.
+    int rc = runtime_map_kuser_shared_data();
+    if (rc != KUSER_SHARED_DATA_MAP_OK && rc != KUSER_SHARED_DATA_MAP_ALREADY_MAPPED) return rc;
+
+    // Best-effort: protect read-only after init.
+    if (mprotect(g_kuser_page, KUSER_SHARED_DATA_SIZE, PROT_READ) != 0) {
+        LOG_WARN("mprotect(PROT_READ) on KUSER_SHARED_DATA failed: %s", strerror(errno));
+    }
+
+    return rc;
+#endif
 }
 
 int runtime_map_kuser_shared_data(void) {
@@ -225,6 +324,7 @@ int runtime_patch_kuser_shared_data_references(void* image_base, size_t image_si
     int patched_plain = 0;
     int patched_not_encoded = 0;
 
+    // Scan byte-wise: constants may be unaligned in code.
     for (size_t off = 0; off + sizeof(uint64_t) <= image_size; off++) {
         uint64_t* slot = (uint64_t*)(base + off);
         uint64_t value = *slot;
@@ -257,6 +357,14 @@ int runtime_patch_kuser_shared_data_references(void* image_base, size_t image_si
              patched,
              patched_plain,
              patched_not_encoded);
+
+    {
+        char kv[256];
+        snprintf(kv, sizeof(kv), "\"patched\":%d,\"plain\":%d,\"not_encoded\":%d,\"new_base\":\"0x%llx\"",
+                 patched, patched_plain, patched_not_encoded,
+                 (unsigned long long)(uintptr_t)g_kuser_page);
+        lwk_structured_emit("KUSER_PATCH_REFERENCE", kv);
+    }
 
     return patched;
 }

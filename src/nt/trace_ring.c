@@ -1,9 +1,7 @@
 #include "nt/trace_ring.h"
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
 #include <unistd.h>
-#endif
 #include "nt/platform/platform.h"
 
 // === Ring buffer state ===
@@ -98,6 +96,29 @@ void trace_ring_put(uint32_t type, uint32_t flags,
     e->flags     = flags;
     e->ptr_class = ptr_class;
     e->caller    = caller;
+    e->rip       = 0;
+    e->a0        = a0;
+    e->a1        = a1;
+    e->a2        = a2;
+    e->a3        = a3;
+}
+
+void trace_ring_put_rip(uint32_t type, uint32_t flags,
+                        uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+                        uint64_t caller, uint32_t ptr_class, uint64_t rip) {
+    if (!trace_ring_is_enabled()) return;
+
+    uint32_t idx = g_head % TRACE_RING_SIZE;
+    g_head++;
+
+    trace_event_t* e = &g_ring[idx];
+    memset(e, 0, sizeof(*e));
+    e->step      = g_trace_step++;
+    e->type      = type;
+    e->flags     = flags;
+    e->ptr_class = ptr_class;
+    e->caller    = caller;
+    e->rip       = rip;
     e->a0        = a0;
     e->a1        = a1;
     e->a2        = a2;
@@ -120,6 +141,7 @@ static const char* ring_type_name(uint32_t type) {
         case TRACE_ESCAPE:           return "ESCAPE";
         case TRACE_RET:              return "RET";
         case TRACE_TRUNC_CANDIDATE:  return "TRUNC_CAND";
+        case TRACE_KUSER_READ:       return "KUSER_READ";
         default:                     return "?";
     }
 }
@@ -220,6 +242,18 @@ static void ring_dump_event(const trace_event_t* e) {
         ring_puts(" caller=");
         ring_puthex64(e->caller);
         break;
+    case TRACE_KUSER_READ:
+        ring_puts("fault=");
+        ring_puthex64(e->a0);
+        ring_puts(" shadow=");
+        ring_puthex64(e->a1);
+        ring_puts(" off=");
+        ring_puthex64(e->a3);
+        ring_puts(" val=");
+        ring_puthex64(e->a2);
+        ring_puts(" rip=");
+        ring_puthex64(e->rip);
+        break;
     case TRACE_POOL_ALLOC:
         ring_puts("ptr=");
         ring_puthex64(e->a0);
@@ -243,6 +277,10 @@ static void ring_dump_event(const trace_event_t* e) {
         ring_puthex64(e->a1);
         ring_puts(" rsp=");
         ring_puthex64(e->caller);
+        ring_puts(" rax_old=");
+        ring_puthex64(e->a2);
+        ring_puts(" rax=");
+        ring_puthex64(e->a3);
         break;
     case TRACE_CONTROL_TRANSFER:
         ring_puts("from=0x");

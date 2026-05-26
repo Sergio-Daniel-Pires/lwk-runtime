@@ -8,15 +8,16 @@
 #include <string.h>
 #include <signal.h>
 #include <setjmp.h>
+#include "nt/platform/platform.h"
 
 static int g_pass = 0, g_fail = 0, g_abort = 0;
-static sigjmp_buf g_jmp;
+static lwk_jmp_buf g_jmp;
 
 // Catch ptr_die() via _exit() signal
 static void on_abort(int sig) {
     (void)sig;
     g_abort++;
-    siglongjmp(g_jmp, 1);
+    lwk_siglongjmp(g_jmp, 1);
 }
 
 #define CHECK_PASS(msg) do { g_pass++; fprintf(stderr, "  PASS: %s\n", msg); } while(0)

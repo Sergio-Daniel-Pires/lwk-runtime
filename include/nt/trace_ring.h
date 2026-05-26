@@ -27,6 +27,7 @@ typedef enum {
     TRACE_ESCAPE           = 12,
     TRACE_RET              = 13,
     TRACE_TRUNC_CANDIDATE  = 14,
+    TRACE_KUSER_READ       = 15,
 } trace_event_type_t;
 
 // === Opcode category flags for TRACE_SINGLESTEP (stored in a3 low byte) ===
@@ -90,6 +91,11 @@ int  trace_ring_is_enabled(void);
 void trace_ring_put(uint32_t type, uint32_t flags,
                     uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
                     uint64_t caller, uint32_t ptr_class);
+
+// Variant that allows specifying RIP explicitly (useful for exception handlers).
+void trace_ring_put_rip(uint32_t type, uint32_t flags,
+                        uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+                        uint64_t caller, uint32_t ptr_class, uint64_t rip);
 
 // Signal-safe dump of last N events to stderr
 void trace_ring_dump(int last_n);

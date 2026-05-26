@@ -206,13 +206,16 @@ if(EXISTS "${TARGET_DRIVER_PATH}")
         tests/test_target_driver_entry_experimental.c
     )
 
-    target_link_libraries(test_target_driver_entry_experimental runtime dl)
-
     target_compile_definitions(test_target_driver_entry_experimental PRIVATE
         TARGET_DRIVER_PATH="${TARGET_DRIVER_PATH}"
     )
 
-    target_link_options(test_target_driver_entry_experimental PRIVATE -rdynamic)
+    if(WIN32)
+        target_link_libraries(test_target_driver_entry_experimental runtime)
+    else()
+        target_link_libraries(test_target_driver_entry_experimental runtime dl)
+        target_link_options(test_target_driver_entry_experimental PRIVATE -rdynamic)
+    endif()
 else()
     message(STATUS "target_driver.sys not found; skipping target driver tests")
 endif()

@@ -1,3 +1,7 @@
+#ifdef _WIN32
+/* test_execution_trace uses ptrace (Linux-specific) */
+int main(void) { return 0; }
+#else
 #include "pe/pe_loader.h"
 #include "pe/pe_format.h"
 #include "driver/log.h"
@@ -146,3 +150,4 @@ int main() {
     
     return 0;
 }
+#endif

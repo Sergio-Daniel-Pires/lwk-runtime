@@ -48,7 +48,7 @@ int main(void) {
         li.QuadPart = 116444736000000000LL;  // 1970-01-01 00:00:00 UTC
 
         TIME_FIELDS tf;
-        RtlTimeToTimeFields(&li, &tf);
+        lwk_stub_RtlTimeToTimeFields(&li, &tf);
 
         check(tf.Year == 1970, "RtlTimeToTimeFields Year");
         check(tf.Month == 1, "RtlTimeToTimeFields Month");
@@ -58,7 +58,7 @@ int main(void) {
         check(tf.Second == 0, "RtlTimeToTimeFields Second");
     }
     {
-        RtlTimeToTimeFields(NULL, NULL);
+        lwk_stub_RtlTimeToTimeFields(NULL, NULL);
     }
 
     if (failures > 0) {

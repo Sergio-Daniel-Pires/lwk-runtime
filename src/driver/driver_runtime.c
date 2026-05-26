@@ -6,7 +6,29 @@
 #include "nt/ioctl_decode.h"
 #include "pe/import_audit.h"
 #include "pe/pe_delay_import.h"
+#include "nt/kuser_shared_data.h"
+#include "nt/runtime_trace.h"
+#include "nt/trace_ring.h"
+#include "nt/platform/platform.h"
 #include <string.h>
+#include <stdlib.h>
+
+#ifdef _WIN32
+#include <windows.h>
+
+typedef struct {
+    PDRIVER_INITIALIZE Entry;
+    PDRIVER_OBJECT DriverObject;
+    UNICODE_STRING* RegistryPath;
+    NTSTATUS Result;
+} driverentry_thread_args_t;
+
+static DWORD WINAPI driverentry_thread_start(LPVOID param) {
+    driverentry_thread_args_t* a = (driverentry_thread_args_t*)param;
+    a->Result = a->Entry(a->DriverObject, a->RegistryPath);
+    return (DWORD)(uint32_t)a->Result;
+}
+#endif
 
 NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
     if (!Runtime || !DriverPath) {
@@ -49,6 +71,12 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
     }
     if (log_dev_enabled()) import_audit_print(&delay_report);
 
+    if (!report.SafeToCallDriverEntry) {
+        LOG_ERROR("Refusing to call DriverEntry: %d unresolved, %d blockers, %d safety traps",
+                  report.Unresolved, report.Blockers, report.SafetyTraps);
+        return STATUS_NOT_IMPLEMENTED;
+    }
+
     dispatch_initialize(&Runtime->DriverObject);
 
     Runtime->DriverObject.DriverStart = Runtime->Image.base_address;
@@ -66,10 +94,107 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
     PDRIVER_INITIALIZE driver_entry =
         (PDRIVER_INITIALIZE)Runtime->Image.entry_point;
 
+    // Must be initialized before executing any driver code: vgk reads KUSER_SHARED_DATA early.
+    int kuser_rc = lwk_kuser_shared_data_init();
+    if (kuser_rc == KUSER_SHARED_DATA_MAP_UNSUPPORTED) {
+        // Fixed mapping is impossible in user-mode Windows; patch absolute refs to our shadow page.
+        runtime_patch_kuser_shared_data_references(Runtime->Image.base_address, Runtime->Image.image_size);
+    }
+
+#ifdef _WIN32
+    // Optional TF-based provenance for the first moment EAX/RAX becomes a specific status.
+    // Enable with: LWK_WATCH_STATUS=0xD4494E49  (hex or decimal).
+    uint32_t watch_status = 0;
+    int watch_enabled = 0;
+    {
+        const char* ws = getenv("LWK_WATCH_STATUS");
+        if (ws && ws[0]) {
+            unsigned long long v = strtoull(ws, NULL, 0);
+            watch_status = (uint32_t)v;
+            watch_enabled = 1;
+            lwk_windows_status_watch_configure(watch_status, 1);
+
+            // Optional: restrict which registers can trigger.
+            // LWK_WATCH_REG=r11 (supported: rax, rcx, rdx, rbx, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15, any)
+            const char* wr = getenv("LWK_WATCH_REG");
+            uint32_t mask = 0;
+            if (!wr || !wr[0] || strcmp(wr, "any") == 0) {
+                mask = 0;
+            } else if (strcmp(wr, "rax") == 0) mask = (1u << 0);
+            else if (strcmp(wr, "rcx") == 0) mask = (1u << 1);
+            else if (strcmp(wr, "rdx") == 0) mask = (1u << 2);
+            else if (strcmp(wr, "rbx") == 0) mask = (1u << 3);
+            else if (strcmp(wr, "rsi") == 0) mask = (1u << 4);
+            else if (strcmp(wr, "rdi") == 0) mask = (1u << 5);
+            else if (strcmp(wr, "r8")  == 0) mask = (1u << 6);
+            else if (strcmp(wr, "r9")  == 0) mask = (1u << 7);
+            else if (strcmp(wr, "r10") == 0) mask = (1u << 8);
+            else if (strcmp(wr, "r11") == 0) mask = (1u << 9);
+            else if (strcmp(wr, "r12") == 0) mask = (1u << 10);
+            else if (strcmp(wr, "r13") == 0) mask = (1u << 11);
+            else if (strcmp(wr, "r14") == 0) mask = (1u << 12);
+            else if (strcmp(wr, "r15") == 0) mask = (1u << 13);
+            lwk_windows_status_watch_set_regmask(mask);
+
+            // Enable extra provenance around a specific guest image offset.
+            // Defaults to 0x304DD36 (the RCX/R11 pipeline observed for target_driver).
+            {
+                const char* to = getenv("LWK_WATCH_TARGET_OFF");
+                uint32_t off = 0x304DD36u;
+                if (to && to[0]) off = (uint32_t)strtoull(to, NULL, 0);
+                lwk_windows_status_watch_set_target_off(off);
+            }
+        }
+    }
+
+    NTSTATUS result;
+    if (watch_enabled) {
+        driverentry_thread_args_t args = {
+            .Entry = driver_entry,
+            .DriverObject = &Runtime->DriverObject,
+            .RegistryPath = &registry_path,
+            .Result = 0,
+        };
+
+        HANDLE th = CreateThread(NULL, 0, driverentry_thread_start, &args, CREATE_SUSPENDED, NULL);
+        if (!th) {
+            lwk_windows_status_watch_configure(0, 0);
+            return STATUS_UNSUCCESSFUL;
+        }
+
+        CONTEXT c;
+        memset(&c, 0, sizeof(c));
+        c.ContextFlags = CONTEXT_CONTROL;
+        if (GetThreadContext(th, &c)) {
+            c.EFlags |= 0x100; // TF
+            SetThreadContext(th, &c);
+        }
+
+        ResumeThread(th);
+        WaitForSingleObject(th, INFINITE);
+        CloseHandle(th);
+
+        lwk_windows_status_watch_configure(0, 0);
+        lwk_windows_status_watch_set_regmask(0);
+        lwk_windows_status_watch_set_target_off(0);
+        result = args.Result;
+    } else {
+        result = driver_entry(&Runtime->DriverObject, &registry_path);
+    }
+#else
     NTSTATUS result = driver_entry(&Runtime->DriverObject, &registry_path);
+#endif
 
     if (!NT_SUCCESS(result)) {
         LOG_ERROR("DriverEntry returned 0x%08X", result);
+
+        // Extra context for the first Windows post-KUSER blocker.
+        if ((uint32_t)result == 0xD4494E49u) {
+            LOG_ERROR("FIRST_STATUS_D4494E49: last_stub=%s", runtime_trace_last_stub());
+            LOG_ERROR("FIRST_STATUS_D4494E49: last_failure_stub=%s status=0x%08X",
+                      runtime_trace_last_failure_stub(), (uint32_t)runtime_trace_last_failure_status());
+            trace_ring_dump(128);
+        }
         return result;
     }
 

@@ -9,6 +9,10 @@
 #define MEM_PERM_WRITE 2
 #define MEM_PERM_EXEC  4
 
+#ifdef MEM_IMAGE
+#undef MEM_IMAGE
+#endif
+
 typedef enum {
     MEM_KUSER,
     MEM_POOL,

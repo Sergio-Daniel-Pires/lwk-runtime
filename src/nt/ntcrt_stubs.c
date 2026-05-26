@@ -327,6 +327,7 @@ static int char_vformat_minimal(char* b, size_t sz, const char* f, ms_va_list a)
 
 // === _snprintf_s ===
 
+#ifndef _WIN32
 __attribute__((ms_abi))
 int _snprintf_s(char* buffer, size_t sizeOfBuffer, size_t count, const char* format, ...) {
     if (!buffer || sizeOfBuffer == 0) return 22;
@@ -371,7 +372,9 @@ int _snprintf_s(char* buffer, size_t sizeOfBuffer, size_t count, const char* for
 
     return written >= 0 ? written : 34;
 }
+#endif
 
+#ifndef _WIN32
 __attribute__((ms_abi))
 int vsprintf_s(char* buffer, size_t sizeOfBuffer, const char* format, va_list args) {
     if (!buffer || sizeOfBuffer == 0) return 22;
@@ -406,6 +409,7 @@ int vsprintf_s(char* buffer, size_t sizeOfBuffer, const char* format, va_list ar
 
     return written >= 0 ? written : 34;
 }
+#endif
 
 // ---- WCHAR16 minimal format parser ----
 
@@ -569,6 +573,7 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
     return (int)pos;
 }
 
+#ifndef _WIN32
 __attribute__((ms_abi))
 int vswprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ms_va_list args) {
     if (!buffer || sizeOfBuffer == 0) return 22;
@@ -583,7 +588,9 @@ int vswprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, m
     TRACE_STUB_EXIT(STUB_VSWPRINTF_S, ret);
     return ret;
 }
+#endif
 
+#ifndef _WIN32
 __attribute__((ms_abi))
 int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ...) {
     if (!buffer || sizeOfBuffer == 0) return 22;
@@ -637,6 +644,7 @@ int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ..
     TRACE_STUB_EXIT(STUB_SWPRINTF_S, ret);
     return ret;
 }
+#endif
 
 // ATOMIC_FF25 wrapper: called from singlestep handler with raw ms_abi register values
 // Must use __attribute__((ms_abi)) to match Windows x64 calling convention
@@ -666,6 +674,7 @@ int lwk_atomic_swprintf_s_msabi(
     return ret;
 }
 
+#ifndef _WIN32
 __attribute__((ms_abi))
 int _vsnwprintf(uint16_t* buffer, size_t count, const uint16_t* format, ms_va_list args) {
     if (!buffer || count == 0) return -1;
@@ -700,6 +709,7 @@ int _vsnwprintf(uint16_t* buffer, size_t count, const uint16_t* format, ms_va_li
     if (ret >= 0 && (size_t)ret >= count) return -1;
     return ret;
 }
+#endif
 
 __attribute__((ms_abi))
 NTSTATUS RtlDuplicateUnicodeString(
@@ -863,6 +873,7 @@ int RtlPrefixUnicodeString(const void* String1, const void* String2, int CaseInS
     return 0;
 }
 #endif
+
 
 __attribute__((ms_abi))
 NTSTATUS RtlMultiByteToUnicodeN(void* UnicodeString, unsigned long MaxBytesInUnicodeString, unsigned long* BytesInUnicodeString, const char* MultiByteString, unsigned long BytesInMultiByteString) {

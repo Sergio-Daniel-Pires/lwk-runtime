@@ -15,12 +15,15 @@
 IMPORT_BACKEND_KIND g_import_backend = IMPORT_BACKEND_EMULATED;
 
 extern int DbgPrint(const char* fmt);
+
+// Avoid exporting Windows-conflicting names from our C objects.
+extern void lwk_stub_RtlInitUnicodeString(void* dst, const void* src);
+extern void lwk_stub_RtlFreeUnicodeString(void* us);
+
 #ifndef _WIN32
-extern void RtlInitUnicodeString(void* dst, const void* src);
-extern unsigned int RtlCopyUnicodeString(void* dest, const void* src);
-extern unsigned int RtlAppendUnicodeStringToString(void* dest, const void* src);
-extern void RtlFreeUnicodeString(void* us);
-extern unsigned int RtlAnsiStringToUnicodeString(void* dest, const void* src, int allocate);
+extern unsigned int lwk_stub_RtlCopyUnicodeString(void* dest, const void* src);
+extern unsigned int lwk_stub_RtlAppendUnicodeStringToString(void* dest, const void* src);
+extern unsigned int lwk_stub_RtlAnsiStringToUnicodeString(void* dest, const void* src, int allocate);
 #endif
 extern int KeGetCurrentIrql(void);
 extern int IoCreateDevice(void* DriverObject, unsigned long DeviceExtensionSize,
@@ -31,11 +34,11 @@ extern int IoCreateSymbolicLink(void* SymbolicLinkName, void* DeviceName);
 extern void IofCompleteRequest(void* Irp, unsigned char PriorityBoost);
 extern int IoDeleteDevice(void* DeviceObject);
 extern int IoDeleteSymbolicLink(void* SymbolicLinkName);
-#ifndef _WIN32
-extern void ProbeForRead(const void* Address, unsigned long Length, unsigned long Alignment);
-extern int __C_specific_handler(void* ExceptionRecord, void* EstablisherFrame,
-                                void* ContextRecord, void* DispatcherContext);
-#endif
+// On _WIN32, do not expose Windows-conflicting names directly.
+// Use lwk_stub_* and map imported symbol names through import_registry.
+extern void lwk_stub_ProbeForRead(const void* Address, unsigned long long Length, unsigned long Alignment);
+extern int lwk_stub_C_specific_handler(void* ExceptionRecord, void* EstablisherFrame,
+                                       void* ContextRecord, void* DispatcherContext);
 extern void* IoAllocateMdl(void* VirtualAddress, unsigned long Length,
                             int SecondaryBuffer, int ChargeQuota, void* Irp);
 extern void IoFreeMdl(void* Mdl);
@@ -44,27 +47,34 @@ extern void MmUnlockPages(void* Mdl);
 extern void* MmMapLockedPagesSpecifyCache(void* Mdl, int AccessMode, void* MemoryType,
                                            int CacheType, void* RequestedAddress,
                                            unsigned long BugCheckOnFailure,
-                                           unsigned long Priority);
+                                            unsigned long Priority);
+
+extern void* RtlPcToFileHeader(void* PcValue, void** BaseOfImage);
+extern void KeInitializeGuardedMutex(void* Mutex);
+extern void KeAcquireGuardedMutex(void* Mutex);
+extern void KeReleaseGuardedMutex(void* Mutex);
+extern char ExGetPreviousMode(void);
+extern void ExInitializeRundownProtection(void* RunRef);
+extern void ExWaitForRundownProtectionRelease(void* RunRef);
+extern int strcpy_s(char* dst, unsigned long long dst_size, const char* src);
+extern void MmUnmapLockedPages(void* BaseAddress, void* Mdl);
+extern unsigned long long MmAllocatePagesForMdl(long long LowAddress, long long HighAddress,
+                                                  long long SkipBytes, unsigned long long TotalBytes);
+extern void MmFreePagesFromMdl(void* MemoryDescriptorList);
+
 
 static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "DbgPrint", NULL, IMPORT_STUB_IMPLEMENTED},
-#ifndef _WIN32
     {"ntoskrnl.exe", "RtlInitUnicodeString", NULL, IMPORT_STUB_IMPLEMENTED},
-    {"ntoskrnl.exe", "RtlCopyUnicodeString", NULL, IMPORT_STUB_IMPLEMENTED},
-    {"ntoskrnl.exe", "RtlAppendUnicodeStringToString", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "RtlFreeUnicodeString", NULL, IMPORT_STUB_IMPLEMENTED},
-    {"ntoskrnl.exe", "RtlAnsiStringToUnicodeString", NULL, IMPORT_STUB_IMPLEMENTED},
-#endif
     {"ntoskrnl.exe", "KeGetCurrentIrql", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "IoCreateDevice", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "IoCreateSymbolicLink", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "IofCompleteRequest", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "IoDeleteDevice", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "IoDeleteSymbolicLink", NULL, IMPORT_STUB_IMPLEMENTED},
-#ifndef _WIN32
     {"ntoskrnl.exe", "ProbeForRead", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "__C_specific_handler", NULL, IMPORT_STUB_IMPLEMENTED},
-#endif
     {"ntoskrnl.exe", "IoAllocateMdl", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "IoFreeMdl", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "MmProbeAndLockPages", NULL, IMPORT_STUB_IMPLEMENTED},
@@ -121,9 +131,7 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "KeInitializeTimer", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "KeSetTimer", NULL, IMPORT_STUB_IMPLEMENTED},
 
-#ifndef _WIN32
     {"ntoskrnl.exe", "RtlTimeToTimeFields", NULL, IMPORT_STUB_IMPLEMENTED},
-#endif
     {"ntoskrnl.exe", "ExSystemTimeToLocalTime", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "KeQuerySystemTimePrecise", NULL, IMPORT_STUB_IMPLEMENTED},
 
@@ -163,6 +171,18 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "ZwQueryDirectoryObject", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "KeIpiGenericCall", NULL, IMPORT_STUB_IMPLEMENTED},
 
+    {"ntoskrnl.exe", "RtlPcToFileHeader", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeInitializeGuardedMutex", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeAcquireGuardedMutex", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeReleaseGuardedMutex", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ExGetPreviousMode", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ExInitializeRundownProtection", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ExWaitForRundownProtectionRelease", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "strcpy_s", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "MmUnmapLockedPages", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "MmAllocatePagesForMdl", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "MmFreePagesFromMdl", NULL, IMPORT_STUB_IMPLEMENTED},
+
     {NULL, NULL, NULL, IMPORT_UNRESOLVED}
 };
 
@@ -170,17 +190,19 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
     if (e->DllName && strcmp(e->DllName, "ntoskrnl.exe") == 0 && e->SymbolName) {
         if (strcmp(e->SymbolName, "DbgPrint") == 0)
             e->Address = (void*)&DbgPrint;
-#ifndef _WIN32
         else if (strcmp(e->SymbolName, "RtlInitUnicodeString") == 0)
-            e->Address = (void*)&RtlInitUnicodeString;
+            e->Address = (void*)&lwk_stub_RtlInitUnicodeString;
+#ifndef _WIN32
         else if (strcmp(e->SymbolName, "RtlCopyUnicodeString") == 0)
-            e->Address = (void*)&RtlCopyUnicodeString;
+            e->Address = (void*)&lwk_stub_RtlCopyUnicodeString;
         else if (strcmp(e->SymbolName, "RtlAppendUnicodeStringToString") == 0)
-            e->Address = (void*)&RtlAppendUnicodeStringToString;
+            e->Address = (void*)&lwk_stub_RtlAppendUnicodeStringToString;
+#endif
         else if (strcmp(e->SymbolName, "RtlFreeUnicodeString") == 0)
-            e->Address = (void*)&RtlFreeUnicodeString;
+            e->Address = (void*)&lwk_stub_RtlFreeUnicodeString;
+#ifndef _WIN32
         else if (strcmp(e->SymbolName, "RtlAnsiStringToUnicodeString") == 0)
-            e->Address = (void*)&RtlAnsiStringToUnicodeString;
+            e->Address = (void*)&lwk_stub_RtlAnsiStringToUnicodeString;
 #endif
         else if (strcmp(e->SymbolName, "KeGetCurrentIrql") == 0)
             e->Address = (void*)&KeGetCurrentIrql;
@@ -194,12 +216,10 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&IoDeleteDevice;
         else if (strcmp(e->SymbolName, "IoDeleteSymbolicLink") == 0)
             e->Address = (void*)&IoDeleteSymbolicLink;
-#ifndef _WIN32
         else if (strcmp(e->SymbolName, "ProbeForRead") == 0)
-            e->Address = (void*)&ProbeForRead;
+            e->Address = (void*)&lwk_stub_ProbeForRead;
         else if (strcmp(e->SymbolName, "__C_specific_handler") == 0)
-            e->Address = (void*)&__C_specific_handler;
-#endif
+            e->Address = (void*)&lwk_stub_C_specific_handler;
         else if (strcmp(e->SymbolName, "IoAllocateMdl") == 0)
             e->Address = (void*)&IoAllocateMdl;
         else if (strcmp(e->SymbolName, "IoFreeMdl") == 0)
@@ -270,8 +290,10 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&MmHighestUserAddress;
         else if (strcmp(e->SymbolName, "IoFileObjectType") == 0)
             e->Address = (void*)&IoFileObjectType;
+#ifndef _WIN32
         else if (strcmp(e->SymbolName, "RtlPrefixUnicodeString") == 0)
             e->Address = (void*)&RtlPrefixUnicodeString;
+#endif
         else if (strcmp(e->SymbolName, "RtlMultiByteToUnicodeN") == 0)
             e->Address = (void*)&RtlMultiByteToUnicodeN;
         else if (strcmp(e->SymbolName, "ObfDereferenceObject") == 0)
@@ -300,10 +322,8 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&KeInitializeTimer;
         else if (strcmp(e->SymbolName, "KeSetTimer") == 0)
             e->Address = (void*)&KeSetTimer;
-#ifndef _WIN32
         else if (strcmp(e->SymbolName, "RtlTimeToTimeFields") == 0)
-            e->Address = (void*)&RtlTimeToTimeFields;
-#endif
+            e->Address = (void*)&lwk_stub_RtlTimeToTimeFields;
         else if (strcmp(e->SymbolName, "ExSystemTimeToLocalTime") == 0)
             e->Address = (void*)&ExSystemTimeToLocalTime;
         else if (strcmp(e->SymbolName, "KeQuerySystemTimePrecise") == 0)
@@ -346,6 +366,28 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&ZwQueryDirectoryObject;
         else if (strcmp(e->SymbolName, "KeIpiGenericCall") == 0)
             e->Address = (void*)&KeIpiGenericCall;
+        else if (strcmp(e->SymbolName, "RtlPcToFileHeader") == 0)
+            e->Address = (void*)&RtlPcToFileHeader;
+        else if (strcmp(e->SymbolName, "KeInitializeGuardedMutex") == 0)
+            e->Address = (void*)&KeInitializeGuardedMutex;
+        else if (strcmp(e->SymbolName, "KeAcquireGuardedMutex") == 0)
+            e->Address = (void*)&KeAcquireGuardedMutex;
+        else if (strcmp(e->SymbolName, "KeReleaseGuardedMutex") == 0)
+            e->Address = (void*)&KeReleaseGuardedMutex;
+        else if (strcmp(e->SymbolName, "ExGetPreviousMode") == 0)
+            e->Address = (void*)&ExGetPreviousMode;
+        else if (strcmp(e->SymbolName, "ExInitializeRundownProtection") == 0)
+            e->Address = (void*)&ExInitializeRundownProtection;
+        else if (strcmp(e->SymbolName, "ExWaitForRundownProtectionRelease") == 0)
+            e->Address = (void*)&ExWaitForRundownProtectionRelease;
+        else if (strcmp(e->SymbolName, "strcpy_s") == 0)
+            e->Address = (void*)&strcpy_s;
+        else if (strcmp(e->SymbolName, "MmUnmapLockedPages") == 0)
+            e->Address = (void*)&MmUnmapLockedPages;
+        else if (strcmp(e->SymbolName, "MmAllocatePagesForMdl") == 0)
+            e->Address = (void*)&MmAllocatePagesForMdl;
+        else if (strcmp(e->SymbolName, "MmFreePagesFromMdl") == 0)
+            e->Address = (void*)&MmFreePagesFromMdl;
     }
     if (e->DllName && strcmp(e->DllName, "HAL.dll") == 0 && e->SymbolName) {
         if (strcmp(e->SymbolName, "KeQueryPerformanceCounter") == 0)

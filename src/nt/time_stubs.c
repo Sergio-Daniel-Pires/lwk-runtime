@@ -45,7 +45,7 @@ void ExSystemTimeToLocalTime(
 }
 
 __attribute__((ms_abi))
-void RtlTimeToTimeFields(
+void lwk_stub_RtlTimeToTimeFields(
     const LARGE_INTEGER* Time,
     PTIME_FIELDS TimeFields
 ) {
@@ -58,7 +58,11 @@ void RtlTimeToTimeFields(
 
     time_t t = (time_t)unix_sec;
     struct tm gmt;
+#ifdef _WIN32
+    gmtime_s(&gmt, &t);
+#else
     gmtime_r(&t, &gmt);
+#endif
 
     TimeFields->Year = gmt.tm_year + 1900;
     TimeFields->Month = gmt.tm_mon + 1;

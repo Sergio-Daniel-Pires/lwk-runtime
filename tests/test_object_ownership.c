@@ -5,9 +5,10 @@
 #include <string.h>
 #include <signal.h>
 #include <setjmp.h>
+#include "nt/platform/platform.h"
 
 static int g_double_free_caught = 0;
-static sigjmp_buf g_jmp;
+static lwk_jmp_buf g_jmp;
 
 // ptr_die calls _exit(1). Override by catching SIGABRT/exit
 // Simpler: test the internal tracking functions directly

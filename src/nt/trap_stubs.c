@@ -69,3 +69,12 @@ NTSTATUS ZwTerminateProcess(
 
     return STATUS_ACCESS_DENIED;
 }
+
+__attribute__((ms_abi))
+void runtime_unresolved_import_trap(void) {
+    LOG_ERROR("[UNRESOLVED_IMPORT_CALLED] A driver called an unresolved import"
+              " (IAT entry was never resolved to a stub or real function).");
+    LOG_ERROR("Stack RIP at entry should point to the calling driver code.");
+    _exit(42);
+}
+

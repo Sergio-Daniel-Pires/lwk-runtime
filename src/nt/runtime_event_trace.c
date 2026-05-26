@@ -1,6 +1,7 @@
 #include "nt/runtime_event_trace.h"
 #include "driver/log.h"
 #include <string.h>
+#include "nt/platform/platform.h"
 
 static RUNTIME_EVENT g_events[RUNTIME_TRACE_MAX];
 static volatile uint64_t g_trace_index = 0;
@@ -10,6 +11,11 @@ void runtime_trace_init(void) {
     memset(g_events, 0, sizeof(g_events));
     g_trace_index = 1;
     g_trace_timestamp = 0;
+
+#ifdef _WIN32
+    // Install crash capture as early as possible on Windows.
+    lwk_windows_install_veh();
+#endif
 }
 
 void runtime_trace_event(
