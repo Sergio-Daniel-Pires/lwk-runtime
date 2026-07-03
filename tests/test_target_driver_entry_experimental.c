@@ -1,4 +1,3 @@
-#define _GNU_SOURCE
 #include "pe/pe_loader.h"
 #include "pe/pe_format.h"
 #include "pe/import_audit.h"
@@ -15,19 +14,20 @@
 #include "nt/trace_ring.h"
 #include "nt/ntstatus_decode.h"
 #include "nt/data_exports.h"
+#include "nt/platform/platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <inttypes.h>
+#ifndef _WIN32
 #include <signal.h>
 #include <unistd.h>
 #include <setjmp.h>
-#ifndef _WIN32
 #include <ucontext.h>
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <sys/mman.h>
 #endif
-#include <inttypes.h>
 
 #ifndef TARGET_DRIVER_PATH
 #define TARGET_DRIVER_PATH "data/drivers/target_driver.sys"
@@ -4228,6 +4228,7 @@ static void print_dispatch_and_escape_analysis(void) {
                         }
 
                         // Check page protection
+#ifndef _WIN32
                         char prot_path[256];
                         snprintf(prot_path, sizeof(prot_path), "/proc/self/maps");
                         FILE* f = fopen(prot_path, "r");
@@ -4245,6 +4246,7 @@ static void print_dispatch_and_escape_analysis(void) {
                             }
                             fclose(f);
                         }
+#endif
 
                         // Check if slot is near a known IAT entry
                         int nearest_iat = -1;
@@ -4665,6 +4667,7 @@ static void dump_bytes_around_rip(uintptr_t base, size_t image_size, uintptr_t r
 }
 
 static void print_proc_self_maps_for_addr(uintptr_t addr) {
+#ifndef _WIN32
     FILE* f = fopen("/proc/self/maps", "r");
     if (!f) {
         LOG_WARN("failed to open /proc/self/maps");
@@ -4688,6 +4691,9 @@ static void print_proc_self_maps_for_addr(uintptr_t addr) {
     }
 
     fclose(f);
+#else
+    (void)addr;
+#endif
 }
 
 #define BT_MAX 64
@@ -4695,6 +4701,7 @@ static void* g_bt_frames[BT_MAX];
 static int g_bt_count = 0;
 
 static void print_host_backtrace(void) {
+#ifndef _WIN32
     if (g_bt_count <= 0) {
         LOG_WARN("no backtrace frames captured");
         return;
@@ -4702,9 +4709,9 @@ static void print_host_backtrace(void) {
 
     LOG_ERROR("=== Host backtrace ===");
 
-    char** symbols = backtrace_symbols(g_bt_frames, g_bt_count);
+    char** symbols = lwk_backtrace_symbols(g_bt_frames, g_bt_count);
     if (!symbols) {
-        LOG_WARN("backtrace_symbols failed");
+        LOG_WARN("lwk_backtrace_symbols failed");
         return;
     }
 
@@ -4713,6 +4720,9 @@ static void print_host_backtrace(void) {
     }
 
     free(symbols);
+#else
+    (void)0;
+#endif
 }
 
 static sigjmp_buf g_sigjmp;
@@ -4871,7 +4881,7 @@ static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
                     fprintf(stderr, "    rsp%+0lx: 0x%016lx\n", (unsigned long)d, *(volatile uint64_t*)(rsp+d));
 
                 /* Restore write permission and single-step past the write */
-                mprotect((void*)page, 0x1000, PROT_READ | PROT_WRITE);
+                lwk_vm_protect((void*)page, 0x1000, LWK_VM_PROT_READ | LWK_VM_PROT_WRITE);
                 r[REG_EFL] |= 0x100;  /* set TF to single-step */
                 lwk_watch_deactivate();
                 return;
@@ -4879,17 +4889,17 @@ static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
         }
     }
 
-    if (getenv("LWK_DIAG")) write(STDERR_FILENO, "SIG\n", 4);
+    if (getenv("LWK_DIAG")) lwk_log_write_str("SIG\n");
     g_crash_info.Signal = sig;
     g_crash_info.FaultAddress = info ? info->si_addr : NULL;
     memset(&g_crash_info.Rip, 0, sizeof(g_crash_info) - offsetof(CRASH_INFO, Rip));
 
-    if (getenv("LWK_DIAG")) write(STDERR_FILENO, "BT\n", 3);
+    if (getenv("LWK_DIAG")) lwk_log_write_str("BT\n");
     g_bt_count = 0;
 
 #if defined(__x86_64__)
     if (ucontext) {
-        if (getenv("LWK_DIAG")) write(STDERR_FILENO, "CTX\n", 4);
+        if (getenv("LWK_DIAG")) lwk_log_write_str("CTX\n");
         ucontext_t* ctx = (ucontext_t*)ucontext;
         greg_t* r = ctx->uc_mcontext.gregs;
 
@@ -4912,11 +4922,11 @@ static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
         g_crash_info.R15 = (uintptr_t)r[REG_R15];
 
         if (imagebase_try_redirect_fault(info, ctx, g_ss_image_base, g_ss_image_end - g_ss_image_base)) {
-            if (getenv("LWK_DIAG")) write(STDERR_FILENO, "IMGREDIR\n", 9);
+            if (getenv("LWK_DIAG")) lwk_log_write_str("IMGREDIR\n");
             return;
         }
         if (kuser_try_redirect_fault(info, ctx)) {
-            if (getenv("LWK_DIAG")) write(STDERR_FILENO, "REDIR\n", 6);
+            if (getenv("LWK_DIAG")) lwk_log_write_str("REDIR\n");
             return;
         }
         // KERNEL POOL redirect: translate guest addresses via runtime_guest_to_host
@@ -4954,7 +4964,7 @@ static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
                 if (host) {
                     // Emulate the access using KUSER-style instruction parsing
                     char txt[64]; snprintf(txt, sizeof(txt), "MEMREGION_REDIR\n");
-                    write(STDERR_FILENO, txt, strlen(txt));
+                    lwk_log_write(txt, strlen(txt));
 
                     ucontext_t* ctx = (ucontext_t*)ucontext;
                     greg_t* r = ctx->uc_mcontext.gregs;
@@ -5019,26 +5029,26 @@ static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
                 }
             }
         }
-        if (getenv("LWK_DIAG")) write(STDERR_FILENO, "NOREDIR\n", 8);
+        if (getenv("LWK_DIAG")) lwk_log_write_str("NOREDIR\n");
     }
 #endif
 
-    write(STDERR_FILENO, "SIGLONGJMP\n", 11);
+    lwk_log_write_str("SIGLONGJMP\n");
 
     // Capture crash RIP from ucontext (100% signal-safe, no backtrace)
     if (getenv("LWK_SAFE_RIP")) {
         uintptr_t crash_rip = (uintptr_t)((ucontext_t*)ucontext)->uc_mcontext.gregs[REG_RIP];
         uintptr_t crash_fault = (uintptr_t)info->si_addr;
-        write(STDERR_FILENO, "\nSAFE_RIP=0x", 12);
+        lwk_log_write_str("\nSAFE_RIP=0x");
         for (int pass = 0; pass < 2; pass++) {
             uint64_t v = pass ? crash_fault : crash_rip;
             char h[17]; int i = 16; h[i--] = 0;
             if (v == 0) h[i--] = '0';
             else while (v) { h[i--] = "0123456789abcdef"[v & 0xF]; v >>= 4; }
-            write(STDERR_FILENO, h + i + 1, 16 - i);
-            if (pass == 0) write(STDERR_FILENO, " fault=0x", 9);
+            lwk_log_write(h + i + 1, 16 - i);
+            if (pass == 0) lwk_log_write_str(" fault=0x");
         }
-        write(STDERR_FILENO, "\n", 1);
+        lwk_log_write_str("\n");
     }
 
     siglongjmp(g_sigjmp, 1);
@@ -5505,10 +5515,10 @@ int main(void) {
     if (getenv("LWK_PATCH_JCC_29A8D7")) {
         uint8_t* code = (uint8_t*)img.base_address + 0x29a8d7;
         uintptr_t page = (uintptr_t)code & ~0xFFFULL;
-        mprotect((void*)page, 0x1000, PROT_READ|PROT_WRITE|PROT_EXEC);
+        lwk_vm_protect((void*)page, 0x1000, LWK_VM_PROT_RWX);
         uint8_t orig[2]; memcpy(orig, code, 2);
         code[0] = 0x90; code[1] = 0x90;  // NOP2
-        mprotect((void*)page, 0x1000, PROT_READ|PROT_EXEC);
+        lwk_vm_protect((void*)page, 0x1000, LWK_VM_PROT_READ|LWK_VM_PROT_EXEC);
         fprintf(stderr, "[PATCH] JCC at image+0x29a8d7 NOPped (was %02x%02x → NOP2)\n", orig[0], orig[1]);
     }
 
@@ -5553,15 +5563,23 @@ int main(void) {
 
         trace_ring_dump(64);
     } else {
-        // Crash handler: verbose LOG_ERROR behind LWK_CRASH_VERBOSE, pure write() by default
+        // Crash handler: verbose LOG_ERROR behind LWK_CRASH_VERBOSE, pure write by default
         if (!getenv("LWK_CRASH_VERBOSE")) {
-            write(STDERR_FILENO, "\nCRASH: signal=", 15);
+            lwk_log_write_str("\nCRASH: signal=");
             char sb[2]; sb[0] = '0' + (g_crash_info.Signal % 10); sb[1] = '\n';
-            write(STDERR_FILENO, sb, 2);
+            lwk_log_write(sb, 2);
             _exit(139);
         }
 
-        g_bt_count = getenv("LWK_NO_BACKTRACE") ? 0 : backtrace(g_bt_frames, BT_MAX);
+        // Save original RIP from driver crash BEFORE any LOG_ERROR corrupts it
+        uintptr_t original_rip = g_crash_info.Rip;
+        uintptr_t original_fault = (uintptr_t)g_crash_info.FaultAddress;
+        lwk_log_write_str("\n=== ORIGINAL_CRASH (inside driver_entry) ===\n");
+        char obuf[256];
+        int olen = snprintf(obuf, sizeof(obuf), "  rip=0x%lx  fault_addr=0x%lx\n", original_rip, original_fault);
+        lwk_log_write(obuf, olen);
+
+        g_bt_count = getenv("LWK_NO_BACKTRACE") ? 0 : lwk_backtrace(g_bt_frames, BT_MAX);
         uintptr_t base = (uintptr_t)img.base_address;
         uintptr_t end = base + img.image_size;
         uintptr_t rip = g_crash_info.Rip;
@@ -5875,6 +5893,7 @@ int main(void) {
                     }
                 }
                 // /proc/self/maps: find the mapping
+#ifndef _WIN32
                 FILE* maps = fopen("/proc/self/maps", "r");
                 if (maps) {
                     char line[256];
@@ -5903,6 +5922,7 @@ int main(void) {
                     }
                     fclose(maps);
                 }
+#endif
                 uint32_t fa_low_val = (uint32_t)fa;
                 LOG_ERROR("  RBX_TRUNC: rbx=0x%lx low32(RBX)=0x%08x fault=0x%016lx delta=%+ld",
                          (unsigned long)rbx, (uint32_t)rbx, (unsigned long)fa,
@@ -6103,7 +6123,9 @@ int main(void) {
             fprintf(stderr, "pinpoints the next stub or model that needs implementation.\n");
         }
         if (runs > 1 && run + 1 < runs) continue;
+    }
     return 0;
+    }
 }
 #endif /* _WIN32 — end of Linux main */
 

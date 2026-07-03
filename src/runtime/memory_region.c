@@ -2,9 +2,9 @@
 #include "driver/log.h"
 #include <string.h>
 #include <stdlib.h>
-#include <unistd.h>
 #ifndef _WIN32
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 #include "nt/platform/platform.h"
 

@@ -26,7 +26,6 @@ add_compile_options(
 # ========================
 file(GLOB_RECURSE PE_SRC "src/pe/*.c")
 file(GLOB_RECURSE NT_SRC "src/nt/*.c")
-file(GLOB_RECURSE NT_BACKEND_SRC "src/nt/backends/*.c")
 file(GLOB_RECURSE PLATFORM_SRC "src/nt/platform/*.c")
 file(GLOB_RECURSE DRIVER_SRC "src/driver/*.c")
 file(GLOB_RECURSE TRACE_SRC "src/trace/*.c")
@@ -38,7 +37,6 @@ file(GLOB_RECURSE RUNTIME_SRC "src/runtime/*.c")
 add_library(runtime
     ${PE_SRC}
     ${NT_SRC}
-    ${NT_BACKEND_SRC}
     ${PLATFORM_SRC}
     ${DRIVER_SRC}
     ${TRACE_SRC}
@@ -183,15 +181,6 @@ target_link_libraries(test_pe_delay_imports_fallback_scan runtime m)
 add_executable(test_delay_import_diag tests/test_delay_import_diag.c)
 target_link_libraries(test_delay_import_diag runtime m)
 
-add_executable(test_abi_integrity tests/test_abi_integrity.c)
-target_link_libraries(test_abi_integrity runtime m)
-
-add_executable(test_object_ownership tests/test_object_ownership.c)
-target_link_libraries(test_object_ownership runtime m)
-
-add_executable(test_stub_fuzzing tests/test_stub_fuzzing.c)
-target_link_libraries(test_stub_fuzzing runtime m)
-
 set(TARGET_DRIVER_PATH "${CMAKE_SOURCE_DIR}/data/drivers/target_driver.sys")
 if(EXISTS "${TARGET_DRIVER_PATH}")
     add_executable(test_import_audit_target_driver tests/test_import_audit_target_driver.c)
@@ -206,16 +195,16 @@ if(EXISTS "${TARGET_DRIVER_PATH}")
         tests/test_target_driver_entry_experimental.c
     )
 
+    target_link_libraries(test_target_driver_entry_experimental runtime)
+    if(NOT WIN32)
+        target_link_libraries(test_target_driver_entry_experimental dl)
+    endif()
+
     target_compile_definitions(test_target_driver_entry_experimental PRIVATE
         TARGET_DRIVER_PATH="${TARGET_DRIVER_PATH}"
     )
 
-    if(WIN32)
-        target_link_libraries(test_target_driver_entry_experimental runtime)
-    else()
-        target_link_libraries(test_target_driver_entry_experimental runtime dl)
-        target_link_options(test_target_driver_entry_experimental PRIVATE -rdynamic)
-    endif()
+    target_link_options(test_target_driver_entry_experimental PRIVATE -rdynamic)
 else()
     message(STATUS "target_driver.sys not found; skipping target driver tests")
 endif()

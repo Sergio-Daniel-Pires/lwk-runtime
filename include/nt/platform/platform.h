@@ -31,11 +31,11 @@ typedef unsigned int UINT;
 #define PAGE_EXECUTE_READ      0x20
 #define PAGE_EXECUTE_READWRITE 0x40
 
-/* POSIX-style PROT_* bitmask (translated by lwk_vm_* on Windows) */
-#define PROT_NONE  0x0
-#define PROT_READ  0x1
-#define PROT_WRITE 0x2
-#define PROT_EXEC  0x4
+/* Alias POSIX memory constants to platform equivalents for cross-compile */
+#define PROT_NONE  LWK_VM_PROT_NONE
+#define PROT_READ  LWK_VM_PROT_READ
+#define PROT_WRITE LWK_VM_PROT_WRITE
+#define PROT_EXEC  LWK_VM_PROT_EXEC
 #define MAP_PRIVATE  0x02
 #define MAP_ANONYMOUS 0x20
 #define MAP_FIXED     0x10
@@ -43,17 +43,8 @@ typedef unsigned int UINT;
 #define MAP_FAILED    ((void*)-1)
 #define MAP_32BIT     0x40
 
-/* Compatibility macros: map POSIX mmap/munmap/mprotect to platform abstraction */
-#define mmap(addr, length, prot, flags, fd, offset) lwk_vm_map((addr), (length), (prot), (flags))
-#define munmap(addr, length) lwk_vm_unmap((addr), (length))
-#define mprotect(addr, length, prot) lwk_vm_protect((addr), (length), (prot))
-
 /* clock_gettime aliases */
-#ifdef _WIN32
-/* MinGW-w64 already defines struct timespec in <sys/types.h> and <time.h> */
-#else
 struct timespec { long tv_sec; long tv_nsec; };
-#endif
 #define CLOCK_REALTIME  0
 #define CLOCK_MONOTONIC 1
 #define clock_gettime(id, ts) lwk_clock_gettime((id), (lwk_timespec_t*)(ts))
@@ -120,38 +111,6 @@ void lwk_log_write_str(const char* str);
 void lwk_log_printf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void lwk_log_vprintf(const char* fmt, va_list args);
 int  lwk_log_get_stderr_handle(void); /* returns platform fd/handle for raw writes */
-
-/* ================================================================
- * Windows crash capture (VEH)
- * ================================================================ */
-#ifdef _WIN32
-void lwk_windows_install_veh(void);
-
-// Translate POSIX-style PROT_* bitmask to Win32 PAGE_*.
-// Only used internally by the Win32 backend.
-DWORD lwk_win32_protect_from_lwk(int prot);
-
-/* PAGE_GUARD watchpoints (Win32-only) */
-int  lwk_win32_watch_range_guard(void* addr, size_t len, const char* name);
-void lwk_win32_watch_clear(void);
-
-// Optional: enable a TF-based single-step watcher that stops when guest RAX/EAX
-// first becomes the configured status value.
-void lwk_windows_status_watch_configure(uint32_t status, int enabled);
-
-// Optional: restrict which registers can trigger the watch.
-// reg_mask bits: 0=RAX,1=RCX,2=RDX,3=RBX,4=RSI,5=RDI,6=R8,7=R9,8=R10,9=R11,10=R12,11=R13,12=R14,13=R15.
-// 0 => default (all).
-void lwk_windows_status_watch_set_regmask(uint32_t reg_mask);
-
-// Optional: set an image offset for extra RCX/R11/stack provenance.
-// 0 disables.
-void lwk_windows_status_watch_set_target_off(uint32_t image_off);
-
-// Optional: for experiments, bypass the [rsp+0xd8] gate used by target_driver.
-// When enabled, the VEH will force R8=0 at the relevant point so the stack slot becomes 0.
-void lwk_windows_status_watch_set_bypass_slot_d8(int enabled);
-#endif
 
 /* ================================================================
  * Signals

@@ -180,20 +180,6 @@ void lwk_stub_ProbeForRead(
     // No-op for compatibility layer
 }
 
-// __C_specific_handler stub (Priority 3 - safe to stub)
-#ifndef _WIN32
-__attribute__((ms_abi))
-int __C_specific_handler(
-    void* ExceptionRecord,
-    void* EstablisherFrame,
-    void* ContextRecord,
-    void* DispatcherContext
-) {
-    if (log_dev_enabled()) printf("[__C_specific_handler] Handling exception\n");
-    return 0;
-}
-#endif
-
 // Priority 2 stubs (memory / MDL)
 
 // IoAllocateMdl stub
