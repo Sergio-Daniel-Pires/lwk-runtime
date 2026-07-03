@@ -147,6 +147,10 @@ void lwk_windows_status_watch_set_regmask(uint32_t reg_mask);
 // Optional: set an image offset for extra RCX/R11/stack provenance.
 // 0 disables.
 void lwk_windows_status_watch_set_target_off(uint32_t image_off);
+
+// Optional: for experiments, bypass the [rsp+0xd8] gate used by target_driver.
+// When enabled, the VEH will force R8=0 at the relevant point so the stack slot becomes 0.
+void lwk_windows_status_watch_set_bypass_slot_d8(int enabled);
 #endif
 
 /* ================================================================

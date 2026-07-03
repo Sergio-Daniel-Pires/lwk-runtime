@@ -1,0 +1,3 @@
+$ $env:Path = "C:\msys64\mingw64\bin;C:\msys64\usr\bin;$env:Path"; cmake --build "C:\Users\Sergio\OneDrive\Área de Trabalho\lwk-runtime\build" 2>&1 | Select-String -Pattern "FAILED:|error:" | Select-Object -First 5
+
+$env:Path = "C:\msys64\mingw64\bin;C:\msys64\usr\bin;$env:Path"; $env:LWK_DEV_LOG = "1"; $build = "C:\Users\Sergio\OneDrive\Área de Trabalho\lwk-runtime\build"; & "$build\test_target_driver_entry_experimental.exe" 2>&1; Write-Host "exit code: $LASTEXITCODE"

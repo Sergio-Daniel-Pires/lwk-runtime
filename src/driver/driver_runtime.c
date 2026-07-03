@@ -144,6 +144,13 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
                 if (to && to[0]) off = (uint32_t)strtoull(to, NULL, 0);
                 lwk_windows_status_watch_set_target_off(off);
             }
+
+            // Optional experiment: bypass the [rsp+0xd8] gate (forces it to 0).
+            {
+                const char* b = getenv("LWK_BYPASS_SLOT_D8");
+                int enabled = (b && b[0] && strtoull(b, NULL, 0) != 0);
+                lwk_windows_status_watch_set_bypass_slot_d8(enabled);
+            }
         }
     }
 
@@ -177,6 +184,7 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
         lwk_windows_status_watch_configure(0, 0);
         lwk_windows_status_watch_set_regmask(0);
         lwk_windows_status_watch_set_target_off(0);
+        lwk_windows_status_watch_set_bypass_slot_d8(0);
         result = args.Result;
     } else {
         result = driver_entry(&Runtime->DriverObject, &registry_path);

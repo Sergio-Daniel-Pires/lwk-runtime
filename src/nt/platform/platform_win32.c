@@ -188,6 +188,161 @@ static uint32_t g_status_watch_last_r13 = 0;
 static uint32_t g_status_watch_last_r14 = 0;
 static uint32_t g_status_watch_last_r15 = 0;
 
+// Track R8 writes so we can answer: "who fed [rsp+0xd8]?".
+static uint64_t g_status_watch_last_r8_full = 0;
+static uint64_t g_status_watch_r8_last_change_rip = 0;
+static uint64_t g_status_watch_r8_last_change_bytes = 0;
+static uint64_t g_status_watch_r8_last_old = 0;
+static uint64_t g_status_watch_r8_last_new = 0;
+
+static uint64_t g_status_watch_last_rdi_full = 0;
+
+// Forward decls used by early diagnostic helpers.
+static void veh_write(const char* s);
+static void veh_writef(const char* fmt, ...);
+
+typedef struct rdi_change_event_t {
+    uint64_t rip;
+    uint32_t off;
+    uint64_t bytes;
+    uint64_t old_v;
+    uint64_t new_v;
+} rdi_change_event_t;
+
+typedef struct rdx_change_event_t {
+    uint64_t rip;
+    uint32_t off;
+    uint64_t bytes;
+    uint64_t old_v;
+    uint64_t new_v;
+} rdx_change_event_t;
+
+#define RDX_CHANGE_RING_SIZE 256
+static rdx_change_event_t g_rdx_change_ring[RDX_CHANGE_RING_SIZE];
+static volatile LONG g_rdx_change_head = 0;
+static uint64_t g_status_watch_last_rdx_full = 0;
+
+static void rdx_change_ring_put(uint64_t rip, uint32_t off, uint64_t bytes, uint64_t old_v, uint64_t new_v) {
+    LONG idx = InterlockedIncrement(&g_rdx_change_head);
+    rdx_change_event_t* e = &g_rdx_change_ring[(uint32_t)idx % RDX_CHANGE_RING_SIZE];
+    e->rip = rip;
+    e->off = off;
+    e->bytes = bytes;
+    e->old_v = old_v;
+    e->new_v = new_v;
+}
+
+static void rdx_change_ring_dump(int max) {
+    int n = max;
+    if (n <= 0) n = 32;
+    if (n > RDX_CHANGE_RING_SIZE) n = RDX_CHANGE_RING_SIZE;
+
+    LONG head = InterlockedCompareExchange(&g_rdx_change_head, 0, 0);
+    for (int i = 0; i < n; i++) {
+        uint32_t idx = (uint32_t)(head - i);
+        const rdx_change_event_t* e = &g_rdx_change_ring[idx % RDX_CHANGE_RING_SIZE];
+        if (!e->rip) continue;
+        veh_writef("RDX_CHANGE[%d] off=0x%08x rip=0x%016llx bytes=0x%016llx old=0x%016llx new=0x%016llx\n",
+                   i,
+                   (unsigned)e->off,
+                   (unsigned long long)e->rip,
+                   (unsigned long long)e->bytes,
+                   (unsigned long long)e->old_v,
+                   (unsigned long long)e->new_v);
+    }
+}
+
+#define RDI_CHANGE_RING_SIZE 256
+static rdi_change_event_t g_rdi_change_ring[RDI_CHANGE_RING_SIZE];
+static volatile LONG g_rdi_change_head = 0;
+
+static void rdi_change_ring_put(uint64_t rip, uint32_t off, uint64_t bytes, uint64_t old_v, uint64_t new_v) {
+    LONG idx = InterlockedIncrement(&g_rdi_change_head);
+    rdi_change_event_t* e = &g_rdi_change_ring[(uint32_t)idx % RDI_CHANGE_RING_SIZE];
+    e->rip = rip;
+    e->off = off;
+    e->bytes = bytes;
+    e->old_v = old_v;
+    e->new_v = new_v;
+}
+
+static void rdi_change_ring_dump(int max) {
+    int n = max;
+    if (n <= 0) n = 32;
+    if (n > RDI_CHANGE_RING_SIZE) n = RDI_CHANGE_RING_SIZE;
+
+    LONG head = InterlockedCompareExchange(&g_rdi_change_head, 0, 0);
+    for (int i = 0; i < n; i++) {
+        uint32_t idx = (uint32_t)(head - i);
+        const rdi_change_event_t* e = &g_rdi_change_ring[idx % RDI_CHANGE_RING_SIZE];
+        if (!e->rip) continue;
+        veh_writef("RDI_CHANGE[%d] off=0x%08x rip=0x%016llx bytes=0x%016llx old=0x%016llx new=0x%016llx\n",
+                   i,
+                   (unsigned)e->off,
+                   (unsigned long long)e->rip,
+                   (unsigned long long)e->bytes,
+                   (unsigned long long)e->old_v,
+                   (unsigned long long)e->new_v);
+    }
+}
+
+static uint64_t g_status_watch_target_hit_off = 0;
+
+static volatile LONG g_status_watch_bypass_slot_d8 = 0;
+
+// Gate provenance: pop/add sequence feeding RDI before masking.
+static uint64_t g_gate_pop_rsp = 0;
+static uint64_t g_gate_pop_val = 0;
+
+static uint64_t g_gate_orig_rdx = 0;
+static uint64_t g_gate_orig_rdx_rip = 0;
+
+static uint64_t g_gate_x_stack_addr = 0;
+static uint64_t g_gate_x_stack_val = 0;
+static uint64_t g_gate_x_load_rip = 0;
+
+typedef struct r8_change_event_t {
+    uint64_t rip;
+    uint32_t off;
+    uint64_t bytes;
+    uint64_t old_v;
+    uint64_t new_v;
+} r8_change_event_t;
+
+#define R8_CHANGE_RING_SIZE 256
+static r8_change_event_t g_r8_change_ring[R8_CHANGE_RING_SIZE];
+static volatile LONG g_r8_change_head = 0;
+
+static void r8_change_ring_put(uint64_t rip, uint32_t off, uint64_t bytes, uint64_t old_v, uint64_t new_v) {
+    LONG idx = InterlockedIncrement(&g_r8_change_head);
+    r8_change_event_t* e = &g_r8_change_ring[(uint32_t)idx % R8_CHANGE_RING_SIZE];
+    e->rip = rip;
+    e->off = off;
+    e->bytes = bytes;
+    e->old_v = old_v;
+    e->new_v = new_v;
+}
+
+static void r8_change_ring_dump(int max) {
+    int n = max;
+    if (n <= 0) n = 32;
+    if (n > R8_CHANGE_RING_SIZE) n = R8_CHANGE_RING_SIZE;
+
+    LONG head = InterlockedCompareExchange(&g_r8_change_head, 0, 0);
+    for (int i = 0; i < n; i++) {
+        uint32_t idx = (uint32_t)(head - i);
+        const r8_change_event_t* e = &g_r8_change_ring[idx % R8_CHANGE_RING_SIZE];
+        if (!e->rip) continue;
+        veh_writef("R8_CHANGE[%d] off=0x%08x rip=0x%016llx bytes=0x%016llx old=0x%016llx new=0x%016llx\n",
+                   i,
+                   (unsigned)e->off,
+                   (unsigned long long)e->rip,
+                   (unsigned long long)e->bytes,
+                   (unsigned long long)e->old_v,
+                   (unsigned long long)e->new_v);
+    }
+}
+
 void lwk_windows_status_watch_configure(uint32_t status, int enabled) {
     g_status_watch_value = status;
     InterlockedExchange(&g_status_watch_hit, 0);
@@ -210,6 +365,29 @@ void lwk_windows_status_watch_configure(uint32_t status, int enabled) {
     g_status_watch_first_new32 = 0;
     g_status_watch_first_rip = 0;
     g_status_watch_first_bytes = 0;
+    g_status_watch_last_r8_full = 0;
+    g_status_watch_r8_last_change_rip = 0;
+    g_status_watch_r8_last_change_bytes = 0;
+    g_status_watch_r8_last_old = 0;
+    g_status_watch_r8_last_new = 0;
+    g_status_watch_last_rdi_full = 0;
+    g_status_watch_last_rdx_full = 0;
+    // Reset the R8 change ring.
+    memset(g_r8_change_ring, 0, sizeof(g_r8_change_ring));
+    InterlockedExchange(&g_r8_change_head, 0);
+    // Reset the RDI change ring.
+    memset(g_rdi_change_ring, 0, sizeof(g_rdi_change_ring));
+    InterlockedExchange(&g_rdi_change_head, 0);
+    // Reset the RDX change ring.
+    memset(g_rdx_change_ring, 0, sizeof(g_rdx_change_ring));
+    InterlockedExchange(&g_rdx_change_head, 0);
+    g_gate_pop_rsp = 0;
+    g_gate_pop_val = 0;
+    g_gate_orig_rdx = 0;
+    g_gate_orig_rdx_rip = 0;
+    g_gate_x_stack_addr = 0;
+    g_gate_x_stack_val = 0;
+    g_gate_x_load_rip = 0;
     InterlockedExchange(&g_status_watch_enabled, enabled ? 1 : 0);
 }
 
@@ -224,6 +402,11 @@ void lwk_windows_status_watch_set_target_off(uint32_t image_off) {
     g_status_watch_slot_addr = 0;
     g_status_watch_prev_rip = 0;
     g_status_watch_writer_seen_val = 0;
+    g_status_watch_target_hit_off = 0;
+}
+
+void lwk_windows_status_watch_set_bypass_slot_d8(int enabled) {
+    InterlockedExchange(&g_status_watch_bypass_slot_d8, enabled ? 1 : 0);
 }
 
 static int streq(const char* a, const char* b) {
@@ -334,6 +517,17 @@ static void veh_write(const char* s) {
     WriteFile(GetStdHandle(STD_ERROR_HANDLE), s, (DWORD)len, &written, NULL);
 }
 
+static void veh_writef(const char* fmt, ...) {
+    if (!fmt) return;
+    char buf[512];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    buf[sizeof(buf) - 1] = 0;
+    veh_write(buf);
+}
+
 static void veh_write_hex64(uint64_t v) {
     char buf[2 + 16 + 2];
     static const char* h = "0123456789abcdef";
@@ -422,6 +616,14 @@ LONG CALLBACK lwk_windows_exception_handler(EXCEPTION_POINTERS* ep) {
 
             uint32_t off32 = (uint32_t)(rip - g_bp_image_base);
 
+            // Experimental bypass: force the stack gate [rsp+0xd8] to 0 by zeroing R8 before
+            // it is masked/stored in the target_driver sequence.
+            if (InterlockedCompareExchange(&g_status_watch_bypass_slot_d8, 0, 0) != 0) {
+                if (off32 == 0x304AA73u || off32 == 0x304AA77u) {
+                    ctx->R8 = 0;
+                }
+            }
+
             // Decode the *previous executed* instruction (RIP points to the next instruction at
             // EXCEPTION_SINGLE_STEP). We keep a ring of stack-slot stores so we can later answer
             // "who last wrote [rsp+X] before we reached target_off?".
@@ -430,6 +632,68 @@ LONG CALLBACK lwk_windows_exception_handler(EXCEPTION_POINTERS* ep) {
                 uint8_t ib[16];
                 memset(ib, 0, sizeof(ib));
                 memcpy(ib, (void*)(uintptr_t)prev, sizeof(ib));
+
+                // Capture the value popped into RDX at image+0x304A76E (feeds the later gate).
+                {
+                    uint32_t prev_off32 = (uint32_t)(prev - g_bp_image_base);
+                    if (prev_off32 == 0x304A76Eu) {
+                        // At this point (after pop), RSP has already been incremented by 8.
+                        uint64_t popped_addr = (uint64_t)ctx->Rsp - 8u;
+                        uint64_t popped_val = 0;
+                        memcpy(&popped_val, (void*)(uintptr_t)popped_addr, sizeof(popped_val));
+                        g_gate_pop_rsp = popped_addr;
+                        g_gate_pop_val = popped_val;
+                    }
+                }
+
+                // The gate routine is reached via a trampoline that ends with `jmp rdx`.
+                // Capture the jump target and a small stack window at that point.
+                {
+                    uint32_t prev_off32 = (uint32_t)(prev - g_bp_image_base);
+                    if (prev_off32 == 0x304A6F4u) {
+                        veh_write("\n[GATE_TRAMPOLINE_JMP]\n");
+                        veh_write_kv_hex64("rip", prev);
+                        veh_write_kv_hex64("image_off", (uint64_t)prev_off32);
+                        veh_write_kv_hex64("jmp_target_rdx", (uint64_t)ctx->Rdx);
+                        if ((uint64_t)ctx->Rdx >= g_bp_image_base && (uint64_t)ctx->Rdx < g_bp_image_end) {
+                            veh_write_kv_hex64("jmp_target_off", (uint64_t)ctx->Rdx - g_bp_image_base);
+                        }
+                        veh_write_kv_hex64("rsp", (uint64_t)ctx->Rsp);
+
+                        // Dump the top of the stack (8 qwords) so we can see if a fake return/shadow exists.
+                        for (uint32_t i = 0; i < 8; i++) {
+                            uint64_t v = 0;
+                            uint64_t addr = (uint64_t)ctx->Rsp + (uint64_t)i * 8u;
+                            memcpy(&v, (void*)(uintptr_t)addr, sizeof(v));
+                            char key[32];
+                            snprintf(key, sizeof(key), "stk_%u", (unsigned)i);
+                            veh_write_kv_hex64(key, v);
+                        }
+                    }
+                }
+
+                // Capture the original RDX input to the gate sequence.
+                // image+0x304A74F: mov r8, rdx (we treat RDX here as the gate input X)
+                {
+                    uint32_t prev_off32 = (uint32_t)(prev - g_bp_image_base);
+                    if (prev_off32 == 0x304A74Fu) {
+                        g_gate_orig_rdx = (uint64_t)ctx->Rdx;
+                        g_gate_orig_rdx_rip = prev;
+                    }
+                }
+
+                // Capture where X was loaded from: image+0x304A737 is `mov rdx, [rsp+0x548]`.
+                {
+                    uint32_t prev_off32 = (uint32_t)(prev - g_bp_image_base);
+                    if (prev_off32 == 0x304A737u) {
+                        uint64_t addr = (uint64_t)ctx->Rsp + 0x548u;
+                        uint64_t val = 0;
+                        memcpy(&val, (void*)(uintptr_t)addr, sizeof(val));
+                        g_gate_x_stack_addr = addr;
+                        g_gate_x_stack_val = val;
+                        g_gate_x_load_rip = prev;
+                    }
+                }
 
                 // Only do this extra decode work when the deep provenance target is enabled.
                 if (g_status_watch_target_off != 0) {
@@ -571,6 +835,291 @@ LONG CALLBACK lwk_windows_exception_handler(EXCEPTION_POINTERS* ep) {
             uint64_t old_rax = g_status_watch_last_rax;
             uint64_t new_rax = (uint64_t)ctx->Rax;
             g_status_watch_last_rax = new_rax;
+
+            // Track last R8 change (full 64-bit) and attribute it to the *previously executed*
+            // guest instruction (RIP in single-step points at the next instruction).
+            {
+                uint64_t old_r8 = g_status_watch_last_r8_full;
+                uint64_t new_r8 = (uint64_t)ctx->R8;
+                if (old_r8 != new_r8) {
+                    uint64_t exec_rip = g_status_watch_prev_rip ? g_status_watch_prev_rip : rip;
+                    uint64_t exec_bytes = 0;
+                    if (exec_rip >= g_bp_image_base && exec_rip < g_bp_image_end) {
+                        memcpy(&exec_bytes, (void*)(uintptr_t)exec_rip, sizeof(exec_bytes));
+                    } else {
+                        exec_bytes = bytes;
+                    }
+
+                    uint32_t exec_off32 = 0;
+                    if (exec_rip >= g_bp_image_base && exec_rip < g_bp_image_end) {
+                        exec_off32 = (uint32_t)(exec_rip - g_bp_image_base);
+                    }
+
+                    g_status_watch_r8_last_old = old_r8;
+                    g_status_watch_r8_last_new = new_r8;
+                    g_status_watch_r8_last_change_rip = exec_rip;
+                    g_status_watch_r8_last_change_bytes = exec_bytes;
+                    g_status_watch_last_r8_full = new_r8;
+
+                    if (exec_off32) {
+                        r8_change_ring_put(exec_rip, exec_off32, exec_bytes, old_r8, new_r8);
+                    }
+                }
+            }
+
+            // Track RDI changes (full 64-bit) for gate provenance. R8 is derived from RDI at 0x304AA2E.
+            {
+                uint64_t old_rdi = g_status_watch_last_rdi_full;
+                uint64_t new_rdi = (uint64_t)ctx->Rdi;
+                if (old_rdi != new_rdi) {
+                    uint64_t exec_rip = g_status_watch_prev_rip ? g_status_watch_prev_rip : rip;
+                    uint64_t exec_bytes = 0;
+                    uint32_t exec_off32 = 0;
+                    if (exec_rip >= g_bp_image_base && exec_rip < g_bp_image_end) {
+                        memcpy(&exec_bytes, (void*)(uintptr_t)exec_rip, sizeof(exec_bytes));
+                        exec_off32 = (uint32_t)(exec_rip - g_bp_image_base);
+                    } else {
+                        exec_bytes = bytes;
+                    }
+                    g_status_watch_last_rdi_full = new_rdi;
+                    if (exec_off32) {
+                        rdi_change_ring_put(exec_rip, exec_off32, exec_bytes, old_rdi, new_rdi);
+                    }
+                }
+            }
+
+            // Track RDX changes (full 64-bit); gate input X is taken from RDX at 0x304A74F.
+            {
+                uint64_t old_rdx = g_status_watch_last_rdx_full;
+                uint64_t new_rdx = (uint64_t)ctx->Rdx;
+                if (old_rdx != new_rdx) {
+                    uint64_t exec_rip = g_status_watch_prev_rip ? g_status_watch_prev_rip : rip;
+                    uint64_t exec_bytes = 0;
+                    uint32_t exec_off32 = 0;
+                    if (exec_rip >= g_bp_image_base && exec_rip < g_bp_image_end) {
+                        memcpy(&exec_bytes, (void*)(uintptr_t)exec_rip, sizeof(exec_bytes));
+                        exec_off32 = (uint32_t)(exec_rip - g_bp_image_base);
+                    } else {
+                        exec_bytes = bytes;
+                    }
+                    g_status_watch_last_rdx_full = new_rdx;
+                    if (exec_off32) {
+                        rdx_change_ring_put(exec_rip, exec_off32, exec_bytes, old_rdx, new_rdx);
+                    }
+                }
+            }
+
+            // Target breakpoint-style dump: the env var sets an *image offset*.
+            // Note: on EXCEPTION_SINGLE_STEP, RIP points to the *next* instruction.
+            // So to trigger on execution at target_off, compare against the previously executed RIP.
+            if (g_status_watch_target_off != 0 && g_status_watch_target_hit_off == 0) {
+                uint64_t prev = g_status_watch_prev_rip;
+                if (prev && prev >= g_bp_image_base && prev < g_bp_image_end) {
+                    uint32_t prev_off32 = (uint32_t)(prev - g_bp_image_base);
+                    if (prev_off32 == (uint32_t)g_status_watch_target_off) {
+                        g_status_watch_target_hit_off = (uint64_t)prev_off32;
+
+                        veh_write("\n[TARGET_HIT]\n");
+                        veh_write_kv_hex64("target_off", (uint64_t)prev_off32);
+                        veh_write_kv_hex64("writer_rip", prev);
+                        {
+                            uint64_t b = 0;
+                            memcpy(&b, (void*)(uintptr_t)prev, sizeof(b));
+                            veh_write_kv_hex64("writer_bytes", b);
+                        }
+                        veh_write_kv_hex64("rip_after", rip);
+                        veh_write_kv_hex64("image_off_after", (uint64_t)off32);
+                        veh_write_kv_hex64("rsp", (uint64_t)ctx->Rsp);
+                        veh_write_kv_hex64("rdi", (uint64_t)ctx->Rdi);
+                        veh_write_kv_hex64("r8", (uint64_t)ctx->R8);
+                        veh_write_kv_hex64("slot_rsp_d8", (uint64_t)ctx->Rsp + 0xD8u);
+
+                        // If targeting the gate function entry, dump Win64 call args.
+                        if ((uint32_t)prev_off32 == 0x304A724u) {
+                            veh_write("\n[GATE_ENTRY_ARGS]\n");
+                            veh_write_kv_hex64("rcx", (uint64_t)ctx->Rcx);
+                            veh_write_kv_hex64("rdx", (uint64_t)ctx->Rdx);
+                            veh_write_kv_hex64("r8",  (uint64_t)ctx->R8);
+                            veh_write_kv_hex64("r9",  (uint64_t)ctx->R9);
+
+                            // We hit after executing the first prologue instruction (push r15),
+                            // so adjust back to recover the caller's RSP.
+                            uint64_t caller_rsp = (uint64_t)ctx->Rsp + 8u;
+                            veh_write_kv_hex64("caller_rsp", caller_rsp);
+
+                            // Return address is at caller_rsp.
+                            uint64_t retaddr = 0;
+                            memcpy(&retaddr, (void*)(uintptr_t)caller_rsp, sizeof(retaddr));
+                            veh_write_kv_hex64("retaddr", retaddr);
+                            if (retaddr >= g_bp_image_base && retaddr < g_bp_image_end) {
+                                veh_write_kv_hex64("retaddr_off", retaddr - g_bp_image_base);
+                            } else {
+                                // Outside guest image: dump memory region info and best-effort bytes.
+                                MEMORY_BASIC_INFORMATION mbi;
+                                memset(&mbi, 0, sizeof(mbi));
+                                if (VirtualQuery((void*)(uintptr_t)retaddr, &mbi, sizeof(mbi)) == sizeof(mbi)) {
+                                    veh_write_kv_hex64("ret_region_base", (uint64_t)(uintptr_t)mbi.BaseAddress);
+                                    veh_write_kv_hex64("ret_alloc_base", (uint64_t)(uintptr_t)mbi.AllocationBase);
+                                    veh_write_kv_hex64("ret_region_size", (uint64_t)mbi.RegionSize);
+                                    veh_write_kv_hex64("ret_state", (uint64_t)mbi.State);
+                                    veh_write_kv_hex64("ret_protect", (uint64_t)mbi.Protect);
+                                    veh_write_kv_hex64("ret_type", (uint64_t)mbi.Type);
+
+                                    uint64_t ret_bytes = 0;
+                                    if (mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_NOACCESS) == 0) {
+                                        memcpy(&ret_bytes, (void*)(uintptr_t)retaddr, sizeof(ret_bytes));
+                                    }
+                                    veh_write_kv_hex64("retaddr_bytes", ret_bytes);
+
+                                    // Try to resolve the owning module name.
+                                    HMODULE hm = (HMODULE)mbi.AllocationBase;
+                                    char path[MAX_PATH];
+                                    DWORD n = GetModuleFileNameA(hm, path, (DWORD)sizeof(path));
+                                    if (n > 0 && n < sizeof(path)) {
+                                        path[n] = 0;
+                                        veh_write_kv_str("ret_module", path);
+                                    }
+                                }
+                            }
+
+                            // Best-effort: decode direct near call rel32 (E8 xx xx xx xx).
+                            {
+                                uint8_t b0 = 0;
+                                uint32_t rel = 0;
+                                uint64_t callsite = retaddr - 5u;
+                                if (callsite >= g_bp_image_base && callsite + 5u < g_bp_image_end) {
+                                    memcpy(&b0, (void*)(uintptr_t)callsite, 1);
+                                    if (b0 == 0xE8) {
+                                        memcpy(&rel, (void*)(uintptr_t)(callsite + 1u), 4);
+                                        int32_t rels = 0;
+                                        memcpy(&rels, &rel, 4);
+                                        uint64_t callee = callsite + 5u + (int64_t)rels;
+                                        veh_write_kv_hex64("callsite", callsite);
+                                        veh_write_kv_hex64("callsite_off", callsite - g_bp_image_base);
+                                        veh_write_kv_hex64("callee", callee);
+                                        if (callee >= g_bp_image_base && callee < g_bp_image_end) {
+                                            veh_write_kv_hex64("callee_off", callee - g_bp_image_base);
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Stack args start at caller_rsp+0x28 (after return address + shadow space).
+                            for (uint32_t i = 0; i < 8; i++) {
+                                uint64_t a = 0;
+                                uint64_t addr = caller_rsp + 0x28u + (uint64_t)i * 8u;
+                                memcpy(&a, (void*)(uintptr_t)addr, sizeof(a));
+                                char key[32];
+                                snprintf(key, sizeof(key), "stack_arg%u", (unsigned)(5u + i));
+                                veh_write_kv_hex64(key, a);
+                            }
+                        }
+
+                        // If we observed the earlier pop that feeds RDI (via add const), print it.
+                        if (g_gate_pop_rsp) {
+                            const uint64_t add_const = 0xFED654D095406427ULL;
+                            veh_write("\n[GATE_POP_RDX]\n");
+                            veh_write_kv_hex64("stack_addr", g_gate_pop_rsp);
+                            veh_write_kv_hex64("popped_rdx", g_gate_pop_val);
+                            veh_write_kv_hex64("add_const", add_const);
+                            veh_write_kv_hex64("rdi_expected", g_gate_pop_val + add_const);
+                            veh_write_kv_hex64("rdi_actual", (uint64_t)ctx->Rdi);
+
+                            // Gate value is ((rdi_low32 >> 18) & 0x41) i.e. bits 18 and 24 of low32.
+                            uint32_t rdi32 = (uint32_t)ctx->Rdi;
+                            uint32_t gate = (rdi32 >> 18) & 0x41u;
+                            veh_write_kv_hex64("rdi_low32", (uint64_t)rdi32);
+                            veh_write_kv_hex64("gate_((low32>>18)&0x41)", (uint64_t)gate);
+                        }
+
+                        // Gate summary (this is the path observed in the disassembly):
+                        //   x := RDX at image+0x304A74F
+                        //   sel := (x ? const2 : const1) bitwise (per-bit select)
+                        //   rdi := sel + const3
+                        //   gate := ((uint32_t)rdi >> 18) & 0x41  (bits 18 and 24 of rdi low32)
+                        if (g_gate_orig_rdx_rip) {
+                            const uint64_t const1 = 0xFE9DBD1458A533D3ULL;
+                            const uint64_t const2 = 0x016242EBA75ACC2CULL;
+                            const uint64_t const3 = 0xFED654D095406427ULL;
+                            uint64_t x = g_gate_orig_rdx;
+                            uint64_t sel = (const2 & x) | (const1 & ~x);
+                            uint64_t rdi_expected = sel + const3;
+                            uint32_t gate = ((uint32_t)rdi_expected >> 18) & 0x41u;
+
+                            veh_write("\n[GATE_SUMMARY]\n");
+                            veh_write_kv_hex64("x_rdx", x);
+                            veh_write_kv_hex64("const1", const1);
+                            veh_write_kv_hex64("const2", const2);
+                            veh_write_kv_hex64("const3", const3);
+                            veh_write_kv_hex64("sel", sel);
+                            veh_write_kv_hex64("rdi_expected", rdi_expected);
+                            veh_write_kv_hex64("rdi_actual", (uint64_t)ctx->Rdi);
+                            veh_write_kv_hex64("gate", (uint64_t)gate);
+                        }
+
+                        // Explain where X came from (stack slot) and who last stored it.
+                        if (g_gate_x_stack_addr) {
+                            veh_write("\n[GATE_X_SOURCE]\n");
+                            veh_write_kv_hex64("load_rip", g_gate_x_load_rip);
+                            veh_write_kv_hex64("load_off", g_gate_x_load_rip - g_bp_image_base);
+                            veh_write_kv_hex64("stack_addr", g_gate_x_stack_addr);
+                            veh_write_kv_hex64("stack_val", g_gate_x_stack_val);
+
+                            uint64_t best_rip = 0;
+                            uint64_t best_bytes = 0;
+                            uint64_t best_rsp = 0;
+                            int32_t best_disp = 0;
+                            uint64_t best_val = 0;
+                            for (int i = 0; i < SLOT_STORE_RING_SIZE; i++) {
+                                const slot_store_event_t* e = &g_slot_store_ring[(g_slot_store_head + SLOT_STORE_RING_SIZE - 1 - (uint32_t)i) % SLOT_STORE_RING_SIZE];
+                                if (e->rip == 0) continue;
+                                if (e->ea != g_gate_x_stack_addr) continue;
+                                if (e->off >= (uint32_t)(g_gate_x_load_rip - g_bp_image_base)) continue;
+                                best_rip = e->rip;
+                                best_rsp = e->rsp;
+                                best_disp = e->disp;
+                                best_val = e->val_after;
+                                memcpy(&best_bytes, (void*)(uintptr_t)e->rip, sizeof(uint64_t));
+                                break;
+                            }
+                            if (best_rip) {
+                                veh_write_kv_hex64("writer_rip", best_rip);
+                                veh_write_kv_hex64("writer_off", best_rip - g_bp_image_base);
+                                veh_write_kv_hex64("writer_bytes", best_bytes);
+                                veh_write_kv_hex64("writer_rsp", best_rsp);
+                                veh_write_kv_hex64("writer_disp", (uint64_t)(uint32_t)best_disp);
+                                veh_write_kv_hex64("val_after", best_val);
+                            } else {
+                                veh_write_kv_str("writer_rip", "<not found in ring>");
+                            }
+                        }
+
+                        veh_write("\n[R8_LAST_CHANGE]\n");
+                        if (g_status_watch_r8_last_change_rip) {
+                            veh_write_kv_hex64("rip", g_status_watch_r8_last_change_rip);
+                            veh_write_kv_hex64("image_off", g_status_watch_r8_last_change_rip - g_bp_image_base);
+                            veh_write_kv_hex64("bytes", g_status_watch_r8_last_change_bytes);
+                            veh_write_kv_hex64("old", g_status_watch_r8_last_old);
+                            veh_write_kv_hex64("new", g_status_watch_r8_last_new);
+                        } else {
+                            veh_write_kv_str("rip", "<none>");
+                        }
+
+                        veh_write("\n[R8_CHANGE_RING]\n");
+                        r8_change_ring_dump(64);
+
+                        veh_write("\n[RDI_CHANGE_RING]\n");
+                        rdi_change_ring_dump(64);
+
+                        veh_write("\n[RDX_CHANGE_RING]\n");
+                        rdx_change_ring_dump(64);
+
+                        veh_write("\n[TRACE_RING]\n");
+                        trace_ring_dump(256);
+                        TerminateProcess(GetCurrentProcess(), (UINT)g_status_watch_value);
+                    }
+                }
+            }
 
             trace_ring_put_rip(
                 TRACE_SINGLESTEP,
