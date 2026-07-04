@@ -191,11 +191,7 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
         lwk_windows_status_watch_set_bypass_slot_d8(0);
         result = args.Result;
     } else {
-        fprintf(stderr, "[DEBUG] calling DriverEntry at %p...\n", driver_entry);
-        fflush(stderr);
         result = driver_entry(&Runtime->DriverObject, &registry_path);
-        fprintf(stderr, "[DEBUG] DriverEntry returned 0x%08X\n", result);
-        fflush(stderr);
     }
 #else
     NTSTATUS result = driver_entry(&Runtime->DriverObject, &registry_path);

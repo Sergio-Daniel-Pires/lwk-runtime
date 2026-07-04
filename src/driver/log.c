@@ -24,13 +24,8 @@ void log_mute(int muted) {
 }
 
 int log_dev_enabled(void) {
-    if (g_dev_log_enabled < 0) {
-#ifdef _WIN32
-        g_dev_log_enabled = 1; /* always on for Windows debugging */
-#else
+    if (g_dev_log_enabled < 0)
         g_dev_log_enabled = (getenv("LWK_DEV_LOG") != NULL) ? 1 : 0;
-#endif
-    }
     return g_dev_log_enabled;
 }
 
