@@ -6148,10 +6148,18 @@ static LONG WINAPI win32_veh_handler(EXCEPTION_POINTERS* ep) {
     void* shadow = runtime_kuser_shared_data_address();
     if (!shadow) return EXCEPTION_CONTINUE_SEARCH;
 
+    static int veh_count = 0;
     uintptr_t offset = fault_addr - kuser_base;
 
     CONTEXT* ctx = ep->ContextRecord;
     uint8_t* ip = (uint8_t*)ep->ExceptionRecord->ExceptionAddress;
+
+    veh_count++;
+    fprintf(stderr, "[VEH #%d] fault=0x%llx off=0x%lx rip=0x%llx bytes=%02x %02x %02x %02x\n",
+            veh_count, (unsigned long long)fault_addr, (unsigned long)offset,
+            (unsigned long long)ep->ExceptionRecord->ExceptionAddress,
+            ip[0], ip[1], ip[2], ip[3]);
+    fflush(stderr);
 
     /* Emulate mov reg, [mem] — decode ModRM to find dest register,
        load the value from our shadow page, write it to dest reg,
@@ -6181,13 +6189,66 @@ static LONG WINAPI win32_veh_handler(EXCEPTION_POINTERS* ep) {
                 memcpy(&val, (uint8_t*)shadow + offset, sizeof(val));
                 *dst = val;
             }
-            /* Skip: REX(if present) + opcode + ModRM */
             int insn_len = (has_rex ? 1 : 0) + 2;
             uint8_t modrm2 = ip[1];
-            /* SIB follows if ModRM.rm == 4 and ModRM.mod != 3 */
             if ((modrm2 & 0xC7) == 0x04 && (modrm2 & 0xC0) != 0xC0)
                 insn_len += 1;
-            /* Displacement: mod=1 → disp8, mod=2 → disp32 */
+            if ((modrm2 & 0xC0) == 0x40) insn_len += 1;
+            else if ((modrm2 & 0xC0) == 0x80) insn_len += 4;
+            ctx->Rip += insn_len;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+
+    /* Also handle 0x0FB6/0x0FB7 (MOVZX r, r/m8 or r/m16) and
+       0x8D (LEA r, m) — load from shadow into dest */
+    if (ip[0] == 0x0F && (ip[1] == 0xB6 || ip[1] == 0xB7)) { /* MOVZX */
+        int is_word = (ip[1] == 0xB7);
+        uint8_t modrm = ip[2];
+        int reg = ((modrm >> 3) & 7) | (has_rex ? ((ip[-1] >> 2) & 1) << 3 : 0);
+        uintptr_t* dst = NULL;
+        switch (reg) {
+            case  0: dst = &ctx->Rax; break; case  1: dst = &ctx->Rcx; break;
+            case  2: dst = &ctx->Rdx; break; case  3: dst = &ctx->Rbx; break;
+            case  4: dst = &ctx->Rsp; break; case  5: dst = &ctx->Rbp; break;
+            case  6: dst = &ctx->Rsi; break; case  7: dst = &ctx->Rdi; break;
+            case  8: dst = &ctx->R8;  break; case  9: dst = &ctx->R9;  break;
+            case 10: dst = &ctx->R10; break; case 11: dst = &ctx->R11; break;
+            case 12: dst = &ctx->R12; break; case 13: dst = &ctx->R13; break;
+            case 14: dst = &ctx->R14; break; case 15: dst = &ctx->R15; break;
+        }
+        if (dst) {
+            if (is_word) *(uint64_t*)dst = (uint64_t)*(uint16_t*)((uint8_t*)shadow + offset);
+            else *(uint64_t*)dst = (uint64_t)*(uint8_t*)((uint8_t*)shadow + offset);
+            int insn_len = (has_rex ? 1 : 0) + 3;
+            uint8_t modrm2 = ip[2];
+            if ((modrm2 & 0xC7) == 0x04 && (modrm2 & 0xC0) != 0xC0) insn_len += 1;
+            if ((modrm2 & 0xC0) == 0x40) insn_len += 1;
+            else if ((modrm2 & 0xC0) == 0x80) insn_len += 4;
+            ctx->Rip += insn_len;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+
+    if (ip[0] == 0x8D) { /* LEA r, m — compute address but load shadow value instead */
+        uint8_t modrm = ip[1];
+        int reg = ((modrm >> 3) & 7) | (has_rex ? ((ip[-1] >> 2) & 1) << 3 : 0);
+        uintptr_t* dst = NULL;
+        switch (reg) {
+            case  0: dst = &ctx->Rax; break; case  1: dst = &ctx->Rcx; break;
+            case  2: dst = &ctx->Rdx; break; case  3: dst = &ctx->Rbx; break;
+            case  4: dst = &ctx->Rsp; break; case  5: dst = &ctx->Rbp; break;
+            case  6: dst = &ctx->Rsi; break; case  7: dst = &ctx->Rdi; break;
+            case  8: dst = &ctx->R8;  break; case  9: dst = &ctx->R9;  break;
+            case 10: dst = &ctx->R10; break; case 11: dst = &ctx->R11; break;
+            case 12: dst = &ctx->R12; break; case 13: dst = &ctx->R13; break;
+            case 14: dst = &ctx->R14; break; case 15: dst = &ctx->R15; break;
+        }
+        if (dst) {
+            *dst = (uintptr_t)shadow + offset;
+            int insn_len = (has_rex ? 1 : 0) + 2;
+            uint8_t modrm2 = ip[1];
+            if ((modrm2 & 0xC7) == 0x04 && (modrm2 & 0xC0) != 0xC0) insn_len += 1;
             if ((modrm2 & 0xC0) == 0x40) insn_len += 1;
             else if ((modrm2 & 0xC0) == 0x80) insn_len += 4;
             ctx->Rip += insn_len;
