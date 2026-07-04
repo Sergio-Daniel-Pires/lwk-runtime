@@ -102,6 +102,19 @@ void trace_ring_put(uint32_t type, uint32_t flags,
     e->a1        = a1;
     e->a2        = a2;
     e->a3        = a3;
+
+#ifdef _WIN32
+    if (type == TRACE_STUB_ENTER) {
+        fprintf(stderr, "  [STUB_ENTER] id=%u a0=0x%llx a1=0x%llx caller=0x%llx\n",
+                (unsigned)a3, (unsigned long long)a0, (unsigned long long)a1,
+                (unsigned long long)caller);
+        fflush(stderr);
+    } else if (type == TRACE_STUB_EXIT) {
+        fprintf(stderr, "  [STUB_EXIT]  id=%u ret=0x%llx\n",
+                (unsigned)a3, (unsigned long long)a0);
+        fflush(stderr);
+    }
+#endif
 }
 
 static const char* ring_type_name(uint32_t type) {
