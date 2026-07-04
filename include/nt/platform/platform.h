@@ -241,6 +241,10 @@ void  lwk_proc_self_maps_close(void* handle);
 /* Windows-specific crash capture (Vectored Exception Handler) */
 #ifdef _WIN32
 void lwk_windows_install_veh(void);
+void lwk_windows_status_watch_configure(uint32_t status, int enable);
+void lwk_windows_status_watch_set_regmask(uint32_t mask);
+void lwk_windows_status_watch_set_target_off(uint32_t off);
+void lwk_windows_status_watch_set_bypass_slot_d8(int enabled);
 #endif
 
 #ifdef __cplusplus
