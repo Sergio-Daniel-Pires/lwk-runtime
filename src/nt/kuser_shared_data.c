@@ -7,9 +7,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifndef _WIN32
 #include <sys/mman.h>
-#include <time.h>
 #include <unistd.h>
 #endif
 #include "nt/platform/platform.h"
