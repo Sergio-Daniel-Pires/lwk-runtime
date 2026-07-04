@@ -96,7 +96,11 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
 
     // Must be initialized before executing any driver code: vgk reads KUSER_SHARED_DATA early.
     int kuser_rc = lwk_kuser_shared_data_init();
-    if (kuser_rc == KUSER_SHARED_DATA_MAP_UNSUPPORTED) {
+    if (kuser_rc == KUSER_SHARED_DATA_MAP_UNSUPPORTED
+#ifdef _WIN32
+        || kuser_rc == KUSER_SHARED_DATA_MAP_OK /* always patch on Windows, no SIGSEGV redirect */
+#endif
+        ) {
         // Fixed mapping is impossible in user-mode Windows; patch absolute refs to our shadow page.
         runtime_patch_kuser_shared_data_references(Runtime->Image.base_address, Runtime->Image.image_size);
     }
