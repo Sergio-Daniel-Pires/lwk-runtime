@@ -58,11 +58,12 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
         tick_count = (uint32_t)(ts_mono.tv_sec * 1000 + ts_mono.tv_nsec / 1000000);
     }
 
-    // 0x000: TickCountLowDeprecated (ULONG)
+    // 0x000: TickCountLowDeprecated (ULONG) — approximate from system time
     *(uint32_t*)(page + 0x000) = tick_count;
-    // 0x004: TickCountMultiplier (ULONG) — set so InterruptTime = TickCount * Multiplier >> 24
-    // On real Windows this is 0x0FA00000. We use (1<<24) so TickCount == InterruptTime directly.
-    *(uint32_t*)(page + 0x004) = 1u << 24;
+    // 0x004: TickCountMultiplier (ULONG) — realistic Win10 value
+    // InterruptTime = TickCount * Multiplier >> 24
+    // Real Windows: ~0x0FA00000. We use a close power-of-2 for consistency.
+    *(uint32_t*)(page + 0x004) = 0x0FA00000u;
 
     // 0x008: InterruptTime (KSYSTEM_TIME = ULONGLONG)
     *(uint64_t*)(page + 0x008) = (uint64_t)interrupt_time;
@@ -100,8 +101,14 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
     // 0x300: QpcFrequency — typically 10000000 (10 MHz)
     *(uint64_t*)(page + 0x300) = 10000000;
 
-    // 0x320: TickCount (KSYSTEM_TIME) / TickCountQuad — VGK checks this!
-    *(uint64_t*)(page + 0x320) = (uint64_t)interrupt_time;
+    // 0x320: TickCount (KSYSTEM_TIME) / TickCountQuad
+    // Must satisfy: InterruptTime ≈ TickCount * TickCountMultiplier >> 24
+    // With Multiplier = 0x0FA00000: TickCount = InterruptTime << 24 / Multiplier
+    {
+        uint64_t it = (uint64_t)interrupt_time;
+        uint64_t tc = (it << 24) / 0x0FA00000ULL;
+        *(uint64_t*)(page + 0x320) = tc;
+    }
 
     // 0x330: Cookie (security cookie)
     if (fixed_cookie) {
@@ -115,12 +122,12 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
     // 0x3C4: ActiveGroupCount
     page[0x3C4] = 1;
 
-    LOG_INFO("KUSER fill: SystemTime=%016lx SharedTime=%016lx Interrupt=%016lx Tick=%u Build=%u",
-             (unsigned long)*(uint64_t*)(page + 0x014),
-             (unsigned long)*(uint64_t*)(page + 0x030),
-             (unsigned long)*(uint64_t*)(page + 0x008),
-             *(uint32_t*)(page + 0x000),
-             *(uint32_t*)(page + 0x02D4));
+    LOG_INFO("KUSER fill: SysTime=%016lx Interrupt=%016lx TickCount=%016lx Mult=%08lx Build=%u",
+             (unsigned long)(system_time),
+             (unsigned long)interrupt_time,
+             (unsigned long)*(uint64_t*)(page + 0x320),
+             (unsigned long)*(uint32_t*)(page + 0x004),
+             *(uint32_t*)(page + 0x260));
 }
 
 int runtime_map_kuser_shared_data(void) {
