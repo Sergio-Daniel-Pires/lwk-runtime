@@ -6149,22 +6149,67 @@ static LONG WINAPI win32_veh_handler(EXCEPTION_POINTERS* ep) {
     if (!shadow) return EXCEPTION_CONTINUE_SEARCH;
 
     uintptr_t offset = fault_addr - kuser_base;
-    uintptr_t shadow_addr = (uintptr_t)shadow + offset;
 
     CONTEXT* ctx = ep->ContextRecord;
+    uint8_t* ip = (uint8_t*)ep->ExceptionRecord->ExceptionAddress;
 
-    /* Find register holding kuser address (or base) and replace with shadow */
+    /* Emulate mov reg, [mem] — decode ModRM to find dest register,
+       load the value from our shadow page, write it to dest reg,
+       skip past the instruction. */
+    int has_rex = 0;
+    if (ip[0] >= 0x40 && ip[0] <= 0x4F) { has_rex = 1; ip++; }
+    if (ip[0] == 0x8B || ip[0] == 0x8A) { /* MOV r, r/m */
+        int is_byte = (ip[0] == 0x8A);
+        uint8_t modrm = ip[1];
+        int reg = ((modrm >> 3) & 7) | (has_rex ? ((ip[-1] >> 2) & 1) << 3 : 0);
+        uintptr_t* dst = NULL;
+        switch (reg) {
+            case  0: dst = &ctx->Rax; break; case  1: dst = &ctx->Rcx; break;
+            case  2: dst = &ctx->Rdx; break; case  3: dst = &ctx->Rbx; break;
+            case  4: dst = &ctx->Rsp; break; case  5: dst = &ctx->Rbp; break;
+            case  6: dst = &ctx->Rsi; break; case  7: dst = &ctx->Rdi; break;
+            case  8: dst = &ctx->R8;  break; case  9: dst = &ctx->R9;  break;
+            case 10: dst = &ctx->R10; break; case 11: dst = &ctx->R11; break;
+            case 12: dst = &ctx->R12; break; case 13: dst = &ctx->R13; break;
+            case 14: dst = &ctx->R14; break; case 15: dst = &ctx->R15; break;
+        }
+        if (dst) {
+            if (is_byte) {
+                *(uint8_t*)dst = *(uint8_t*)((uint8_t*)shadow + offset);
+            } else {
+                uint64_t val;
+                memcpy(&val, (uint8_t*)shadow + offset, sizeof(val));
+                *dst = val;
+            }
+            /* Skip: REX(if present) + opcode + ModRM */
+            int insn_len = (has_rex ? 1 : 0) + 2;
+            uint8_t modrm2 = ip[1];
+            /* SIB follows if ModRM.rm == 4 and ModRM.mod != 3 */
+            if ((modrm2 & 0xC7) == 0x04 && (modrm2 & 0xC0) != 0xC0)
+                insn_len += 1;
+            /* Displacement: mod=1 → disp8, mod=2 → disp32 */
+            if ((modrm2 & 0xC0) == 0x40) insn_len += 1;
+            else if ((modrm2 & 0xC0) == 0x80) insn_len += 4;
+            ctx->Rip += insn_len;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+
+    /* Fallback: replace any register holding a KUSER address */
     uintptr_t* regs[] = {
         &ctx->Rax, &ctx->Rcx, &ctx->Rdx, &ctx->Rbx,
         &ctx->Rsp, &ctx->Rbp, &ctx->Rsi, &ctx->Rdi,
         &ctx->R8,  &ctx->R9,  &ctx->R10, &ctx->R11,
         &ctx->R12, &ctx->R13, &ctx->R14, &ctx->R15
     };
-
+    uintptr_t shadow_addr = (uintptr_t)shadow + offset;
     for (int i = 0; i < 16; i++) {
         uintptr_t val = *regs[i];
         if (val >= kuser_base && val < kuser_end) {
             *regs[i] = shadow_addr;
+            fprintf(stderr, "[KUSER_FALLBACK] reg[%d] 0x%llx -> 0x%llx\n",
+                    i, (unsigned long long)val, (unsigned long long)shadow_addr);
+            fflush(stderr);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if (val == kuser_base) {
@@ -6172,7 +6217,6 @@ static LONG WINAPI win32_veh_handler(EXCEPTION_POINTERS* ep) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
     }
-
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
