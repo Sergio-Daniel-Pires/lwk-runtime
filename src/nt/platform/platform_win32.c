@@ -1302,7 +1302,7 @@ LONG CALLBACK lwk_windows_exception_handler(EXCEPTION_POINTERS* ep) {
             }
 
             uint64_t off = fault - KUSER_SHARED_DATA_ADDRESS;
-            uint64_t shadow = (uint64_t)(uintptr_t)runtime_kuser_shared_data_address() + off;
+            uint64_t shadow = KUSER_SHARED_DATA_USER_ADDRESS + off;
 
             uint64_t val = 0;
             if (off + sizeof(uint64_t) <= KUSER_SHARED_DATA_SIZE) {

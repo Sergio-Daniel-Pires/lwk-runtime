@@ -65,8 +65,9 @@ static guest_region_kind_t classify_guest_address(uint64_t addr) {
     if (addr >= 0xFFFF800000000000ULL && addr < 0xFFFF810000000000ULL)
         return GUEST_REGION_POOL;
 
-    // KUSER: 0xFFFFF78000000000 - 0xFFFFF78000001000
-    if (addr >= 0xFFFFF78000000000ULL && addr < 0xFFFFF78000001000ULL)
+    // KUSER: kernel alias or user alias
+    if ((addr >= 0xFFFFF78000000000ULL && addr < 0xFFFFF78000001000ULL) ||
+        (addr >= 0x000000007FFE0000ULL && addr < 0x000000007FFE1000ULL))
         return GUEST_REGION_KUSER;
 
     // Image: 0x140000000 - 0x170000000 (approximate)

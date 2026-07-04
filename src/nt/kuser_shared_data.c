@@ -3,6 +3,7 @@
 #include "nt/kuser_shared_data.h"
 #include "driver/log.h"
 #include "nt/structured_log.h"
+#include "runtime/memory_region.h"
 
 #include <errno.h>
 #include <stdint.h>
@@ -23,6 +24,31 @@
 
 static void* g_kuser_page = NULL;
 static size_t g_kuser_page_size = KUSER_SHARED_DATA_SIZE;
+
+static void runtime_register_kuser_shared_data_region(void) {
+    if (!g_kuser_page) return;
+
+    lwk_mem_region_remove(KUSER_SHARED_DATA_ADDRESS);
+    lwk_mem_region_remove(KUSER_SHARED_DATA_USER_ADDRESS);
+
+    lwk_memory_region_t reg = {
+        .guest_base = KUSER_SHARED_DATA_ADDRESS,
+        .size = KUSER_SHARED_DATA_SIZE,
+        .host_base = g_kuser_page,
+        .perms = MEM_PERM_READ,
+        .kind = MEM_KUSER,
+        .name = "kuser_shared_data",
+    };
+    if (lwk_mem_region_add(&reg) != 0) {
+        LOG_WARN("Failed to register KUSER_SHARED_DATA translation region");
+    }
+
+    reg.guest_base = KUSER_SHARED_DATA_USER_ADDRESS;
+    reg.name = "kuser_shared_data_user";
+    if (lwk_mem_region_add(&reg) != 0) {
+        LOG_WARN("Failed to register KUSER_SHARED_DATA user alias");
+    }
+}
 
 static void runtime_fill_kuser_shared_data(uint8_t* page) {
     memset(page, 0, KUSER_SHARED_DATA_SIZE);
@@ -163,6 +189,7 @@ int lwk_kuser_shared_data_init(void) {
     g_kuser_page_size = KUSER_SHARED_DATA_SIZE;
 
     runtime_fill_kuser_shared_data((uint8_t*)g_kuser_page);
+    runtime_register_kuser_shared_data_region();
 
     if (lwk_vm_protect(g_kuser_page, (SIZE_T)KUSER_SHARED_DATA_SIZE, PROT_READ) != 0) {
         LOG_WARN("VirtualProtect(READONLY) on fixed KUSER failed: GetLastError=%lu",
@@ -237,6 +264,7 @@ int runtime_map_kuser_shared_data(void) {
     g_kuser_page_size = KUSER_SHARED_DATA_SIZE;
 
     runtime_fill_kuser_shared_data((uint8_t*)g_kuser_page);
+    runtime_register_kuser_shared_data_region();
 
     LOG_INFO("Mapped modeled KUSER_SHARED_DATA at %p (%lu bytes)",
              g_kuser_page,
@@ -287,6 +315,8 @@ void runtime_unmap_kuser_shared_data(void) {
 
     void* old_page = g_kuser_page;
 
+    lwk_mem_region_remove(KUSER_SHARED_DATA_ADDRESS);
+    lwk_mem_region_remove(KUSER_SHARED_DATA_USER_ADDRESS);
     munmap(g_kuser_page, g_kuser_page_size);
 
     g_kuser_page = NULL;
