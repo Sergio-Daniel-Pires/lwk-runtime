@@ -6168,6 +6168,7 @@ static LONG WINAPI win32_veh_handler(EXCEPTION_POINTERS* ep) {
     if (ip[0] >= 0x40 && ip[0] <= 0x4F) { has_rex = 1; ip++; }
     if (ip[0] == 0x8B || ip[0] == 0x8A) { /* MOV r, r/m */
         int is_byte = (ip[0] == 0x8A);
+        int is_32bit = (!has_rex || !((ip[-1] >> 3) & 1)); /* REX.W=0 → 32-bit */
         uint8_t modrm = ip[1];
         int reg = ((modrm >> 3) & 7) | (has_rex ? ((ip[-1] >> 2) & 1) << 3 : 0);
         uintptr_t* dst = NULL;
@@ -6183,11 +6184,11 @@ static LONG WINAPI win32_veh_handler(EXCEPTION_POINTERS* ep) {
         }
         if (dst) {
             if (is_byte) {
-                *(uint8_t*)dst = *(uint8_t*)((uint8_t*)shadow + offset);
+                *(uint64_t*)dst = (uint64_t)*(uint8_t*)((uint8_t*)shadow + offset);
+            } else if (is_32bit) {
+                *(uint64_t*)dst = (uint64_t)*(uint32_t*)((uint8_t*)shadow + offset);
             } else {
-                uint64_t val;
-                memcpy(&val, (uint8_t*)shadow + offset, sizeof(val));
-                *dst = val;
+                memcpy(dst, (uint8_t*)shadow + offset, 8);
             }
             int insn_len = (has_rex ? 1 : 0) + 2;
             uint8_t modrm2 = ip[1];

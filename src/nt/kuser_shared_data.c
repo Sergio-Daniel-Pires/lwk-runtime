@@ -60,8 +60,9 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
 
     // 0x000: TickCountLowDeprecated (ULONG)
     *(uint32_t*)(page + 0x000) = tick_count;
-    // 0x004: TickCountMultiplier (ULONG) — usually 0xFA00000 or similar
-    *(uint32_t*)(page + 0x004) = 0xFA00000;
+    // 0x004: TickCountMultiplier (ULONG) — set so InterruptTime = TickCount * Multiplier >> 24
+    // On real Windows this is 0x0FA00000. We use (1<<24) so TickCount == InterruptTime directly.
+    *(uint32_t*)(page + 0x004) = 1u << 24;
 
     // 0x008: InterruptTime (KSYSTEM_TIME = ULONGLONG)
     *(uint64_t*)(page + 0x008) = (uint64_t)interrupt_time;
