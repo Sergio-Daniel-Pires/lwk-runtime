@@ -5,6 +5,8 @@
 static LWK_HANDLE_ENTRY g_handle_table[LWK_MAX_HANDLES];
 static uint64_t g_next_handle = 0x1000;
 
+LWK_OBJECT_TYPE g_lwk_file_object_type = { "File", LWK_OBJECT_TYPE_FILE };
+
 void lwk_object_manager_init(void) {
     memset(g_handle_table, 0, sizeof(g_handle_table));
 }
@@ -72,4 +74,32 @@ void lwk_object_table_close_handle(uint64_t handle) {
             return;
         }
     }
+}
+
+const char* lwk_object_manager_describe_pointer(const void* ptr) {
+    if (!ptr) return "NULL";
+
+    for (int i = 0; i < LWK_MAX_HANDLES; i++) {
+        if (g_handle_table[i].InUse && g_handle_table[i].Object == ptr) {
+            switch (g_handle_table[i].ObjectType) {
+                case LWK_OBJECT_TYPE_FILE: return "FILE_OBJECT (active handle)";
+                default: return "OBJECT (active handle, unknown type)";
+            }
+        }
+        if (g_handle_table[i].Object == ptr && !g_handle_table[i].InUse) {
+            return "FREED OBJECT (handle closed)";
+        }
+    }
+
+    for (int i = 0; i < LWK_MAX_HANDLES; i++) {
+        if (g_handle_table[i].InUse && g_handle_table[i].Object) {
+            const uint8_t* obj_start = (const uint8_t*)g_handle_table[i].Object;
+            const uint8_t* obj_end = obj_start + sizeof(FILE_OBJECT);
+            if ((const uint8_t*)ptr >= obj_start && (const uint8_t*)ptr < obj_end) {
+                return "inside FILE_OBJECT (active handle)";
+            }
+        }
+    }
+
+    return "unknown (not in object manager)";
 }

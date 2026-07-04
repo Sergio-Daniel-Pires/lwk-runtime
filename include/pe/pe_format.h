@@ -8,6 +8,7 @@
 
 #define IMAGE_DIRECTORY_ENTRY_BASERELOC 5
 #define IMAGE_DIRECTORY_ENTRY_IMPORT 1
+#define IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT 13
 
 #define IMAGE_REL_BASED_ABSOLUTE 0
 #define IMAGE_REL_BASED_DIR64    10
@@ -104,3 +105,14 @@ typedef struct {
     uint16_t Hint;
     char Name[1];
 } IMAGE_IMPORT_BY_NAME;
+
+typedef struct {
+    uint32_t grAttrs;
+    uint32_t rvaDLLName;
+    uint32_t rvaHmod;
+    uint32_t rvaIAT;
+    uint32_t rvaINT;
+    uint32_t rvaBoundIAT;
+    uint32_t rvaUnloadIAT;
+    uint32_t dwTimeStamp;
+} IMG_DELAY_DESCRIPTOR;

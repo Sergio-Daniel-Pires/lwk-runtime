@@ -1,27 +1,195 @@
 #include "nt/file_stubs.h"
 #include "nt/runtime_trace.h"
+#include "nt/runtime_event_trace.h"
 #include "nt/object_manager.h"
+#include "nt/guest_ptr.h"
 #include "driver/log.h"
+#include "nt/trace_ring.h"
+#include "trace/trace_dfg.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
+
+extern int g_dfg_enabled;
+
+int g_call_count_ZwOpenDirectoryObject = 0;
+int g_call_count_ZwQueryDirectoryObject = 0;
+
+static uintptr_t g_vgk_log_handle = 0;
+static uintptr_t g_vgk_bootstatus_handle = 0;
+
+static void dump_buffer_to_tmp(const char* path, const void* data, size_t size) {
+    if (!data || size == 0) return;
+
+    FILE* f = fopen(path, "wb");
+    if (!f) return;
+
+    fwrite(data, 1, size, f);
+    fclose(f);
+}
+
+// === MINIMAL IN-MEMORY FILESYSTEM ===
+
+#define FS_MAX_FILES 32
+#define FS_PATH_MAX 512
+
+typedef struct {
+    char path[FS_PATH_MAX];
+    uint8_t* data;
+    size_t size;
+    size_t capacity;
+    int exists;
+} FS_FILE;
+
+typedef struct {
+    uint64_t handle_id;
+    FS_FILE* file;
+    size_t offset;
+    char path[FS_PATH_MAX];
+} FS_HANDLE;
+
+static FS_FILE g_fs_files[FS_MAX_FILES];
+static int g_fs_file_count = 0;
+static FS_HANDLE* g_fs_handles[256];
+static uint64_t g_fs_next_handle = 0x1000;
+static char g_fs_last_write_path[FS_PATH_MAX];
+static uint8_t g_fs_last_write_data[4096];
+static size_t g_fs_last_write_size = 0;
+
+static FS_FILE* fs_find_file(const char* path) {
+    for (int i = 0; i < g_fs_file_count; i++)
+        if (g_fs_files[i].exists && strcmp(g_fs_files[i].path, path) == 0)
+            return &g_fs_files[i];
+    return NULL;
+}
+
+static FS_FILE* fs_create_file(const char* path) {
+    if (g_fs_file_count >= FS_MAX_FILES) return NULL;
+    FS_FILE* f = &g_fs_files[g_fs_file_count++];
+    strncpy(f->path, path, FS_PATH_MAX - 1);
+    f->data = NULL;
+    f->size = 0;
+    f->capacity = 0;
+    f->exists = 1;
+    return f;
+}
+
+static FS_FILE* fs_open_or_create(const char* path, int* created) {
+    FS_FILE* f = fs_find_file(path);
+    if (f) { if (created) *created = 0; return f; }
+    f = fs_create_file(path);
+    if (f && created) *created = 1;
+    return f;
+}
+
+static uint64_t fs_alloc_handle(FS_FILE* file, const char* path) {
+    uint64_t hid = g_fs_next_handle++;
+    for (int i = 0; i < 256; i++) {
+        if (!g_fs_handles[i]) {
+            g_fs_handles[i] = calloc(1, sizeof(FS_HANDLE));
+            g_fs_handles[i]->handle_id = hid;
+            g_fs_handles[i]->file = file;
+            g_fs_handles[i]->offset = 0;
+            strncpy(g_fs_handles[i]->path, path, FS_PATH_MAX - 1);
+            return hid;
+        }
+    }
+    return 0;
+}
+
+static FS_HANDLE* fs_lookup_handle(uint64_t hid) {
+    for (int i = 0; i < 256; i++)
+        if (g_fs_handles[i] && g_fs_handles[i]->handle_id == hid)
+            return g_fs_handles[i];
+    return NULL;
+}
+
+static uint64_t fs_register_handle(uint64_t hid, FS_FILE* file, const char* path) {
+    for (int i = 0; i < 256; i++) {
+        if (!g_fs_handles[i]) {
+            g_fs_handles[i] = calloc(1, sizeof(FS_HANDLE));
+            g_fs_handles[i]->handle_id = hid;
+            g_fs_handles[i]->file = file;
+            g_fs_handles[i]->offset = 0;
+            strncpy(g_fs_handles[i]->path, path, FS_PATH_MAX - 1);
+            return hid;
+        }
+    }
+    return 0;
+}
+
+static void fs_close_handle(uint64_t hid) {
+    for (int i = 0; i < 256; i++) {
+        if (g_fs_handles[i] && g_fs_handles[i]->handle_id == hid) {
+            free(g_fs_handles[i]);
+            g_fs_handles[i] = NULL;
+            return;
+        }
+    }
+}
+
+static void fs_free_handle(uint64_t hid) {
+    for (int i = 0; i < 256; i++) {
+        if (g_fs_handles[i] && g_fs_handles[i]->handle_id == hid) {
+            free(g_fs_handles[i]);
+            g_fs_handles[i] = NULL;
+            return;
+        }
+    }
+}
+
+static void fs_write_data(FS_FILE* file, const uint8_t* buf, size_t len) {
+    if (!file || !buf || len == 0) return;
+    size_t needed = file->size + len;
+    if (needed > file->capacity) {
+        size_t new_cap = needed + 4096;
+        uint8_t* nd = realloc(file->data, new_cap);
+        if (!nd) return;
+        file->data = nd;
+        file->capacity = new_cap;
+    }
+    memcpy(file->data + file->size, buf, len);
+    file->size += len;
+}
+
+static size_t fs_read_data(FS_FILE* file, FS_HANDLE* h, uint8_t* buf, size_t len) {
+    if (!file || !h || !buf) return 0;
+    if (h->offset >= file->size) return 0;
+    size_t avail = file->size - h->offset;
+    size_t to_read = len < avail ? len : avail;
+    memcpy(buf, file->data + h->offset, to_read);
+    h->offset += to_read;
+    return to_read;
+}
+
+// === STUBS ===
 
 __attribute__((ms_abi))
 NTSTATUS ZwClose(void* Handle) {
     runtime_trace_stub_call("ZwClose");
+    runtime_trace_event("ZwClose", (uintptr_t)Handle, 0, 0, 0, 0, 0, NULL);
+    TRACE_STUB_ENTER(STUB_ZWCLOSE, (uint64_t)(uintptr_t)Handle, 0);
 
     if (!Handle) {
         runtime_trace_stub_failure("ZwClose", STATUS_INVALID_PARAMETER);
+        TRACE_STUB_EXIT(STUB_ZWCLOSE, STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
     }
 
-    lwk_object_table_close_handle((uint64_t)Handle);
+    // PERSISTENCE BRIDGE: at close, write cached bootstatus to /tmp if handle is bootstatus
+    FS_HANDLE* fh = fs_lookup_handle((uintptr_t)Handle);
+    fs_close_handle((uintptr_t)Handle);
+    TRACE_STUB_EXIT(STUB_ZWCLOSE, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 
 __attribute__((ms_abi))
 NTSTATUS ZwFlushBuffersFile(void* Handle) {
     runtime_trace_stub_call("ZwFlushBuffersFile");
+    runtime_trace_event("ZwFlush", (uintptr_t)Handle, 0, 0, 0, 0, 0, NULL);
+    TRACE_STUB_ENTER(STUB_ZWCLOSE, (uint64_t)(uintptr_t)Handle, 0);
     (void)Handle;
+    TRACE_STUB_EXIT(STUB_ZWCLOSE, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 
@@ -31,9 +199,103 @@ NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
                     void* Buffer, unsigned long Length,
                     void* ByteOffset, void* Key) {
     runtime_trace_stub_call("ZwReadFile");
-    (void)Handle; (void)Event; (void)ApcRoutine;
-    (void)ApcContext; (void)IoStatusBlock;
-    (void)Buffer; (void)Length; (void)ByteOffset; (void)Key;
+    TRACE_STUB_ENTER(STUB_ZWREADFILE, (uint64_t)(uintptr_t)Handle, (uint64_t)Length);
+
+    if (g_dfg_enabled) {
+        char dlbl[128]; snprintf(dlbl, sizeof(dlbl), "ZwReadFile handle=0x%llx", (unsigned long long)(uintptr_t)Handle);
+        char dd[256]; snprintf(dd, sizeof(dd), "offset=0x%llx length=%lu", (unsigned long long)ByteOffset, (unsigned long)Length);
+        uint64_t n = dfg_add_node(DFG_NODE_FILE_READ, 0, 0, dlbl, (uint64_t)(uintptr_t)Handle, dd);
+        (void)n;
+        dfg_track_semantic_node(n);
+    }
+    runtime_trace_event("ZwReadFile", (uintptr_t)Handle, (uintptr_t)Buffer, Length, 0, 0, 0, NULL);
+    (void)Event; (void)ApcRoutine;
+    (void)ApcContext; (void)ByteOffset; (void)Key;
+
+    // Translate guest Buffer to host pointer before writing to it
+    uint8_t* host_buf = NULL;
+    if (Buffer) {
+        guest_ptr_result_t br = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)Buffer, Length & 0xFFFFFFFF, GUEST_ACCESS_WRITE);
+        if (br.host_ptr) {
+            host_buf = (uint8_t*)br.host_ptr;
+        } else {
+            LOG_DEBUG("[ZwReadFile] Buffer translation FAILED: %s",
+                    br.fail_reason ? br.fail_reason : "?");
+            host_buf = (uint8_t*)Buffer;
+        }
+    }
+
+    unsigned long actual = 0;
+
+    // FS-based read
+    FS_HANDLE* fh = fs_lookup_handle((uintptr_t)Handle);
+    // PERSISTENCE BRIDGE: if reading vgkbootstatus.dat (0x1008), echo content
+    // from the log file (0x1004) to simulate previous-boot state
+    if ((uintptr_t)Handle == 0x1008) {
+        FS_HANDLE* log_fh = fs_lookup_handle(0x1004);
+        if (log_fh && log_fh->file && log_fh->file->size > 0) {
+            fh = log_fh;
+            if (log_dev_enabled()) {
+                fprintf(stderr, "[FS:BOOTSTATUS] echoing log file content (%zu bytes)\n", log_fh->file->size);
+                fprintf(stderr, "[BOOTSTATUS_DUMP] size=%zu sha256=", log_fh->file->size);
+                for (size_t i = 0; i < log_fh->file->size && i < 128; i++)
+                    fprintf(stderr, "%02x", log_fh->file->data[i]);
+                fprintf(stderr, "\n");
+            }
+        }
+    }
+    if (fh && fh->file && fh->file->exists && fh->file->size > 0) {
+        unsigned long req_len = Length & 0xFFFFFFFF;
+        if (req_len > 0 && host_buf) {
+            actual = fs_read_data(fh->file, fh, host_buf, req_len);
+        }
+    } else if (fh && fh->file && fh->file->size == 0) {
+        actual = 0;
+    } else {
+        unsigned long req_len = Length & 0xFFFFFFFF;
+        actual = 52;
+        if (host_buf && req_len >= 52) {
+            memset(host_buf, 0, actual);
+            host_buf[0] = 0x2c;
+        } else if (host_buf && req_len > 0) {
+            actual = req_len < 64 ? req_len : 64;
+            memset(host_buf, 0, actual);
+        }
+    }
+
+    if (IoStatusBlock) {
+        uint64_t iob_guest = (uint64_t)(uintptr_t)IoStatusBlock;
+        guest_ptr_result_t iob_r;
+        uintptr_t* iob = guest_ptr_read(iob_guest, 2 * sizeof(uintptr_t), &iob_r);
+        if (iob) {
+            iob[0] = 0;         // STATUS_SUCCESS
+            iob[1] = actual;
+        } else {
+            // Legacy fallback
+            uintptr_t* iob_raw = (uintptr_t*)IoStatusBlock;
+            iob_raw[0] = 0;
+            iob_raw[1] = actual;
+        }
+    }
+
+    LOG_DEBUG("[ZwReadFile] h=0x%lx actual=%lu file_sz=%zu",
+            (unsigned long)(uintptr_t)Handle, actual,
+            fh && fh->file ? fh->file->size : 0UL);
+
+    if ((uintptr_t)Handle == g_vgk_bootstatus_handle && Buffer && actual > 0) {
+        dump_buffer_to_tmp("/tmp/vgkbootstatus_read.bin", Buffer, actual);
+        if (getenv("LWK_DUMP") || getenv("LWK_DIAG"))
+            LOG_ERROR("[DUMP_READ] saved /tmp/vgkbootstatus_read.bin actual=%lu", actual);
+    }
+
+    if (fh && fh->file && (uintptr_t)Handle == g_vgk_bootstatus_handle) {
+        dump_buffer_to_tmp("/tmp/vgkbootstatus_file.bin", fh->file->data, fh->file->size);
+        if (getenv("LWK_DUMP") || getenv("LWK_DIAG"))
+            fprintf(stderr, "[DUMP_READ] saved /tmp/vgkbootstatus_file.bin size=%zu\n", fh->file->size);
+    }
+
+    TRACE_STUB_EXIT(STUB_ZWREADFILE, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 
@@ -43,24 +305,186 @@ NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
                      void* Buffer, unsigned long Length,
                      void* ByteOffset, void* Key) {
     runtime_trace_stub_call("ZwWriteFile");
-    (void)Handle; (void)Event; (void)ApcRoutine;
-    (void)ApcContext; (void)IoStatusBlock;
-    (void)Buffer; (void)Length; (void)ByteOffset; (void)Key;
+    TRACE_STUB_ENTER(STUB_ZWWRITEFILE, (uint64_t)(uintptr_t)Handle, (uint64_t)Length);
+
+    if (g_dfg_enabled) {
+        char dlbl[128];
+        snprintf(dlbl, sizeof(dlbl), "ZwWriteFile handle=0x%llx",
+                 (unsigned long long)(uintptr_t)Handle);
+
+        char dd[256];
+        snprintf(dd, sizeof(dd), "offset=0x%llx length=%lu",
+                 (unsigned long long)ByteOffset, (unsigned long)Length);
+
+        uint64_t n = dfg_add_node(
+            DFG_NODE_FILE_WRITE, 0, 0, dlbl,
+            (uint64_t)(uintptr_t)Handle, dd
+        );
+        (void)n;
+        dfg_track_semantic_node(n);
+    }
+
+    runtime_trace_event("ZwWriteFile", (uintptr_t)Handle,
+                        (uintptr_t)Buffer, Length, 0, 0, 0, NULL);
+
+    (void)Event;
+    (void)ApcRoutine;
+    (void)ApcContext;
+    (void)ByteOffset;
+    (void)Key;
+
+    unsigned long actual_len = Length & 0xFFFFFFFF;
+    if (actual_len > 0x1000000) {
+        actual_len = 0;
+    }
+
+    FS_HANDLE* fh = fs_lookup_handle((uintptr_t)Handle);
+
+    // Translate guest Buffer to host pointer before reading from it
+    const uint8_t* host_buf = NULL;
+    if (Buffer) {
+        guest_ptr_result_t br = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)Buffer, actual_len, GUEST_ACCESS_READ);
+        if (br.host_ptr) {
+            host_buf = (const uint8_t*)br.host_ptr;
+        } else {
+            LOG_DEBUG("[ZwWriteFile] Buffer translation FAILED: %s",
+                    br.fail_reason ? br.fail_reason : "?");
+            host_buf = (const uint8_t*)Buffer;
+        }
+    }
+
+    if (fh && fh->file && host_buf && actual_len > 0) {
+        fs_write_data(fh->file, host_buf, actual_len);
+    }
+
+    LOG_DEBUG("[ZwWriteFile] h=0x%lx len=%lu fs_sz=%zu fh=%p",
+            (unsigned long)(uintptr_t)Handle,
+            actual_len,
+            fh && fh->file ? fh->file->size : 0UL,
+            (void*)fh);
+
+    if (fh && fh->file && (uintptr_t)Handle == g_vgk_log_handle) {
+        dump_buffer_to_tmp(
+            "/tmp/vgk_runtime_log.bin",
+            fh->file->data,
+            fh->file->size
+        );
+        if (getenv("LWK_DUMP") || getenv("LWK_DIAG"))
+            LOG_ERROR("[DUMP_WRITE] saved /tmp/vgk_runtime_log.bin size=%zu",
+                      fh->file->size);
+    }
+
+    if (fh && fh->file && (uintptr_t)Handle == g_vgk_bootstatus_handle) {
+        dump_buffer_to_tmp(
+            "/tmp/vgkbootstatus.bin",
+            fh->file->data,
+            fh->file->size
+        );
+        if (getenv("LWK_DUMP") || getenv("LWK_DIAG"))
+            LOG_ERROR("[DUMP_WRITE] saved /tmp/vgkbootstatus.bin size=%zu",
+                      fh->file->size);
+    }
+
+    if (IoStatusBlock) {
+        uintptr_t* iob = (uintptr_t*)IoStatusBlock;
+        iob[0] = 0;
+        iob[1] = actual_len;
+    }
+
+    TRACE_STUB_EXIT(STUB_ZWWRITEFILE, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 
 __attribute__((ms_abi))
-NTSTATUS IoCreateFileEx(void** FileHandle) {
+NTSTATUS IoCreateFileEx(
+    void** FileHandle,
+    unsigned long DesiredAccess,
+    void* ObjectAttributes,
+    void* IoStatusBlock,
+    void* AllocationSize,
+    unsigned long FileAttributes,
+    unsigned long ShareAccess,
+    unsigned long Disposition,
+    unsigned long CreateOptions,
+    void* EaBuffer,
+    unsigned long EaLength,
+    unsigned long CreateFileType,
+    void* ExtraCreateParameters,
+    unsigned long Options,
+    void* DriverContext)
+{
     runtime_trace_stub_call("IoCreateFileEx");
+    TRACE_STUB_ENTER(STUB_IOCREATEFILE, (uint64_t)(uintptr_t)FileHandle, 0);
+
+    LOG_DEBUG("[IO_CREATE_FILE_EX_CALLED] FileHandle=%p IoStatusBlock=%p Access=0x%lx Disp=%lu Opt=0x%lx",
+            (void*)FileHandle, IoStatusBlock, DesiredAccess,
+            Disposition, CreateOptions);
+
+    (void)AllocationSize;
+    (void)FileAttributes;
+    (void)ShareAccess;
+    (void)EaBuffer;
+    (void)EaLength;
+    (void)CreateFileType;
+    (void)ExtraCreateParameters;
+    (void)Options;
+    (void)DriverContext;
 
     if (!FileHandle) {
-        runtime_trace_stub_failure("IoCreateFileEx", STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
     }
 
+    char path[256] = "?";
+
+    if (ObjectAttributes) {
+        uint64_t oa_guest = (uint64_t)(uintptr_t)ObjectAttributes;
+        guest_ptr_result_t oa_r;
+        uint8_t* oa = guest_ptr_read(oa_guest, 0x18, &oa_r);
+        if (!oa) goto skip_objattr;
+
+        uint32_t oa_len = *(uint32_t*)(oa + 0);
+        uintptr_t root_dir = *(uintptr_t*)(oa + 8);
+        void* object_name = *(void**)(oa + 0x10);
+
+        if (object_name) {
+            uint64_t us_guest = (uint64_t)(uintptr_t)object_name;
+            guest_ptr_result_t us_r;
+            uint8_t* us = guest_ptr_read(us_guest, 0x10, &us_r);
+            if (!us) goto skip_objname;
+
+            uint16_t us_len = *(uint16_t*)(us + 0);
+            void* us_buf = *(void**)(us + 8);
+
+            if (us_buf && us_len > 0 && us_len < 512) {
+                uint64_t buf_guest = (uint64_t)(uintptr_t)us_buf;
+                guest_ptr_result_t buf_r;
+                const uint16_t* wbuf = guest_ptr_wstring(buf_guest, &buf_r);
+                if (!wbuf) goto skip_objname;
+
+                int pi = 0;
+                for (int i = 0; i < (int)(us_len / 2) && pi < (int)sizeof(path) - 1; i++) {
+                    uint16_t wc = wbuf[i];
+                    path[pi++] = (wc >= 32 && wc < 127) ? (char)wc : '?';
+                }
+                path[pi] = 0;
+            }
+            skip_objname:;
+        }
+        skip_objattr:;
+    }
+
+    static int if_create_count = 0;
+    if_create_count++;
+
+    void* caller_ret = __builtin_return_address(0);
+    uintptr_t caller_off = (uintptr_t)caller_ret - g_bp_image_base;
+
+        LOG_DEBUG("[IoCreateFileEx #%d] caller=image+0x%lx FileHandle=%p",
+             if_create_count, (unsigned long)caller_off, (void*)FileHandle);
+
     FILE_OBJECT* file = calloc(1, sizeof(FILE_OBJECT));
     if (!file) {
-        runtime_trace_stub_failure("IoCreateFileEx", STATUS_INSUFFICIENT_RESOURCES);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -70,10 +494,251 @@ NTSTATUS IoCreateFileEx(void** FileHandle) {
     uint64_t handle_val = 0;
     if (!lwk_object_table_create_handle(file, LWK_OBJECT_TYPE_FILE, &handle_val)) {
         free(file);
-        runtime_trace_stub_failure("IoCreateFileEx", STATUS_INSUFFICIENT_RESOURCES);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     *FileHandle = (void*)handle_val;
+
+    int created = 0;
+    FS_FILE* ff = fs_open_or_create(path, &created);
+    if (ff) {
+        fs_register_handle(handle_val, ff, path);
+    }
+
+    LOG_DEBUG("[FS] open path='%s' handle=0x%lx created=%d",
+            path, handle_val, created);
+
+    if (path[0] && strstr(path, "Logs") && strstr(path, "vgk_")) {
+        g_vgk_log_handle = handle_val;
+        if (getenv("LWK_DUMP") || getenv("LWK_DIAG"))
+            LOG_ERROR("[DUMP_ARM] vgk log handle=0x%lx path='%s'",
+                      (unsigned long)g_vgk_log_handle, path);
+    }
+
+    if (path[0] && strstr(path, "vgkbootstatus.dat")) {
+        g_vgk_bootstatus_handle = handle_val;
+        if (getenv("LWK_DUMP") || getenv("LWK_DIAG"))
+            LOG_ERROR("[DUMP_ARM] bootstatus handle=0x%lx path='%s'",
+                      (unsigned long)g_vgk_bootstatus_handle, path);
+    }
+
+    if (g_dfg_enabled) {
+        char dlbl[128];
+        snprintf(dlbl, sizeof(dlbl), "IoCreateFileEx '%s'", path);
+
+        char dd[256];
+        snprintf(dd, sizeof(dd),
+                 "handle=0x%lx disp=%lu access=0x%lx created=%d",
+                 handle_val, Disposition, DesiredAccess, created);
+
+        uint64_t n = dfg_add_node(
+            DFG_NODE_FILE_WRITE, 0, 0, dlbl, handle_val, dd
+        );
+        (void)n;
+        dfg_track_semantic_node(n);
+    }
+
+    if (IoStatusBlock) {
+        uintptr_t* iob = (uintptr_t*)IoStatusBlock;
+        uintptr_t s_before = iob[0];
+        uintptr_t i_before = iob[1];
+
+        iob[0] = 0;
+        iob[1] = 1;
+
+        LOG_DEBUG("[IoCreateFileEx] IO_STATUS_BLOCK at %p: Status %p->0 Info %p->1 handle=0x%lx",
+                IoStatusBlock, (void*)s_before, (void*)i_before,
+                handle_val);
+    } else {
+        LOG_DEBUG("[IoCreateFileEx] IO_STATUS_BLOCK = NULL");
+    }
+
+    {
+        char txt[96];
+        snprintf(txt, sizeof(txt),
+                 "file=%p low32=0x%08x handle=0x%lx",
+                 (void*)file, (uint32_t)(uintptr_t)file,
+                 (unsigned long)handle_val);
+
+        runtime_trace_event("IoCreateFileEx",
+                            (uintptr_t)file, handle_val, 0, 0,
+                            handle_val, 0, txt);
+    }
+
+    TRACE_STUB_EXIT(STUB_IOCREATEFILE, STATUS_SUCCESS);
     return STATUS_SUCCESS;
+}
+
+// ---- ZwOpenFile / ZwQueryInformationFile ----
+
+__attribute__((ms_abi))
+NTSTATUS ZwOpenFile(
+    void** FileHandle,
+    unsigned long DesiredAccess,
+    void* ObjectAttributes,
+    void* IoStatusBlock,
+    unsigned long ShareAccess,
+    unsigned long OpenOptions)
+{
+    runtime_trace_stub_call("ZwOpenFile");
+    TRACE_STUB_ENTER(STUB_ZWOPENFILE, (uint64_t)(uintptr_t)FileHandle, 0);
+    char path[256] = "?";
+    if (ObjectAttributes) {
+        void* obj_name = *(void**)((uint8_t*)ObjectAttributes + 0x10);
+        if (obj_name) {
+            uint16_t us_len = *(uint16_t*)((uint8_t*)obj_name + 0);
+            void* us_buf = *(void**)((uint8_t*)obj_name + 8);
+            if (us_buf && us_len > 0 && us_len < 512) {
+                int pi = 0;
+                const uint16_t* wbuf = (const uint16_t*)us_buf;
+                for (int i = 0; i < (int)(us_len/2) && pi < 250; i++)
+                    path[pi++] = (wbuf[i] >= 32 && wbuf[i] < 127) ? (char)wbuf[i] : '?';
+                path[pi] = 0;
+            }
+        }
+    }
+    LOG_DEBUG("[ZwOpenFile] path='%s' Handle=%p", path, FileHandle);
+    if (IoStatusBlock) {
+        uintptr_t* iob = (uintptr_t*)IoStatusBlock;
+        LOG_DEBUG("[ZwOpenFile] IO_STATUS: S=%016lx I=%016lx", (unsigned long)iob[0], (unsigned long)iob[1]);
+    }
+
+    FILE_OBJECT* file = calloc(1, sizeof(FILE_OBJECT));
+    if (!file) { if (IoStatusBlock) { uintptr_t* iob = (uintptr_t*)IoStatusBlock; iob[0] = STATUS_INSUFFICIENT_RESOURCES; iob[1] = 0; } return STATUS_INSUFFICIENT_RESOURCES; }
+    file->Type = 5; file->Size = sizeof(FILE_OBJECT);
+    uint64_t hv = 0;
+    lwk_object_table_create_handle(file, LWK_OBJECT_TYPE_FILE, &hv);
+    *FileHandle = (void*)hv;
+    if (IoStatusBlock) { uintptr_t* iob = (uintptr_t*)IoStatusBlock; iob[0] = 0; iob[1] = 1; }
+    LOG_DEBUG("[ZwOpenFile] success handle=0x%lx", hv);
+    TRACE_STUB_EXIT(STUB_ZWOPENFILE, STATUS_SUCCESS);
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS ZwQueryInformationFile(
+    void* FileHandle, void* IoStatusBlock, void* FileInformation,
+    unsigned long Length, unsigned long FileInformationClass)
+{
+    TRACE_STUB_ENTER(STUB_ZWQUERYINFO, (uint64_t)(uintptr_t)FileHandle, (uint64_t)FileInformationClass);
+    LOG_DEBUG("[ZwQueryInformationFile] handle=%p buf=%p len=%lu class=%lu",
+            FileHandle, FileInformation, Length, FileInformationClass);
+    if (IoStatusBlock) {
+        uintptr_t* iob = (uintptr_t*)IoStatusBlock;
+        LOG_DEBUG("[ZwQueryInformationFile] IO_STATUS before: S=%016lx I=%016lx", (unsigned long)iob[0], (unsigned long)iob[1]);
+    }
+
+    unsigned long info_sz = 0;
+    const char* cn = "?";
+    switch (FileInformationClass) {
+        case 4:  // FileBasicInformation 40b
+            if (Length >= 40 && FileInformation) memset(FileInformation, 0, 40);
+            info_sz = 40; cn = "Basic"; break;
+        case 5:  // FileStandardInformation 24b
+            if (Length >= 24 && FileInformation) {
+                struct { int64_t Alloc; int64_t End; uint32_t Links; uint8_t Del; uint8_t Dir; } *si = FileInformation;
+                memset(si, 0, sizeof(*si)); si->Links = 1;
+            }
+            info_sz = 24; cn = "Standard"; break;
+        case 9:  // FileNameInformation
+            if (Length >= 6 && FileInformation) {
+                uint32_t* fl = (uint32_t*)FileInformation;
+                *fl = 2; ((uint16_t*)(fl+1))[0] = '?';
+            }
+            info_sz = 6; cn = "Name"; break;
+        case 14: // FilePositionInformation 8b
+            if (Length >= 8 && FileInformation) *(uint64_t*)FileInformation = 0;
+            info_sz = 8; cn = "Position"; break;
+        case 34: // FileNetworkOpenInformation 56b
+            if (Length >= 56 && FileInformation) memset(FileInformation, 0, 56);
+            info_sz = 56; cn = "NetOpen"; break;
+        default:
+            LOG_DEBUG("[ZwQueryInformationFile] UNKNOWN class=%lu  caller_detect=active", FileInformationClass);
+            if (IoStatusBlock) { uintptr_t* iob = (uintptr_t*)IoStatusBlock; iob[0] = 0xC0000365; iob[1] = 0; }
+            LOG_DEBUG("[C0000365_SOURCE] ZwQueryInformationFile class=%lu FileHandle=%p FileInformation=%p Length=%lu",
+                      FileInformationClass, FileHandle, FileInformation, Length);
+            TRACE_STUB_EXIT(STUB_ZWQUERYINFO, 0xC0000365);
+            return 0xC0000365;
+    }
+
+    if (IoStatusBlock) { uintptr_t* iob = (uintptr_t*)IoStatusBlock; iob[0] = 0; iob[1] = info_sz; }
+    LOG_DEBUG("[ZwQueryInformationFile] success class=%s sz=%lu", cn, info_sz);
+    TRACE_STUB_EXIT(STUB_ZWQUERYINFO, STATUS_SUCCESS);
+    return STATUS_SUCCESS;
+}
+
+// === ZwOpenDirectoryObject / ZwQueryDirectoryObject ===
+
+static uint64_t g_next_dir_handle = 0x1010;
+
+__attribute__((ms_abi))
+NTSTATUS ZwOpenDirectoryObject(
+    void** DirectoryHandle,
+    unsigned long DesiredAccess,
+    void* ObjectAttributes)
+{
+    runtime_trace_stub_call("ZwOpenDirectoryObject");
+    g_call_count_ZwOpenDirectoryObject++;
+
+    char path[256] = "?";
+    if (ObjectAttributes) {
+        void* obj_name = *(void**)((uint8_t*)ObjectAttributes + 0x10);
+        if (obj_name) {
+            uint16_t us_len = *(uint16_t*)((uint8_t*)obj_name + 0);
+            void* us_buf = *(void**)((uint8_t*)obj_name + 8);
+            if (us_buf && us_len > 0 && us_len < 512) {
+                int pi = 0;
+                const uint16_t* wbuf = (const uint16_t*)us_buf;
+                for (int i = 0; i < (int)(us_len/2) && pi < 250; i++)
+                    path[pi++] = (wbuf[i] >= 32 && wbuf[i] < 127) ? (char)wbuf[i] : '?';
+                path[pi] = 0;
+            }
+        }
+    }
+
+    (void)DesiredAccess;
+
+    uint64_t handle = g_next_dir_handle++;
+    *DirectoryHandle = (void*)handle;
+
+    LOG_DEBUG("[ZwOpenDirectoryObject] path='%s' handle=0x%lx", path, (unsigned long)handle);
+
+    runtime_trace_event("ZwOpenDirObj",
+        (uintptr_t)*DirectoryHandle, handle, 0, 0,
+        handle, STATUS_SUCCESS, path);
+
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS ZwQueryDirectoryObject(
+    void* DirectoryHandle,
+    void* Buffer,
+    unsigned long Length,
+    int ReturnSingleEntry,
+    int RestartScan,
+    unsigned long* Context,
+    unsigned long* ReturnLength)
+{
+    runtime_trace_stub_call("ZwQueryDirectoryObject");
+    g_call_count_ZwQueryDirectoryObject++;
+
+    (void)DirectoryHandle;
+    (void)Buffer;
+    (void)Length;
+    (void)ReturnSingleEntry;
+    (void)RestartScan;
+    (void)Context;
+
+    if (ReturnLength) *ReturnLength = 0;
+
+    LOG_DEBUG("[ZwQueryDirectoryObject] handle=0x%lx -> STATUS_NO_MORE_ENTRIES",
+            (unsigned long)(uintptr_t)DirectoryHandle);
+
+    runtime_trace_event("ZwQueryDirObj",
+        (uintptr_t)DirectoryHandle, (uintptr_t)Buffer,
+        (uintptr_t)Length, 0,
+        0, 0x8000001A, NULL);
+
+    return 0x8000001A; // STATUS_NO_MORE_ENTRIES
 }

@@ -1,11 +1,164 @@
 #include "nt/ntcrt_stubs.h"
+#include "nt/runtime_event_trace.h"
+#include "nt/guest_ptr.h"
+#include "nt/trace_ring.h"
 #include "driver/log.h"
-#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include "trace/trace_dfg.h"
+#include <stdarg.h>
+
+extern int g_dfg_enabled;
+extern void* pool_kernel_translate(void* addr);
+
+static const char* classify_arg(uintptr_t v) {
+    if (v == 0) return "ZERO";
+    if (v < 0x1000) return "SMALL_INT";
+    if (v >= 0x700000000000ULL && v < 0x708000000000ULL) return "POOL_PTR";
+    if (v >= 0xFFFF800000000000ULL && v < 0xFFFF810000000000ULL) return "POOL_PTR(legacy)";
+    if (v >= 0xFFFFF78000000000ULL && v < 0xFFFFF78000001000ULL) return "KUSER_PTR";
+    if (v >= 0x7F0000000000ULL && v < 0x800000000000ULL) return "STACK_PTR";
+    if (v >= 0x560000000000ULL && v < 0x570000000000ULL) return "HOST_PTR";
+    if (v >= 0x140000000ULL && v < 0x170000000ULL) return "IMAGE_PTR";
+    if (v < 0x10000) return "SMALL_INT";
+    if (v > 0x10000 && v < 0x800000000000ULL) return "USER_PTR";
+    if (v > 0x800000000000ULL) return "KERNEL_OR_ENC";
+    return "GARBAGE";
+}
+
+// Returns 1 if the pointer looks like a Windows VA that is NOT a valid host pointer.
+// Safe host pointers: IMAGE_PTR range (0x140000000+), HOST_PTR range, STACK_PTR range.
+// Unsafe: USER_PTR (0x10000 - 0x7FFFFFFFFFFF), KERNEL_OR_ENC, GARBAGE, SMALL_INT.
+static int is_foreign_ptr(uintptr_t p) {
+    const char* cls = classify_arg(p);
+    // These are safe: they exist in the host process address space
+    if (p >= 0x700000000000ULL && p < 0x708000000000ULL) return 0;  // POOL_PTR (mapped)
+    if (p >= 0x140000000ULL && p < 0x170000000ULL) return 0;  // IMAGE_PTR
+    if (p >= 0x560000000000ULL && p < 0x570000000000ULL) return 0;  // HOST_PTR (approx)
+    if (p >= 0x7F0000000000ULL && p < 0x800000000000ULL) return 0;  // STACK_PTR
+    if (p == 0) return 1;
+    if (p < 0x10000) return 1;
+    // Kernel pool addresses (0xFFFF8000xxxxxxxx) are not host pointers
+    if (p >= 0xFFFF800000000000ULL && p < 0xFFFFFF0000000000ULL) return 1;
+    // Reject anything that looks like a truncated Windows user address
+    if (p < 0x800000000000ULL && p > 0x10000) return 1;
+    return 0;  // default: allow
+}
+
+// Translate a guest pointer to host pointer (kernel pool -> host backing)
+// Primary: use the centralized guest_ptr layer. Fallback: pool_kernel_translate.
+extern void* pool_kernel_translate(void* addr);
+
+static inline const char* safe_str_ptr(const char* p) {
+    if (!p) return NULL;
+    uint64_t gp = (uint64_t)(uintptr_t)p;
+    guest_ptr_result_t gr = runtime_guest_to_host(gp, GUEST_STRING_MAX_BOUND, GUEST_ACCESS_STRING);
+    if (gr.host_ptr && gr.exact) {
+        if (gr.region == GUEST_REGION_STACK) {
+            guest_ptr_detect_host_leak(gp, "safe_str_ptr(stack pass-through)");
+        }
+        return (const char*)gr.host_ptr;
+    }
+    // Fallback to old translator for non-exact matches
+    void* translated = pool_kernel_translate((void*)p);
+    if (translated != (void*)p) {
+        return (const char*)translated;
+    }
+    // If raw fallback is allowed, pass through raw (legacy)
+    if (guest_ptr_allow_raw_fallback()) {
+        return p;
+    }
+    // Hard fail
+    LOG_WARN("[safe_str_ptr] translation failed: ptr=%p region=%s reason=%s",
+             p, gr.region_name, gr.fail_reason ? gr.fail_reason : "?");
+    guest_ptr_detect_host_leak(gp, "safe_str_ptr");
+    return NULL;
+}
+
+static inline const uint16_t* safe_wstr_ptr(const uint16_t* p) {
+    if (!p) return NULL;
+    uint64_t gp = (uint64_t)(uintptr_t)p;
+    guest_ptr_result_t gr = runtime_guest_to_host(gp, GUEST_STRING_MAX_BOUND, GUEST_ACCESS_WSTRING);
+    if (gr.host_ptr && gr.exact) {
+        return (const uint16_t*)gr.host_ptr;
+    }
+    void* translated = pool_kernel_translate((void*)p);
+    if (translated != (void*)p) {
+        return (const uint16_t*)translated;
+    }
+    if (guest_ptr_allow_raw_fallback()) {
+        return p;
+    }
+    LOG_WARN("[safe_wstr_ptr] translation failed: ptr=%p region=%s reason=%s",
+             p, gr.region_name, gr.fail_reason ? gr.fail_reason : "?");
+    guest_ptr_detect_host_leak(gp, "safe_wstr_ptr");
+    return NULL;
+}
 
 #define RUNTIME_FORMAT_MAX 4096
 #define RUNTIME_OUTPUT_MAX 8192
+
+typedef uint16_t WCHAR16;
+typedef __builtin_ms_va_list ms_va_list;
+
+// ---- WCHAR16 minimal helpers (no libc wide functions) ----
+
+static void w16_format_preview(const WCHAR16* fmt, char* out, size_t out_cap) {
+    size_t i = 0;
+    if (!out || out_cap == 0) return;
+    if (!fmt) { strcpy(out, "<null>"); return; }
+    // Diagnostic: detect truncated/host pointers used as format strings
+    {
+        uintptr_t fp = (uintptr_t)fmt;
+        if (fp > 0 && fp < 0x800000000000ULL) {
+            LOG_WARN("[STRING_ARG_TRUNC?] w16_format_preview fmt=%p class=%s low32=0x%08x",
+                     (void*)fp, classify_arg(fp), (uint32_t)fp);
+        }
+    }
+    while (fmt[i] && i + 1 < out_cap) {
+        uint16_t ch = fmt[i];
+        out[i] = (ch >= 0x20 && ch <= 0x7e) ? (char)ch : '?';
+        i++;
+    }
+    out[i] = 0;
+}
+
+static int w16_putc(WCHAR16* out, size_t cap, size_t* pos, char c) {
+    if (!out || !pos || cap == 0) return -1;
+    if (*pos + 1 >= cap) { out[cap - 1] = 0; return -1; }
+    out[*pos] = (WCHAR16)(unsigned char)c;
+    (*pos)++;
+    out[*pos] = 0;
+    return 0;
+}
+
+static int w16_put_ascii(WCHAR16* out, size_t cap, size_t* pos, const char* s) {
+    if (!s) s = "(null)";
+    while (*s) { if (w16_putc(out, cap, pos, *s++) != 0) return -1; }
+    return 0;
+}
+
+static int w16_put_uint(WCHAR16* out, size_t cap, size_t* pos,
+                        unsigned long long value, int base, int width,
+                        int zero_pad, int uppercase) {
+    char fmt[16], tmp[64];
+    if (base == 16)
+        snprintf(fmt, sizeof(fmt), "%%%s%d%s", zero_pad ? "0" : "", width, uppercase ? "llX" : "llx");
+    else
+        snprintf(fmt, sizeof(fmt), "%%%s%dllu", zero_pad ? "0" : "", width);
+    snprintf(tmp, sizeof(tmp), fmt, value);
+    return w16_put_ascii(out, cap, pos, tmp);
+}
+
+static int w16_put_int(WCHAR16* out, size_t cap, size_t* pos,
+                       long long value, int width, int zero_pad) {
+    char fmt[16], tmp[64];
+    snprintf(fmt, sizeof(fmt), "%%%s%dlld", zero_pad ? "0" : "", width);
+    snprintf(tmp, sizeof(tmp), fmt, value);
+    return w16_put_ascii(out, cap, pos, tmp);
+}
+
+// ---- Existing utf16 helpers ----
 
 static size_t utf16_strnlen(const uint16_t* s, size_t max) {
     size_t n = 0;
@@ -99,9 +252,97 @@ int wcscat_s(uint16_t* dst, size_t dst_count, const uint16_t* src) {
     return 0;
 }
 
+// === Narrow-char minimal formatter (no libc) ===
+
+static int char_putc(char* out, size_t cap, size_t* pos, char c) {
+    if (!out || !pos || cap == 0) return -1;
+    if (*pos + 1 >= cap) { out[cap - 1] = 0; return -1; }
+    out[*pos] = c; (*pos)++; out[*pos] = 0;
+    return 0;
+}
+
+static int char_put_str(char* out, size_t cap, size_t* pos, const char* s) {
+    if (!s) s = "(null)";
+    uintptr_t sp = (uintptr_t)s;
+    if (sp > 0x10000 && sp != (uintptr_t)(ptrdiff_t)"(null)") {
+        guest_ptr_result_t gr = runtime_guest_to_host(sp, GUEST_STRING_MAX_BOUND, GUEST_ACCESS_STRING);
+        int safe = (gr.exact && (gr.region == GUEST_REGION_POOL ||
+                                  gr.region == GUEST_REGION_STACK ||
+                                  gr.region == GUEST_REGION_IMAGE));
+        if (!safe) {
+            LOG_WARN("[BAD_STR_ARG] char_vformat %%s ptr=%p class=%s region=%s",
+                     (void*)sp, classify_arg(sp), gr.region_name);
+            s = "<bad-str>";
+        }
+    }
+    while (*s) { if (char_putc(out, cap, pos, *s++) != 0) return -1; }
+    return 0;
+}
+
+static int char_put_uint(char* out, size_t cap, size_t* pos,
+                         unsigned long long v, int base, int w, int zp, int up) {
+    char t[64]; int i = 0;
+    if (v == 0) t[i++] = '0';
+    else for (; v; v /= (unsigned)base) {
+        unsigned d = (unsigned)(v % (unsigned)base);
+        t[i++] = (char)(d < 10 ? '0' + d : (up ? 'A' : 'a') + d - 10);
+    }
+    while (i < w) t[i++] = zp ? '0' : ' ';
+    for (int j = i - 1; j >= 0; j--) if (char_putc(out, cap, pos, t[j]) != 0) return -1;
+    return 0;
+}
+
+static int char_put_int(char* out, size_t cap, size_t* pos, long long v, int w, int zp) {
+    if (v < 0) { if (char_putc(out, cap, pos, '-') != 0) return -1; v = -v; }
+    return char_put_uint(out, cap, pos, (unsigned long long)v, 10, w, zp, 0);
+}
+
+static int char_vformat_minimal(char* b, size_t sz, const char* f, ms_va_list a) {
+    size_t p = 0;
+    if (!b || !sz) return -1; b[0] = 0; if (!f) return -1;
+    while (*f && p + 1 < sz) {
+        if (*f != '%') { if (char_putc(b, sz, &p, *f++) != 0) return -1; continue; }
+        f++;
+        int zp = 0, w = 0, ll = 0, l = 0, h = 0;
+        if (*f == '0') { zp = 1; f++; }
+        while (*f >= '0' && *f <= '9') { w = w * 10 + (*f - '0'); f++; }
+        if (*f == 'l') { l = 1; f++; if (*f == 'l') { ll = 1; l = 0; f++; } }
+        if (*f == 'h') { h = 1; f++; }
+        char s = *f++;
+        if (s == '%') { char_putc(b, sz, &p, '%'); continue; }
+        if (s == 's') { char_put_str(b, sz, &p, __builtin_va_arg(a, const char*)); continue; }
+        if (s == 'p') { char_put_uint(b, sz, &p, (uintptr_t)__builtin_va_arg(a, void*), 16, 0, 0, 0); continue; }
+        if (s == 'c') { char_putc(b, sz, &p, (char)__builtin_va_arg(a, int)); continue; }
+        unsigned long long v = h ? (unsigned short)__builtin_va_arg(a, unsigned)
+                              : ll ? __builtin_va_arg(a, unsigned long long)
+                              : l  ? __builtin_va_arg(a, unsigned long)
+                              :       __builtin_va_arg(a, unsigned);
+        if (s == 'd' || s == 'i') char_put_int(b, sz, &p, (long long)v, w, zp);
+        else char_put_uint(b, sz, &p, v, s == 'x' || s == 'X' ? 16 : 10, w, zp, s == 'X');
+    }
+    b[p] = 0; return (int)p;
+}
+
+// === _snprintf_s ===
+
+__attribute__((ms_abi))
 int _snprintf_s(char* buffer, size_t sizeOfBuffer, size_t count, const char* format, ...) {
     if (!buffer || sizeOfBuffer == 0) return 22;
     if (!format) return 22;
+
+    // Diagnostic: detect truncated/host pointers
+    {
+        uintptr_t bp = (uintptr_t)buffer;
+        uintptr_t fp = (uintptr_t)format;
+        if (fp > 0 && fp < 0x800000000000ULL && fp > 0x10000) {
+            LOG_WARN("[STRING_ARG_TRUNC?] _snprintf_s fmt=%p class=%s low32=0x%08x",
+                     (void*)fp, classify_arg(fp), (uint32_t)fp);
+        }
+        if (bp > 0 && bp < 0x800000000000ULL && bp > 0x10000) {
+            LOG_WARN("[STRING_ARG_TRUNC?] _snprintf_s buf=%p class=%s low32=0x%08x",
+                     (void*)bp, classify_arg(bp), (uint32_t)bp);
+        }
+    }
 
     size_t limit;
     int allow_truncate = 0;
@@ -115,10 +356,10 @@ int _snprintf_s(char* buffer, size_t sizeOfBuffer, size_t count, const char* for
         limit = sizeOfBuffer;
     }
 
-    va_list args;
-    va_start(args, format);
-    int written = vsnprintf(buffer, limit, format, args);
-    va_end(args);
+    ms_va_list args;
+    __builtin_ms_va_start(args, format);
+    int written = char_vformat_minimal(buffer, limit, format, args);
+    __builtin_ms_va_end(args);
 
     buffer[sizeOfBuffer - 1] = '\0';
 
@@ -134,6 +375,19 @@ int vsprintf_s(char* buffer, size_t sizeOfBuffer, const char* format, va_list ar
     if (!buffer || sizeOfBuffer == 0) return 22;
     if (!format) return 22;
 
+    {
+        uintptr_t bp = (uintptr_t)buffer;
+        uintptr_t fp = (uintptr_t)format;
+        if (fp > 0 && fp < 0x800000000000ULL && fp > 0x10000) {
+            LOG_WARN("[STRING_ARG_TRUNC?] vsprintf_s fmt=%p class=%s low32=0x%08x",
+                     (void*)fp, classify_arg(fp), (uint32_t)fp);
+        }
+        if (bp > 0 && bp < 0x800000000000ULL && bp > 0x10000) {
+            LOG_WARN("[STRING_ARG_TRUNC?] vsprintf_s buf=%p class=%s low32=0x%08x",
+                     (void*)bp, classify_arg(bp), (uint32_t)bp);
+        }
+    }
+
     int written = vsnprintf(buffer, sizeOfBuffer, format, args);
 
     buffer[sizeOfBuffer - 1] = '\0';
@@ -145,32 +399,229 @@ int vsprintf_s(char* buffer, size_t sizeOfBuffer, const char* format, va_list ar
     return written >= 0 ? written : 34;
 }
 
-__attribute__((ms_abi))
-int vswprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, va_list args) {
-    (void)format;
-    (void)args;
+// ---- WCHAR16 minimal format parser ----
 
-    if (!buffer || sizeOfBuffer == 0) return 22;
+static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
+                               const WCHAR16* format, ms_va_list args) {
+    size_t pos = 0;
+    if (!buffer || sizeOfBuffer == 0) return -1;
     buffer[0] = 0;
-    return 0;
+    if (!format) return -1;
+
+    size_t i = 0;
+    while (format[i] != 0) {
+        uint16_t ch = format[i];
+        if (ch != '%') {
+            if (ch <= 0x7f) { w16_putc(buffer, sizeOfBuffer, &pos, (char)ch); }
+            else {
+                if (pos + 1 >= sizeOfBuffer) { buffer[sizeOfBuffer - 1] = 0; return -1; }
+                buffer[pos++] = ch; buffer[pos] = 0;
+            }
+            i++; continue;
+        }
+        i++;
+        if (format[i] == '%') { w16_putc(buffer, sizeOfBuffer, &pos, '%'); i++; continue; }
+
+        int zero_pad = 0, width = 0, length_h = 0, length_l = 0, length_ll = 0;
+        if (format[i] == '0') { zero_pad = 1; i++; }
+        while (format[i] >= '0' && format[i] <= '9') { width = width * 10 + (format[i] - '0'); i++; }
+        if (format[i] == 'h') { length_h = 1; i++; }
+        else if (format[i] == 'l') { i++; if (format[i] == 'l') { length_ll = 1; i++; } else { length_l = 1; } }
+        // Windows %I64 / %I32 length modifiers
+        else if (format[i] == 'I') { i++; if (format[i] == '6' && format[i+1] == '4') { length_ll = 1; i += 2; } else if (format[i] == '3' && format[i+1] == '2') { length_l = 1; i += 2; } }
+
+        uint16_t spec = format[i];
+        if (spec == 0) break;
+        i++;
+
+        switch (spec) {
+            case 'u': case 'd': case 'i': case 'x': case 'X': {
+                unsigned long long v;
+                if (length_h)      v = (unsigned long long)(unsigned short)__builtin_va_arg(args, unsigned int);
+                else if (length_ll) v = __builtin_va_arg(args, unsigned long long);
+                else if (length_l)  v = __builtin_va_arg(args, unsigned long);
+                else                v = __builtin_va_arg(args, unsigned int);
+
+                if (spec == 'd' || spec == 'i') {
+                    if (w16_put_int(buffer, sizeOfBuffer, &pos, (long long)v, width, zero_pad) != 0)
+                        return -1;
+                } else {
+                    int base = (spec == 'x' || spec == 'X') ? 16 : 10;
+                    if (w16_put_uint(buffer, sizeOfBuffer, &pos, v, base, width, zero_pad, spec == 'X') != 0)
+                        return -1;
+                }
+                break;
+            }
+            case 's': {
+                const WCHAR16* s = __builtin_va_arg(args, const WCHAR16*);
+                if (!s) s = (const WCHAR16*)L"(null)";
+                {
+                    uintptr_t sp = (uintptr_t)s;
+                    if (sp != (uintptr_t)L"(null)" && sp > 0x10000) {
+                        guest_ptr_result_t gr = runtime_guest_to_host(sp, GUEST_STRING_MAX_BOUND, GUEST_ACCESS_WSTRING);
+                        int safe = (gr.exact && (gr.region == GUEST_REGION_POOL ||
+                                                  gr.region == GUEST_REGION_STACK ||
+                                                  gr.region == GUEST_REGION_IMAGE));
+                        if (!safe) {
+                            void* caller = __builtin_return_address(0);
+                            TRACE_BAD_PTR(s, (uint32_t)gr.region);
+                            LOG_WARN("[BAD_STR_ARG] w16_vformat %%s ptr=%p class=%s region=%s reason=%s caller=%p",
+                                     (void*)sp, classify_arg(sp),
+                                     gr.region_name,
+                                     gr.fail_reason ? gr.fail_reason : "?",
+                                     caller);
+                            const char* bad = "<bad-str>";
+                            while (*bad) {
+                                if (pos + 1 >= sizeOfBuffer) { buffer[sizeOfBuffer - 1] = 0; return -1; }
+                                buffer[pos++] = (WCHAR16)*bad++; buffer[pos] = 0;
+                            }
+                            break;
+                        }
+                    }
+                }
+                while (*s) {
+                    if (pos + 1 >= sizeOfBuffer) { buffer[sizeOfBuffer - 1] = 0; return -1; }
+                    buffer[pos++] = *s++; buffer[pos] = 0;
+                }
+                break;
+            }
+            case 'S': {
+                const char* s = __builtin_va_arg(args, const char*);
+                {
+                    uintptr_t sp = (uintptr_t)s;
+                    if (sp > 0x10000) {
+                        guest_ptr_result_t gr = runtime_guest_to_host(sp, GUEST_STRING_MAX_BOUND, GUEST_ACCESS_STRING);
+                        int safe = (gr.exact && (gr.region == GUEST_REGION_POOL ||
+                                                  gr.region == GUEST_REGION_STACK ||
+                                                  gr.region == GUEST_REGION_IMAGE));
+                        if (!safe) {
+                            void* caller = __builtin_return_address(0);
+                            TRACE_BAD_PTR(s, (uint32_t)gr.region);
+                            LOG_WARN("[BAD_STR_ARG] w16_vformat %%S ptr=%p class=%s region=%s reason=%s caller=%p",
+                                     (void*)sp, classify_arg(sp),
+                                     gr.region_name,
+                                     gr.fail_reason ? gr.fail_reason : "?",
+                                     caller);
+                            const char* bad = "<bad-str>";
+                            if (w16_put_ascii(buffer, sizeOfBuffer, &pos, bad) != 0) return -1;
+                            break;
+                        }
+                    }
+                }
+                if (w16_put_ascii(buffer, sizeOfBuffer, &pos, s) != 0) return -1;
+                break;
+            }
+            case 'c':
+                w16_putc(buffer, sizeOfBuffer, &pos, (char)__builtin_va_arg(args, int));
+                break;
+            default:
+                buffer[0] = 0;
+                return -1;
+        }
+    }
+    buffer[pos] = 0;
+    return (int)pos;
 }
 
-int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ...) {
-    va_list args;
-    va_start(args, format);
-    int ret = vswprintf_s(buffer, sizeOfBuffer, format, args);
-    va_end(args);
+__attribute__((ms_abi))
+int vswprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ms_va_list args) {
+    if (!buffer || sizeOfBuffer == 0) return 22;
+    if (!format) return 22;
+    TRACE_STUB_ENTER(STUB_VSWPRINTF_S, buffer, format);
+
+    char fmt_preview[256];
+    w16_format_preview(format, fmt_preview, sizeof(fmt_preview));
+
+    int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, args);
+    TRACE_STUB_EXIT(STUB_VSWPRINTF_S, ret);
     return ret;
 }
 
 __attribute__((ms_abi))
-int _vsnwprintf(uint16_t* buffer, size_t count, const uint16_t* format, va_list args) {
-    (void)format;
-    (void)args;
+int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ...) {
+    if (!buffer || sizeOfBuffer == 0) return 22;
+    if (!format) return 22;
+    TRACE_STUB_ENTER(STUB_SWPRINTF_S, buffer, format);
 
+    char fmt_preview[256];
+    w16_format_preview(format, fmt_preview, sizeof(fmt_preview));
+
+    // Clamp garbage sizes: w16_vformat_minimal will crash with 14EB sizes
+    if (sizeOfBuffer > 0x100000) {
+        sizeOfBuffer = 0;
+    }
+
+    ms_va_list args;
+    __builtin_ms_va_start(args, format);
+
+    int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, args);
+    __builtin_ms_va_end(args);
+
+    TRACE_STUB_EXIT(STUB_SWPRINTF_S, ret);
+    return ret;
+}
+
+// ATOMIC_FF25 wrapper: called from singlestep handler with raw ms_abi register values
+// Must use __attribute__((ms_abi)) to match Windows x64 calling convention
+__attribute__((ms_abi))
+int lwk_atomic_swprintf_s_msabi(
+    uint16_t* buffer,
+    size_t sizeOfBuffer,
+    const uint16_t* format,
+    uint64_t a0,
+    uint64_t a1,
+    uint64_t a2,
+    uint64_t a3,
+    uint64_t a4)
+{
+    if (!buffer || sizeOfBuffer == 0 || !format) return -1;
+
+    // Translate kernel pool addresses
+    extern void* pool_kernel_translate(void* addr);
+    buffer = (uint16_t*)pool_kernel_translate(buffer);
+
+    // Build synthetic va_list from raw args
+    uint64_t va_buf[5] = {a0, a1, a2, a3, a4};
+    char* ms_va = (char*)va_buf;
+
+    int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, ms_va);
+
+    return ret;
+}
+
+__attribute__((ms_abi))
+int _vsnwprintf(uint16_t* buffer, size_t count, const uint16_t* format, ms_va_list args) {
     if (!buffer || count == 0) return -1;
-    buffer[0] = 0;
-    return 0;
+    if (!format) return -1;
+
+    char fmt_preview[256];
+    w16_format_preview(format, fmt_preview, sizeof(fmt_preview));
+    LOG_DEBUG("[_vsnwprintf] buf=%p count=%zu fmt='%s'", (void*)buffer, count, fmt_preview);
+
+    // Catch C0000365 trace
+    if (args && fmt_preview[0] == '%' && (fmt_preview[1] == 'X' || fmt_preview[1] == 'x')) {
+        uintptr_t first_arg = *(uintptr_t*)args;
+        if (first_arg == 0xC0000365ULL || first_arg == 0xC0000365) {
+            void* caller2 = __builtin_return_address(0);
+            if (getenv("LWK_DIAG") || log_dev_enabled())
+                LOG_ERROR("[C0000365_TRACE] _vsnwprintf fmt='%s' first_arg=0x%lx buf=%p count=%zu caller=%p",
+                          fmt_preview, (unsigned long)first_arg, (void*)buffer, count, caller2);
+
+            if (g_dfg_enabled) {
+                uint64_t n = dfg_add_node(DFG_NODE_STATUS, 0, 0,
+                                          "STATUS C0000365 (Vanguard log)",
+                                          0xC0000365ULL,
+                                          "formatted by _vsnwprintf as '%X?'");
+                (void)n;
+                dfg_track_semantic_node(n);
+            }
+        }
+    }
+
+    int ret = w16_vformat_minimal((WCHAR16*)buffer, count, (const WCHAR16*)format, args);
+
+    if (ret >= 0 && (size_t)ret >= count) return -1;
+    return ret;
 }
 
 __attribute__((ms_abi))
@@ -225,85 +676,121 @@ NTSTATUS RtlDuplicateUnicodeString(
 
 __attribute__((ms_abi))
 int runtime_strcmp(const char* a, const char* b) {
-    LOG_INFO("[strcmp] a=%p b=%p", a, b);
+    TRACE_STUB_ENTER(STUB_STRCMP, (uint64_t)(uintptr_t)a, (uint64_t)(uintptr_t)b);
+    const char* ha = safe_str_ptr(a);
+    const char* hb = safe_str_ptr(b);
+    LOG_DEBUG("[strcmp] a=%p->%p b=%p->%p", a, ha, b, hb);
 
-    if (!a || !b) {
-        LOG_WARN("[strcmp] NULL argument: a=%p b=%p", a, b);
+    if (!ha || !hb) {
+        LOG_WARN("[strcmp] NULL after translate: a=%p(%s) b=%p(%s)",
+                 a, classify_arg((uintptr_t)a), b, classify_arg((uintptr_t)b));
+        TRACE_STUB_EXIT(STUB_STRCMP, 1);
         return 1;
     }
 
-    if ((uintptr_t)a < 0x10000 || (uintptr_t)b < 0x10000) {
-        LOG_WARN("[strcmp] suspicious pointer: a=%p b=%p", a, b);
-        return 1;
-    }
-
-    return strcmp(a, b);
+    runtime_trace_event("strcmp", (uintptr_t)ha, (uintptr_t)hb, 0, 0, 0, 0, NULL);
+    int ret = strcmp(ha, hb);
+    TRACE_STUB_EXIT(STUB_STRCMP, (uint64_t)ret);
+    return ret;
 }
 
 __attribute__((ms_abi))
 size_t runtime_strlen(const char* s) {
-    LOG_INFO("[strlen] s=%p", s);
+    TRACE_STUB_ENTER(STUB_STRLEN, (uint64_t)(uintptr_t)s, 0);
+    const char* hs = safe_str_ptr(s);
+    LOG_DEBUG("[strlen] s=%p->%p", s, hs);
 
-    if (!s) {
-        LOG_WARN("[strlen] NULL argument");
+    if (!hs) {
+        LOG_WARN("[strlen] NULL after translate: s=%p(%s)",
+                 s, classify_arg((uintptr_t)s));
+        TRACE_STUB_EXIT(STUB_STRLEN, 0);
         return 0;
     }
 
-    if ((uintptr_t)s < 0x10000) {
-        LOG_WARN("[strlen] suspicious pointer: s=%p", s);
-        return 0;
-    }
-
-    return strlen(s);
+    runtime_trace_event("strlen", (uintptr_t)hs, 0, 0, 0, 0, 0, NULL);
+    size_t ret = strlen(hs);
+    TRACE_STUB_EXIT(STUB_STRLEN, (uint64_t)ret);
+    return ret;
 }
 
 __attribute__((ms_abi))
 void* runtime_memcpy(void* dst, const void* src, size_t n) {
-    LOG_INFO("[memcpy] dst=%p src=%p n=%zu", dst, src, n);
+    TRACE_STUB_ENTER(STUB_MEMCPY, (uint64_t)(uintptr_t)dst, (uint64_t)n);
+    LOG_DEBUG("[memcpy] dst=%p src=%p n=%zu", dst, src, n);
 
     if (!dst || !src) {
         LOG_WARN("[memcpy] NULL argument: dst=%p src=%p", dst, src);
+        TRACE_STUB_EXIT(STUB_MEMCPY, (uint64_t)(uintptr_t)dst);
         return dst;
     }
 
     if ((uintptr_t)src < 0x10000) {
         LOG_WARN("[memcpy] suspicious src pointer: %p", src);
+        TRACE_STUB_EXIT(STUB_MEMCPY, (uint64_t)(uintptr_t)dst);
         return dst;
     }
 
-    return memcpy(dst, src, n);
+    runtime_trace_event("memcpy", (uintptr_t)dst, (uintptr_t)src, n, 0, 0, 0, NULL);
+    void* ret = memcpy(dst, src, n);
+    TRACE_STUB_EXIT(STUB_MEMCPY, (uint64_t)(uintptr_t)ret);
+    return ret;
 }
 
 __attribute__((ms_abi))
 void* runtime_memset(void* dst, int c, size_t n) {
-    LOG_INFO("[memset] dst=%p c=%d n=%zu", dst, c, n);
+    TRACE_STUB_ENTER(STUB_MEMSET, (uint64_t)(uintptr_t)dst, (uint64_t)n);
+    LOG_DEBUG("[memset] dst=%p c=%d n=%zu", dst, c, n);
 
     if (!dst) {
         LOG_WARN("[memset] NULL dst");
+        TRACE_STUB_EXIT(STUB_MEMSET, 0);
         return NULL;
     }
 
     if ((uintptr_t)dst < 0x10000) {
         LOG_WARN("[memset] suspicious dst pointer: %p", dst);
+        TRACE_STUB_EXIT(STUB_MEMSET, 0);
         return NULL;
     }
 
-    return memset(dst, c, n);
+    runtime_trace_event("memset", (uintptr_t)dst, c, n, 0, 0, 0, NULL);
+    void* ret = memset(dst, c, n);
+    TRACE_STUB_EXIT(STUB_MEMSET, (uint64_t)(uintptr_t)ret);
+    return ret;
 }
 
 __attribute__((ms_abi))
 char* runtime_strchr(const char* s, int c) {
-    LOG_INFO("[strchr] s=%p c=%d", s, c);
+    TRACE_STUB_ENTER(STUB_STRCHR, (uint64_t)(uintptr_t)s, (uint64_t)c);
+    const char* hs = safe_str_ptr(s);
+    LOG_DEBUG("[strchr] s=%p->%p c=%d", s, hs, c);
 
-    if (!s) {
-        LOG_WARN("[strchr] NULL argument");
+    if (!hs) {
+        LOG_WARN("[strchr] NULL after translate: s=%p(%s)",
+                 s, classify_arg((uintptr_t)s));
+        TRACE_STUB_EXIT(STUB_STRCHR, 0);
         return NULL;
     }
 
-    if ((uintptr_t)s < 0x10000) {
-        LOG_WARN("[strchr] suspicious pointer: s=%p", s);
-        return NULL;
-    }
+    runtime_trace_event("strchr", (uintptr_t)hs, c, 0, 0, 0, 0, NULL);
+    char* ret = strchr(hs, c);
+    TRACE_STUB_EXIT(STUB_STRCHR, (uint64_t)(uintptr_t)ret);
+    return ret;
+}
 
-    return strchr(s, c);
+__attribute__((ms_abi))
+int RtlPrefixUnicodeString(const void* String1, const void* String2, int CaseInSensitive) {
+    if (!String1 || !String2) return 0;
+    (void)CaseInSensitive;
+    return 0;
+}
+
+__attribute__((ms_abi))
+NTSTATUS RtlMultiByteToUnicodeN(void* UnicodeString, unsigned long MaxBytesInUnicodeString, unsigned long* BytesInUnicodeString, const char* MultiByteString, unsigned long BytesInMultiByteString) {
+    (void)UnicodeString;
+    (void)MaxBytesInUnicodeString;
+    (void)MultiByteString;
+    (void)BytesInMultiByteString;
+    if (BytesInUnicodeString) *BytesInUnicodeString = 0;
+    return STATUS_SUCCESS;
 }

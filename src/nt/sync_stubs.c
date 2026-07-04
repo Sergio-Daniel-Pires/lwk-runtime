@@ -91,3 +91,47 @@ void runtime_set_current_irql(KIRQL Irql) {
 void runtime_reset_irql(void) {
     runtime_current_irql = PASSIVE_LEVEL;
 }
+
+__attribute__((ms_abi))
+void KeInitializeMutex(void* Mutex, unsigned long Level) {
+    (void)Mutex;
+    (void)Level;
+}
+
+__attribute__((ms_abi))
+unsigned long KeReleaseMutex(void* Mutex, int Wait) {
+    (void)Mutex;
+    (void)Wait;
+    return 0;
+}
+
+__attribute__((ms_abi))
+void KeInitializeMutant(void* Mutant, int InitialOwner) {
+    (void)Mutant;
+    (void)InitialOwner;
+}
+
+__attribute__((ms_abi))
+void KeInitializeApc(void* Apc, void* Thread,
+                     unsigned char Environment, void* KernelRoutine,
+                     void* RundownRoutine, void* NormalRoutine,
+                     unsigned char ApcMode, void* NormalContext) {
+    (void)Apc;
+    (void)Thread;
+    (void)Environment;
+    (void)KernelRoutine;
+    (void)RundownRoutine;
+    (void)NormalRoutine;
+    (void)ApcMode;
+    (void)NormalContext;
+}
+
+__attribute__((ms_abi))
+int KeInsertQueueApc(void* Apc, void* SystemArgument1,
+                     void* SystemArgument2, unsigned char PriorityBoost) {
+    (void)Apc;
+    (void)SystemArgument1;
+    (void)SystemArgument2;
+    (void)PriorityBoost;
+    return 0;
+}

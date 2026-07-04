@@ -6,6 +6,13 @@
 #define LWK_OBJECT_TYPE_FILE    1
 #define LWK_MAX_HANDLES         256
 
+typedef struct _LWK_OBJECT_TYPE {
+    const char* Name;
+    uint32_t TypeId;
+} LWK_OBJECT_TYPE;
+
+extern LWK_OBJECT_TYPE g_lwk_file_object_type;
+
 typedef struct _FILE_OBJECT {
     uint16_t Type;
     uint16_t Size;
@@ -31,5 +38,6 @@ void lwk_object_manager_init(void);
 void* lwk_object_table_create_handle(void* object, uint32_t object_type, uint64_t* out_handle_value);
 NTSTATUS lwk_object_table_reference_by_handle(uint64_t handle, uint32_t expected_type, void** out_object);
 void lwk_object_table_close_handle(uint64_t handle);
+const char* lwk_object_manager_describe_pointer(const void* ptr);
 
 #endif

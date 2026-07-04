@@ -6,11 +6,18 @@
 #include "nt/trap_stubs.h"
 #include "nt/sync_stubs.h"
 #include "nt/system_stubs.h"
+#include "nt/data_exports.h"
+#include "nt/timer_stubs.h"
+#include "nt/cng_stubs.h"
 #include <string.h>
 #include <wchar.h>
 
 extern int DbgPrint(const char* fmt);
 extern void RtlInitUnicodeString(void* dst, const void* src);
+extern unsigned int RtlCopyUnicodeString(void* dest, const void* src);
+extern unsigned int RtlAppendUnicodeStringToString(void* dest, const void* src);
+extern void RtlFreeUnicodeString(void* us);
+extern unsigned int RtlAnsiStringToUnicodeString(void* dest, const void* src, int allocate);
 extern int KeGetCurrentIrql(void);
 extern int IoCreateDevice(void* DriverObject, unsigned long DeviceExtensionSize,
                           void* DeviceName, unsigned long DeviceType,
@@ -36,6 +43,10 @@ extern void* MmMapLockedPagesSpecifyCache(void* Mdl, int AccessMode, void* Memor
 static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "DbgPrint", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "RtlInitUnicodeString", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "RtlCopyUnicodeString", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "RtlAppendUnicodeStringToString", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "RtlFreeUnicodeString", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "RtlAnsiStringToUnicodeString", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "KeGetCurrentIrql", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "IoCreateDevice", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "IoCreateSymbolicLink", NULL, IMPORT_STUB_IMPLEMENTED},
@@ -65,18 +76,40 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "KeRegisterBugCheckReasonCallback", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "KeDeregisterBugCheckReasonCallback", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ZwTerminateProcess", NULL, IMPORT_STUB_SAFETY_TRAP},
-    {"ntoskrnl.exe", "IoCreateFileEx", NULL, IMPORT_STUB_FAILURE},
+    {"ntoskrnl.exe", "IoCreateFileEx", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ZwQuerySystemInformation", NULL, IMPORT_STUB_IMPLEMENTED},
-    {"ntoskrnl.exe", "ObReferenceObjectByHandle", NULL, IMPORT_STUB_FAILURE},
+    {"ntoskrnl.exe", "ObReferenceObjectByHandle", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ExAllocatePoolWithTag", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ExAllocatePool", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ExFreePoolWithTag", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ExFreePool", NULL, IMPORT_STUB_IMPLEMENTED},
 
-    {"ntoskrnl.exe", "ZwClose", NULL, IMPORT_STUB_FAILURE},
-    {"ntoskrnl.exe", "ZwFlushBuffersFile", NULL, IMPORT_STUB_FAILURE},
-    {"ntoskrnl.exe", "ZwReadFile", NULL, IMPORT_STUB_FAILURE},
-    {"ntoskrnl.exe", "ZwWriteFile", NULL, IMPORT_STUB_FAILURE},
+    {"ntoskrnl.exe", "ZwClose", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ZwOpenFile", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ZwQueryInformationFile", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ZwFlushBuffersFile", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ZwReadFile", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ZwWriteFile", NULL, IMPORT_STUB_IMPLEMENTED},
+
+    {"ntoskrnl.exe", "KeNumberProcessors", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
+    {"ntoskrnl.exe", "MmHighestUserAddress", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
+    {"ntoskrnl.exe", "IoFileObjectType", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
+
+    {"ntoskrnl.exe", "RtlPrefixUnicodeString", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "RtlMultiByteToUnicodeN", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ObfDereferenceObject", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "IoGetCurrentProcess", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "IoQueryFileInformation", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "IoAllocateWorkItem", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "IoInitializeWorkItem", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "IoQueueWorkItem", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeInitializeMutex", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeReleaseMutex", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeInitializeMutant", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeInitializeDpc", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeInsertQueueDpc", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeInitializeTimer", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeSetTimer", NULL, IMPORT_STUB_IMPLEMENTED},
 
     {"ntoskrnl.exe", "RtlTimeToTimeFields", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ExSystemTimeToLocalTime", NULL, IMPORT_STUB_IMPLEMENTED},
@@ -90,8 +123,16 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "vswprintf_s", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "_vsnwprintf", NULL, IMPORT_STUB_IMPLEMENTED},
 
-    {"cng.sys", "BCryptVerifySignature", NULL, IMPORT_BLOCKER},
-    {"cng.sys", "BCryptImportKeyPair", NULL, IMPORT_STUB_INSTRUMENTED},
+    {"cng.sys", "BCryptOpenAlgorithmProvider", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"cng.sys", "BCryptGetProperty", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"cng.sys", "BCryptCreateHash", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"cng.sys", "BCryptHashData", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"cng.sys", "BCryptFinishHash", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"cng.sys", "BCryptDestroyHash", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"cng.sys", "BCryptCloseAlgorithmProvider", NULL, IMPORT_STUB_IMPLEMENTED},
+
+    {"cng.sys", "BCryptVerifySignature", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"cng.sys", "BCryptImportKeyPair", NULL, IMPORT_STUB_IMPLEMENTED},
 
     {"HAL.dll", "KeQueryPerformanceCounter", NULL, IMPORT_STUB_IMPLEMENTED},
 
@@ -104,6 +145,12 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "KfRaiseIrql", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "KeAreAllApcsDisabled", NULL, IMPORT_STUB_IMPLEMENTED},
 
+    {"ntoskrnl.exe", "KeInitializeApc", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeInsertQueueApc", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ZwOpenDirectoryObject", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ZwQueryDirectoryObject", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KeIpiGenericCall", NULL, IMPORT_STUB_IMPLEMENTED},
+
     {NULL, NULL, NULL, IMPORT_UNRESOLVED}
 };
 
@@ -113,6 +160,14 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&DbgPrint;
         else if (strcmp(e->SymbolName, "RtlInitUnicodeString") == 0)
             e->Address = (void*)&RtlInitUnicodeString;
+        else if (strcmp(e->SymbolName, "RtlCopyUnicodeString") == 0)
+            e->Address = (void*)&RtlCopyUnicodeString;
+        else if (strcmp(e->SymbolName, "RtlAppendUnicodeStringToString") == 0)
+            e->Address = (void*)&RtlAppendUnicodeStringToString;
+        else if (strcmp(e->SymbolName, "RtlFreeUnicodeString") == 0)
+            e->Address = (void*)&RtlFreeUnicodeString;
+        else if (strcmp(e->SymbolName, "RtlAnsiStringToUnicodeString") == 0)
+            e->Address = (void*)&RtlAnsiStringToUnicodeString;
         else if (strcmp(e->SymbolName, "KeGetCurrentIrql") == 0)
             e->Address = (void*)&KeGetCurrentIrql;
         else if (strcmp(e->SymbolName, "IoCreateDevice") == 0)
@@ -179,6 +234,10 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&ZwQuerySystemInformation;
         else if (strcmp(e->SymbolName, "ZwClose") == 0)
             e->Address = (void*)&ZwClose;
+        else if (strcmp(e->SymbolName, "ZwOpenFile") == 0)
+            e->Address = (void*)&ZwOpenFile;
+        else if (strcmp(e->SymbolName, "ZwQueryInformationFile") == 0)
+            e->Address = (void*)&ZwQueryInformationFile;
         else if (strcmp(e->SymbolName, "ZwFlushBuffersFile") == 0)
             e->Address = (void*)&ZwFlushBuffersFile;
         else if (strcmp(e->SymbolName, "ZwReadFile") == 0)
@@ -189,6 +248,42 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&IoCreateFileEx;
         else if (strcmp(e->SymbolName, "ObReferenceObjectByHandle") == 0)
             e->Address = (void*)&ObReferenceObjectByHandle;
+        else if (strcmp(e->SymbolName, "KeNumberProcessors") == 0)
+            e->Address = (void*)&KeNumberProcessors;
+        else if (strcmp(e->SymbolName, "MmHighestUserAddress") == 0)
+            e->Address = (void*)&MmHighestUserAddress;
+        else if (strcmp(e->SymbolName, "IoFileObjectType") == 0)
+            e->Address = (void*)&IoFileObjectType;
+        else if (strcmp(e->SymbolName, "RtlPrefixUnicodeString") == 0)
+            e->Address = (void*)&RtlPrefixUnicodeString;
+        else if (strcmp(e->SymbolName, "RtlMultiByteToUnicodeN") == 0)
+            e->Address = (void*)&RtlMultiByteToUnicodeN;
+        else if (strcmp(e->SymbolName, "ObfDereferenceObject") == 0)
+            e->Address = (void*)&ObfDereferenceObject;
+        else if (strcmp(e->SymbolName, "IoGetCurrentProcess") == 0)
+            e->Address = (void*)&IoGetCurrentProcess;
+        else if (strcmp(e->SymbolName, "IoQueryFileInformation") == 0)
+            e->Address = (void*)&IoQueryFileInformation;
+        else if (strcmp(e->SymbolName, "IoAllocateWorkItem") == 0)
+            e->Address = (void*)&IoAllocateWorkItem;
+        else if (strcmp(e->SymbolName, "IoInitializeWorkItem") == 0)
+            e->Address = (void*)&IoInitializeWorkItem;
+        else if (strcmp(e->SymbolName, "IoQueueWorkItem") == 0)
+            e->Address = (void*)&IoQueueWorkItem;
+        else if (strcmp(e->SymbolName, "KeInitializeMutex") == 0)
+            e->Address = (void*)&KeInitializeMutex;
+        else if (strcmp(e->SymbolName, "KeReleaseMutex") == 0)
+            e->Address = (void*)&KeReleaseMutex;
+        else if (strcmp(e->SymbolName, "KeInitializeMutant") == 0)
+            e->Address = (void*)&KeInitializeMutant;
+        else if (strcmp(e->SymbolName, "KeInitializeDpc") == 0)
+            e->Address = (void*)&KeInitializeDpc;
+        else if (strcmp(e->SymbolName, "KeInsertQueueDpc") == 0)
+            e->Address = (void*)&KeInsertQueueDpc;
+        else if (strcmp(e->SymbolName, "KeInitializeTimer") == 0)
+            e->Address = (void*)&KeInitializeTimer;
+        else if (strcmp(e->SymbolName, "KeSetTimer") == 0)
+            e->Address = (void*)&KeSetTimer;
         else if (strcmp(e->SymbolName, "RtlTimeToTimeFields") == 0)
             e->Address = (void*)&RtlTimeToTimeFields;
         else if (strcmp(e->SymbolName, "ExSystemTimeToLocalTime") == 0)
@@ -223,10 +318,40 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&KfRaiseIrql;
         else if (strcmp(e->SymbolName, "KeAreAllApcsDisabled") == 0)
             e->Address = (void*)&KeAreAllApcsDisabled;
+        else if (strcmp(e->SymbolName, "KeInitializeApc") == 0)
+            e->Address = (void*)&KeInitializeApc;
+        else if (strcmp(e->SymbolName, "KeInsertQueueApc") == 0)
+            e->Address = (void*)&KeInsertQueueApc;
+        else if (strcmp(e->SymbolName, "ZwOpenDirectoryObject") == 0)
+            e->Address = (void*)&ZwOpenDirectoryObject;
+        else if (strcmp(e->SymbolName, "ZwQueryDirectoryObject") == 0)
+            e->Address = (void*)&ZwQueryDirectoryObject;
+        else if (strcmp(e->SymbolName, "KeIpiGenericCall") == 0)
+            e->Address = (void*)&KeIpiGenericCall;
     }
     if (e->DllName && strcmp(e->DllName, "HAL.dll") == 0 && e->SymbolName) {
         if (strcmp(e->SymbolName, "KeQueryPerformanceCounter") == 0)
             e->Address = (void*)&KeQueryPerformanceCounter;
+    }
+    if (e->DllName && strcmp(e->DllName, "cng.sys") == 0 && e->SymbolName) {
+        if (strcmp(e->SymbolName, "BCryptOpenAlgorithmProvider") == 0)
+            e->Address = (void*)&BCryptOpenAlgorithmProvider;
+        else if (strcmp(e->SymbolName, "BCryptGetProperty") == 0)
+            e->Address = (void*)&BCryptGetProperty;
+        else if (strcmp(e->SymbolName, "BCryptCreateHash") == 0)
+            e->Address = (void*)&BCryptCreateHash;
+        else if (strcmp(e->SymbolName, "BCryptHashData") == 0)
+            e->Address = (void*)&BCryptHashData;
+        else if (strcmp(e->SymbolName, "BCryptFinishHash") == 0)
+            e->Address = (void*)&BCryptFinishHash;
+        else if (strcmp(e->SymbolName, "BCryptDestroyHash") == 0)
+            e->Address = (void*)&BCryptDestroyHash;
+        else if (strcmp(e->SymbolName, "BCryptCloseAlgorithmProvider") == 0)
+            e->Address = (void*)&BCryptCloseAlgorithmProvider;
+        else if (strcmp(e->SymbolName, "BCryptImportKeyPair") == 0)
+            e->Address = (void*)&BCryptImportKeyPair;
+        else if (strcmp(e->SymbolName, "BCryptVerifySignature") == 0)
+            e->Address = (void*)&BCryptVerifySignature;
     }
 }
 

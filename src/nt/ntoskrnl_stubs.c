@@ -1,7 +1,6 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdint.h>
-#include <wchar.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -9,6 +8,7 @@
 #include "driver/device.h"
 #include "driver/irp.h"
 #include "driver/mdl.h"
+#include "nt/runtime_event_trace.h"
 
 // DbgPrint stub
 __attribute__((ms_abi))
@@ -40,7 +40,7 @@ int DbgPrint(const char* fmt) {
 
 // RtlInitUnicodeString stub
 __attribute__((ms_abi))
-void RtlInitUnicodeString(PUNICODE_STRING dst, const wchar_t* src) {
+void RtlInitUnicodeString(PUNICODE_STRING dst, const uint16_t* src) {
     if (!dst) return;
 
     if (!src) {
@@ -50,10 +50,13 @@ void RtlInitUnicodeString(PUNICODE_STRING dst, const wchar_t* src) {
         return;
     }
 
-    size_t len = wcslen(src) * sizeof(wchar_t);
+    size_t char_count = 0;
+    while (src[char_count]) char_count++;
 
-    dst->Length = (uint16_t)len;
-    dst->MaximumLength = (uint16_t)(len + sizeof(wchar_t));
+    size_t byte_len = char_count * sizeof(uint16_t);
+
+    dst->Length = (uint16_t)byte_len;
+    dst->MaximumLength = (uint16_t)(byte_len + sizeof(uint16_t));
     dst->Buffer = (uint16_t*)src;
 }
 
@@ -79,10 +82,14 @@ int IoCreateDevice(
 ) {
     printf("[IoCreateDevice] Creating device object (Type: 0x%lx, Char: 0x%lx)\n",
            DeviceType, DeviceCharacteristics);
+    runtime_trace_event("IoCreateDevice",
+        (uintptr_t)DriverObject, DeviceType, DeviceCharacteristics,
+        (uintptr_t)DeviceObject, 0, 0, NULL);
 
     // Create the device object using our device management system
     PDEVICE_OBJECT device = device_create((PDRIVER_OBJECT)DriverObject, DeviceExtensionSize);
     if (!device) {
+        runtime_trace_event("IoCreateDevice", 0,0,0,0, 0, STATUS_INSUFFICIENT_RESOURCES, "FAIL: no memory");
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -249,4 +256,67 @@ void* MmMapLockedPagesSpecifyCache(
         return va;
     }
     return NULL;
+}
+
+// ---- RTL UNICODE_STRING helpers ----
+
+__attribute__((ms_abi))
+NTSTATUS RtlCopyUnicodeString(PUNICODE_STRING dest, const UNICODE_STRING* src) {
+    if (!dest || !src) return 0xC000000D;  // STATUS_INVALID_PARAMETER
+    if (dest->MaximumLength == 0) return 0xC0000023;  // STATUS_BUFFER_TOO_SMALL
+
+    USHORT copy = src->Length;
+    if (copy > dest->MaximumLength) copy = dest->MaximumLength;
+
+    if (dest->Buffer && src->Buffer && copy > 0)
+        memcpy(dest->Buffer, src->Buffer, copy);
+
+    dest->Length = copy;
+
+    // NUL terminate if there's room
+    if (dest->MaximumLength >= copy + sizeof(uint16_t) && dest->Buffer)
+        dest->Buffer[copy / sizeof(uint16_t)] = 0;
+
+    return 0;  // STATUS_SUCCESS
+}
+
+__attribute__((ms_abi))
+NTSTATUS RtlAppendUnicodeStringToString(PUNICODE_STRING dest, const UNICODE_STRING* src) {
+    if (!dest || !src) return 0xC000000D;
+
+    USHORT dest_bytes = dest->Length;
+    USHORT needed = dest_bytes + src->Length;
+
+    if (needed > dest->MaximumLength) return 0xC0000023;  // STATUS_BUFFER_TOO_SMALL
+
+    if (dest->Buffer && src->Buffer && src->Length > 0) {
+        uint16_t* append_pos = dest->Buffer + (dest_bytes / sizeof(uint16_t));
+        memcpy(append_pos, src->Buffer, src->Length);
+    }
+
+    dest->Length = needed;
+
+    // NUL terminate if room
+    if (dest->MaximumLength >= needed + sizeof(uint16_t) && dest->Buffer)
+        dest->Buffer[needed / sizeof(uint16_t)] = 0;
+
+    return 0;
+}
+
+__attribute__((ms_abi))
+void RtlFreeUnicodeString(PUNICODE_STRING us) {
+    if (!us) return;
+    if (us->Buffer) {
+        free(us->Buffer);
+        us->Buffer = NULL;
+    }
+    us->Length = 0;
+    us->MaximumLength = 0;
+}
+
+__attribute__((ms_abi))
+NTSTATUS RtlAnsiStringToUnicodeString(PUNICODE_STRING dest, const void* src, int allocate) {
+    (void)dest; (void)src; (void)allocate;
+    // TODO: implement properly
+    return 0xC00000BB;  // STATUS_NOT_SUPPORTED
 }
