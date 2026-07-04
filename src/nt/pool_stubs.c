@@ -72,10 +72,9 @@ static void kernel_pool_init(void) {
     size_t total_size = KERNEL_POOL_SIZE + KERNEL_POOL_HEADER_SIZE;
 
     // Try to map at the real guest VA first
-    void* mapped = mmap((void*)KERNEL_POOL_BASE, total_size,
-                        PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
-                        -1, 0);
+    void* mapped = lwk_vm_map((void*)KERNEL_POOL_BASE, total_size,
+                               LWK_VM_PROT_RW,
+                               LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_FIXED_NOREPLACE);
     if (mapped == (void*)KERNEL_POOL_BASE) {
         g_pool_mapped = 1;
         g_pool_ptr = mapped;
@@ -84,9 +83,10 @@ static void kernel_pool_init(void) {
                  (unsigned long)KERNEL_POOL_BASE, total_size/(1024*1024));
     } else {
         // Fallback: mmap at any address, use a separate backing
-        void* backing = mmap(NULL, total_size, PROT_READ|PROT_WRITE,
-                             MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
-        if (backing != MAP_FAILED) {
+        void* backing = lwk_vm_map(NULL, total_size,
+                                    LWK_VM_PROT_RW,
+                                    LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON);
+        if (backing) {
             g_pool_mapped = 0;
             g_pool_ptr = backing;
             g_pool_inited = 1;

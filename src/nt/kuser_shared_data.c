@@ -102,16 +102,14 @@ int runtime_map_kuser_shared_data(void) {
 
     void* desired = (void*)(uintptr_t)KUSER_SHARED_DATA_ADDRESS;
 
-    void* mapped = mmap(
+    void* mapped = lwk_vm_map(
         desired,
         KUSER_SHARED_DATA_SIZE,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
-        -1,
-        0
+        LWK_VM_PROT_RW,
+        LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_FIXED_NOREPLACE
     );
 
-    if (mapped == MAP_FAILED) {
+    if (!mapped) {
         int saved_errno = errno;
 
         LOG_WARN("Failed to map modeled KUSER_SHARED_DATA at %p: %s",
@@ -130,7 +128,7 @@ int runtime_map_kuser_shared_data(void) {
         LOG_WARN("KUSER_SHARED_DATA mapped at unexpected address %p, expected %p",
                  mapped, desired);
 
-        munmap(mapped, KUSER_SHARED_DATA_SIZE);
+        lwk_vm_unmap(mapped, KUSER_SHARED_DATA_SIZE);
         return KUSER_SHARED_DATA_MAP_FAILED;
     }
 
@@ -151,16 +149,14 @@ int runtime_map_kuser_shared_data_low(void) {
         return KUSER_SHARED_DATA_MAP_ALREADY_MAPPED;
     }
 
-    void* mapped = mmap(
+    void* mapped = lwk_vm_map(
         NULL,
         KUSER_SHARED_DATA_SIZE,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
-        -1,
-        0
+        LWK_VM_PROT_RW,
+        LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON
     );
 
-    if (mapped == MAP_FAILED) {
+    if (!mapped) {
         int saved_errno = errno;
 
         LOG_WARN("Failed to map low modeled KUSER_SHARED_DATA: %s",
@@ -188,7 +184,7 @@ void runtime_unmap_kuser_shared_data(void) {
 
     void* old_page = g_kuser_page;
 
-    munmap(g_kuser_page, g_kuser_page_size);
+    lwk_vm_unmap(g_kuser_page, g_kuser_page_size);
 
     g_kuser_page = NULL;
     g_kuser_page_size = KUSER_SHARED_DATA_SIZE;

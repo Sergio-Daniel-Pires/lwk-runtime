@@ -67,38 +67,41 @@ PE_IMAGE pe_load(const char* file_path) {
     LOG_INFO("Loading PE: %s SizeOfImage=0x%X ImageBase=0x%lx", file_path, img_size, (unsigned long)preferred_base);
 
     // Try loading at preferred ImageBase
-    void* base = mmap((void*)(uintptr_t)preferred_base, img_size,
-                      PROT_READ | PROT_WRITE | PROT_EXEC,
-                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    void* base = lwk_vm_map((void*)(uintptr_t)preferred_base, img_size,
+                            LWK_VM_PROT_RWX,
+                            LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_FIXED_NOREPLACE);
 
-    if (base == MAP_FAILED) {
-        base = mmap((void*)(uintptr_t)preferred_base, img_size,
-                    PROT_READ | PROT_WRITE | PROT_EXEC,
-                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (!base) {
+        base = lwk_vm_map((void*)(uintptr_t)preferred_base, img_size,
+                          LWK_VM_PROT_RWX,
+                          LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_FIXED);
     }
 
-    if (base != MAP_FAILED && (uintptr_t)base == preferred_base) {
+    if (base && (uintptr_t)base == preferred_base) {
         LOG_INFO("Loaded at preferred ImageBase 0x%lx (delta=0)", (unsigned long)preferred_base);
         image.fixed_base = 1;
     } else {
-        if (base != MAP_FAILED) munmap(base, img_size);
+        if (base) lwk_vm_unmap(base, img_size);
         LOG_INFO("Preferred base 0x%lx unavailable, loading at random address", (unsigned long)preferred_base);
 
         // Fallback: randomized base with guard pages
         size_t page_size = 0x1000, guard_pages = 8192;
         size_t total = img_size + 2 * guard_pages * page_size;
-        void* raw = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (raw == MAP_FAILED) { LOG_ERROR("Failed to allocate image+guards"); fclose(file); return image; }
+        void* raw = lwk_vm_map(NULL, total,
+                               LWK_VM_PROT_RW,
+                               LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON);
+        if (!raw) { LOG_ERROR("Failed to allocate image+guards"); fclose(file); return image; }
 
         void* gb = raw;
         void* is = (uint8_t*)raw + guard_pages * page_size;
         void* ga = (uint8_t*)is + img_size;
-        mprotect(gb, guard_pages * page_size, PROT_NONE);
-        mprotect(ga, guard_pages * page_size, PROT_NONE);
+        lwk_vm_protect(gb, guard_pages * page_size, LWK_VM_PROT_NONE);
+        lwk_vm_protect(ga, guard_pages * page_size, LWK_VM_PROT_NONE);
 
-        base = mmap(is, img_size, PROT_READ | PROT_WRITE | PROT_EXEC,
-                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-        if (base == MAP_FAILED) { LOG_ERROR("Failed to map image region"); munmap(raw, total); fclose(file); return image; }
+        base = lwk_vm_map(is, img_size,
+                          LWK_VM_PROT_RWX,
+                          LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_FIXED);
+        if (!base) { LOG_ERROR("Failed to map image region"); lwk_vm_unmap(raw, total); fclose(file); return image; }
 
         image.guard_before = gb;
         image.guard_after = ga;

@@ -43,6 +43,10 @@ add_library(runtime
     ${RUNTIME_SRC}
 )
 
+if(NOT WIN32)
+    target_link_libraries(runtime dl)
+endif()
+
 # ========================
 # Main executable
 # ========================

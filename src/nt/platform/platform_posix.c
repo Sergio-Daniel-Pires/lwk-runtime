@@ -23,8 +23,10 @@ void* lwk_vm_map(void* addr, size_t length, int prot, int flags) {
     if (prot & LWK_VM_PROT_EXEC)  mprot |= PROT_EXEC;
 
     int mflags = MAP_PRIVATE;
-    if (flags & LWK_VM_MAP_ANON)  mflags |= MAP_ANONYMOUS;
-    if (flags & LWK_VM_MAP_FIXED) mflags |= MAP_FIXED;
+    if (flags & LWK_VM_MAP_ANON)          mflags |= MAP_ANONYMOUS;
+    if (flags & LWK_VM_MAP_FIXED)         mflags |= MAP_FIXED;
+    if (flags & LWK_VM_MAP_FIXED_NOREPLACE) mflags |= MAP_FIXED_NOREPLACE;
+    if (flags & LWK_VM_MAP_32BIT)         mflags |= MAP_32BIT;
 
     void* result = mmap(addr, length, mprot, mflags, -1, 0);
     return (result == MAP_FAILED) ? NULL : result;

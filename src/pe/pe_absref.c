@@ -23,11 +23,10 @@ static int g_absref_count = 0;
 static int g_absref_aggressive = 0;
 
 static void* alloc_fake_page(void) {
-    void* p = mmap(NULL, ABSREF_PAGE_SIZE,
-                   PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS,
-                   -1, 0);
-    if (p == MAP_FAILED) return NULL;
+    void* p = lwk_vm_map(NULL, ABSREF_PAGE_SIZE,
+                         LWK_VM_PROT_READ | LWK_VM_PROT_WRITE,
+                         LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON);
+    if (!p) return NULL;
     memset(p, 0, ABSREF_PAGE_SIZE);
     return p;
 }

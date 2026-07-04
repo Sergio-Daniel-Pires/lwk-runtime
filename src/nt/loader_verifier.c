@@ -24,19 +24,19 @@ int loader_verify_region(uint8_t* base, size_t img_size,
 
     // Check guard pages
     if (guard_before) {
-        int ret = mprotect(guard_before, guard_size, PROT_READ);
+        int ret = lwk_vm_protect(guard_before, guard_size, LWK_VM_PROT_READ);
         if (ret == 0) {
             LOG_WARN("LOADER: guard_before page is not PROT_NONE (writable!)");
             violations++;
-            mprotect(guard_before, guard_size, PROT_NONE);
+            lwk_vm_protect(guard_before, guard_size, LWK_VM_PROT_NONE);
         }
     }
     if (guard_after) {
-        int ret = mprotect(guard_after, guard_size, PROT_READ);
+        int ret = lwk_vm_protect(guard_after, guard_size, LWK_VM_PROT_READ);
         if (ret == 0) {
             LOG_WARN("LOADER: guard_after page is not PROT_NONE (writable!)");
             violations++;
-            mprotect(guard_after, guard_size, PROT_NONE);
+            lwk_vm_protect(guard_after, guard_size, LWK_VM_PROT_NONE);
         }
     }
 

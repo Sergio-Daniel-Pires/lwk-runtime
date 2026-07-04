@@ -12,13 +12,16 @@
  * ================================================================ */
 
 void* lwk_vm_map(void* addr, size_t length, int prot, int flags) {
-    (void)addr; (void)flags;
     DWORD flProtect = PAGE_READWRITE;
     if      (prot == LWK_VM_PROT_NONE)  flProtect = PAGE_NOACCESS;
     else if (prot == LWK_VM_PROT_READ)  flProtect = PAGE_READONLY;
     else if (prot == LWK_VM_PROT_RW)    flProtect = PAGE_READWRITE;
     else if (prot == LWK_VM_PROT_RWX)   flProtect = PAGE_EXECUTE_READWRITE;
-    return VirtualAlloc(addr, length, MEM_COMMIT | MEM_RESERVE, flProtect);
+    else if (prot == (LWK_VM_PROT_READ|LWK_VM_PROT_EXEC)) flProtect = PAGE_EXECUTE_READ;
+    DWORD allocType = MEM_COMMIT | MEM_RESERVE;
+    if (flags & LWK_VM_MAP_FIXED)         allocType |= 0; /* MEM_COMMIT | MEM_RESERVE with addr != NULL implies fixed */
+    if (flags & LWK_VM_MAP_FIXED_NOREPLACE) allocType |= 0; /* same as fixed on Windows */
+    return VirtualAlloc(addr, length, allocType, flProtect);
 }
 
 int lwk_vm_protect(void* addr, size_t length, int prot) {
@@ -27,6 +30,7 @@ int lwk_vm_protect(void* addr, size_t length, int prot) {
     else if (prot == LWK_VM_PROT_READ)  flNewProtect = PAGE_READONLY;
     else if (prot == LWK_VM_PROT_RW)    flNewProtect = PAGE_READWRITE;
     else if (prot == LWK_VM_PROT_RWX)   flNewProtect = PAGE_EXECUTE_READWRITE;
+    else if (prot == (LWK_VM_PROT_READ|LWK_VM_PROT_EXEC)) flNewProtect = PAGE_EXECUTE_READ;
     DWORD old;
     return VirtualProtect(addr, length, flNewProtect, &old) ? 0 : -1;
 }

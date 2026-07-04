@@ -44,7 +44,9 @@ typedef unsigned int UINT;
 #define MAP_32BIT     0x40
 
 /* clock_gettime aliases */
+#ifndef _TIMESPEC_DEFINED
 struct timespec { long tv_sec; long tv_nsec; };
+#endif
 #define CLOCK_REALTIME  0
 #define CLOCK_MONOTONIC 1
 #define clock_gettime(id, ts) lwk_clock_gettime((id), (lwk_timespec_t*)(ts))
@@ -71,9 +73,11 @@ extern "C" {
 #define LWK_VM_PROT_RW    (PROT_READ | PROT_WRITE)
 #define LWK_VM_PROT_RWX   (PROT_READ | PROT_WRITE | PROT_EXEC)
 
-#define LWK_VM_MAP_PRIVATE  0x01
-#define LWK_VM_MAP_ANON     0x02
-#define LWK_VM_MAP_FIXED    0x04
+#define LWK_VM_MAP_PRIVATE      0x01
+#define LWK_VM_MAP_ANON         0x02
+#define LWK_VM_MAP_FIXED        0x04
+#define LWK_VM_MAP_FIXED_NOREPLACE 0x08
+#define LWK_VM_MAP_32BIT        0x10
 
 void* lwk_vm_map(void* addr, size_t length, int prot, int flags);
 int   lwk_vm_protect(void* addr, size_t length, int prot);
@@ -86,9 +90,11 @@ int   lwk_vm_unmap(void* addr, size_t length);
 #define LWK_VM_PROT_RW    PAGE_READWRITE
 #define LWK_VM_PROT_RWX   PAGE_EXECUTE_READWRITE
 
-#define LWK_VM_MAP_PRIVATE  0x01
-#define LWK_VM_MAP_ANON     0x02
-#define LWK_VM_MAP_FIXED    0x04
+#define LWK_VM_MAP_PRIVATE      0x01
+#define LWK_VM_MAP_ANON         0x02
+#define LWK_VM_MAP_FIXED        0x04
+#define LWK_VM_MAP_FIXED_NOREPLACE 0x08
+#define LWK_VM_MAP_32BIT        0x10
 
 void* lwk_vm_map(void* addr, size_t length, int prot, int flags);
 int   lwk_vm_protect(void* addr, size_t length, int prot);

@@ -11,13 +11,14 @@
 #include "nt/platform/platform.h"
 
 static void* alloc_low32(size_t size) {
-    void* ptr = mmap(NULL, size, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
-    return (ptr == MAP_FAILED) ? NULL : ptr;
+    void* ptr = lwk_vm_map(NULL, size,
+                           LWK_VM_PROT_RW,
+                           LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_32BIT);
+    return ptr;
 }
 
 static void free_low32(void* ptr, size_t size) {
-    if (ptr) munmap(ptr, size);
+    if (ptr) lwk_vm_unmap(ptr, size);
 }
 
 

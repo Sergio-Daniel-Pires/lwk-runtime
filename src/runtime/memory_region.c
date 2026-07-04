@@ -129,10 +129,11 @@ void* lwk_mem_dynamic_region_for_fault(uint64_t fault_addr, uint64_t rip) {
     if (guest_base < 0xFFFF800000000000ULL) guest_base = 0xFFFF800000000000ULL + (guest_base & 0xFFFF);
     
     // Allocate host backing
-    void* host_base = mmap(NULL, DYNAMIC_REGION_SIZE, PROT_READ|PROT_WRITE,
-                            MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
-    if (host_base == MAP_FAILED) {
-        LOG_ERROR("[DYNAMIC_REGION] mmap failed for fault=0x%lx", (unsigned long)fault_addr);
+    void* host_base = lwk_vm_map(NULL, DYNAMIC_REGION_SIZE,
+                                  LWK_VM_PROT_RW,
+                                  LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON);
+    if (!host_base) {
+        LOG_ERROR("[DYNAMIC_REGION] vm_map failed for fault=0x%lx", (unsigned long)fault_addr);
         return NULL;
     }
     
