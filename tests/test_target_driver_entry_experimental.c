@@ -13,8 +13,6 @@
 #include "nt/object_manager.h"
 #include "nt/runtime_event_trace.h"
 #include "nt/trace_ring.h"
-#include "nt/pointer_provenance.h"
-#include "nt/runtime_crt_isolated.h"
 #include "nt/ntstatus_decode.h"
 #include "nt/data_exports.h"
 #include <stdio.h>
