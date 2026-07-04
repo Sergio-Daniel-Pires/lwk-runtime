@@ -1,6 +1,7 @@
 #include "nt/trace_ring.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 #ifndef _WIN32
 #include <unistd.h>
 #endif

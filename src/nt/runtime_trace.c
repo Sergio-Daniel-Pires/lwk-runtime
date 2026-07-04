@@ -1,5 +1,6 @@
 #include "nt/runtime_trace.h"
 #include <string.h>
+#include <stdio.h>
 
 static const char* g_last_stub_called = NULL;
 static const char* g_last_failure_stub = NULL;
