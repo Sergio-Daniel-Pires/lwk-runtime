@@ -25,7 +25,7 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
     memset(page, 0, KUSER_SHARED_DATA_SIZE);
 
     const char* profile = getenv("LWK_KUSER_PROFILE");
-    int realistic = (profile && strcmp(profile, "realistic") == 0);
+    (void)profile; /* reserved for future realistic profile use */
     int fixed_cookie = getenv("LWK_KUSER_FIXED_COOKIE") && atoi(getenv("LWK_KUSER_FIXED_COOKIE"));
     int fixed_time = getenv("LWK_KUSER_FIXED_TIME") && atoi(getenv("LWK_KUSER_FIXED_TIME"));
 
@@ -58,8 +58,10 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
         tick_count = (uint32_t)(ts_mono.tv_sec * 1000 + ts_mono.tv_nsec / 1000000);
     }
 
-    // 0x000: TickCount (ULONG) — milliseconds since boot
+    // 0x000: TickCountLowDeprecated (ULONG)
     *(uint32_t*)(page + 0x000) = tick_count;
+    // 0x004: TickCountMultiplier (ULONG) — usually 0xFA00000 or similar
+    *(uint32_t*)(page + 0x004) = 0xFA00000;
 
     // 0x008: InterruptTime (KSYSTEM_TIME = ULONGLONG)
     *(uint64_t*)(page + 0x008) = (uint64_t)interrupt_time;
@@ -67,25 +69,50 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
     // 0x014: SystemTime (ULONGLONG)
     *(uint64_t*)(page + 0x014) = (uint64_t)system_time;
 
-    // 0x030: SharedSystemTime / alternate SystemTime (ULONGLONG)
+    // 0x020: TimeZoneBias (KSYSTEM_TIME)
+    *(uint64_t*)(page + 0x020) = 0;
+
+    // 0x030: NtSystemRoot[260] — we fill 0x030 as SharedSystemTime for compat
     *(uint64_t*)(page + 0x030) = (uint64_t)system_time;
 
-    // 0x260: Cookie (security cookie)
-    // Use fixed value if requested, otherwise coherent with SystemTime
-    if (fixed_cookie) {
-        *(uint64_t*)(page + 0x260) = 0x123456789ABCDEF0ULL;
-    } else {
-        *(uint64_t*)(page + 0x260) = (uint64_t)system_time ^ 0x0123456789ABCDEFULL;
-    }
-
-    // 0x26C: NtMajorVersion (Windows 10 = 10)
+    // 0x260: NtBuildNumber (Win10 22H2 = 19045)
+    *(uint32_t*)(page + 0x260) = 19045;
+    // 0x264: NtProductType (WinNt = 1)
+    *(uint32_t*)(page + 0x264) = 1;
+    // 0x268: ProductTypeIsValid = 1
+    page[0x268] = 1;
+    // 0x26A: NativeProcessorArchitecture (PROCESSOR_ARCHITECTURE_AMD64 = 9)
+    *(uint16_t*)(page + 0x26A) = 9;
+    // 0x26C: NtMajorVersion = 10
     *(uint32_t*)(page + 0x026C) = 10;
-
-    // 0x270: NtMinorVersion (Windows 10 = 0)
+    // 0x270: NtMinorVersion = 0
     *(uint32_t*)(page + 0x0270) = 0;
 
-    // 0x2D4: NtBuildNumber (Win10 22H2 = 19045)
-    *(uint32_t*)(page + 0x02D4) = 19045;
+    // 0x2D4: KdDebuggerEnabled (0 = no debugger)
+    page[0x2D4] = 0;
+    // 0x2D6: CyclesPerYield — typical value
+    *(uint16_t*)(page + 0x2D6) = 0x0064;
+
+    // 0x2F8: TestRetInstruction — must be 0xC3 (RET) or specific pattern
+    *(uint64_t*)(page + 0x2F8) = 0xC300000000000000ULL;
+
+    // 0x300: QpcFrequency — typically 10000000 (10 MHz)
+    *(uint64_t*)(page + 0x300) = 10000000;
+
+    // 0x320: TickCount (KSYSTEM_TIME) / TickCountQuad — VGK checks this!
+    *(uint64_t*)(page + 0x320) = (uint64_t)interrupt_time;
+
+    // 0x330: Cookie (security cookie)
+    if (fixed_cookie) {
+        *(uint32_t*)(page + 0x330) = 0x12345678;
+    } else {
+        *(uint32_t*)(page + 0x330) = (uint32_t)(system_time ^ 0x01234567);
+    }
+
+    // 0x3C0: ActiveProcessorCount
+    *(uint32_t*)(page + 0x3C0) = 4;
+    // 0x3C4: ActiveGroupCount
+    page[0x3C4] = 1;
 
     LOG_INFO("KUSER fill: SystemTime=%016lx SharedTime=%016lx Interrupt=%016lx Tick=%u Build=%u",
              (unsigned long)*(uint64_t*)(page + 0x014),
