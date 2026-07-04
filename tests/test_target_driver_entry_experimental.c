@@ -6131,12 +6131,18 @@ int main(void) {
 
 #ifdef _WIN32
 
-static LONG WINAPI win32_exception_handler(EXCEPTION_POINTERS* ep) {
+static LONG WINAPI win32_veh_handler(EXCEPTION_POINTERS* ep) {
     DWORD code = ep->ExceptionRecord->ExceptionCode;
-    fprintf(stderr, "CRASH: exception 0x%08lX at rip=0x%p\n",
+    fprintf(stderr, "\n[VEH] exception 0x%08lX at rip=0x%p\n",
             code, ep->ExceptionRecord->ExceptionAddress);
+    if (code == EXCEPTION_ACCESS_VIOLATION) {
+        fprintf(stderr, "[VEH] access violation: addr=0x%p type=%lu\n",
+                ep->ExceptionRecord->ExceptionInformation[1] ?
+                (void*)ep->ExceptionRecord->ExceptionInformation[1] : NULL,
+                (unsigned long)ep->ExceptionRecord->ExceptionInformation[0]);
+    }
     fflush(stderr);
-    return EXCEPTION_EXECUTE_HANDLER;
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 int main(void) {
@@ -6145,7 +6151,7 @@ int main(void) {
     fprintf(stderr, "Target: %s\n", path);
     fflush(stderr);
 
-    SetUnhandledExceptionFilter(win32_exception_handler);
+    AddVectoredExceptionHandler(1, win32_veh_handler);
 
     DRIVER_RUNTIME runtime = {0};
     NTSTATUS status = driver_runtime_load(&runtime, path);
