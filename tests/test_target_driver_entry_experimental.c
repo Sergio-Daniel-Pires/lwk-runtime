@@ -6131,17 +6131,48 @@ int main(void) {
 
 #ifdef _WIN32
 
+extern void* runtime_kuser_shared_data_address(void);
+
 static LONG WINAPI win32_veh_handler(EXCEPTION_POINTERS* ep) {
     DWORD code = ep->ExceptionRecord->ExceptionCode;
-    fprintf(stderr, "\n[VEH] exception 0x%08lX at rip=0x%p\n",
-            code, ep->ExceptionRecord->ExceptionAddress);
-    if (code == EXCEPTION_ACCESS_VIOLATION) {
-        fprintf(stderr, "[VEH] access violation: addr=0x%p type=%lu\n",
-                ep->ExceptionRecord->ExceptionInformation[1] ?
-                (void*)ep->ExceptionRecord->ExceptionInformation[1] : NULL,
-                (unsigned long)ep->ExceptionRecord->ExceptionInformation[0]);
+    if (code != EXCEPTION_ACCESS_VIOLATION)
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    uintptr_t fault_addr = (uintptr_t)ep->ExceptionRecord->ExceptionInformation[1];
+    uintptr_t kuser_base = 0xFFFFF78000000000ULL;
+    uintptr_t kuser_end  = kuser_base + 0x1000;
+
+    if (fault_addr < kuser_base || fault_addr >= kuser_end)
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    void* shadow = runtime_kuser_shared_data_address();
+    if (!shadow) return EXCEPTION_CONTINUE_SEARCH;
+
+    uintptr_t offset = fault_addr - kuser_base;
+    uintptr_t shadow_addr = (uintptr_t)shadow + offset;
+
+    CONTEXT* ctx = ep->ContextRecord;
+
+    /* Find register holding kuser address (or base) and replace with shadow */
+    uintptr_t* regs[] = {
+        &ctx->Rax, &ctx->Rcx, &ctx->Rdx, &ctx->Rbx,
+        &ctx->Rsp, &ctx->Rbp, &ctx->Rsi, &ctx->Rdi,
+        &ctx->R8,  &ctx->R9,  &ctx->R10, &ctx->R11,
+        &ctx->R12, &ctx->R13, &ctx->R14, &ctx->R15
+    };
+
+    for (int i = 0; i < 16; i++) {
+        uintptr_t val = *regs[i];
+        if (val >= kuser_base && val < kuser_end) {
+            *regs[i] = shadow_addr;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        if (val == kuser_base) {
+            *regs[i] = (uintptr_t)shadow;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
     }
-    fflush(stderr);
+
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
