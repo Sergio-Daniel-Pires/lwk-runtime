@@ -16,7 +16,7 @@ static int g_trace_enabled = -1;
 
 // Write a single char to stderr (signal-safe)
 static void ring_putc(char c) {
-    write(STDERR_FILENO, &c, 1);
+    lwk_log_write(&c, 1);
 }
 
 // Write a string to stderr (signal-safe)
@@ -24,7 +24,7 @@ static void ring_puts(const char* s) {
     if (!s) return;
     size_t len = 0;
     while (s[len]) len++;
-    write(STDERR_FILENO, s, len);
+    lwk_log_write(s, len);
 }
 
 // Write hex uint64 to stderr (signal-safe, no printf)

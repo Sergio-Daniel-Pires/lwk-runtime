@@ -238,6 +238,11 @@ void* lwk_proc_self_maps_open(void);
 char* lwk_proc_self_maps_readline(void* handle, char* buf, int size);
 void  lwk_proc_self_maps_close(void* handle);
 
+/* Windows-specific crash capture (Vectored Exception Handler) */
+#ifdef _WIN32
+void lwk_windows_install_veh(void);
+#endif
+
 #ifdef __cplusplus
 }
 #endif
