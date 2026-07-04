@@ -6136,7 +6136,16 @@ int main(void) {
     fprintf(stderr, "Target: %s\n", path);
 
     DRIVER_RUNTIME runtime = {0};
-    NTSTATUS status = driver_runtime_load(&runtime, path);
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+
+    __try {
+        status = driver_runtime_load(&runtime, path);
+    } __except(GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ?
+               EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        fprintf(stderr, "CRASH: access violation inside driver_runtime_load\n");
+        return 1;
+    }
+
     if (!NT_SUCCESS(status)) {
         fprintf(stderr, "FAIL: driver_runtime_load returned 0x%08X\n", status);
         return 1;
