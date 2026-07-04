@@ -6154,12 +6154,7 @@ static LONG WINAPI win32_veh_handler(EXCEPTION_POINTERS* ep) {
     CONTEXT* ctx = ep->ContextRecord;
     uint8_t* ip = (uint8_t*)ep->ExceptionRecord->ExceptionAddress;
 
-    veh_count++;
-    fprintf(stderr, "[VEH #%d] fault=0x%llx off=0x%lx rip=0x%llx bytes=%02x %02x %02x %02x\n",
-            veh_count, (unsigned long long)fault_addr, (unsigned long)offset,
-            (unsigned long long)ep->ExceptionRecord->ExceptionAddress,
-            ip[0], ip[1], ip[2], ip[3]);
-    fflush(stderr);
+    (void)veh_count; (void)offset; /* used in debug builds */
 
     /* Emulate mov reg, [mem] — decode ModRM to find dest register,
        load the value from our shadow page, write it to dest reg,
@@ -6269,9 +6264,6 @@ static LONG WINAPI win32_veh_handler(EXCEPTION_POINTERS* ep) {
         uintptr_t val = *regs[i];
         if (val >= kuser_base && val < kuser_end) {
             *regs[i] = shadow_addr;
-            fprintf(stderr, "[KUSER_FALLBACK] reg[%d] 0x%llx -> 0x%llx\n",
-                    i, (unsigned long long)val, (unsigned long long)shadow_addr);
-            fflush(stderr);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if (val == kuser_base) {
