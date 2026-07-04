@@ -6130,22 +6130,23 @@ int main(void) {
 #endif /* _WIN32 — end of Linux main */
 
 #ifdef _WIN32
+
+static LONG WINAPI win32_exception_handler(EXCEPTION_POINTERS* ep) {
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    fprintf(stderr, "CRASH: exception 0x%08lX at rip=0x%p\n",
+            code, ep->ExceptionRecord->ExceptionAddress);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 int main(void) {
     const char* path = TARGET_DRIVER_PATH;
     fprintf(stderr, "=== LWK Windows minimal DriverEntry test ===\n");
     fprintf(stderr, "Target: %s\n", path);
 
+    SetUnhandledExceptionFilter(win32_exception_handler);
+
     DRIVER_RUNTIME runtime = {0};
-    NTSTATUS status = STATUS_UNSUCCESSFUL;
-
-    __try {
-        status = driver_runtime_load(&runtime, path);
-    } __except(GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ?
-               EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-        fprintf(stderr, "CRASH: access violation inside driver_runtime_load\n");
-        return 1;
-    }
-
+    NTSTATUS status = driver_runtime_load(&runtime, path);
     if (!NT_SUCCESS(status)) {
         fprintf(stderr, "FAIL: driver_runtime_load returned 0x%08X\n", status);
         return 1;
