@@ -211,4 +211,25 @@ void lwk_proc_self_maps_close(void* handle) { (void)handle; }
 
 void _exit(int code) { lwk_exit(code); }
 
+/* Windows-specific crash capture and status watch (stubs) */
+void lwk_windows_install_veh(void) {
+    /* TODO: install Vectored Exception Handler for crash capture */
+}
+
+void lwk_windows_status_watch_configure(uint32_t status, int enable) {
+    (void)status; (void)enable;
+}
+
+void lwk_windows_status_watch_set_regmask(uint32_t mask) {
+    (void)mask;
+}
+
+void lwk_windows_status_watch_set_target_off(uint32_t off) {
+    (void)off;
+}
+
+void lwk_windows_status_watch_set_bypass_slot_d8(int enabled) {
+    (void)enabled;
+}
+
 #endif /* _WIN32 */
