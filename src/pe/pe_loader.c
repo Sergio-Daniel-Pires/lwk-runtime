@@ -84,7 +84,19 @@ PE_IMAGE pe_load(const char* file_path) {
         if (base) lwk_vm_unmap(base, img_size);
         LOG_INFO("Preferred base 0x%lx unavailable, loading at random address", (unsigned long)preferred_base);
 
-        // Fallback: randomized base with guard pages
+        // Windows: simple allocation (MAP_FIXED inside committed region fails on Win32)
+#ifdef _WIN32
+        base = lwk_vm_map(NULL, img_size,
+                          LWK_VM_PROT_RWX,
+                          LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON);
+        if (!base) { LOG_ERROR("Failed to map image region"); fclose(file); return image; }
+        image.guard_before = NULL;
+        image.guard_after = NULL;
+        image.guard_size = 0;
+        image.fixed_base = 0;
+        LOG_INFO("PE mapped at %p (size 0x%X)", base, img_size);
+#else
+        // Linux: randomized base with guard pages
         size_t page_size = 0x1000, guard_pages = 8192;
         size_t total = img_size + 2 * guard_pages * page_size;
         void* raw = lwk_vm_map(NULL, total,
@@ -108,6 +120,7 @@ PE_IMAGE pe_load(const char* file_path) {
         image.guard_size = guard_pages * page_size;
         image.fixed_base = 0;
         LOG_INFO("PE mapped with guards at %p (size 0x%X)", base, img_size);
+#endif
     }
 
     // Read headers
