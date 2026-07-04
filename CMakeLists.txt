@@ -208,7 +208,9 @@ if(EXISTS "${TARGET_DRIVER_PATH}")
         TARGET_DRIVER_PATH="${TARGET_DRIVER_PATH}"
     )
 
-    target_link_options(test_target_driver_entry_experimental PRIVATE -rdynamic)
+    if(NOT WIN32)
+        target_link_options(test_target_driver_entry_experimental PRIVATE -rdynamic)
+    endif()
 else()
     message(STATUS "target_driver.sys not found; skipping target driver tests")
 endif()
