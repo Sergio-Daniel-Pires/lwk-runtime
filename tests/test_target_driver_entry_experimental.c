@@ -6139,28 +6139,13 @@ static LONG WINAPI win32_exception_handler(EXCEPTION_POINTERS* ep) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-static DWORD WINAPI watchdog_thread(LPVOID param) {
-    int secs = (int)(intptr_t)param;
-    Sleep((DWORD)secs * 1000);
-    fprintf(stderr, "\n=== WATCHDOG: no return after %ds, dumping trace ring ===\n", secs);
-    fflush(stderr);
-    trace_ring_dump(256);
-    fprintf(stderr, "=== WATCHDOG: exiting ===\n");
-    fflush(stderr);
-    ExitProcess(1);
-    return 0;
-}
-
 int main(void) {
     const char* path = TARGET_DRIVER_PATH;
     fprintf(stderr, "=== LWK Windows minimal DriverEntry test ===\n");
     fprintf(stderr, "Target: %s\n", path);
+    fflush(stderr);
 
     SetUnhandledExceptionFilter(win32_exception_handler);
-
-    /* Watchdog: kill process and dump trace ring after 30s */
-    HANDLE wd = CreateThread(NULL, 0, watchdog_thread, (LPVOID)(intptr_t)30, 0, NULL);
-    if (wd) CloseHandle(wd);
 
     DRIVER_RUNTIME runtime = {0};
     NTSTATUS status = driver_runtime_load(&runtime, path);
