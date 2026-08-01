@@ -11,6 +11,9 @@ lib/
 ./vscode
 *.md
 build_ascii/
+out/
+traces/
+*.log
 
 # VS Code specific
 .vscode/ipch/
