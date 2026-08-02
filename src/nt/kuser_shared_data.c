@@ -5,9 +5,13 @@
 
 #include <errno.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include <wchar.h>
+#endif
 #ifndef _WIN32
 #include <sys/mman.h>
 #include <unistd.h>
@@ -21,13 +25,42 @@
 static void* g_kuser_page = NULL;
 static size_t g_kuser_page_size = KUSER_SHARED_DATA_SIZE;
 
+typedef struct {
+    int initialized;
+    int fixed_cookie;
+    int fixed_time;
+    int tick_fast;
+    char system_root[300];
+} kuser_env_config_t;
+
+static kuser_env_config_t g_kuser_env;
+
+static void runtime_init_kuser_env_config(void) {
+    if (g_kuser_env.initialized) return;
+    g_kuser_env.initialized = 1;
+
+    const char* v;
+    v = getenv("LWK_KUSER_FIXED_COOKIE");
+    g_kuser_env.fixed_cookie = (v && v[0] && atoi(v));
+    v = getenv("LWK_KUSER_FIXED_TIME");
+    g_kuser_env.fixed_time = (v && v[0] && atoi(v));
+    v = getenv("LWK_KUSER_TICK_FAST");
+    g_kuser_env.tick_fast = (v && v[0] && atoi(v));
+
+    v = getenv("SystemRoot");
+    if (v && v[0]) {
+        snprintf(g_kuser_env.system_root, sizeof(g_kuser_env.system_root), "%s", v);
+    } else {
+        snprintf(g_kuser_env.system_root, sizeof(g_kuser_env.system_root), "C:\\Windows");
+    }
+}
+
 static void runtime_fill_kuser_shared_data(uint8_t* page) {
     memset(page, 0, KUSER_SHARED_DATA_SIZE);
 
-    const char* profile = getenv("LWK_KUSER_PROFILE");
-    (void)profile; /* reserved for future realistic profile use */
-    int fixed_cookie = getenv("LWK_KUSER_FIXED_COOKIE") && atoi(getenv("LWK_KUSER_FIXED_COOKIE"));
-    int fixed_time = getenv("LWK_KUSER_FIXED_TIME") && atoi(getenv("LWK_KUSER_FIXED_TIME"));
+    runtime_init_kuser_env_config();
+    int fixed_cookie = g_kuser_env.fixed_cookie;
+    int fixed_time = g_kuser_env.fixed_time;
 
     struct timespec ts_real, ts_mono;
     clock_gettime(CLOCK_REALTIME, &ts_real);
@@ -45,7 +78,7 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
         system_time = ((int64_t)(1973289600 + EPOCH_OFFSET_SEC)) * NS100_PER_SEC;
         interrupt_time = (int64_t)3600 * NS100_PER_SEC; // 1 hour uptime
         tick_count = 3600000; // 1 hour in ms
-    } else if (getenv("LWK_KUSER_TICK_FAST")) {
+    } else if (g_kuser_env.tick_fast) {
         // Fast-forward: 30 days uptime to break time-based init polls
         system_time = ((int64_t)time(NULL) + 86400*30 + EPOCH_OFFSET_SEC) * NS100_PER_SEC;
         interrupt_time = (int64_t)86400 * 30 * NS100_PER_SEC;
@@ -58,6 +91,16 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
         tick_count = (uint32_t)(ts_mono.tv_sec * 1000 + ts_mono.tv_nsec / 1000000);
     }
 
+    /* Escreve um KSYSTEM_TIME como 3x ULONG (LowPart, High1Time, High2Time)
+       com High1Time == High2Time (invariante anti-tearing do Windows). */
+    #define WRITE_KSYSTEM_TIME(p, off, val) do { \
+        uint64_t v_ = (uint64_t)(val); \
+        *(uint32_t*)((p) + (off) + 0) = (uint32_t)(v_ & 0xFFFFFFFFULL); \
+        uint32_t hi_ = (uint32_t)(v_ >> 32); \
+        *(uint32_t*)((p) + (off) + 4) = hi_; \
+        *(uint32_t*)((p) + (off) + 8) = hi_; \
+    } while (0)
+
     // 0x000: TickCountLowDeprecated (ULONG) — approximate from system time
     *(uint32_t*)(page + 0x000) = tick_count;
     // 0x004: TickCountMultiplier (ULONG) — realistic Win10 value
@@ -65,17 +108,22 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
     // Real Windows: ~0x0FA00000. We use a close power-of-2 for consistency.
     *(uint32_t*)(page + 0x004) = 0x0FA00000u;
 
-    // 0x008: InterruptTime (KSYSTEM_TIME = ULONGLONG)
-    *(uint64_t*)(page + 0x008) = (uint64_t)interrupt_time;
+    // 0x008: InterruptTime (KSYSTEM_TIME)
+    WRITE_KSYSTEM_TIME(page, 0x008, (uint64_t)interrupt_time);
 
-    // 0x014: SystemTime (ULONGLONG)
-    *(uint64_t*)(page + 0x014) = (uint64_t)system_time;
+    // 0x014: SystemTime (KSYSTEM_TIME)
+    WRITE_KSYSTEM_TIME(page, 0x014, (uint64_t)system_time);
 
     // 0x020: TimeZoneBias (KSYSTEM_TIME)
-    *(uint64_t*)(page + 0x020) = 0;
+    WRITE_KSYSTEM_TIME(page, 0x020, 0);
 
-    // 0x030: NtSystemRoot[260] — we fill 0x030 as SharedSystemTime for compat
-    *(uint64_t*)(page + 0x030) = (uint64_t)system_time;
+    // 0x030: NtSystemRoot[260] (wchar) — preenche com o caminho real do sistema
+    {
+        const char* sysroot = g_kuser_env.system_root;
+        for (int i = 0; sysroot[i] && i < 259; i++)
+            ((wchar_t*)(page + 0x030))[i] = (wchar_t)(unsigned char)sysroot[i];
+        ((wchar_t*)(page + 0x030))[strlen(sysroot)] = L'\0';
+    }
 
     // 0x260: NtBuildNumber (Win10 22H2 = 19045)
     *(uint32_t*)(page + 0x260) = 19045;
@@ -107,7 +155,7 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
     {
         uint64_t it = (uint64_t)interrupt_time;
         uint64_t tc = (it << 24) / 0x0FA00000ULL;
-        *(uint64_t*)(page + 0x320) = tc;
+        WRITE_KSYSTEM_TIME(page, 0x320, tc);
     }
 
     // 0x330: Cookie (security cookie)

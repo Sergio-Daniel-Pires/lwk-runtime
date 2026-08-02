@@ -9,23 +9,44 @@
 #include "nt/kuser_shared_data.h"
 #include "nt/runtime_trace.h"
 #include "nt/trace_ring.h"
+#include "nt/runtime_crt_isolated.h"
 #include "nt/platform/platform.h"
 #include <string.h>
 #include <stdlib.h>
 
 #ifdef _WIN32
 #include <windows.h>
+#include <intrin.h>
 
 typedef struct {
     PDRIVER_INITIALIZE Entry;
     PDRIVER_OBJECT DriverObject;
     UNICODE_STRING* RegistryPath;
+    int SkipDriverEntry;
+    int NoLibcDuringDriverEntry;
+    uint64_t EntryR8;
+    uint64_t EntryR9;
+    uint64_t EntryRax;
+    uint64_t EntryR11;
     NTSTATUS Result;
 } driverentry_thread_args_t;
 
 static DWORD WINAPI driverentry_thread_start(LPVOID param) {
     driverentry_thread_args_t* a = (driverentry_thread_args_t*)param;
-    a->Result = a->Entry(a->DriverObject, a->RegistryPath);
+    if (a->SkipDriverEntry) {
+        a->Result = STATUS_SUCCESS;
+        return 0;
+    }
+
+    if (a->NoLibcDuringDriverEntry)
+        runtime_crt_set_libc_allowed(0);
+
+    a->Result = lwk_driver_entry_call(a->Entry, a->DriverObject, a->RegistryPath,
+                                      a->EntryR8, a->EntryR9, a->EntryRax, a->EntryR11);
+
+    if (a->NoLibcDuringDriverEntry)
+        runtime_crt_set_libc_allowed(1);
+
     return (DWORD)(uint32_t)a->Result;
 }
 #endif
@@ -46,9 +67,12 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
     }
 
     LOG_DEBUG("Image loaded at %p, entry %p, size %zu",
-             Runtime->Image.base_address,
-             Runtime->Image.entry_point,
-             Runtime->Image.image_size);
+              Runtime->Image.base_address,
+              Runtime->Image.entry_point,
+              Runtime->Image.image_size);
+
+    lwk_state_watch_set_image((uintptr_t)Runtime->Image.base_address,
+                              (uintptr_t)Runtime->Image.base_address + Runtime->Image.image_size);
 
     if (pe_apply_relocations(&Runtime->Image) != 0) {
         LOG_ERROR("pe_apply_relocations failed");
@@ -110,7 +134,28 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
     // Enable with: LWK_WATCH_STATUS=0xD4494E49  (hex or decimal).
     uint32_t watch_status = 0;
     int watch_enabled = 0;
+    int no_libc_during_driverentry = 0;
+    int skip_driverentry = 0;
+    uint64_t entry_r8 = (uintptr_t)&Runtime->DriverObject;
+    uint64_t entry_r9 = 0;
+    uint64_t entry_rax = 0;
+    uint64_t entry_r11 = 0;
     {
+        const char* no_libc = getenv("LWK_NO_LIBC_DURING_DRIVERENTRY");
+        no_libc_during_driverentry = (no_libc && no_libc[0] && atoi(no_libc));
+
+        const char* skip = getenv("LWK_SKIP_DRIVERENTRY");
+        skip_driverentry = (skip && skip[0] && atoi(skip));
+
+        const char* e8 = getenv("LWK_ENTRY_R8");
+        const char* e9 = getenv("LWK_ENTRY_R9");
+        const char* eax = getenv("LWK_ENTRY_RAX");
+        const char* e11 = getenv("LWK_ENTRY_R11");
+        if (e8 && e8[0]) entry_r8 = strtoull(e8, NULL, 0);
+        if (e9 && e9[0]) entry_r9 = strtoull(e9, NULL, 0);
+        if (eax && eax[0]) entry_rax = strtoull(eax, NULL, 0);
+        if (e11 && e11[0]) entry_r11 = strtoull(e11, NULL, 0);
+
         const char* ws = getenv("LWK_WATCH_STATUS");
         if (ws && ws[0]) {
             unsigned long long v = strtoull(ws, NULL, 0);
@@ -159,40 +204,46 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
     }
 
     NTSTATUS result;
-    if (watch_enabled) {
-        driverentry_thread_args_t args = {
-            .Entry = driver_entry,
-            .DriverObject = &Runtime->DriverObject,
-            .RegistryPath = &registry_path,
-            .Result = 0,
-        };
+    int state_watch_on = 0;
+    {
+        const char* sw = getenv("LWK_STATE_WATCH");
+        state_watch_on = (sw && sw[0] && atoi(sw));
+    }
+    (void)watch_enabled;
+    driverentry_thread_args_t args = {
+        .Entry = driver_entry,
+        .DriverObject = &Runtime->DriverObject,
+        .RegistryPath = &registry_path,
+        .SkipDriverEntry = skip_driverentry,
+        .NoLibcDuringDriverEntry = no_libc_during_driverentry,
+        .EntryR8 = entry_r8,
+        .EntryR9 = entry_r9,
+        .EntryRax = entry_rax,
+        .EntryR11 = entry_r11,
+        .Result = 0,
+    };
 
-        HANDLE th = CreateThread(NULL, 0, driverentry_thread_start, &args, CREATE_SUSPENDED, NULL);
-        if (!th) {
-            lwk_windows_status_watch_configure(0, 0);
-            return STATUS_UNSUCCESSFUL;
-        }
+    if (state_watch_on) lwk_state_watch_arm(0, 0x800, "state");
 
-        CONTEXT c;
-        memset(&c, 0, sizeof(c));
-        c.ContextFlags = CONTEXT_CONTROL;
-        if (GetThreadContext(th, &c)) {
-            c.EFlags |= 0x100; // TF
-            SetThreadContext(th, &c);
-        }
-
-        ResumeThread(th);
-        WaitForSingleObject(th, INFINITE);
-        CloseHandle(th);
-
+    HANDLE th = CreateThread(NULL, 0, driverentry_thread_start, &args, 0, NULL);
+    if (!th) {
+        lwk_state_watch_disarm();
         lwk_windows_status_watch_configure(0, 0);
         lwk_windows_status_watch_set_regmask(0);
         lwk_windows_status_watch_set_target_off(0);
         lwk_windows_status_watch_set_bypass_slot_d8(0);
-        result = args.Result;
-    } else {
-        result = driver_entry(&Runtime->DriverObject, &registry_path);
+        return STATUS_UNSUCCESSFUL;
     }
+
+    WaitForSingleObject(th, INFINITE);
+    CloseHandle(th);
+
+    lwk_state_watch_disarm();
+    lwk_windows_status_watch_configure(0, 0);
+    lwk_windows_status_watch_set_regmask(0);
+    lwk_windows_status_watch_set_target_off(0);
+    lwk_windows_status_watch_set_bypass_slot_d8(0);
+    result = args.Result;
 #else
     NTSTATUS result = driver_entry(&Runtime->DriverObject, &registry_path);
 #endif

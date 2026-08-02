@@ -5,9 +5,11 @@
 #include "driver/log.h"
 #include "nt/ioctl_decode.h"
 #include "nt/ntstatus_decode.h"
+#include "nt/runtime_event_trace.h"
 
 int main(int argc, char* argv[]) {
     log_set_level(LOG_LEVEL_INFO);
+    runtime_trace_init();
 
     if (argc < 2) {
         fprintf(stderr, "Usage: %s <driver.sys> [ioctl_hex] [input_string] [output_size]\n", argv[0]);

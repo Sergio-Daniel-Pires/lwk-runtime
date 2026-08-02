@@ -211,6 +211,14 @@ if(EXISTS "${TARGET_DRIVER_PATH}")
     if(NOT WIN32)
         target_link_options(test_target_driver_entry_experimental PRIVATE -rdynamic)
     endif()
+
+    add_executable(test_state_watch
+        tests/test_state_watch.c
+    )
+    target_link_libraries(test_state_watch runtime)
+    if(WIN32)
+        target_link_libraries(test_state_watch user32)
+    endif()
 else()
     message(STATUS "target_driver.sys not found; skipping target driver tests")
 endif()

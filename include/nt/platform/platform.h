@@ -245,6 +245,20 @@ void lwk_windows_status_watch_configure(uint32_t status, int enable);
 void lwk_windows_status_watch_set_regmask(uint32_t mask);
 void lwk_windows_status_watch_set_target_off(uint32_t off);
 void lwk_windows_status_watch_set_bypass_slot_d8(int enabled);
+
+/* State-table access watch: log every read/write to [base, base+size).
+   Uses PAGE_GUARD on the containing page(s) + VEH. */
+void lwk_state_watch_arm(uintptr_t base, size_t size, const char* label);
+void lwk_state_watch_disarm(void);
+int  lwk_state_watch_is_armed(void);
+void lwk_state_watch_set_image(uintptr_t base, uintptr_t end);
+
+/* DriverEntry call with controlled entry registers.
+   On Windows x64, sets rcx/rdx (args) + r8/r9/rax/r11 before the call,
+   mirroring what the kernel's IopLoadDriver leaves in registers.
+   Returns the NTSTATUS from the entry (32-bit in eax/rax). */
+uint64_t lwk_driver_entry_call(void* entry, void* arg1, void* arg2,
+                               uint64_t r8, uint64_t r9, uint64_t rax, uint64_t r11);
 #endif
 
 #ifdef __cplusplus

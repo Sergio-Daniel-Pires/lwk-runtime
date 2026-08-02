@@ -212,8 +212,18 @@ void lwk_proc_self_maps_close(void* handle) { (void)handle; }
 void _exit(int code) { lwk_exit(code); }
 
 /* Windows-specific crash capture and status watch (stubs) */
+static LONG WINAPI state_watch_veh(EXCEPTION_POINTERS* ep); /* forward */
+
+static LONG WINAPI lwk_crash_veh(EXCEPTION_POINTERS* ep) {
+    return state_watch_veh(ep);
+}
+
 void lwk_windows_install_veh(void) {
-    /* TODO: install Vectored Exception Handler for crash capture */
+    static int installed = 0;
+    if (!installed) {
+        AddVectoredExceptionHandler(1, lwk_crash_veh);
+        installed = 1;
+    }
 }
 
 void lwk_windows_status_watch_configure(uint32_t status, int enable) {
@@ -230,6 +240,329 @@ void lwk_windows_status_watch_set_target_off(uint32_t off) {
 
 void lwk_windows_status_watch_set_bypass_slot_d8(int enabled) {
     (void)enabled;
+}
+
+/* ================================================================
+ * State-table access watch (single-step + VEH)
+ *
+ * Liga TF no thread do DriverEntry. A cada EXCEPTION_SINGLE_STEP, o
+ * handler decodifica a instrução atual e, se ela acessar a tabela
+ * state persistente (offsets >= 0x5C8 do frame da VM, i.e. acima do
+ * sub rsp,0x588), loga o endereço absoluto, o valor e se é leitura
+ * ou escrita. Isso revela a proveniência de cada slot: PEB, env var,
+ * KUSER, tick count, boot time, pool, etc.
+ *
+ * Regras de acesso à tabela state:
+ *   - via frame pointer: r15 = S0 (lea r15,[rsp+0x5C8])
+ *       [r15 + disp]  -> tabela state em S0+disp
+ *   - via rsp do frame: frame_rsp = S0 - 0x5C8
+ *       [rsp + disp] com disp >= 0x5C8  -> tabela state em S0 + (disp-0x5C8)
+ * ================================================================ */
+
+#define STATE_WATCH_MAX_LOGS 200000
+
+typedef struct {
+    int            armed;
+    uintptr_t      image_base;   /* base do driver */
+    uintptr_t      image_end;
+    uintptr_t      s0;           /* S0 descoberto na entrada do big block */
+    int            s0_known;
+    int            log_count;
+} state_watch_t;
+
+static state_watch_t g_state_watch;
+static volatile LONG g_ss_in_handler = 0;  /* reentrância guard */
+
+void lwk_state_watch_set_image(uintptr_t base, uintptr_t end) {
+    g_state_watch.image_base = base;
+    g_state_watch.image_end = end;
+}
+
+static void state_watch_log(uintptr_t rip, uint64_t ea, uint64_t val,
+                            int is_write, uint64_t rsp, uint64_t rbp,
+                            const CONTEXT* ctx) {
+    if (g_state_watch.log_count >= STATE_WATCH_MAX_LOGS) return;
+    g_state_watch.log_count++;
+
+    const char* dir = is_write ? "WRITE" : "READ ";
+    /* offset relativo: se ea está acima de rsp+0x5C8 (tabela state), calcula state+Y */
+    uint64_t off = 0;
+    uint64_t base = rsp + 0x5C8;
+    if (ea >= base)
+        off = ea - base;
+    else if (g_state_watch.s0_known && ea >= g_state_watch.s0)
+        off = ea - g_state_watch.s0;
+    fprintf(stderr,
+        "[STATE %6d] %s ea=0x%llx state+0x%llx val=0x%016llx "
+        "rip=0x%llx rsp=0x%llx rbp=0x%llx "
+        "rax=0x%llx rcx=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx r11=0x%llx\n",
+        g_state_watch.log_count, dir,
+        (unsigned long long)ea, (unsigned long long)off, (unsigned long long)val,
+        (unsigned long long)rip, (unsigned long long)rsp, (unsigned long long)rbp,
+        (unsigned long long)ctx->Rax, (unsigned long long)ctx->Rcx,
+        (unsigned long long)ctx->Rdx, (unsigned long long)ctx->R8,
+        (unsigned long long)ctx->R9, (unsigned long long)ctx->R11);
+    fflush(stderr);
+}
+
+/* Detecta acesso a [rsp+disp] / [r15+disp] com disp grande (>= 0x5C8) ou
+ * [r15+reg] (r15 = S0). Retorna EA e direção. */
+static int decode_stack_access(const uint8_t* ip, const CONTEXT* ctx,
+                               uint64_t* ea_out, int* is_write_out) {
+    const uint8_t* p = ip;
+    uint64_t base = 0;
+    int has_rex_w = 0, has_rex_b = 0, has_rex_x = 0, has_rex_r = 0;
+
+    /* leitura segura de 1 byte: verifica se a página é acessível */
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery((void*)ip, &mbi, sizeof(mbi)) == 0) return 0;
+    if (mbi.Protect == 0 || (mbi.Protect & 0xFF) == PAGE_NOACCESS) return 0;
+    size_t avail = (size_t)((uintptr_t)ip & 0xFFF);
+    avail = 0x1000 - avail;  /* bytes até o fim da página */
+
+    while (p[0] >= 0x40 && p[0] <= 0x4F) {
+        if (p[0] & 0x08) has_rex_w = 1;
+        if (p[0] & 0x01) has_rex_b = 1;
+        if (p[0] & 0x02) has_rex_x = 1;
+        if (p[0] & 0x04) has_rex_r = 1;
+        p++;
+    }
+    if ((size_t)(p - ip) >= avail) return 0;
+    uint8_t op = p[0];
+    int is_write = 0;
+    int is_mem = 0;
+    uint8_t modrm = 0;
+    int modrm_len = 0;
+
+    /* MOV r/m,r : 88 89 ; MOV r,r/m : 8A 8B ; LEA : 8D */
+    if (op == 0x89 || op == 0x88) { is_write = 1; modrm = p[1]; modrm_len = 2; }
+    else if (op == 0x8B || op == 0x8A) { is_write = 0; modrm = p[1]; modrm_len = 2; }
+    else if (op == 0x8D) { is_write = 0; modrm = p[1]; modrm_len = 2; }
+    else if (op == 0xC7) { is_write = 1; modrm = p[1]; modrm_len = 2; } /* mov [mem], imm */
+    else if (op == 0x0F && (p[1] == 0xB6 || p[1] == 0xB7)) { /* movzx */
+        is_write = 0; modrm = p[2]; modrm_len = 3;
+    }
+    else if (op == 0x0F && (p[1] == 0xBE || p[1] == 0xBF)) { /* movsx */
+        is_write = 0; modrm = p[2]; modrm_len = 3;
+    }
+    else if (op == 0x63) { /* movsxd 48 63 */
+        uint8_t* pp = (uint8_t*)ip;
+        if (pp[0] == 0x48 && pp[1] == 0x63) { is_write = 0; modrm = pp[2]; modrm_len = 3; }
+        else return 0;
+    }
+    else return 0;
+
+    if ((size_t)modrm_len >= avail) return 0;
+    uint8_t m = modrm;
+    if (((m >> 6) & 3) == 3) return 0; /* register, no mem */
+
+    /* base = RM (ou SIB) */
+    int rm = m & 7;
+    int has_sib = (rm == 4);
+    int disp = 0;
+    int disp_len = 0;
+    int use_r15 = 0, use_rsp = 0, use_rbp = 0;
+
+    if (has_sib) {
+        if ((size_t)modrm_len >= avail) return 0;
+        uint8_t sib = p[modrm_len];
+        uint8_t sib_base = sib & 7;
+        uint8_t sib_index = (sib >> 3) & 7;
+        if (sib_base != 5) {
+            int b = sib_base + (has_rex_b ? 8 : 0);
+            if (b == 15) use_r15 = 1;
+            else if (b == 4) use_rsp = 1;
+            else if (b == 5) use_rbp = 1;
+            else return 0;
+        } else {
+            return 0;
+        }
+        (void)sib_index;
+        disp_len = (m & 0xC0) == 0x40 ? 1 : ((m & 0xC0) == 0x80 ? 4 : 0);
+    } else {
+        int b = rm + (has_rex_b ? 8 : 0);
+        if (b == 15) use_r15 = 1;
+        else if (b == 4) use_rsp = 1;
+        else if (b == 5) use_rbp = 1;
+        else return 0;
+        disp_len = (m & 0xC0) == 0x40 ? 1 : ((m & 0xC0) == 0x80 ? 4 : 0);
+    }
+
+    int doff = modrm_len + (has_sib ? 1 : 0);
+    if (disp_len == 1) {
+        if ((size_t)doff >= avail) return 0;
+        disp = (int8_t)p[doff];
+    } else if (disp_len == 4) {
+        if ((size_t)(doff + 4) > avail) return 0;
+        disp = (int32_t)(p[doff] | (p[doff+1] << 8) | (p[doff+2] << 16) | (p[doff+3] << 24));
+    }
+
+    if (use_rsp) {
+        if (disp < 0x5C8) return 0;  /* scratch/local, não tabela state */
+        base = ctx->Rsp + (uint64_t)disp;
+        is_mem = 1;
+    } else if (use_r15) {
+        base = ctx->R15 + (uint64_t)(int32_t)disp;
+        is_mem = 1;
+    } else if (use_rbp) {
+        base = ctx->Rbp + (uint64_t)(int32_t)disp;
+        is_mem = 1;
+    }
+
+    if (is_mem) {
+        *ea_out = base;
+        *is_write_out = is_write;
+        return 1;
+    }
+    return 0;
+}
+
+static LONG WINAPI state_watch_veh(EXCEPTION_POINTERS* ep) {
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    CONTEXT* ctx = ep->ContextRecord;
+    uintptr_t rip = (uintptr_t)ep->ExceptionRecord->ExceptionAddress;
+
+    if (code == EXCEPTION_SINGLE_STEP) {
+        if (g_state_watch.armed) {
+            /* guard de reentrância: se já estamos dentro do handler (fprintf
+               gera single-step), só re-armenta TF e sai — sem reprocessar. */
+            if (InterlockedExchange(&g_ss_in_handler, 1)) {
+                ctx->EFlags |= 0x100;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            /* dentro da imagem do driver? */
+            int in_img = (g_state_watch.image_base && rip >= g_state_watch.image_base &&
+                          rip < g_state_watch.image_end);
+            if (in_img) {
+                /* descobrir S0 na entrada do big block (142D30FDF) */
+                if (!g_state_watch.s0_known && rip == 0x142D30FDFULL) {
+                    g_state_watch.s0 = ctx->Rsp;
+                    g_state_watch.s0_known = 1;
+                    fprintf(stderr, "[STATE] S0 = 0x%llx (big block entry, rip=0x%llx)\n",
+                            (unsigned long long)ctx->Rsp, (unsigned long long)rip);
+                    fflush(stderr);
+                }
+                /* detectar acesso à tabela state */
+                uint64_t ea = 0;
+                int is_write = 0;
+                if (decode_stack_access((const uint8_t*)rip, ctx, &ea, &is_write)) {
+                    /* leitura segura: verifica se a página é acessível */
+                    uint64_t val = 0;
+                    MEMORY_BASIC_INFORMATION vm;
+                    if (VirtualQuery((void*)ea, &vm, sizeof(vm)) != 0 &&
+                        vm.Protect != 0 && (vm.Protect & 0xFF) != PAGE_NOACCESS &&
+                        ea >= 0x700000000000ULL && ea < 0x800000000000ULL) {
+                        memcpy(&val, (void*)ea, sizeof(val));
+                    }
+                    state_watch_log(rip, ea, val, is_write, ctx->Rsp, ctx->Rbp, ctx);
+                }
+            }
+            ctx->EFlags |= 0x100;  /* re-armar TF */
+            InterlockedExchange(&g_ss_in_handler, 0);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    if (code == EXCEPTION_BREAKPOINT) {
+        if (g_state_watch.armed && rip == 0x142D30FDFULL) {
+            ctx->EFlags |= 0x100;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    if (code == EXCEPTION_ACCESS_VIOLATION) {
+        if (g_state_watch.armed) {
+            uintptr_t fa = (uintptr_t)ep->ExceptionRecord->ExceptionInformation[1];
+            fprintf(stderr, "[STATE CRASH] AV at rip=0x%llx fault=0x%llx in_handler=%d armed=%d\n",
+                    (unsigned long long)rip, (unsigned long long)fa,
+                    (int)g_ss_in_handler, (int)g_state_watch.armed);
+            fflush(stderr);
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void lwk_state_watch_arm(uintptr_t base, size_t size, const char* label) {
+    (void)base; (void)size; (void)label;
+    g_state_watch.log_count = 0;
+    g_state_watch.s0 = 0;
+    g_state_watch.s0_known = 0;
+    g_state_watch.armed = 1;
+    fprintf(stderr, "[STATE_WATCH] armed (TF-based, big block 142D30FDF..1432897B8)\n");
+}
+
+void lwk_state_watch_disarm(void) {
+    if (!g_state_watch.armed) return;
+    g_state_watch.armed = 0;
+    fprintf(stderr, "[STATE_WATCH] disarmed (logs=%d)\n", g_state_watch.log_count);
+}
+
+int lwk_state_watch_is_armed(void) {
+    return g_state_watch.armed;
+}
+
+/* ================================================================
+ * DriverEntry call with controlled entry registers.
+ *
+ * No kernel real, IopLoadDriver faz:
+ *   DriverInit(DriverObject, &RegistryPath)   -> rcx, rdx
+ * e r8/r9/rax/r11 ficam com o que sobrou do I/O manager.
+ *
+ * O harness pode controlar esses valores via esta funcao para
+ * reproduzir fielmente o estado de entrada do DriverEntry.
+ * ================================================================ */
+
+uint64_t lwk_driver_entry_call(void* entry, void* arg1, void* arg2,
+                               uint64_t r8, uint64_t r9, uint64_t rax, uint64_t r11) {
+    /* Monta um trampolim em memória executável que seta os registradores
+       e chama o entry. Evita limitações do GCC inline asm. */
+    uint8_t stub[96];
+    size_t o = 0;
+
+    /* mov r8, imm64: 49 B8 imm64 */
+    stub[o++] = 0x49; stub[o++] = 0xB8;
+    memcpy(stub + o, &r8, 8); o += 8;
+    /* mov r9, imm64: 49 B9 imm64 */
+    stub[o++] = 0x49; stub[o++] = 0xB9;
+    memcpy(stub + o, &r9, 8); o += 8;
+    /* mov rax, imm64: 48 B8 imm64 */
+    stub[o++] = 0x48; stub[o++] = 0xB8;
+    memcpy(stub + o, &rax, 8); o += 8;
+    /* mov r11, imm64: 49 BB imm64 */
+    stub[o++] = 0x49; stub[o++] = 0xBB;
+    memcpy(stub + o, &r11, 8); o += 8;
+    /* mov rcx, imm64: 48 B9 imm64 */
+    stub[o++] = 0x48; stub[o++] = 0xB9;
+    memcpy(stub + o, &arg1, 8); o += 8;
+    /* mov rdx, imm64: 48 BA imm64 */
+    stub[o++] = 0x48; stub[o++] = 0xBA;
+    memcpy(stub + o, &arg2, 8); o += 8;
+    /* mov r10, imm64: 49 BA imm64 */
+    stub[o++] = 0x49; stub[o++] = 0xBA;
+    memcpy(stub + o, &entry, 8); o += 8;
+    /* sub rsp, 0x20 (shadow space): 48 83 EC 20 */
+    stub[o++] = 0x48; stub[o++] = 0x83; stub[o++] = 0xEC; stub[o++] = 0x20;
+    /* call r10: 41 FF D2 */
+    stub[o++] = 0x41; stub[o++] = 0xFF; stub[o++] = 0xD2;
+    /* add rsp, 0x20: 48 83 C4 20 */
+    stub[o++] = 0x48; stub[o++] = 0x83; stub[o++] = 0xC4; stub[o++] = 0x20;
+    /* ret: C3 */
+    stub[o++] = 0xC3;
+
+    void* exec = VirtualAlloc(NULL, o, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!exec) return (uint64_t)-1;
+    memcpy(exec, stub, o);
+    FlushInstructionCache(GetCurrentProcess(), exec, o);
+
+    typedef uint64_t(__stdcall *fn_t)(void);
+    fn_t fn = (fn_t)exec;
+    uint64_t result = fn();
+    VirtualFree(exec, 0, MEM_RELEASE);
+    return result;
 }
 
 #endif /* _WIN32 */
