@@ -1,6 +1,8 @@
 # Build artifacts
 build/
 bin/
+*.bin
+target_driver.patch_report.json
 lib/
 *.o
 *.a
@@ -14,6 +16,7 @@ build_ascii/
 out/
 traces/
 *.log
+__pycache__/
 
 # VS Code specific
 .vscode/ipch/

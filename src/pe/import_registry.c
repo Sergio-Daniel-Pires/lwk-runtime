@@ -2,6 +2,7 @@
 #include "nt/ntcrt_stubs.h"
 #include "nt/pool_stubs.h"
 #include "nt/file_stubs.h"
+#include "nt/registry_stubs.h"
 #include "nt/time_stubs.h"
 #include "nt/trap_stubs.h"
 #include "nt/sync_stubs.h"
@@ -105,6 +106,8 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "ExFreePool", NULL, IMPORT_STUB_IMPLEMENTED},
 
     {"ntoskrnl.exe", "ZwClose", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ZwOpenKey", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ZwQueryValueKey", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ZwOpenFile", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ZwQueryInformationFile", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ZwFlushBuffersFile", NULL, IMPORT_STUB_IMPLEMENTED},
@@ -270,6 +273,10 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&ZwQuerySystemInformation;
         else if (strcmp(e->SymbolName, "ZwClose") == 0)
             e->Address = (void*)&ZwClose;
+        else if (strcmp(e->SymbolName, "ZwOpenKey") == 0)
+            e->Address = (void*)&ZwOpenKey;
+        else if (strcmp(e->SymbolName, "ZwQueryValueKey") == 0)
+            e->Address = (void*)&ZwQueryValueKey;
         else if (strcmp(e->SymbolName, "ZwOpenFile") == 0)
             e->Address = (void*)&ZwOpenFile;
         else if (strcmp(e->SymbolName, "ZwQueryInformationFile") == 0)

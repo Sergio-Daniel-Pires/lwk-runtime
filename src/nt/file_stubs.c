@@ -1,4 +1,5 @@
 #include "nt/file_stubs.h"
+#include "nt/registry_stubs.h"
 #include "pe/import_registry.h"
 #include "nt/runtime_trace.h"
 #include "nt/runtime_event_trace.h"
@@ -182,6 +183,17 @@ NTSTATUS ZwClose(void* Handle) {
         runtime_trace_stub_failure("ZwClose", STATUS_INVALID_PARAMETER);
         TRACE_STUB_EXIT(STUB_ZWCLOSE, STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
+    }
+
+    NTSTATUS registry_status = lwk_registry_handle_close(Handle);
+    if (registry_status == STATUS_SUCCESS) {
+        TRACE_STUB_EXIT(STUB_ZWCLOSE, STATUS_SUCCESS);
+        return STATUS_SUCCESS;
+    }
+    if (registry_status != STATUS_INVALID_HANDLE) {
+        runtime_trace_stub_failure("ZwClose", registry_status);
+        TRACE_STUB_EXIT(STUB_ZWCLOSE, registry_status);
+        return registry_status;
     }
 
     // PERSISTENCE BRIDGE: save log file content to /tmp on close

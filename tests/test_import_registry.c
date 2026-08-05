@@ -49,6 +49,14 @@ int main(void) {
         printf("FAIL: ZwTerminateProcess has NULL address\n"); return 1;
     }
 
+    e = import_registry_lookup("ntoskrnl.exe", "ZwOpenKey");
+    if (!e) { printf("FAIL: ZwOpenKey not found\n"); return 1; }
+    if (!e->Address) { printf("FAIL: ZwOpenKey has NULL address\n"); return 1; }
+
+    e = import_registry_lookup("ntoskrnl.exe", "ZwQueryValueKey");
+    if (!e) { printf("FAIL: ZwQueryValueKey not found\n"); return 1; }
+    if (!e->Address) { printf("FAIL: ZwQueryValueKey has NULL address\n"); return 1; }
+
     e = import_registry_lookup("ntoskrnl.exe", "DefinitelyMissing999");
     if (e) { printf("FAIL: missing symbol should return NULL\n"); return 1; }
 

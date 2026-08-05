@@ -1,8 +1,17 @@
 #!/usr/bin/env python3
 """
-collapse_jumps_callstack_v2.py
+collapse_jumps_callstack_v8.py
 
 Melhorias sobre a versão anterior:
+  - .cytoscape.graphml agora é FLOW ONLY: apenas BLOCKs e fluxo executado, sem FRAME/CONTAINS.
+  - .cytoscape_full.graphml preserva a visão flat antiga com FRAME/CALL_FRAME/CONTAINS.
+  - calltree principal agora é cronológico: BLOCK -> child FRAME -> resume parent.
+  - gera .yed.graphml com FRAMEs como grupos colapsáveis e propriedades editáveis.
+  - gera .cytoscape.graphml flat com os mesmos IDs/atributos para filtros e métricas.
+  - preserva manual_name/manual_note/status/patch_candidate de um .yed.graphml anterior com o mesmo prefixo.
+  - promove comentários de registrador como `rax:obf_block_1_entry_real`
+    para o nome do destino/bloco reconstruído.
+  - aceita o formato legado (`to ... rax:...`) e o novo formato x64dbg (`ins=[...] rax=...`).
   - --out-prefix aceita pasta e cria diretórios automaticamente.
       Ex: --out-prefix out/first_verf_stack
       Gera:
@@ -27,7 +36,7 @@ Formato de log esperado:
   Jump from {p:cip} to {i:cip} rax:{rax} rdx:{rdx} rcx:{rcx} r8:{r8} r9:{r9} r10:{r10} r11:{r11}
 
 Exemplo:
-  python collapse_jumps_callstack_v2.py trace.log --out-prefix out/first_verf_stack
+  python collapse_jumps_callstack_v8.py trace.log --out-prefix out/first_verf_stack
 """
 
 from __future__ import annotations
@@ -36,23 +45,54 @@ import argparse
 import csv
 import html
 import re
+import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-
 ADDR_RE = r"(?:0x)?[0-9A-Fa-f]{8,16}"
 
-LINE_RE = re.compile(
+LEGACY_LINE_RE = re.compile(
     rf"^\s*Jump\s+from\s+(?P<src>{ADDR_RE})\s+to\s+(?P<ins>.*?)(?:\s+(?P<regs>(?:[a-z][a-z0-9]*:[0-9A-Fa-f`x]+(?:\s+|$))+))?\s*$",
     re.IGNORECASE,
 )
 
-REG_RE = re.compile(
-    r"\b(?P<reg>r(?:ax|bx|cx|dx|sp|bp|si|di|8|9|10|11|12|13|14|15)|e(?:ax|bx|cx|dx)|[abcd][lh]|[cd]ip):(?P<val>[0-9A-Fa-f`x]+)\b",
+NEW_LINE_RE = re.compile(
+    rf"^\s*Jump\s+from\s+(?P<src>{ADDR_RE}).*?\sins=\[(?P<ins>[^]]*)\](?P<tail>.*)$",
     re.IGNORECASE,
 )
+
+REG_RE = re.compile(
+    r"\b(?P<reg>r(?:ax|bx|cx|dx|sp|bp|si|di|8|9|10|11|12|13|14|15)|e(?:ax|bx|cx|dx)|[abcd][lh]|[cd]ip)\s*[:=]\s*(?P<val>[0-9A-Fa-f`x]+)\b",
+    re.IGNORECASE,
+)
+
+HEX_FIELD_RE_TEMPLATE = r"\b{field}=([0-9A-Fa-f`x]+)\b"
+
+def parse_hex_field(text: str, field: str) -> int | None:
+    m = re.search(HEX_FIELD_RE_TEMPLATE.format(field=re.escape(field)), text, re.IGNORECASE)
+    return norm_addr(m.group(1)) if m else None
+
+def parse_int_field(text: str, field: str) -> int | None:
+    m = re.search(rf"\b{re.escape(field)}=(-?\d+)\b", text, re.IGNORECASE)
+    if not m:
+        return None
+    try:
+        return int(m.group(1), 10)
+    except ValueError:
+        return None
+
+def parse_bracket_field(text: str, start: str, end: str) -> str:
+    a = text.find(start)
+    if a < 0:
+        return ""
+    a += len(start)
+    b = text.find(end, a)
+    if b < 0:
+        return ""
+    value = text[a:b]
+    return "" if value == "[Formatting Error]" else value
 
 INS_RE = re.compile(
     rf"(?P<mnem>ret|call|jmp|j[a-z]+)\b(?:\s+(?P<op>[^\s]+))?",
@@ -60,8 +100,11 @@ INS_RE = re.compile(
 )
 
 COND_MNEMS = {
-    "je", "jne", "jz", "jnz", "ja", "jae", "jb", "jbe", "jg", "jge",
-    "jl", "jle", "js", "jns", "jo", "jno", "jp", "jnp", "jcxz", "jecxz", "jrcxz",
+    # canonical names + Intel aliases
+    "ja", "jae", "jb", "jbe", "jc", "je", "jg", "jge", "jl", "jle",
+    "jna", "jnae", "jnb", "jnbe", "jnc", "jne", "jng", "jnge",
+    "jnl", "jnle", "jno", "jnp", "jns", "jnz", "jo", "jp", "jpe",
+    "jpo", "js", "jz", "jcxz", "jecxz", "jrcxz",
 }
 
 INDIRECT_REGS = {
@@ -71,7 +114,7 @@ INDIRECT_REGS = {
 }
 
 
-def norm_addr(s: str | None) -> Optional[int]:
+def norm_addr(s: str | None) -> int | None:
     if not s:
         return None
     s = s.strip().replace("`", "")
@@ -83,11 +126,11 @@ def norm_addr(s: str | None) -> Optional[int]:
         return None
 
 
-def fmt_addr(x: Optional[int]) -> str:
+def fmt_addr(x: int | None) -> str:
     return "" if x is None else f"{x:016X}"
 
 
-def dot_id(addr: Optional[int]) -> str:
+def dot_id(addr: int | None) -> str:
     if addr is None:
         return "nUNKNOWN"
     return "n" + fmt_addr(addr)
@@ -112,13 +155,14 @@ class Event:
 
     mnem: str = ""
     op: str = ""
-    target: Optional[int] = None
+    target: int | None = None
     target_reg: str = ""
-    resolved: Optional[int] = None
+    resolved: int | None = None
+    target_name: str = ""
     kind: str = "UNKNOWN"
 
-    chain_id: Optional[int] = None
-    chain_target: Optional[int] = None
+    chain_id: int | None = None
+    chain_target: int | None = None
 
     depth_before: int = 0
     depth_after: int = 0
@@ -126,6 +170,25 @@ class Event:
     frame_id_after: int = 0
     parent_frame_id: int = 0
     callsite_frame_id: int = 0
+
+    # Metadados opcionais do formato novo do x64dbg.
+    label: str = ""
+    comment: str = ""
+    dst_label: str = ""
+    dst_comment: str = ""
+    branchdest: int | None = None
+    explicit_taken: bool | None = None
+    brtrue: int | None = None
+    brfalse: int | None = None
+    ret_to: int | None = None
+    tid: int | None = None
+
+    # Próxima transferência observada no trace bruto.
+    # Isso NÃO é necessariamente o destino do salto atual: entre o destino
+    # e next_src podem existir várias instruções não registradas.
+    next_idx: int | None = None
+    next_src: int | None = None
+    next_frame_id: int | None = None
 
 
 @dataclass
@@ -136,9 +199,9 @@ class Frame:
     callsite: int
     target: int
     start_idx: int
-    end_idx: Optional[int] = None
-    ret_src: Optional[int] = None
-    return_to_observed: Optional[int] = None
+    end_idx: int | None = None
+    ret_src: int | None = None
+    return_to_observed: int | None = None
     closed_by: str = ""
 
 
@@ -148,19 +211,66 @@ class FoldedItem:
     seq: list[Event]
 
 
-def parse_event(idx: int, line: str) -> Optional[Event]:
-    m = LINE_RE.match(line)
-    if not m:
+@dataclass
+class DynamicBlock:
+    """
+    Bloco reconstruído dinamicamente a partir de duas transferências consecutivas.
+
+    incoming_event transfere a execução para start. A execução segue por
+    instruções não registradas até exit_event, em end.
+
+    Quando um short JCC tomado cai diretamente sobre outra instrução de
+    controle, os dois blocos exatos podem ser unidos. Nesse caso, o JCC aparece
+    em internal_bridges e exit_event passa a ser a branch escondida.
+    """
+    block_id: int
+    frame_id: int
+    depth: int
+    start: int | None
+    end: int
+    incoming_event: Event
+    exit_event: Event
+    entry_mode: str
+    entry_confidence: str
+    segments: list[tuple[int | None, int]] = field(default_factory=list)
+    internal_bridges: list[Event] = field(default_factory=list)
+    exact_block_ids: list[int] = field(default_factory=list)
+    name: str = ""
+
+
+@dataclass
+class FoldedBlockItem:
+    repeat: int
+    seq: list[DynamicBlock]
+
+
+def parse_event(idx: int, line: str) -> Event | None:
+    new_match = NEW_LINE_RE.match(line)
+    legacy_match = None if new_match else LEGACY_LINE_RE.match(line)
+    if not new_match and not legacy_match:
         return None
 
+    m = new_match or legacy_match
     src = norm_addr(m.group("src"))
     if src is None:
         return None
 
     ins = (m.group("ins") or "").strip()
-    regs = parse_regs(m.group("regs"))
-
+    regs = parse_regs(line if new_match else m.group("regs"))
     ev = Event(idx=idx, raw=line.rstrip("\n"), src=src, ins=ins, regs=regs)
+
+    if new_match:
+        ev.label = parse_bracket_field(line, " label=[", "] comment=[")
+        ev.comment = parse_bracket_field(line, " comment=[", "] ins=[")
+        ev.dst_label = parse_bracket_field(line, " dst_label=[", "] dst_comment=[")
+        ev.dst_comment = parse_bracket_field(line, " dst_comment=[", "] iscond=")
+        ev.branchdest = parse_hex_field(line, "branchdest")
+        taken = parse_int_field(line, "taken")
+        ev.explicit_taken = None if taken is None else bool(taken)
+        ev.brtrue = parse_hex_field(line, "brtrue")
+        ev.brfalse = parse_hex_field(line, "brfalse")
+        ev.ret_to = parse_hex_field(line, "ret_to")
+        ev.tid = parse_int_field(line, "tid")
 
     im = INS_RE.search(ins)
     if not im:
@@ -177,6 +287,29 @@ def parse_event(idx: int, line: str) -> Optional[Event]:
     else:
         ev.target = norm_addr(op_l)
         ev.resolved = ev.target
+
+    # Em RET, o formato novo fornece o topo real da stack. Mantemos isso como
+    # alvo resolvido, sem alterar a lógica de frames baseada em CALL/RET.
+    if ev.mnem == "ret" and ev.ret_to is not None:
+        ev.target = ev.ret_to
+        ev.resolved = ev.ret_to
+
+    # Nomes de destino no formato novo do x64dbg. Para saltos indiretos,
+    # branchdest/dst_* podem estar contaminados; o comentário no registrador
+    # é a fonte confiável, por exemplo:
+    #   comment=[rax:obf_block_1_entry_real] ins=[jmp rax] rax=142F79E86
+    if ev.target_reg:
+        m_name = re.search(
+            rf"(?:^|[\s,;]){re.escape(ev.target_reg)}\s*:\s*([^\s,;]+)",
+            ev.comment,
+            re.IGNORECASE,
+        )
+        if m_name:
+            ev.target_name = m_name.group(1).strip()
+    elif ev.resolved is not None:
+        # Em CALL/JMP/JCC diretos, dst_label/dst_comment descrevem o alvo
+        # imediato e podem ser usados com segurança.
+        ev.target_name = (ev.dst_label or ev.dst_comment).strip()
 
     return ev
 
@@ -332,6 +465,1163 @@ def reconstruct_stack(events: list[Event]) -> list[Frame]:
     return frames
 
 
+def annotate_observed_successors(events: list[Event]) -> None:
+    """
+    Anota a próxima transferência registrada no log.
+
+    O trace contém apenas instruções de controle. Portanto:
+
+        ev.resolved  = endereço para onde a instrução atual transferiu o fluxo
+        ev.next_src  = endereço da próxima instrução de controle observada
+
+    Exemplo:
+        142CD1D52 jmp rax -> 142D30ECC
+        próxima branch observada em 142D30FD8
+
+    Isso significa que a execução entrou em 142D30ECC e percorreu instruções
+    comuns até encontrar a branch em 142D30FD8. Não significa que o salto foi
+    diretamente para 142D30FD8.
+    """
+    for i, ev in enumerate(events):
+        if i + 1 >= len(events):
+            continue
+        nxt = events[i + 1]
+        ev.next_idx = nxt.idx
+        ev.next_src = nxt.src
+        ev.next_frame_id = nxt.frame_id_before
+
+
+
+def logical_events(events: list[Event]) -> list[Event]:
+    """Remove somente os eventos já absorvidos por macros opacas."""
+    hidden_kinds = {
+        "OPAQUE_RET_STUB",
+        "OPAQUE_JUMP_CHAIN",
+        "OPAQUE_JUMP_CHAIN_TARGET",
+    }
+    return [ev for ev in events if ev.kind not in hidden_kinds]
+
+
+def effective_target(ev: Event) -> int | None:
+    if ev.kind == "CALL_RET_TRAMPOLINE" and ev.chain_target is not None:
+        return ev.chain_target
+    return ev.resolved
+
+
+def direct_branch_size(ev: Event) -> int | None:
+    """
+    Estima apenas tamanhos que podem ser deduzidos do formato x86-64 usado no
+    trace. É suficiente para marcar o fallthrough de JCC direto.
+    """
+    target = ev.resolved
+    if target is None:
+        return None
+
+    if ev.mnem in COND_MNEMS:
+        disp8 = target - (ev.src + 2)
+        return 2 if -128 <= disp8 <= 127 else 6
+
+    if ev.mnem == "jmp" and not ev.target_reg:
+        disp8 = target - (ev.src + 2)
+        return 2 if -128 <= disp8 <= 127 else 5
+
+    if ev.mnem == "call" and not ev.target_reg:
+        return 5
+
+    return None
+
+
+def conditional_outcome(ev: Event, next_branch_src: int) -> str:
+    """
+    Classifica o caminho observado de um JCC sem fingir certeza quando alvo e
+    fallthrough já reconvergiram antes da próxima branch.
+    """
+    if ev.mnem not in COND_MNEMS or ev.resolved is None:
+        return "NOT_CONDITIONAL"
+
+    if ev.explicit_taken is True:
+        return "TAKEN"
+    if ev.explicit_taken is False:
+        return "NOT_TAKEN"
+
+    size = direct_branch_size(ev)
+    if size is None:
+        return "UNKNOWN"
+    fallthrough = ev.src + size
+    target = ev.resolved
+
+    if next_branch_src == target:
+        return "TAKEN"
+
+    if target > ev.src:
+        if fallthrough <= next_branch_src < target:
+            return "NOT_TAKEN"
+        if next_branch_src >= target:
+            return "TAKEN_OR_RECONVERGED"
+    else:
+        if target <= next_branch_src < ev.src:
+            return "TAKEN"
+        if next_branch_src >= fallthrough:
+            return "NOT_TAKEN"
+
+    return "UNKNOWN"
+
+
+def observed_entry(
+    incoming: Event,
+    terminal: Event,
+    ret_frames_by_idx: dict[int, Frame],
+) -> tuple[int | None, str, str]:
+    """Retorna (entrada, modo, confiança) do bloco após incoming."""
+    target = effective_target(incoming)
+
+    if incoming.mnem in COND_MNEMS:
+        outcome = conditional_outcome(incoming, terminal.src)
+        if outcome == "TAKEN":
+            return target, "JCC_TAKEN", "exact"
+        size = direct_branch_size(incoming)
+        if outcome == "NOT_TAKEN" and size is not None:
+            return incoming.src + size, "JCC_FALLTHROUGH", "estimated_instruction_size"
+        if outcome == "TAKEN_OR_RECONVERGED":
+            return target, "JCC_TARGET_OR_RECONVERGED", "ambiguous"
+        return None, "JCC_UNKNOWN", "unknown"
+
+    if incoming.mnem == "ret":
+        if incoming.ret_to is not None:
+            return incoming.ret_to, "RET_TO_LOGGED_STACK_TOP", "exact"
+        fr = ret_frames_by_idx.get(incoming.idx)
+        if fr is not None:
+            # Todos os CALL reais reconhecidos pelo parser são diretos no log.
+            return fr.callsite + 5, "RET_TO_CALLSITE_PLUS_5", "estimated_instruction_size"
+        return None, "RET_TARGET_UNKNOWN", "unknown"
+
+    if target is not None:
+        if incoming.kind == "CALL_RET_TRAMPOLINE":
+            return target, "OPAQUE_CHAIN_TARGET", "exact"
+        if incoming.mnem == "call":
+            return target, "CALL_TARGET", "exact"
+        if incoming.mnem == "jmp":
+            return target, "JMP_TARGET", "exact"
+
+    return None, "UNKNOWN_ENTRY", "unknown"
+
+
+def infer_target_labels(events: list[Event]) -> dict[int, str]:
+    """
+    Coleta nomes de destinos observados no próprio log.
+
+    Prioridades:
+      - jmp/call indireto: anotação do registrador no comentário
+        (ex.: rax:obf_block_1_entry_real);
+      - branch direta: dst_label, depois dst_comment.
+
+    O primeiro nome não vazio para cada endereço é preservado.
+    """
+    labels: dict[int, str] = {}
+    for ev in events:
+        target = effective_target(ev)
+        name = ev.target_name.strip()
+        if target is None or not name:
+            continue
+        labels.setdefault(target, name)
+    return labels
+
+
+def apply_target_labels(
+    events: list[Event],
+    explicit_labels: dict[int, str] | None = None,
+) -> dict[int, str]:
+    """Une nomes inferidos e --block-label, com o explícito tendo precedência."""
+    labels = infer_target_labels(events)
+    labels.update(explicit_labels or {})
+    for ev in events:
+        target = effective_target(ev)
+        if target is not None and target in labels:
+            ev.target_name = labels[target]
+    return labels
+
+
+def parse_block_labels(items: list[str]) -> dict[int, str]:
+    labels: dict[int, str] = {}
+    for item in items:
+        if "=" not in item:
+            raise ValueError(f"invalid --block-label {item!r}; use ADDRESS=NAME")
+        raw_addr, name = item.split("=", 1)
+        addr = norm_addr(raw_addr)
+        name = name.strip()
+        if addr is None or not name:
+            raise ValueError(f"invalid --block-label {item!r}; use ADDRESS=NAME")
+        labels[addr] = name
+    return labels
+
+
+def build_dynamic_blocks(
+    events: list[Event],
+    frames: list[Frame],
+    labels: dict[int, str] | None = None,
+) -> list[DynamicBlock]:
+    """
+    Reconstrói blocos do caminho executado.
+
+    Regra exata:
+        target(evento i) .. src(evento i+1)
+
+    Regra de união usada para o padrão observado no driver:
+        bloco termina em short JCC tomado
+        alvo do JCC é exatamente a próxima instrução de controle
+        => o JCC vira ponte interna e a branch no alvo vira o terminador real.
+
+    Isso transforma:
+        #4 jmp rax -> 142D30ECC
+        #5 142D30FD8 jnb -> 142D30FCE
+        #6 142D30FCE jmp -> 142D30FDF
+    em:
+        block 142D30ECC..142D30FCE, internal=#5, exit=#6
+    """
+    labels = labels or {}
+    logical = logical_events(events)
+    ret_frames_by_idx = {
+        fr.end_idx: fr for fr in frames
+        if fr.closed_by == "ret" and fr.end_idx is not None
+    }
+
+    exact: list[DynamicBlock] = []
+    for exact_id, (incoming, terminal) in enumerate(zip(logical, logical[1:])):
+        start, mode, confidence = observed_entry(incoming, terminal, ret_frames_by_idx)
+        block = DynamicBlock(
+            block_id=exact_id,
+            frame_id=terminal.frame_id_before,
+            depth=terminal.depth_before,
+            start=start,
+            end=terminal.src,
+            incoming_event=incoming,
+            exit_event=terminal,
+            entry_mode=mode,
+            entry_confidence=confidence,
+            segments=[(start, terminal.src)],
+            exact_block_ids=[exact_id],
+        )
+        exact.append(block)
+
+    merged: list[DynamicBlock] = []
+    i = 0
+    while i < len(exact):
+        cur = exact[i]
+        i += 1
+
+        while i < len(exact):
+            bridge = cur.exit_event
+            nxt = exact[i]
+            can_fold_hidden_target = (
+                bridge.kind == "PAD_NEAR_JCC"
+                and bridge.mnem in COND_MNEMS
+                and bridge.resolved is not None
+                and conditional_outcome(bridge, nxt.exit_event.src) == "TAKEN"
+                and nxt.incoming_event.idx == bridge.idx
+                and nxt.start == bridge.resolved
+                and nxt.start == nxt.end
+                and nxt.frame_id == cur.frame_id
+            )
+            if not can_fold_hidden_target:
+                break
+
+            cur.internal_bridges.append(bridge)
+            cur.segments.extend(nxt.segments)
+            cur.exact_block_ids.extend(nxt.exact_block_ids)
+            cur.end = nxt.end
+            cur.exit_event = nxt.exit_event
+            i += 1
+
+        if cur.start in labels:
+            cur.name = labels[cur.start]
+        elif cur.internal_bridges:
+            cur.name = f"hidden_jump_block_{fmt_addr(cur.start)}"
+        elif cur.start is not None:
+            cur.name = f"block_{fmt_addr(cur.start)}"
+        else:
+            cur.name = f"block_unknown_{cur.block_id}"
+        merged.append(cur)
+
+    # IDs compactos após a união.
+    for block_id, block in enumerate(merged):
+        block.block_id = block_id
+    return merged
+
+
+def block_sig(block: DynamicBlock) -> tuple:
+    return (
+        block.start,
+        block.end,
+        block.exit_event.src,
+        block.exit_event.mnem,
+        block.exit_event.op.lower(),
+        effective_target(block.exit_event),
+        tuple((x.src, x.mnem, x.resolved) for x in block.internal_bridges),
+    )
+
+
+def fold_repeated_blocks(
+    blocks: list[DynamicBlock],
+    min_repeats: int = 3,
+    max_seq_len: int = 64,
+) -> list[FoldedBlockItem]:
+    out: list[FoldedBlockItem] = []
+    sigs = [block_sig(x) for x in blocks]
+    n = len(blocks)
+    i = 0
+    while i < n:
+        best_len = 0
+        best_rep = 0
+        max_l = min(max_seq_len, (n - i) // min_repeats if min_repeats else max_seq_len)
+        for length in range(1, max_l + 1):
+            seq = sigs[i:i + length]
+            rep = 1
+            while (
+                i + (rep + 1) * length <= n
+                and sigs[i + rep * length:i + (rep + 1) * length] == seq
+            ):
+                rep += 1
+            if rep >= min_repeats:
+                coverage = rep * length
+                best_coverage = best_rep * best_len
+                if coverage > best_coverage or (coverage == best_coverage and length > best_len):
+                    best_len = length
+                    best_rep = rep
+        if best_len:
+            out.append(FoldedBlockItem(best_rep, blocks[i:i + best_len]))
+            i += best_len * best_rep
+        else:
+            out.append(FoldedBlockItem(1, [blocks[i]]))
+            i += 1
+    return out
+
+
+def format_transfer(ev: Event) -> str:
+    target = effective_target(ev)
+    reg = f" ({ev.target_reg})" if ev.target_reg else ""
+    name = f" [{ev.target_name}]" if ev.target_name else ""
+    shown_kind = "CALL_RET_OPAQUE_JUMP" if ev.kind == "CALL_RET_TRAMPOLINE" else ev.kind
+    return (
+        f"#{ev.idx} {fmt_addr(ev.src)} {ev.mnem} {ev.op} "
+        f"[{shown_kind}] -> {fmt_addr(target)}{name}{reg}"
+    )
+
+
+def format_block_header(block: DynamicBlock) -> str:
+    return (
+        f"B{block.block_id:04d} {block.name} "
+        f"start={fmt_addr(block.start) or '?'} end={fmt_addr(block.end)} "
+        f"entry={block.entry_mode}/{block.entry_confidence}"
+    )
+
+
+def write_blocks_txt(path: Path, blocks: list[DynamicBlock]) -> None:
+    with path.open("w", encoding="utf-8") as f:
+        f.write(
+            "DYNAMIC BLOCK PATH\n"
+            "Cada bloco representa o código executado após uma transferência "
+            "até a próxima instrução de controle. Short JCC tomado que cai "
+            "diretamente sobre outra branch é mostrado como ponte interna.\n\n"
+        )
+        for block in blocks:
+            f.write(
+                f"d{block.depth} f{block.frame_id} {format_block_header(block)}\n"
+            )
+            f.write(f"  entered_by: {format_transfer(block.incoming_event)}\n")
+            for seg_start, seg_end in block.segments:
+                f.write(
+                    f"  segment: {fmt_addr(seg_start) or '?'}..{fmt_addr(seg_end)}\n"
+                )
+            for bridge in block.internal_bridges:
+                outcome = conditional_outcome(bridge, bridge.resolved or bridge.src)
+                f.write(
+                    f"  internal_short: {format_transfer(bridge)} outcome={outcome}\n"
+                )
+            f.write(f"  exits_with: {format_transfer(block.exit_event)}\n\n")
+
+
+def write_blocks_csv(path: Path, blocks: list[DynamicBlock]) -> None:
+    cols = [
+        "block_id", "name", "frame_id", "depth", "start", "end",
+        "entry_mode", "entry_confidence", "incoming_idx", "incoming_src",
+        "incoming_kind", "exit_idx", "exit_src", "exit_mnem", "exit_op",
+        "exit_kind", "exit_target", "segments", "internal_bridges",
+        "exact_block_ids",
+    ]
+    with path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        for b in blocks:
+            w.writerow({
+                "block_id": b.block_id,
+                "name": b.name,
+                "frame_id": b.frame_id,
+                "depth": b.depth,
+                "start": fmt_addr(b.start),
+                "end": fmt_addr(b.end),
+                "entry_mode": b.entry_mode,
+                "entry_confidence": b.entry_confidence,
+                "incoming_idx": b.incoming_event.idx,
+                "incoming_src": fmt_addr(b.incoming_event.src),
+                "incoming_kind": b.incoming_event.kind,
+                "exit_idx": b.exit_event.idx,
+                "exit_src": fmt_addr(b.exit_event.src),
+                "exit_mnem": b.exit_event.mnem,
+                "exit_op": b.exit_event.op,
+                "exit_kind": b.exit_event.kind,
+                "exit_target": fmt_addr(effective_target(b.exit_event)),
+                "segments": ";".join(
+                    f"{fmt_addr(a) or '?'}..{fmt_addr(z)}" for a, z in b.segments
+                ),
+                "internal_bridges": ";".join(str(x.idx) for x in b.internal_bridges),
+                "exact_block_ids": ";".join(str(x) for x in b.exact_block_ids),
+            })
+
+
+def write_block_calltree_verbose(
+    path: Path,
+    blocks: list[DynamicBlock],
+    frames: list[Frame],
+    max_blocks_per_frame: int = 240,
+    fold_repeats: bool = True,
+    min_repeat: int = 3,
+    max_seq_len: int = 64,
+) -> None:
+    children = defaultdict(list)
+    for fr in frames:
+        children[fr.parent_frame_id].append(fr)
+
+    by_frame = defaultdict(list)
+    for block in blocks:
+        by_frame[block.frame_id].append(block)
+
+    def emit_block(f, block: DynamicBlock, pad: str) -> None:
+        f.write(f"{pad}{format_block_header(block)}\n")
+        f.write(f"{pad}  entered_by {format_transfer(block.incoming_event)}\n")
+        for seg_start, seg_end in block.segments:
+            f.write(
+                f"{pad}  segment {fmt_addr(seg_start) or '?'}..{fmt_addr(seg_end)}\n"
+            )
+        for bridge in block.internal_bridges:
+            f.write(
+                f"{pad}  internal_short {format_transfer(bridge)} outcome=TAKEN\n"
+            )
+        f.write(f"{pad}  exits_with {format_transfer(block.exit_event)}\n")
+
+    with path.open("w", encoding="utf-8") as f:
+        f.write(
+            "BLOCK-AWARE CALL TREE\n"
+            "Frames vêm apenas de CALL/RET reais; JMPs formam blocos dentro "
+            "do frame.\n\n"
+        )
+
+        def rec(fr: Frame, indent: int = 0):
+            pad = "  " * indent
+            if fr.frame_id == 0:
+                f.write("ROOT frame\n")
+            else:
+                f.write(
+                    f"{pad}frame {fr.frame_id} depth={fr.depth} "
+                    f"call {fmt_addr(fr.callsite)} -> {fmt_addr(fr.target)} "
+                    f"idx={fr.start_idx}..{fr.end_idx} closed_by={fr.closed_by}"
+                )
+                if fr.ret_src:
+                    f.write(
+                        f" ret={fmt_addr(fr.ret_src)} "
+                        f"next_obs={fmt_addr(fr.return_to_observed)}"
+                    )
+                f.write("\n")
+
+            frame_blocks = by_frame.get(fr.frame_id, [])
+            if fold_repeats:
+                items = fold_repeated_blocks(
+                    frame_blocks,
+                    min_repeats=min_repeat,
+                    max_seq_len=max_seq_len,
+                )
+            else:
+                items = [FoldedBlockItem(1, [x]) for x in frame_blocks]
+
+            shown = 0
+            for item in items:
+                if shown >= max_blocks_per_frame:
+                    remaining = len(frame_blocks) - shown
+                    f.write(f"{pad}  ... {remaining} more blocks in this frame\n")
+                    break
+                if item.repeat > 1:
+                    f.write(
+                        f"{pad}  [REPEAT x{item.repeat}] block sequence "
+                        f"len={len(item.seq)} coverage={item.repeat * len(item.seq)}\n"
+                    )
+                    for block in item.seq:
+                        emit_block(f, block, pad + "    ")
+                    shown += item.repeat * len(item.seq)
+                else:
+                    emit_block(f, item.seq[0], pad + "  ")
+                    shown += 1
+
+            for child in children.get(fr.frame_id, []):
+                rec(child, indent + 1)
+
+        rec(frames[0])
+
+
+# ---------------------------------------------------------------------------
+# Human-readable chronological call tree + interactive graph exports
+# ---------------------------------------------------------------------------
+
+GRAPHML_NS = "http://graphml.graphdrawing.org/xmlns"
+Y_NS = "http://www.yworks.com/xml/graphml"
+ET.register_namespace("", GRAPHML_NS)
+ET.register_namespace("y", Y_NS)
+
+
+def qn(ns: str, tag: str) -> str:
+    return f"{{{ns}}}{tag}"
+
+
+def stable_block_node_id(block: DynamicBlock) -> str:
+    """Stable enough across re-runs of the same trace/build for manual notes."""
+    start = fmt_addr(block.start) if block.start is not None else "UNKNOWN"
+    # exit src is more stable than dynamic block_id when parser folding changes.
+    return f"B_F{block.frame_id}_{start}_{fmt_addr(block.exit_event.src)}"
+
+
+def stable_frame_node_id(frame_id: int) -> str:
+    return f"F{frame_id}"
+
+
+def generic_block_name(name: str) -> bool:
+    return name.startswith("block_") or name.startswith("hidden_jump_block_")
+
+
+def block_short_label(block: DynamicBlock, count: int = 1) -> str:
+    title = block.name if block.name and not generic_block_name(block.name) else f"BLOCK {fmt_addr(block.start) or '?'}"
+    if block.start == block.end:
+        span = fmt_addr(block.start) or "?"
+    else:
+        span = f"{fmt_addr(block.start) or '?'}..{fmt_addr(block.end)}"
+    exit_ev = block.exit_event
+    target = effective_target(exit_ev)
+    suffix = f" x{count}" if count > 1 else ""
+    return (
+        f"{title}{suffix}\n"
+        f"{span}\n"
+        f"{fmt_addr(exit_ev.src)}  {exit_ev.mnem} {exit_ev.op}"
+        + (f" -> {fmt_addr(target)}" if target is not None else "")
+    )
+
+
+def branch_outcome_for_transition(src_block: DynamicBlock, dst_block: DynamicBlock) -> str:
+    ev = src_block.exit_event
+    if ev.mnem not in COND_MNEMS:
+        return ""
+    # The next block was explicitly reconstructed from this incoming event.
+    if dst_block.incoming_event.idx == ev.idx:
+        if dst_block.entry_mode == "JCC_TAKEN":
+            return "TAKEN"
+        if dst_block.entry_mode == "JCC_FALLTHROUGH":
+            return "NOT_TAKEN"
+        if dst_block.entry_mode == "JCC_TARGET_OR_RECONVERGED":
+            return "TARGET_OR_RECONVERGED"
+    if ev.explicit_taken is not None:
+        return "TAKEN" if ev.explicit_taken else "NOT_TAKEN"
+    return ""
+
+
+def flow_edge_label(src_block: DynamicBlock, dst_block: DynamicBlock) -> str:
+    ev = src_block.exit_event
+    target = effective_target(ev)
+    outcome = branch_outcome_for_transition(src_block, dst_block)
+    display_mnem = "OPAQUE_CHAIN" if ev.kind == "CALL_RET_TRAMPOLINE" else ev.mnem.upper()
+    parts = [display_mnem]
+    if ev.target_reg:
+        parts.append(ev.target_reg.upper())
+    if outcome:
+        parts.append(outcome)
+    if target is not None:
+        parts.append(f"→ {fmt_addr(target)}")
+    return " ".join(parts)
+
+
+def chronological_frame_items(frame: Frame, blocks_by_frame, children_by_parent):
+    """Interleave parent blocks and child frames by trace index."""
+    items = []
+    for b in blocks_by_frame.get(frame.frame_id, []):
+        items.append((b.exit_event.idx, 0, "block", b))  # block first on same CALL idx
+    for child in children_by_parent.get(frame.frame_id, []):
+        items.append((child.start_idx, 1, "frame", child))
+    items.sort(key=lambda x: (x[0], x[1]))
+    return items
+
+
+def write_block_calltree_chronological(
+    path: Path,
+    blocks: list[DynamicBlock],
+    frames: list[Frame],
+    max_blocks_per_frame: int = 240,
+) -> None:
+    children = defaultdict(list)
+    for fr in frames:
+        if fr.frame_id != 0:
+            children[fr.parent_frame_id].append(fr)
+    for xs in children.values():
+        xs.sort(key=lambda fr: fr.start_idx)
+
+    by_frame = defaultdict(list)
+    for block in blocks:
+        by_frame[block.frame_id].append(block)
+    for xs in by_frame.values():
+        xs.sort(key=lambda b: b.exit_event.idx)
+
+    def frame_ret_target(fr: Frame) -> int | None:
+        for b in reversed(by_frame.get(fr.frame_id, [])):
+            if fr.end_idx is not None and b.exit_event.idx == fr.end_idx and b.exit_event.mnem == "ret":
+                return effective_target(b.exit_event)
+        return None
+
+    def emit_block(f, block: DynamicBlock, pad: str, next_block: DynamicBlock | None) -> None:
+        name = ""
+        if block.name and not generic_block_name(block.name):
+            name = f" {block.name}"
+        f.write(
+            f"{pad}BLOCK {fmt_addr(block.start) or '?'}..{fmt_addr(block.end)}{name}\n"
+        )
+        ev = block.exit_event
+        target = effective_target(ev)
+        if ev.mnem:
+            display_mnem = "OPAQUE_CHAIN" if ev.kind == "CALL_RET_TRAMPOLINE" else ev.mnem.upper()
+            f.write(f"{pad}  END {fmt_addr(ev.src)}  {display_mnem} {ev.op}")
+            if target is not None:
+                f.write(f"  target={fmt_addr(target)}")
+            f.write("\n")
+        if next_block is not None:
+            outcome = branch_outcome_for_transition(block, next_block)
+            if ev.mnem in COND_MNEMS:
+                actual = fmt_addr(next_block.start)
+                if outcome == "TAKEN":
+                    f.write(f"{pad}  TAKEN -> {actual}\n")
+                elif outcome == "NOT_TAKEN":
+                    f.write(f"{pad}  NOT TAKEN -> fallthrough {actual}\n")
+                elif outcome:
+                    f.write(f"{pad}  {outcome} -> observed block {actual}\n")
+            elif ev.kind == "CALL_RET_TRAMPOLINE":
+                f.write(f"{pad}  OPAQUE_CHAIN -> {fmt_addr(next_block.start)}\n")
+            elif ev.mnem == "jmp":
+                f.write(f"{pad}  JMP -> {fmt_addr(next_block.start)}\n")
+            elif ev.mnem == "ret":
+                f.write(f"{pad}  RET -> {fmt_addr(next_block.start)}\n")
+        for bridge in block.internal_bridges:
+            f.write(
+                f"{pad}  [collapsed internal short JCC] {fmt_addr(bridge.src)} "
+                f"{bridge.mnem.upper()} {bridge.op} TAKEN\n"
+            )
+
+    with path.open("w", encoding="utf-8") as f:
+        f.write(
+            "CHRONOLOGICAL BLOCK-AWARE CALL TREE\n"
+            "CALL creates a child FRAME; RET closes it; JMP/JCC only move between BLOCKs.\n"
+            "BLOCK A..B means first reconstructed instruction address A through terminating control instruction B.\n\n"
+        )
+
+        def rec(fr: Frame, indent: int = 0):
+            pad = "  " * indent
+            if fr.frame_id == 0:
+                f.write("ROOT\n")
+            else:
+                f.write(
+                    f"{pad}└─ FRAME {fr.frame_id} depth={fr.depth} "
+                    f"CALL {fmt_addr(fr.callsite)} -> {fmt_addr(fr.target)}"
+                )
+                if fr.closed_by == "ret":
+                    actual_ret = frame_ret_target(fr)
+                    f.write(
+                        f"  [RET {fmt_addr(fr.ret_src)} -> {fmt_addr(actual_ret)}]"
+                    )
+                else:
+                    f.write(f"  [{fr.closed_by}]")
+                f.write("\n")
+
+            items = chronological_frame_items(fr, by_frame, children)
+            block_items = [x for x in items if x[2] == "block"]
+            shown_blocks = 0
+            for pos, (_, _, typ, obj) in enumerate(items):
+                if typ == "frame":
+                    rec(obj, indent + (0 if fr.frame_id == 0 else 1))
+                    continue
+
+                if shown_blocks >= max_blocks_per_frame:
+                    remaining = len(block_items) - shown_blocks
+                    f.write(f"{pad}  ... {remaining} more blocks in this frame\n")
+                    continue
+                shown_blocks += 1
+
+                # Find next block in this same frame chronologically. Child frame items do not count.
+                next_block = None
+                for _, _, typ2, obj2 in items[pos + 1:]:
+                    if typ2 == "block":
+                        next_block = obj2
+                        break
+                block_pad = pad + ("  " if fr.frame_id != 0 else "  ")
+                emit_block(f, obj, block_pad, next_block)
+
+                # If a CALL terminated this block, the child frame is printed by the
+                # timeline item with the same idx immediately after this block.
+
+            if fr.frame_id != 0 and fr.closed_by == "ret":
+                actual_ret = frame_ret_target(fr)
+                f.write(
+                    f"{pad}   RETURN TO FRAME {fr.parent_frame_id}: "
+                    f"{fmt_addr(actual_ret)}"
+                )
+                if fr.return_to_observed is not None and fr.return_to_observed != actual_ret:
+                    f.write(f"  [next logged branch {fmt_addr(fr.return_to_observed)}]")
+                f.write("\n")
+
+        rec(frames[0])
+
+
+def collect_graph_blocks(blocks: list[DynamicBlock]):
+    """Merge loop repetitions within the same frame into one annotatable node."""
+    buckets = {}
+    order = []
+    for b in blocks:
+        nid = stable_block_node_id(b)
+        if nid not in buckets:
+            buckets[nid] = {"rep": b, "count": 0, "occurrences": []}
+            order.append(nid)
+        buckets[nid]["count"] += 1
+        buckets[nid]["occurrences"].append(b.block_id)
+    return buckets, order
+
+
+def collect_graph_flow_edges(blocks: list[DynamicBlock]):
+    """Aggregate chronological block-to-block transitions."""
+    ctr = {}
+    for a, b in zip(blocks, blocks[1:]):
+        src = stable_block_node_id(a)
+        dst = stable_block_node_id(b)
+        label = flow_edge_label(a, b)
+        kind = a.exit_event.kind
+        outcome = branch_outcome_for_transition(a, b)
+        k = (src, dst, kind, label, outcome)
+        if k not in ctr:
+            ctr[k] = {"count": 0, "src_block": a, "dst_block": b}
+        ctr[k]["count"] += 1
+    return ctr
+
+
+def load_manual_annotations_from_graphml(path: Path) -> dict[str, dict[str, str]]:
+    """Best-effort preservation of user-edited custom fields from prior yEd GraphML."""
+    if not path.exists():
+        return {}
+    try:
+        tree = ET.parse(path)
+    except Exception:
+        return {}
+    root = tree.getroot()
+    key_names = {}
+    for key in root.findall(qn(GRAPHML_NS, "key")):
+        key_id = key.get("id")
+        name = key.get("attr.name")
+        if key_id and name:
+            key_names[key_id] = name
+    wanted = {"manual_name", "manual_note", "status", "patch_candidate"}
+    out = {}
+    for node in root.iter(qn(GRAPHML_NS, "node")):
+        nid = node.get("id")
+        if not nid:
+            continue
+        values = {}
+        for data in node.findall(qn(GRAPHML_NS, "data")):
+            name = key_names.get(data.get("key", ""))
+            if name in wanted and data.text:
+                values[name] = data.text
+        if values:
+            out[nid] = values
+    return out
+
+
+def _add_data(el, key_id: str, value) -> None:
+    d = ET.SubElement(el, qn(GRAPHML_NS, "data"), {"key": key_id})
+    d.text = "" if value is None else str(value)
+
+
+def _yed_shape_node(node_el, label: str, shape: str = "roundrectangle") -> None:
+    d = ET.SubElement(node_el, qn(GRAPHML_NS, "data"), {"key": "d_graphics_node"})
+    sn = ET.SubElement(d, qn(Y_NS, "ShapeNode"))
+    ET.SubElement(sn, qn(Y_NS, "Geometry"), {"height": "72.0", "width": "260.0", "x": "0.0", "y": "0.0"})
+    ET.SubElement(sn, qn(Y_NS, "Fill"), {"color": "#FFFFFF", "transparent": "false"})
+    ET.SubElement(sn, qn(Y_NS, "BorderStyle"), {"color": "#000000", "type": "line", "width": "1.0"})
+    nl = ET.SubElement(sn, qn(Y_NS, "NodeLabel"), {"alignment": "left", "fontFamily": "Consolas", "fontSize": "10", "modelName": "internal", "modelPosition": "c", "visible": "true"})
+    nl.text = label
+    ET.SubElement(sn, qn(Y_NS, "Shape"), {"type": shape})
+
+
+def _yed_group_graphics(node_el, label: str) -> None:
+    d = ET.SubElement(node_el, qn(GRAPHML_NS, "data"), {"key": "d_graphics_node"})
+    proxy = ET.SubElement(d, qn(Y_NS, "ProxyAutoBoundsNode"))
+    realizers = ET.SubElement(proxy, qn(Y_NS, "Realizers"), {"active": "0"})
+    for closed in ("false", "true"):
+        gn = ET.SubElement(realizers, qn(Y_NS, "GroupNode"))
+        ET.SubElement(gn, qn(Y_NS, "Geometry"), {"height": "120.0", "width": "320.0", "x": "0.0", "y": "0.0"})
+        ET.SubElement(gn, qn(Y_NS, "Fill"), {"color": "#F2F2F2", "transparent": "false"})
+        ET.SubElement(gn, qn(Y_NS, "BorderStyle"), {"color": "#666666", "type": "line", "width": "1.0"})
+        nl = ET.SubElement(gn, qn(Y_NS, "NodeLabel"), {"alignment": "left", "fontFamily": "Consolas", "fontSize": "11", "modelName": "internal", "modelPosition": "t", "visible": "true"})
+        nl.text = label
+        ET.SubElement(gn, qn(Y_NS, "Shape"), {"type": "roundrectangle"})
+        ET.SubElement(gn, qn(Y_NS, "State"), {"closed": closed, "closedHeight": "50.0", "closedWidth": "260.0", "innerGraphDisplayEnabled": "false"})
+        ET.SubElement(gn, qn(Y_NS, "Insets"), {"bottom": "15", "bottomF": "15.0", "left": "15", "leftF": "15.0", "right": "15", "rightF": "15.0", "top": "30", "topF": "30.0"})
+        ET.SubElement(gn, qn(Y_NS, "BorderInsets"), {"bottom": "0", "bottomF": "0.0", "left": "0", "leftF": "0.0", "right": "0", "rightF": "0.0", "top": "0", "topF": "0.0"})
+
+
+def _yed_edge_graphics(edge_el, label: str, kind: str) -> None:
+    d = ET.SubElement(edge_el, qn(GRAPHML_NS, "data"), {"key": "d_graphics_edge"})
+    pe = ET.SubElement(d, qn(Y_NS, "PolyLineEdge"))
+    ET.SubElement(pe, qn(Y_NS, "Path"), {"sx": "0.0", "sy": "0.0", "tx": "0.0", "ty": "0.0"})
+    ET.SubElement(pe, qn(Y_NS, "LineStyle"), {"color": "#000000", "type": "line", "width": "1.0"})
+    ET.SubElement(pe, qn(Y_NS, "Arrows"), {"source": "none", "target": "standard"})
+    el = ET.SubElement(pe, qn(Y_NS, "EdgeLabel"), {"fontFamily": "Consolas", "fontSize": "9", "visible": "true"})
+    el.text = label
+    ET.SubElement(pe, qn(Y_NS, "BendStyle"), {"smoothed": "false"})
+
+
+def frame_ancestors(frame_id: int, frame_map: dict[int, Frame]) -> list[int]:
+    out = []
+    cur = frame_id
+    while cur >= 0 and cur in frame_map:
+        out.append(cur)
+        if cur == 0:
+            break
+        cur = frame_map[cur].parent_frame_id
+    return out
+
+
+def frame_lca(a: int, b: int, frame_map: dict[int, Frame]) -> int:
+    aa = frame_ancestors(a, frame_map)
+    bb = set(frame_ancestors(b, frame_map))
+    for x in aa:
+        if x in bb:
+            return x
+    return 0
+
+
+def write_yed_graphml(path: Path, blocks: list[DynamicBlock], frames: list[Frame], preserved=None) -> None:
+    preserved = preserved or {}
+    root = ET.Element(qn(GRAPHML_NS, "graphml"))
+
+    def key(kid, scope, name=None, typ="string", ytype=None):
+        attrs = {"id": kid, "for": scope}
+        if name is not None:
+            attrs["attr.name"] = name
+            attrs["attr.type"] = typ
+        if ytype is not None:
+            attrs["yfiles.type"] = ytype
+        ET.SubElement(root, qn(GRAPHML_NS, "key"), attrs)
+
+    key("d_graphics_node", "node", ytype="nodegraphics")
+    key("d_graphics_edge", "edge", ytype="edgegraphics")
+    for kid, name in [
+        ("d_kind", "kind"), ("d_frame", "frame_id"), ("d_parent", "parent_frame_id"),
+        ("d_depth", "depth"), ("d_start", "start"), ("d_end", "end"),
+        ("d_entry", "entry_mode"), ("d_exit_kind", "exit_kind"), ("d_exit_target", "exit_target"),
+        ("d_count", "count"), ("d_occ", "occurrences"), ("d_manual_name", "manual_name"),
+        ("d_manual_note", "manual_note"), ("d_status", "status"), ("d_patch", "patch_candidate"),
+    ]:
+        key(kid, "node", name)
+    for kid, name in [
+        ("e_kind", "kind"), ("e_count", "count"), ("e_outcome", "outcome"),
+        ("e_src_frame", "src_frame"), ("e_dst_frame", "dst_frame"),
+    ]:
+        key(kid, "edge", name)
+
+    top = ET.SubElement(root, qn(GRAPHML_NS, "graph"), {"id": "G", "edgedefault": "directed"})
+    frame_map = {fr.frame_id: fr for fr in frames}
+    children = defaultdict(list)
+    for fr in frames:
+        if fr.frame_id != 0:
+            children[fr.parent_frame_id].append(fr)
+    for xs in children.values():
+        xs.sort(key=lambda fr: fr.start_idx)
+
+    buckets, order = collect_graph_blocks(blocks)
+    frame_block_ids = defaultdict(list)
+    for nid in order:
+        rep = buckets[nid]["rep"]
+        frame_block_ids[rep.frame_id].append(nid)
+
+    graph_elements = {0: top}
+
+    def add_frame_group(fr: Frame, parent_graph):
+        fid = stable_frame_node_id(fr.frame_id)
+        n = ET.SubElement(parent_graph, qn(GRAPHML_NS, "node"), {"id": fid, "yfiles.foldertype": "group"})
+        label = (
+            f"FRAME {fr.frame_id}  depth={fr.depth}\n"
+            f"CALL {fmt_addr(fr.callsite)} -> {fmt_addr(fr.target)}\n"
+            f"{fr.closed_by}"
+        )
+        if fr.ret_src:
+            label += f"  RET {fmt_addr(fr.ret_src)} -> {fmt_addr(fr.return_to_observed)}"
+        _yed_group_graphics(n, label)
+        _add_data(n, "d_kind", "FRAME")
+        _add_data(n, "d_frame", fr.frame_id)
+        _add_data(n, "d_parent", fr.parent_frame_id)
+        _add_data(n, "d_depth", fr.depth)
+        ann = preserved.get(fid, {})
+        for k, keyid in [("manual_name","d_manual_name"),("manual_note","d_manual_note"),("status","d_status"),("patch_candidate","d_patch")]:
+            _add_data(n, keyid, ann.get(k, ""))
+        g = ET.SubElement(n, qn(GRAPHML_NS, "graph"), {"id": f"{fid}:", "edgedefault": "directed"})
+        graph_elements[fr.frame_id] = g
+        return g
+
+    def build_frame_nodes(frame_id: int):
+        g = graph_elements[frame_id]
+        for nid in frame_block_ids.get(frame_id, []):
+            item = buckets[nid]
+            b = item["rep"]
+            n = ET.SubElement(g, qn(GRAPHML_NS, "node"), {"id": nid})
+            _yed_shape_node(n, block_short_label(b, item["count"]))
+            _add_data(n, "d_kind", "BLOCK")
+            _add_data(n, "d_frame", b.frame_id)
+            _add_data(n, "d_parent", frame_map[b.frame_id].parent_frame_id if b.frame_id in frame_map else "")
+            _add_data(n, "d_depth", b.depth)
+            _add_data(n, "d_start", fmt_addr(b.start))
+            _add_data(n, "d_end", fmt_addr(b.end))
+            _add_data(n, "d_entry", b.entry_mode)
+            _add_data(n, "d_exit_kind", b.exit_event.kind)
+            _add_data(n, "d_exit_target", fmt_addr(effective_target(b.exit_event)))
+            _add_data(n, "d_count", item["count"])
+            _add_data(n, "d_occ", ";".join(map(str, item["occurrences"])))
+            ann = preserved.get(nid, {})
+            for k, keyid in [("manual_name","d_manual_name"),("manual_note","d_manual_note"),("status","d_status"),("patch_candidate","d_patch")]:
+                _add_data(n, keyid, ann.get(k, ""))
+
+        for child in children.get(frame_id, []):
+            add_frame_group(child, g)
+            build_frame_nodes(child.frame_id)
+
+    build_frame_nodes(0)
+
+    # Aggregate flow edges and place each edge in the lowest common ancestor graph.
+    flow = collect_graph_flow_edges(blocks)
+    edge_no = 0
+    for (src, dst, kind, label, outcome), meta in flow.items():
+        a = meta["src_block"]
+        b = meta["dst_block"]
+        lca = frame_lca(a.frame_id, b.frame_id, frame_map)
+        g = graph_elements.get(lca, top)
+        e = ET.SubElement(g, qn(GRAPHML_NS, "edge"), {"id": f"E{edge_no}", "source": src, "target": dst})
+        edge_no += 1
+        lbl = label + (f" x{meta['count']}" if meta["count"] > 1 else "")
+        _yed_edge_graphics(e, lbl, kind)
+        _add_data(e, "e_kind", kind)
+        _add_data(e, "e_count", meta["count"])
+        _add_data(e, "e_outcome", outcome)
+        _add_data(e, "e_src_frame", a.frame_id)
+        _add_data(e, "e_dst_frame", b.frame_id)
+
+    ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
+
+
+
+def write_cytoscape_flow_graphml(path: Path, blocks: list[DynamicBlock], frames: list[Frame], preserved=None) -> None:
+    """
+    FLOW-ONLY GraphML.
+
+    Purpose:
+      - show only executed control-flow between reconstructed BLOCK nodes;
+      - do NOT create FRAME nodes;
+      - do NOT create CALL_FRAME or CONTAINS edges;
+      - keep frame/depth as node attributes, so they can still be filtered;
+      - aggregate repeated block occurrences and repeated edges;
+      - expose simple flow centrality counters as node attributes.
+
+    This is the recommended file for the VS Code GraphML Viewer / Cytoscape
+    when the goal is to see real hubs/convergence instead of frame membership fans.
+    """
+    preserved = preserved or {}
+    root = ET.Element(qn(GRAPHML_NS, "graphml"))
+
+    def key(kid, scope, name, typ="string"):
+        ET.SubElement(
+            root,
+            qn(GRAPHML_NS, "key"),
+            {"id": kid, "for": scope, "attr.name": name, "attr.type": typ},
+        )
+
+    node_keys = [
+        ("n_label", "label", "string"),
+        ("n_kind", "kind", "string"),
+        ("n_frame", "frame_id", "int"),
+        ("n_parent", "parent_frame_id", "int"),
+        ("n_depth", "depth", "int"),
+        ("n_start", "start", "string"),
+        ("n_end", "end", "string"),
+        ("n_entry", "entry_mode", "string"),
+        ("n_exit_kind", "exit_kind", "string"),
+        ("n_exit_target", "exit_target", "string"),
+        ("n_count", "visit_count", "int"),
+        ("n_in_degree", "flow_in_degree", "int"),
+        ("n_out_degree", "flow_out_degree", "int"),
+        ("n_weighted_in", "flow_weighted_in", "int"),
+        ("n_weighted_out", "flow_weighted_out", "int"),
+        ("n_flow_score", "flow_score", "int"),
+        ("n_manual_name", "manual_name", "string"),
+        ("n_manual_note", "manual_note", "string"),
+        ("n_status", "status", "string"),
+        ("n_patch", "patch_candidate", "string"),
+    ]
+    edge_keys = [
+        ("e_label", "label", "string"),
+        ("e_kind", "kind", "string"),
+        ("e_count", "count", "int"),
+        ("e_outcome", "outcome", "string"),
+        ("e_src_frame", "src_frame", "int"),
+        ("e_dst_frame", "dst_frame", "int"),
+        ("e_cross_frame", "cross_frame", "boolean"),
+    ]
+    for kid, name, typ in node_keys:
+        key(kid, "node", name, typ)
+    for kid, name, typ in edge_keys:
+        key(kid, "edge", name, typ)
+
+    g = ET.SubElement(root, qn(GRAPHML_NS, "graph"), {"id": "G", "edgedefault": "directed"})
+    frame_map = {fr.frame_id: fr for fr in frames}
+    buckets, order = collect_graph_blocks(blocks)
+    flow = collect_graph_flow_edges(blocks)
+
+    # Compute topology over UNIQUE flow edges plus weighted traversal counts.
+    in_neighbors = defaultdict(set)
+    out_neighbors = defaultdict(set)
+    weighted_in = Counter()
+    weighted_out = Counter()
+    for (src, dst, kind, label, outcome), meta in flow.items():
+        out_neighbors[src].add(dst)
+        in_neighbors[dst].add(src)
+        weighted_out[src] += meta["count"]
+        weighted_in[dst] += meta["count"]
+
+    for nid in order:
+        item = buckets[nid]
+        b = item["rep"]
+        fr = frame_map.get(b.frame_id)
+        n = ET.SubElement(g, qn(GRAPHML_NS, "node"), {"id": nid})
+        _add_data(n, "n_label", block_short_label(b, item["count"]).replace("\n", " | "))
+        _add_data(n, "n_kind", "BLOCK")
+        _add_data(n, "n_frame", b.frame_id)
+        _add_data(n, "n_parent", fr.parent_frame_id if fr is not None else -1)
+        _add_data(n, "n_depth", b.depth)
+        _add_data(n, "n_start", fmt_addr(b.start))
+        _add_data(n, "n_end", fmt_addr(b.end))
+        _add_data(n, "n_entry", b.entry_mode)
+        _add_data(n, "n_exit_kind", b.exit_event.kind)
+        _add_data(n, "n_exit_target", fmt_addr(effective_target(b.exit_event)))
+        _add_data(n, "n_count", item["count"])
+        indeg = len(in_neighbors.get(nid, ()))
+        outdeg = len(out_neighbors.get(nid, ()))
+        win = weighted_in.get(nid, 0)
+        wout = weighted_out.get(nid, 0)
+        _add_data(n, "n_in_degree", indeg)
+        _add_data(n, "n_out_degree", outdeg)
+        _add_data(n, "n_weighted_in", win)
+        _add_data(n, "n_weighted_out", wout)
+        # Deliberately simple/debuggable score; not a graph-theory claim.
+        _add_data(n, "n_flow_score", indeg + outdeg + win + wout)
+        ann = preserved.get(nid, {})
+        for k, keyid in [
+            ("manual_name", "n_manual_name"),
+            ("manual_note", "n_manual_note"),
+            ("status", "n_status"),
+            ("patch_candidate", "n_patch"),
+        ]:
+            _add_data(n, keyid, ann.get(k, ""))
+
+    eid = 0
+    for (src, dst, kind, label, outcome), meta in flow.items():
+        a = meta["src_block"]
+        b = meta["dst_block"]
+        e = ET.SubElement(
+            g,
+            qn(GRAPHML_NS, "edge"),
+            {"id": f"E{eid}", "source": src, "target": dst},
+        )
+        eid += 1
+        display_label = label + (f" x{meta['count']}" if meta["count"] > 1 else "")
+        _add_data(e, "e_label", display_label)
+        _add_data(e, "e_kind", kind)
+        _add_data(e, "e_count", meta["count"])
+        _add_data(e, "e_outcome", outcome)
+        _add_data(e, "e_src_frame", a.frame_id)
+        _add_data(e, "e_dst_frame", b.frame_id)
+        _add_data(e, "e_cross_frame", "true" if a.frame_id != b.frame_id else "false")
+
+    ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
+
+
+def write_cytoscape_full_graphml(path: Path, blocks: list[DynamicBlock], frames: list[Frame], preserved=None) -> None:
+    """Full flat GraphML with FRAME/CALL_FRAME/CONTAINS, kept as an optional structural view."""
+    preserved = preserved or {}
+    root = ET.Element(qn(GRAPHML_NS, "graphml"))
+
+    def key(kid, scope, name, typ="string"):
+        ET.SubElement(root, qn(GRAPHML_NS, "key"), {"id": kid, "for": scope, "attr.name": name, "attr.type": typ})
+
+    node_keys = [
+        ("n_label","label"),("n_kind","kind"),("n_frame","frame_id"),("n_parent","parent_frame_id"),
+        ("n_depth","depth"),("n_start","start"),("n_end","end"),("n_callsite","callsite"),
+        ("n_target","target"),("n_count","count"),("n_manual_name","manual_name"),
+        ("n_manual_note","manual_note"),("n_status","status"),("n_patch","patch_candidate"),
+    ]
+    edge_keys = [("e_label","label"),("e_kind","kind"),("e_count","count","int"),("e_outcome","outcome")]
+    for item in node_keys:
+        key(item[0], "node", item[1], item[2] if len(item) > 2 else "string")
+    for item in edge_keys:
+        key(item[0], "edge", item[1], item[2] if len(item) > 2 else "string")
+
+    g = ET.SubElement(root, qn(GRAPHML_NS, "graph"), {"id":"G", "edgedefault":"directed"})
+    frame_map = {fr.frame_id: fr for fr in frames}
+
+    # Explicit frame nodes make parent/child CALL relationships easy to filter.
+    for fr in frames:
+        fid = stable_frame_node_id(fr.frame_id)
+        n = ET.SubElement(g, qn(GRAPHML_NS, "node"), {"id":fid})
+        label = "ROOT" if fr.frame_id == 0 else f"FRAME {fr.frame_id} CALL {fmt_addr(fr.callsite)} -> {fmt_addr(fr.target)}"
+        _add_data(n,"n_label",label); _add_data(n,"n_kind","FRAME")
+        _add_data(n,"n_frame",fr.frame_id); _add_data(n,"n_parent",fr.parent_frame_id); _add_data(n,"n_depth",fr.depth)
+        _add_data(n,"n_callsite",fmt_addr(fr.callsite)); _add_data(n,"n_target",fmt_addr(fr.target))
+        ann=preserved.get(fid,{})
+        for k,keyid in [("manual_name","n_manual_name"),("manual_note","n_manual_note"),("status","n_status"),("patch_candidate","n_patch")]: _add_data(n,keyid,ann.get(k,""))
+
+    buckets, order = collect_graph_blocks(blocks)
+    for nid in order:
+        item=buckets[nid]; b=item["rep"]
+        n=ET.SubElement(g, qn(GRAPHML_NS,"node"), {"id":nid})
+        _add_data(n,"n_label",block_short_label(b,item["count"]).replace("\n"," | "))
+        _add_data(n,"n_kind","BLOCK"); _add_data(n,"n_frame",b.frame_id)
+        _add_data(n,"n_parent",frame_map[b.frame_id].parent_frame_id if b.frame_id in frame_map else "")
+        _add_data(n,"n_depth",b.depth); _add_data(n,"n_start",fmt_addr(b.start)); _add_data(n,"n_end",fmt_addr(b.end)); _add_data(n,"n_count",item["count"])
+        ann=preserved.get(nid,{})
+        for k,keyid in [("manual_name","n_manual_name"),("manual_note","n_manual_note"),("status","n_status"),("patch_candidate","n_patch")]: _add_data(n,keyid,ann.get(k,""))
+
+    eid=0
+    # Frame hierarchy edges.
+    for fr in frames:
+        if fr.frame_id==0: continue
+        e=ET.SubElement(g, qn(GRAPHML_NS,"edge"), {"id":f"H{eid}","source":stable_frame_node_id(fr.parent_frame_id),"target":stable_frame_node_id(fr.frame_id)})
+        eid+=1; _add_data(e,"e_label",f"CALL {fmt_addr(fr.callsite)} -> {fmt_addr(fr.target)}"); _add_data(e,"e_kind","CALL_FRAME"); _add_data(e,"e_count",1); _add_data(e,"e_outcome","")
+
+    # Membership edges let Cytoscape reveal which blocks belong to each frame.
+    for nid in order:
+        b=buckets[nid]["rep"]
+        e=ET.SubElement(g, qn(GRAPHML_NS,"edge"), {"id":f"M{eid}","source":stable_frame_node_id(b.frame_id),"target":nid})
+        eid+=1; _add_data(e,"e_label","contains"); _add_data(e,"e_kind","CONTAINS"); _add_data(e,"e_count",1); _add_data(e,"e_outcome","")
+
+    for (src,dst,kind,label,outcome),meta in collect_graph_flow_edges(blocks).items():
+        e=ET.SubElement(g, qn(GRAPHML_NS,"edge"), {"id":f"E{eid}","source":src,"target":dst})
+        eid+=1; _add_data(e,"e_label",label); _add_data(e,"e_kind",kind); _add_data(e,"e_count",meta["count"]); _add_data(e,"e_outcome",outcome)
+
+    ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
+
 def event_sig(ev: Event) -> tuple:
     """
     Assinatura usada para detectar repetição.
@@ -394,7 +1684,9 @@ def edge_key(ev: Event):
 def write_events_csv(path: Path, events: list[Event]) -> None:
     cols = [
         "idx", "src", "mnem", "op", "kind", "target", "target_reg",
-        "resolved", "depth_before", "depth_after",
+        "resolved", "target_name", "branchdest", "taken", "brtrue", "brfalse", "ret_to", "tid",
+        "label", "comment", "dst_label", "dst_comment",
+        "depth_before", "depth_after",
         "frame_id_before", "frame_id_after", "callsite_frame_id",
         "raw", "rax", "rbx", "rcx", "rdx", "r8", "r9", "r10", "r11", "rsp",
     ]
@@ -411,6 +1703,17 @@ def write_events_csv(path: Path, events: list[Event]) -> None:
                 "target": fmt_addr(ev.target),
                 "target_reg": ev.target_reg,
                 "resolved": fmt_addr(ev.resolved),
+                "target_name": ev.target_name,
+                "branchdest": fmt_addr(ev.branchdest),
+                "taken": "" if ev.explicit_taken is None else int(ev.explicit_taken),
+                "brtrue": fmt_addr(ev.brtrue),
+                "brfalse": fmt_addr(ev.brfalse),
+                "ret_to": fmt_addr(ev.ret_to),
+                "tid": "" if ev.tid is None else ev.tid,
+                "label": ev.label,
+                "comment": ev.comment,
+                "dst_label": ev.dst_label,
+                "dst_comment": ev.dst_comment,
                 "depth_before": ev.depth_before,
                 "depth_after": ev.depth_after,
                 "frame_id_before": ev.frame_id_before,
@@ -513,15 +1816,50 @@ def collect_sequence_counts(events: list[Event], max_seq_len: int = 8) -> Counte
     return ctr
 
 
-def format_event(ev: Event) -> str:
+def format_event(ev: Event, show_observed_next: bool = True) -> str:
     reg = f" ({ev.target_reg})" if ev.target_reg else ""
-    return (
+
+    # Para a macro call/ret opaca, o destino lógico é o fim da cadeia,
+    # não o stub de RET.
+    shown_kind = ev.kind
+    shown_target = ev.resolved
+    if ev.kind == "CALL_RET_TRAMPOLINE" and ev.chain_target is not None:
+        shown_kind = "CALL_RET_OPAQUE_JUMP"
+        shown_target = ev.chain_target
+        reg = ""
+
+    line = (
         f"#{ev.idx:<5} {fmt_addr(ev.src)} "
-        f"{ev.mnem:<5} {ev.op:<18} {ev.kind:<24} -> {fmt_addr(ev.resolved)}{reg}"
+        f"{ev.mnem:<5} {ev.op:<18} {shown_kind:<24} -> {fmt_addr(shown_target)}{reg}"
+    )
+
+    if (
+        show_observed_next
+        and shown_target is not None
+        and ev.next_src is not None
+        and ev.mnem != "call"
+    ):
+        line += (
+            f"  [entry={fmt_addr(shown_target)}; "
+            f"next_branch=#{ev.next_idx}@{fmt_addr(ev.next_src)}]"
+        )
+
+    return line
+
+
+def format_hidden_gap(prev_idx: int, next_idx: int) -> str:
+    hidden = next_idx - prev_idx - 1
+    if hidden <= 0:
+        return ""
+    if hidden == 1:
+        return f"[... 1 transferência omitida: #{prev_idx + 1} ...]"
+    return (
+        f"[... {hidden} transferências omitidas: "
+        f"#{prev_idx + 1}..#{next_idx - 1} ...]"
     )
 
 
-def write_calltree(
+def write_event_calltree(
     path: Path,
     events: list[Event],
     frames: list[Frame],
@@ -534,9 +1872,21 @@ def write_calltree(
     for fr in frames:
         children[fr.parent_frame_id].append(fr)
 
+    # Todos os eventos do frame são necessários para calcular lacunas sem
+    # contar eventos pertencentes a frames filhos.
+    all_frame_events = defaultdict(list)
+    for ev in events:
+        all_frame_events[ev.frame_id_before].append(ev)
+
     frame_events = defaultdict(list)
     for ev in events:
-        if ev.kind in {"CALL", "RET", "INDIRECT_JMP_RESOLVED", "INDIRECT_JMP_UNRESOLVED", "COND_JMP"}:
+        # O calltree mostra transferências estruturais. O fluxo integral fica
+        # em .flow.txt.
+        if ev.kind in {
+            "CALL", "RET",
+            "INDIRECT_JMP_RESOLVED", "INDIRECT_JMP_UNRESOLVED",
+            "COND_JMP", "CALL_RET_TRAMPOLINE",
+        }:
             frame_events[ev.frame_id_before].append(ev)
 
     with path.open("w", encoding="utf-8") as f:
@@ -551,41 +1901,206 @@ def write_calltree(
                     f"idx={fr.start_idx}..{fr.end_idx} closed_by={fr.closed_by}"
                 )
                 if fr.ret_src:
-                    f.write(f" ret={fmt_addr(fr.ret_src)} next_obs={fmt_addr(fr.return_to_observed)}")
+                    f.write(
+                        f" ret={fmt_addr(fr.ret_src)} "
+                        f"next_obs={fmt_addr(fr.return_to_observed)}"
+                    )
                 f.write("\n")
 
             evs = frame_events.get(fr.frame_id, [])
+            all_evs = all_frame_events.get(fr.frame_id, [])
+            all_pos = {ev.idx: i for i, ev in enumerate(all_evs)}
             printed = 0
+            last_printed: Event | None = None
+
+            def hidden_between(prev: Event, nxt: Event) -> list[Event]:
+                p1 = all_pos.get(prev.idx)
+                p2 = all_pos.get(nxt.idx)
+                if p1 is None or p2 is None or p2 <= p1 + 1:
+                    return []
+                hidden = all_evs[p1 + 1:p2]
+
+                # Eventos internos da macro já estão representados pela aresta
+                # CALL_RET_OPAQUE_JUMP; não chamá-los de "omitidos".
+                if (
+                    prev.kind == "CALL_RET_TRAMPOLINE"
+                    and prev.chain_id is not None
+                    and hidden
+                    and all(ev.chain_id == prev.chain_id for ev in hidden)
+                ):
+                    return []
+                return hidden
+
+            def emit_gap(nxt: Event, extra_indent: str = "  "):
+                nonlocal last_printed
+                if last_printed is None:
+                    return
+                hidden = hidden_between(last_printed, nxt)
+                if not hidden:
+                    return
+                first_idx = hidden[0].idx
+                last_idx = hidden[-1].idx
+                if len(hidden) == 1:
+                    msg = f"[... 1 transferência do mesmo frame omitida: #{first_idx} ...]"
+                else:
+                    msg = (
+                        f"[... {len(hidden)} transferências do mesmo frame omitidas: "
+                        f"#{first_idx}..#{last_idx} ...]"
+                    )
+                f.write(f"{pad}{extra_indent}{msg}\n")
 
             if fold_repeats:
-                folded = fold_repeated_sequences(evs, min_repeats=min_repeat, max_seq_len=max_seq_len)
-                for item in folded:
+                folded = fold_repeated_sequences(
+                    evs,
+                    min_repeats=min_repeat,
+                    max_seq_len=max_seq_len,
+                )
+                ev_cursor = 0
+
+                for pos, item in enumerate(folded):
+                    consumed_count = len(item.seq) * item.repeat
                     if printed >= max_events_per_frame:
-                        remaining = sum(len(x.seq) * x.repeat for x in folded[folded.index(item):])
-                        f.write(f"{pad}  ... {remaining} more relevant events in this frame\n")
+                        remaining = sum(
+                            len(x.seq) * x.repeat for x in folded[pos:]
+                        )
+                        f.write(
+                            f"{pad}  ... {remaining} more relevant events "
+                            f"in this frame\n"
+                        )
                         break
+
+                    first = evs[ev_cursor]
+                    emit_gap(first)
 
                     if item.repeat > 1:
                         f.write(
-                            f"{pad}  [REPEAT x{item.repeat}] sequence len={len(item.seq)} "
+                            f"{pad}  [REPEAT x{item.repeat}] "
+                            f"sequence len={len(item.seq)} "
                             f"idx={item.seq[0].idx}..{item.seq[-1].idx}\n"
                         )
+                        seq_last: Event | None = None
                         for ev in item.seq:
-                            f.write(f"{pad}    {format_event(ev)}\n")
+                            if seq_last is not None:
+                                hidden = hidden_between(seq_last, ev)
+                                if hidden:
+                                    first_idx = hidden[0].idx
+                                    last_idx = hidden[-1].idx
+                                    if len(hidden) == 1:
+                                        msg = (
+                                            f"[... 1 transferência do mesmo frame "
+                                            f"omitida: #{first_idx} ...]"
+                                        )
+                                    else:
+                                        msg = (
+                                            f"[... {len(hidden)} transferências do mesmo "
+                                            f"frame omitidas: #{first_idx}..#{last_idx} ...]"
+                                        )
+                                    f.write(f"{pad}      {msg}\n")
+                            f.write(
+                                f"{pad}    "
+                                f"{format_event(ev, show_observed_next=True)}\n"
+                            )
+                            seq_last = ev
                         printed += len(item.seq)
                     else:
-                        f.write(f"{pad}  {format_event(item.seq[0])}\n")
+                        ev = item.seq[0]
+                        f.write(
+                            f"{pad}  "
+                            f"{format_event(ev, show_observed_next=True)}\n"
+                        )
                         printed += 1
+
+                    consumed = evs[ev_cursor:ev_cursor + consumed_count]
+                    if consumed:
+                        last_printed = consumed[-1]
+                    ev_cursor += consumed_count
             else:
                 for ev in evs[:max_events_per_frame]:
-                    f.write(f"{pad}  {format_event(ev)}\n")
+                    emit_gap(ev)
+                    f.write(
+                        f"{pad}  "
+                        f"{format_event(ev, show_observed_next=True)}\n"
+                    )
+                    last_printed = ev
                 if len(evs) > max_events_per_frame:
-                    f.write(f"{pad}  ... {len(evs) - max_events_per_frame} more relevant events in this frame\n")
+                    f.write(
+                        f"{pad}  ... "
+                        f"{len(evs) - max_events_per_frame} "
+                        f"more relevant events in this frame\n"
+                    )
 
             for child in children.get(fr.frame_id, []):
                 rec(child, indent + 1)
 
         rec(frames[0])
+
+
+def write_dynamic_flow(
+    path: Path,
+    events: list[Event],
+    fold_repeats: bool = True,
+    min_repeat: int = 3,
+    max_seq_len: int = 64,
+) -> None:
+    """
+    Escreve o caminho dinâmico linear completo.
+
+    Diferentemente de calltree.txt, este arquivo não tenta transformar JMP em
+    frame. Cada linha é uma aresta real src -> resolved e informa onde apareceu
+    a próxima branch no log.
+    """
+    logical: list[Event] = []
+    for ev in events:
+        if ev.kind in {
+            "OPAQUE_RET_STUB",
+            "OPAQUE_JUMP_CHAIN",
+            "OPAQUE_JUMP_CHAIN_TARGET",
+        }:
+            continue
+        logical.append(ev)
+
+    with path.open("w", encoding="utf-8") as f:
+        f.write(
+            "DYNAMIC CONTROL-FLOW PATH\n"
+            "src --instruction--> resolved; next_branch é a próxima "
+            "transferência observada, não o destino do salto.\n\n"
+        )
+
+        if not fold_repeats:
+            for ev in logical:
+                f.write(
+                    f"d{ev.depth_before} f{ev.frame_id_before} "
+                    f"{format_event(ev, show_observed_next=True)}\n"
+                )
+            return
+
+        folded = fold_repeated_sequences(
+            logical,
+            min_repeats=min_repeat,
+            max_seq_len=max_seq_len,
+        )
+        logical_pos = 0
+        for item in folded:
+            if item.repeat > 1:
+                f.write(
+                    f"[REPEAT x{item.repeat}] sequence len={len(item.seq)} "
+                    f"coverage={item.repeat * len(item.seq)} "
+                    f"first_idx={item.seq[0].idx}\n"
+                )
+                for ev in item.seq:
+                    f.write(
+                        f"  d{ev.depth_before} f{ev.frame_id_before} "
+                        f"{format_event(ev, show_observed_next=True)}\n"
+                    )
+                f.write("\n")
+                logical_pos += item.repeat * len(item.seq)
+            else:
+                ev = item.seq[0]
+                f.write(
+                    f"d{ev.depth_before} f{ev.frame_id_before} "
+                    f"{format_event(ev, show_observed_next=True)}\n"
+                )
+                logical_pos += 1
 
 
 def edge_color(kind: str) -> str:
@@ -702,8 +2217,15 @@ def write_context_dot(
             label = f"{ev.mnem} {ev.op}"
             f.write(f'  e{ev.idx} -> {target_node} [label="{html.escape(label)}", color="{color}"];\n')
 
+        # Não desenhar "next" como se eventos filtrados fossem adjacentes.
+        # Quando há eventos omitidos, a aresta deixa isso explícito.
         for a, b in zip(selected, selected[1:]):
-            f.write(f'  e{a.idx} -> e{b.idx} [style=dotted, color="gray", label="next"];\n')
+            hidden = max(0, b.idx - a.idx - 1)
+            label = "next observed" if hidden == 0 else f"next selected ({hidden} omitted)"
+            f.write(
+                f'  e{a.idx} -> e{b.idx} '
+                f'[style=dotted, color="gray", label="{label}"];\n'
+            )
 
         call_events_by_frame = {ev.callsite_frame_id: ev for ev in events if ev.callsite_frame_id}
         for frame_id, evs in by_frame.items():
@@ -821,6 +2343,11 @@ def main() -> None:
     ap.add_argument("--no-fold", action="store_true", help="disable repeated-sequence folding in calltree")
     ap.add_argument("--min-repeat", type=int, default=3)
     ap.add_argument("--max-seq-len", type=int, default=12)
+    ap.add_argument(
+        "--block-label", action="append", default=[], metavar="ADDRESS=NAME",
+        help="name a reconstructed block, e.g. 0x142D30ECC=big_obf_block",
+    )
+    ap.add_argument("--calltree-max-blocks-per-frame", type=int, default=240)
     args = ap.parse_args()
 
     lines = Path(args.log).read_text(errors="replace").splitlines()
@@ -833,14 +2360,21 @@ def main() -> None:
     mark_pad_calls(events)
     mark_call_ret_opaque_chains(events)
     frames = reconstruct_stack(events)
+    annotate_observed_successors(events)
+    try:
+        explicit_block_labels = parse_block_labels(args.block_label)
+    except ValueError as exc:
+        ap.error(str(exc))
+    block_labels = apply_target_labels(events, explicit_block_labels)
+    blocks = build_dynamic_blocks(events, frames, block_labels)
 
     prefix = ensure_prefix(args.out_prefix)
 
     write_events_csv(prefix.with_suffix(".events.csv"), events)
     write_frames_csv(prefix.with_suffix(".frames.csv"), frames)
     edge_counts = write_unique_edges_csv(prefix.with_suffix(".unique_edges.csv"), events)
-    write_calltree(
-        prefix.with_suffix(".calltree.txt"),
+    write_event_calltree(
+        prefix.with_suffix(".events_calltree.txt"),
         events,
         frames,
         max_events_per_frame=args.calltree_max_events_per_frame,
@@ -848,7 +2382,39 @@ def main() -> None:
         min_repeat=args.min_repeat,
         max_seq_len=args.max_seq_len,
     )
+    write_blocks_txt(prefix.with_suffix(".blocks.txt"), blocks)
+    write_blocks_csv(prefix.with_suffix(".blocks.csv"), blocks)
+    write_block_calltree_verbose(
+        prefix.with_suffix(".calltree_verbose.txt"),
+        blocks,
+        frames,
+        max_blocks_per_frame=args.calltree_max_blocks_per_frame,
+        fold_repeats=not args.no_fold,
+        min_repeat=args.min_repeat,
+        max_seq_len=max(args.max_seq_len, 64),
+    )
+    # Human-facing primary calltree + interactive graph exports.
+    write_block_calltree_chronological(
+        prefix.with_suffix(".calltree.txt"),
+        blocks,
+        frames,
+        max_blocks_per_frame=args.calltree_max_blocks_per_frame,
+    )
+    yed_path = prefix.with_suffix(".yed.graphml")
+    preserved_annotations = load_manual_annotations_from_graphml(yed_path)
+    write_yed_graphml(yed_path, blocks, frames, preserved_annotations)
+    # Recommended analysis view: only executed BLOCK -> BLOCK flow.
+    write_cytoscape_flow_graphml(prefix.with_suffix(".cytoscape.graphml"), blocks, frames, preserved_annotations)
+    # Optional structural flat view with FRAME/CALL_FRAME/CONTAINS.
+    write_cytoscape_full_graphml(prefix.with_suffix(".cytoscape_full.graphml"), blocks, frames, preserved_annotations)
     write_summary(prefix.with_suffix(".summary.txt"), events, frames, edge_counts)
+    write_dynamic_flow(
+        prefix.with_suffix(".flow.txt"),
+        events,
+        fold_repeats=not args.no_fold,
+        min_repeat=args.min_repeat,
+        max_seq_len=max(args.max_seq_len, 64),
+    )
     write_flat_dot(prefix.with_suffix(".flat.dot"), edge_counts, args.hot_threshold, important_only=False)
     write_flat_dot(prefix.with_suffix(".important.dot"), edge_counts, args.hot_threshold, important_only=True)
     write_context_dot(
@@ -862,8 +2428,16 @@ def main() -> None:
     print(f"wrote {prefix.with_suffix('.events.csv')}")
     print(f"wrote {prefix.with_suffix('.frames.csv')}")
     print(f"wrote {prefix.with_suffix('.unique_edges.csv')}")
+    print(f"wrote {prefix.with_suffix('.events_calltree.txt')}")
+    print(f"wrote {prefix.with_suffix('.blocks.txt')}")
+    print(f"wrote {prefix.with_suffix('.blocks.csv')}")
     print(f"wrote {prefix.with_suffix('.calltree.txt')}")
+    print(f"wrote {prefix.with_suffix('.calltree_verbose.txt')}")
+    print(f"wrote {prefix.with_suffix('.yed.graphml')}")
+    print(f"wrote {prefix.with_suffix('.cytoscape.graphml')}  [FLOW ONLY]")
+    print(f"wrote {prefix.with_suffix('.cytoscape_full.graphml')}  [FRAME/CONTAINS]")
     print(f"wrote {prefix.with_suffix('.summary.txt')}")
+    print(f"wrote {prefix.with_suffix('.flow.txt')}")
     print(f"wrote {prefix.with_suffix('.flat.dot')}")
     print(f"wrote {prefix.with_suffix('.important.dot')}")
     print(f"wrote {prefix.with_suffix('.context.dot')}")
