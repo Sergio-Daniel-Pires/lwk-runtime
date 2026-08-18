@@ -52,6 +52,17 @@ static void test_assert_aligned_compile(void) {
     CHECK(1, "ASSERT_STACK_ALIGNED macro compiles");
 }
 
+static void test_stack_window_and_ownership(void) {
+    abi_stack_frame_t frame;
+    abi_stack_frame_enter(&frame, (uintptr_t)&frame);
+    CHECK(abi_validate_stack_windows(frame.stack_pointer, "test"),
+          "stack window is structurally valid");
+    CHECK(abi_stack_frame_leave(&frame, (uintptr_t)&frame),
+          "stack frame ownership/canary validates");
+    CHECK(!abi_stack_frame_leave(&frame, (uintptr_t)&frame),
+          "closed stack frame cannot be reused");
+}
+
 // Test: nonvolatile save/verify via ABI_PROLOGUE/EPILOGUE pattern
 __attribute__((noinline))
 static void helper_empty(void) {}
@@ -76,6 +87,7 @@ int main(void) {
     test_shadow_space();
     test_nonvolatile_basic();
     test_assert_aligned_compile();
+    test_stack_window_and_ownership();
 
     printf("\n=== ABI Integrity Test Results ===\n");
     printf("  pass: %d  fail: %d\n", g_pass, g_fail);

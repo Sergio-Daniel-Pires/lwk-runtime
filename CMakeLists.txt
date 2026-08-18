@@ -135,6 +135,9 @@ target_link_libraries(test_ioctl_method_decode runtime m)
 add_executable(test_ntstatus_decode tests/test_ntstatus_decode.c)
 target_link_libraries(test_ntstatus_decode runtime m)
 
+add_executable(test_abi_integrity tests/test_abi_integrity.c)
+target_link_libraries(test_abi_integrity runtime m)
+
 add_executable(test_driver_runtime_api tests/test_driver_runtime_api.c)
 target_link_libraries(test_driver_runtime_api runtime m)
 
@@ -170,6 +173,15 @@ target_link_libraries(test_sync_stubs runtime m)
 
 add_executable(test_system_stubs tests/test_system_stubs.c)
 target_link_libraries(test_system_stubs runtime m)
+
+add_executable(test_kernel_environment tests/test_kernel_environment.c)
+target_link_libraries(test_kernel_environment runtime m)
+
+add_executable(test_cng_verify_modes tests/test_cng_verify_modes.c)
+target_link_libraries(test_cng_verify_modes runtime m)
+
+add_executable(test_cpu_callbacks tests/test_cpu_callbacks.c)
+target_link_libraries(test_cpu_callbacks runtime m)
 
 add_executable(test_runtime_callback_pipeline tests/test_runtime_callback_pipeline.c)
 target_link_libraries(test_runtime_callback_pipeline runtime m)
