@@ -94,6 +94,17 @@ void lwk_object_table_close_handle(uint64_t handle) {
     }
 }
 
+int lwk_object_table_is_live_handle(uint64_t handle, uint32_t* out_type) {
+    if (!handle) return 0;
+    for (int i = 0; i < LWK_MAX_HANDLES; i++) {
+        if (g_handle_table[i].InUse && g_handle_table[i].HandleValue == handle) {
+            if (out_type) *out_type = g_handle_table[i].ObjectType;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 const char* lwk_object_manager_describe_pointer(const void* ptr) {
     if (!ptr) return "NULL";
 
@@ -101,6 +112,7 @@ const char* lwk_object_manager_describe_pointer(const void* ptr) {
         if (g_handle_table[i].InUse && g_handle_table[i].Object == ptr) {
             switch (g_handle_table[i].ObjectType) {
                 case LWK_OBJECT_TYPE_FILE: return "FILE_OBJECT (active handle)";
+                case LWK_OBJECT_TYPE_THREAD: return "THREAD_OBJECT (active handle)";
                 default: return "OBJECT (active handle, unknown type)";
             }
         }

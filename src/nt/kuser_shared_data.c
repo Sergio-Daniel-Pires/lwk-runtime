@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "nt/kuser_shared_data.h"
+#include "nt/system_stubs.h"
 #include "driver/log.h"
 
 #include <errno.h>
@@ -138,8 +139,8 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
     // 0x270: NtMinorVersion = 0
     *(uint32_t*)(page + 0x0270) = 0;
 
-    // 0x2D4: KdDebuggerEnabled (0 = no debugger)
-    page[0x2D4] = 0;
+    // 0x2D4: KdDebuggerEnabled (shared with the kernel debug environment)
+    page[0x2D4] = KdDebuggerEnabled;
     // 0x2D6: CyclesPerYield — typical value
     *(uint16_t*)(page + 0x2D6) = 0x0064;
 

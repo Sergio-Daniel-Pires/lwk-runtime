@@ -27,6 +27,15 @@ extern "C" {
     } \
 } while(0)
 
+#define ASSERT_STACK_WINDOWS_VALID(stub) do { \
+    uintptr_t _rsp; \
+    __asm__ volatile("mov %%rsp, %0" : "=r"(_rsp)); \
+    if (!abi_validate_stack_windows(_rsp, stub)) { \
+        ptr_die(_rsp, PTR_CLASS_UNKNOWN, stub " [stack window invalid]", \
+                __FILE__, __LINE__, "ASSERT_STACK_WINDOWS_VALID"); \
+    } \
+} while(0)
+
 // === Shadow space validation ===
 // Windows x64 requires 32 bytes of shadow space (home space) above RSP.
 // Stubs can use it, but must not clobber it for the caller.
@@ -46,6 +55,18 @@ typedef struct {
     uint64_t rbx, rbp, rdi, rsi;
     uint64_t r12, r13, r14, r15;
 } abi_nonvolatile_t;
+
+typedef struct {
+    uintptr_t stack_pointer;
+    uintptr_t frame_pointer;
+    uintptr_t owner;
+    uint64_t canary;
+    int active;
+} abi_stack_frame_t;
+
+void abi_stack_frame_enter(abi_stack_frame_t* frame, uintptr_t owner);
+int abi_stack_frame_leave(abi_stack_frame_t* frame, uintptr_t owner);
+int abi_validate_stack_windows(uintptr_t rsp, const char* stub);
 
 // Save current nonvolatile registers
 static inline void abi_save_nonvolatile(abi_nonvolatile_t* ctx) {

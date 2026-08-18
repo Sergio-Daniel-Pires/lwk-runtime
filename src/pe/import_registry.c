@@ -10,6 +10,8 @@
 #include "nt/data_exports.h"
 #include "nt/timer_stubs.h"
 #include "nt/cng_stubs.h"
+#include "nt/cpu_environment.h"
+#include "nt/kernel_callbacks.h"
 #include <string.h>
 #include <wchar.h>
 
@@ -99,6 +101,21 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "ZwTerminateProcess", NULL, IMPORT_STUB_SAFETY_TRAP},
     {"ntoskrnl.exe", "IoCreateFileEx", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ZwQuerySystemInformation", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "PsCreateSystemThread", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "PsGetProcessDebugPort", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "PsSetCreateProcessNotifyRoutineEx", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "PsSetCreateThreadNotifyRoutine", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "PsRemoveCreateThreadNotifyRoutine", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "PsSetLoadImageNotifyRoutine", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "PsRemoveLoadImageNotifyRoutine", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ObRegisterCallbacks", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "ObUnRegisterCallbacks", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "CmRegisterCallbackEx", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "CmUnRegisterCallback", NULL, IMPORT_STUB_IMPLEMENTED},
+    {"ntoskrnl.exe", "KdDebuggerEnabled", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
+    {"ntoskrnl.exe", "KdDebuggerNotPresent", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
+    {"ntoskrnl.exe", "KdEnteredDebugger", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
+    {"ntoskrnl.exe", "KdChangeOption", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
     {"ntoskrnl.exe", "ObReferenceObjectByHandle", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ExAllocatePoolWithTag", NULL, IMPORT_STUB_IMPLEMENTED},
     {"ntoskrnl.exe", "ExAllocatePool", NULL, IMPORT_STUB_IMPLEMENTED},
@@ -271,6 +288,36 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = (void*)&ExFreePool;
         else if (strcmp(e->SymbolName, "ZwQuerySystemInformation") == 0)
             e->Address = (void*)&ZwQuerySystemInformation;
+        else if (strcmp(e->SymbolName, "PsCreateSystemThread") == 0)
+            e->Address = (void*)&PsCreateSystemThread;
+        else if (strcmp(e->SymbolName, "PsGetProcessDebugPort") == 0)
+            e->Address = (void*)&PsGetProcessDebugPort;
+        else if (strcmp(e->SymbolName, "PsSetCreateProcessNotifyRoutineEx") == 0)
+            e->Address = (void*)&PsSetCreateProcessNotifyRoutineEx;
+        else if (strcmp(e->SymbolName, "PsSetCreateThreadNotifyRoutine") == 0)
+            e->Address = (void*)&PsSetCreateThreadNotifyRoutine;
+        else if (strcmp(e->SymbolName, "PsRemoveCreateThreadNotifyRoutine") == 0)
+            e->Address = (void*)&PsRemoveCreateThreadNotifyRoutine;
+        else if (strcmp(e->SymbolName, "PsSetLoadImageNotifyRoutine") == 0)
+            e->Address = (void*)&PsSetLoadImageNotifyRoutine;
+        else if (strcmp(e->SymbolName, "PsRemoveLoadImageNotifyRoutine") == 0)
+            e->Address = (void*)&PsRemoveLoadImageNotifyRoutine;
+        else if (strcmp(e->SymbolName, "ObRegisterCallbacks") == 0)
+            e->Address = (void*)&ObRegisterCallbacks;
+        else if (strcmp(e->SymbolName, "ObUnRegisterCallbacks") == 0)
+            e->Address = (void*)&ObUnRegisterCallbacks;
+        else if (strcmp(e->SymbolName, "CmRegisterCallbackEx") == 0)
+            e->Address = (void*)&CmRegisterCallbackEx;
+        else if (strcmp(e->SymbolName, "CmUnRegisterCallback") == 0)
+            e->Address = (void*)&CmUnRegisterCallback;
+        else if (strcmp(e->SymbolName, "KdDebuggerEnabled") == 0)
+            e->Address = (void*)&KdDebuggerEnabled;
+        else if (strcmp(e->SymbolName, "KdDebuggerNotPresent") == 0)
+            e->Address = (void*)&KdDebuggerNotPresent;
+        else if (strcmp(e->SymbolName, "KdEnteredDebugger") == 0)
+            e->Address = (void*)&KdEnteredDebugger;
+        else if (strcmp(e->SymbolName, "KdChangeOption") == 0)
+            e->Address = (void*)&KdChangeOption;
         else if (strcmp(e->SymbolName, "ZwClose") == 0)
             e->Address = (void*)&ZwClose;
         else if (strcmp(e->SymbolName, "ZwOpenKey") == 0)

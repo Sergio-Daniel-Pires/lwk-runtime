@@ -9,6 +9,52 @@
 #define SystemTimeOfDayInformation       3
 #define SystemModuleInformation          77
 #define SystemProcessInformation         5
+#define SystemCodeIntegrityInformation    0x67
+#define SystemSecureBootPolicyInformation 0xB7
+#define SystemVsmProtectionInformation    0xDD
+
+typedef struct _SYSTEM_CODEINTEGRITY_INFORMATION_LWK {
+    ULONG Length;
+    ULONG CodeIntegrityOptions;
+} SYSTEM_CODEINTEGRITY_INFORMATION_LWK;
+
+typedef struct _SYSTEM_VSM_PROTECTION_INFORMATION_LWK {
+    ULONG Length;
+    ULONG ProtectionLevel;
+    ULONG Flags;
+} SYSTEM_VSM_PROTECTION_INFORMATION_LWK;
+
+typedef struct _SYSTEM_SECUREBOOT_POLICY_INFORMATION_LWK {
+    ULONG PolicyInformationSize;
+    ULONG PolicyInformation;
+} SYSTEM_SECUREBOOT_POLICY_INFORMATION_LWK;
+
+typedef struct _LWK_CLIENT_ID {
+    void* UniqueProcess;
+    void* UniqueThread;
+} LWK_CLIENT_ID;
+
+typedef struct _LWK_SYSTEM_ENVIRONMENT {
+    ULONG CodeIntegrityOptions;
+    ULONG VsmProtectionLevel;
+    ULONG VsmFlags;
+    ULONG SecureBootPolicy;
+    unsigned char DebuggerEnabled;
+    unsigned char DebuggerNotPresent;
+    unsigned char EnteredDebugger;
+    ULONG DebugChangeOption;
+    void* ProcessDebugPort;
+} LWK_SYSTEM_ENVIRONMENT;
+
+extern unsigned char KdDebuggerEnabled;
+extern unsigned char KdDebuggerNotPresent;
+extern unsigned char KdEnteredDebugger;
+extern ULONG KdChangeOption;
+
+void lwk_system_environment_reset(void);
+void lwk_system_environment_get(LWK_SYSTEM_ENVIRONMENT* out);
+void lwk_system_environment_set(const LWK_SYSTEM_ENVIRONMENT* value);
+void lwk_set_process_debug_port(void* port);
 
 typedef struct _SYSTEM_BASIC_INFORMATION_LWK {
     ULONG Reserved;
@@ -67,6 +113,20 @@ NTSTATUS ZwQuerySystemInformation(
     ULONG SystemInformationLength,
     ULONG* ReturnLength
 );
+
+__attribute__((ms_abi))
+NTSTATUS PsCreateSystemThread(
+    void** ThreadHandle,
+    ULONG DesiredAccess,
+    void* ObjectAttributes,
+    void* ProcessHandle,
+    LWK_CLIENT_ID* ClientId,
+    void (*StartRoutine)(void*),
+    void* StartContext
+);
+
+__attribute__((ms_abi)) void PsTerminateSystemThread(NTSTATUS ExitStatus);
+__attribute__((ms_abi)) void* PsGetProcessDebugPort(void* Process);
 
 __attribute__((ms_abi))
 NTSTATUS ObReferenceObjectByHandle(

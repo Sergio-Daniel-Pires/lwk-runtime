@@ -190,10 +190,19 @@ NTSTATUS ZwClose(void* Handle) {
         TRACE_STUB_EXIT(STUB_ZWCLOSE, STATUS_SUCCESS);
         return STATUS_SUCCESS;
     }
-    if (registry_status != STATUS_INVALID_HANDLE) {
+    if (registry_status != (NTSTATUS)STATUS_INVALID_HANDLE) {
         runtime_trace_stub_failure("ZwClose", registry_status);
         TRACE_STUB_EXIT(STUB_ZWCLOSE, registry_status);
         return registry_status;
+    }
+
+    uint32_t object_type = 0;
+    if (lwk_object_table_is_live_handle((uint64_t)(uintptr_t)Handle, &object_type)) {
+        lwk_object_table_close_handle((uint64_t)(uintptr_t)Handle);
+        runtime_trace_event("ZwCloseObject", (uintptr_t)Handle, object_type,
+                            0, 0, 0, STATUS_SUCCESS, NULL);
+        TRACE_STUB_EXIT(STUB_ZWCLOSE, STATUS_SUCCESS);
+        return STATUS_SUCCESS;
     }
 
     // PERSISTENCE BRIDGE: save log file content to /tmp on close

@@ -13,6 +13,18 @@ extern int g_lwk_cng_assume_valid_signature;
 extern int g_call_count_BCryptVerifySignature;
 extern int g_call_count_BCryptImportKeyPair;
 
+typedef enum _LWK_CNG_VERIFY_MODE {
+    LWK_CNG_VERIFY_UNSUPPORTED = 0,
+    LWK_CNG_VERIFY_CONFIGURED = 1,
+    LWK_CNG_VERIFY_VALID = 2,
+    LWK_CNG_VERIFY_INVALID = 3
+} LWK_CNG_VERIFY_MODE;
+
+extern LWK_CNG_VERIFY_MODE g_lwk_cng_verify_mode;
+extern NTSTATUS g_lwk_cng_verify_status;
+void lwk_cng_set_verify_mode(LWK_CNG_VERIFY_MODE mode, NTSTATUS configured_status);
+void lwk_cng_reset_verify_mode(void);
+
 __attribute__((ms_abi))
 NTSTATUS BCryptOpenAlgorithmProvider(
     BCRYPT_ALG_HANDLE* phAlgorithm,

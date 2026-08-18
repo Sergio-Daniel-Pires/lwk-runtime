@@ -8,6 +8,8 @@
 #include <stdio.h>
 
 int g_lwk_cng_assume_valid_signature = 0;
+LWK_CNG_VERIFY_MODE g_lwk_cng_verify_mode = LWK_CNG_VERIFY_UNSUPPORTED;
+NTSTATUS g_lwk_cng_verify_status = STATUS_NOT_SUPPORTED;
 
 int g_call_count_BCryptVerifySignature = 0;
 int g_call_count_BCryptImportKeyPair = 0;
@@ -59,6 +61,25 @@ static LWK_CNG_ALG_ID alg_from_name(const uint16_t* name, ULONG* hash_len) {
 
 static int prop_is(const uint16_t* prop, const char* ascii) {
     return u16eq_ascii(prop, ascii);
+}
+
+static void cng_init_verify_mode_from_environment(void) {
+    static int initialized;
+    if (initialized) return;
+    initialized = 1;
+
+    const char* mode = getenv("LWK_CNG_VERIFY_MODE");
+    if (mode && strcmp(mode, "valid") == 0) {
+        g_lwk_cng_verify_mode = LWK_CNG_VERIFY_VALID;
+    } else if (mode && strcmp(mode, "invalid") == 0) {
+        g_lwk_cng_verify_mode = LWK_CNG_VERIFY_INVALID;
+    } else if (mode && strcmp(mode, "configured") == 0) {
+        g_lwk_cng_verify_mode = LWK_CNG_VERIFY_CONFIGURED;
+        const char* status = getenv("LWK_CNG_VERIFY_STATUS");
+        if (status) g_lwk_cng_verify_status = (NTSTATUS)strtoul(status, NULL, 0);
+    } else if (getenv("LWK_CNG_ASSUME_VALID_SIGNATURE")) {
+        g_lwk_cng_assume_valid_signature = 1;
+    }
 }
 
 static NTSTATUS write_ulong_property(
@@ -403,19 +424,38 @@ NTSTATUS BCryptVerifySignature(
     runtime_trace_event("CNG_VerifySig",
         (uintptr_t)hKey, (uintptr_t)pbHash,
         (uintptr_t)cbHash, (uintptr_t)cbSignature,
-        0, 0, NULL);
+        (uintptr_t)g_lwk_cng_verify_mode, 0, NULL);
 
     (void)pPaddingInfo;
     (void)pbSignature;
     (void)dwFlags;
 
-    if (g_lwk_cng_assume_valid_signature) {
+    cng_init_verify_mode_from_environment();
+
+    if (g_lwk_cng_assume_valid_signature || g_lwk_cng_verify_mode == LWK_CNG_VERIFY_VALID) {
         LOG_WARN("[CNG_FAKE_VERIFY_SUCCESS] hKey=%p hash_len=%lu sig_len=%lu",
                  hKey, (unsigned long)cbHash, (unsigned long)cbSignature);
         return STATUS_SUCCESS;
     }
 
+    if (g_lwk_cng_verify_mode == LWK_CNG_VERIFY_INVALID)
+        return STATUS_UNSUCCESSFUL;
+
+    if (g_lwk_cng_verify_mode == LWK_CNG_VERIFY_CONFIGURED)
+        return g_lwk_cng_verify_status;
+
     LOG_WARN("[CNG] BCryptVerifySignature: not supported"
              " (set LWK_CNG_ASSUME_VALID_SIGNATURE=1 to bypass)");
     return STATUS_NOT_SUPPORTED;
+}
+
+void lwk_cng_set_verify_mode(LWK_CNG_VERIFY_MODE mode, NTSTATUS configured_status) {
+    g_lwk_cng_verify_mode = mode;
+    g_lwk_cng_verify_status = configured_status;
+}
+
+void lwk_cng_reset_verify_mode(void) {
+    g_lwk_cng_verify_mode = LWK_CNG_VERIFY_UNSUPPORTED;
+    g_lwk_cng_verify_status = STATUS_NOT_SUPPORTED;
+    g_lwk_cng_assume_valid_signature = 0;
 }
