@@ -2,6 +2,7 @@
 #include "pe/import_audit.h"
 #include "pe/pe_delay_import.h"
 #include "pe/import_address_space.h"
+#include "runtime/address_space.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
@@ -58,9 +59,19 @@ int main(int argc, char** argv) {
 
     if (lwk_import_guest_lazy_enabled()) {
         uintptr_t guest_target = normal.PointerIdentities[0].VisibleValue;
+        LwkAddressSpaceMetrics before;
+        LwkAddressSpaceMetrics after;
+        lwk_address_space_metrics(&before);
         if (!lwk_import_host_target(guest_target) ||
-            lwk_import_host_target((uintptr_t)UINT64_C(0xFFFFF80010FFF000)) != NULL) {
+            lwk_import_host_target((uintptr_t)UINT64_C(0xFFFFF8001007FF00)) != NULL) {
             fprintf(stderr, "guest code map lookup failed\n");
+            return 1;
+        }
+        lwk_address_space_metrics(&after);
+        if (after.guest_to_host_execs != before.guest_to_host_execs + 1 ||
+            after.modeled_code_dispatches != before.modeled_code_dispatches + 1 ||
+            after.invalid_guest_execs != before.invalid_guest_execs + 1) {
+            fprintf(stderr, "guest code map metrics mismatch\n");
             return 1;
         }
         printf("guest_code_map=ok\n");
