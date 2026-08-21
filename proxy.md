@@ -1,232 +1,267 @@
-# Checkpoint Address Modes
+# Fidelity Runtime Report
 
-## Resultado Dos Testes
+## Objetivo
 
-Commit: `2d34068 feat(runtime): add address mode policy scaffolding`.
-
-Testes unitarios aprovados:
-
-```text
-native:
-  address-mode=native
-  raw fallback=enabled
-  import guest identity=disabled
-
-hybrid:
-  address-mode=hybrid
-  raw fallback=enabled
-  import guest identity=enabled
-
-strict:
-  address-mode=strict
-  raw fallback=disabled
-  import guest identity=enabled
-```
-
-`test_import_pointer_identity` tambem passou, cobrindo imports normais e delay
-imports.
-
-O `test_target_driver_entry_experimental` foi executado nos tres modos antes e
-depois da correcao de lifecycle:
+Separar a identidade de VA guest/kernel do host backing e validar se a
+state-machine do driver depende de address fidelity. Os modos atuais sao:
 
 ```text
-native  -> DRIVER_EXECUTION_PASS / HARNESS_E2E_PASS
-hybrid  -> DRIVER_EXECUTION_PASS / HARNESS_E2E_PASS
-strict  -> DRIVER_EXECUTION_PASS / HARNESS_E2E_PASS
+native  = comportamento legado/raw fallback
+hybrid  = guest identity com fallback controlado
+strict  = guest identity sem raw fallback permitido
 ```
 
-Nos tres:
+`native` continua sendo o default. `strict` ainda nao e
+`STRICT_FIDELITY_READY`; neste momento ele representa policy enforcement mais
+infraestrutura parcial de fidelity.
+
+## Estado Atual
 
 ```text
-driver_status   = 0xD4494E49
-crashed         = 0
-candidate       = capturado
-exit_code       = 0
-final_signal    = none
-cleanup_complete= 1
+STRICT_POLICY_READY                  PASS
+REGION_REGISTRY_READY                PASS
+POOL_GUEST_IDENTITY_READY            PASS
+POOL_LIFETIME_READY                  PASS
+IMPORT_GUEST_IDENTITY_READY          PASS
+CODE_MAP_UNIT_READY                  PASS
+LEAK_AUDIT_READY                     PASS
+FAULT_TRANSLATOR_PROBE_READY         PASS
+FAULT_TRANSLATOR_REGISTER_PRESERVING PENDING
+TARGET_MEMORY_FIDELITY_EXERCISED     PENDING
+TARGET_KUSER_FIDELITY_EXERCISED      PENDING
+TARGET_CODE_FIDELITY_EXERCISED       PENDING
+OBJECT_BUFFER_IDENTITY               PENDING
+RIP_RELATIVE_IDENTITY                PENDING
+RETURN_ADDRESS_IDENTITY              PENDING
+STRICT_FIDELITY_READY                PENDING
 ```
 
-O cleanup agora bloqueia traps pendentes, limpa TF antes de entrar em libc,
-desarma watchpoint/breakpoints e restaura handlers em ordem deterministica.
-O resultado nao e teste negativo de address fidelity. `hybrid` e `strict` ainda
-sao principalmente policy modes; IMAGE, KUSER, pool, objects, buffers e code
-targets ainda nao formam um namespace guest completo.
-
-Foram feitas duas repeticoes de cada modo. Status, writes, branches, ZF, CMOV e
-candidatos permaneceram iguais; `reg_changes` variou dentro do proprio modo.
-Logo, os deltas entre modos nao podem ser interpretados sem controlar a
-variancia intra-modo.
-
-O trace ring existente foi usado para exportar o sufixo em
-`out/address_modes/*.final.trace`. O ring produziu 11 eventos nesta execucao,
-nao 1000-2000 instrucoes; uma janela de single-step ainda precisa ser adicionada
-se o suffix completo for necessario.
-
-O teste `test_import_pointer_identity` fez 85 leituras explicitas dos slots IAT
-e todas coincidiram com `VisibleValue`. Portanto `iat_reads_total=0` do
-harness continua sendo uma lacuna de observabilidade, nao prova de que o
-driver nao usa IAT.
-
-O build completo continua com blocker pre-existente no backend Linux:
+## Commits Principais
 
 ```text
-undefined reference to `lwk_state_watch_set_image`
+b1d113e  cleanup deterministico do harness
+63157c3  registry central guest VA/host backing
+ef4046b  identidade guest da IMAGE
+70ca7d8  imports guest VA -> host code stubs
+e727aea  KUSER no guest address space
+805869b  pool com guest address
+aed8214  lifetime por allocation e unregister no free
+0fd9380  strict host-pointer leak policy
+7d75d72  metricas de address-space no target
+f698394  routing de reads/writes pelo registry
+e2b80e8  probe de faults guest de memoria
+8257908  teste negativo de pool unregister
+7c35db9  metricas de code-map dispatch
+839ea18  producer/first-use de pointers guest
+785d343  remove KUSER rewriting em hybrid/strict
+1905c75  producer/first-use de import guest stubs
 ```
 
-## O Que Falta No TODO_HARDENING
+Commits de documentacao posteriores registram os milestones no proprio
+`proxy.md`/`TODO_HARDENING.md`.
 
-### E2E E Observabilidade
+## Infraestrutura Fechada
 
-- Adicionar manifesto fixo e mais repeticoes para determinar variancia residual.
-- Exportar 1000-2000 single-steps finais, alem dos eventos do trace ring.
-- Corrigir a observabilidade dinamica de IAT para validar `iat_reads_total`.
-- Fixar manifesto com hash do driver, image base, entry, instrumentacao,
-  breakpoints/watchpoints, env e limites.
-- Adicionar metricas de regioes, traducoes, raw fallback, leaks, faults e code
-  dispatches.
+- Registry central com guest base, host backing, tamanho, permissoes, classe,
+  owner e generation.
+- Rejeicao de overlaps e lookup guest/host.
+- Traducoes separadas para read, write e execute.
+- Metricas de sucesso, fault, raw fallback, code dispatch e invalid execute.
+- Modos `native`, `hybrid` e `strict`.
+- Policy `LWK_STRICT_LEAK_POLICY=trap|log`, com `trap` como default.
+- IMAGE com identidade guest, host backing e secoes `IMAGE_CODE`/`IMAGE_DATA`.
+- Imports de codigo com VA guest e map para stubs host.
+- KUSER registrada como `KUSER` read-only.
+- Pool com VA guest, backing separado em `hybrid/strict` e unregister no free.
+- Eventos de provenance com producer, guest VA, host backing, primeiro uso e
+  estado ativo/inativo depois do lifetime.
+- Cleanup do harness deterministico, sem trap residual ou TF leftover.
 
-### Registry E Regioes
-
-- Criar registry central guest VA/host backing com tamanho, permissoes, classe,
-  owner, lifetime e generation.
-- Rejeitar overlaps incoerentes, detectar use-after-unregister e contar faults.
-- Fazer `hybrid` registrar regioes semanticas e contabilizar fallback explicito.
-- Fazer `strict` exigir regioes registradas para cada acesso.
-
-### IMAGE E Code Map
-
-- Migrar IMAGE primeiro, separando `.text` como `IMAGE_CODE` e dados como
-  `IMAGE_DATA`.
-- Preservar `guest_base + RVA` em ponteiros visiveis ao driver.
-- Auditar leaks de `RIP`-relative `LEA`, return address e call/pop.
-- Implementar `GUEST_CODE_IMAGE`, `GUEST_CODE_STUB` e
-  `INVALID_GUEST_CODE`.
-- Fazer IAT retornar guest VA e traduzir somente no dispatch.
-
-### KUSER, Pool E Objetos
-
-- Registrar KUSER no registry unificado, sem patch para endereco host.
-- Separar guest pool de host backing e invalidar regioes no free.
-- Migrar DEVICE_OBJECT, IRP, MDL, buffers e callbacks guest-visible.
-- Classificar pointers como `IMAGE_CODE`, `IMAGE_DATA`, `KERNEL_EXPORT`,
-  `KUSER`, `POOL`, `OBJECT`, `STACK`, `BUFFER` ou `UNKNOWN`.
-
-### Fault Translation E Strict Fidelity
-
-- Implementar traducao fault-driven de read/write sem alterar o registrador
-  guest.
-- Implementar execute map para imagem e stubs modelados.
-- Preservar guest RIP/EA em faults invalidos.
-- Adicionar `LWK_STRICT_LEAK_POLICY=trap|log`, com `trap` como default.
-- Detectar `HOST_POINTER_LEAK` por provenance, nao apenas por faixa numerica.
-- Manter separadas as labels `STRICT_POLICY_READY` e
-  `STRICT_FIDELITY_READY`.
-
-## Proximo Commit Recomendado
-
-1. `feat(runtime): add guest address-space registry`
-2. `feat(pe): preserve guest image address identity`
-3. `feat(pe): map guest import addresses to host code stubs`
-4. `refactor(nt): route KUSER accesses through guest address space`
-
-## Milestones Implementados Depois Do Checkpoint
-
-Commits adicionais:
+## Testes Dedicados
 
 ```text
-b1d113e fix(harness): make experimental driver cleanup deterministic
-63157c3 feat(runtime): add guest address-space registry
-ef4046b feat(pe): preserve guest image address identity
-70ca7d8 feat(pe): map guest import addresses to host code stubs
-e727aea refactor(nt): route KUSER accesses through guest address space
-805869b feat(nt): add guest-addressed pool allocations
-aed8214 feat(nt): track pool region lifetimes
-0fd9380 feat(runtime): audit host pointer leaks in strict mode
-7d75d72 feat(runtime): expose address-space execution metrics
-fb1fd26 docs: record address-space runtime metrics
- f698394 feat(runtime): route registered guest accesses through registry
-e2b80e8 feat(runtime): exercise guest memory faults
-8257908 test(nt): verify pool unregister on free
-7c35db9 test(pe): assert code map dispatch metrics
-839ea18 feat(runtime): trace guest pointer producers and first use
-785d343 refactor(nt): stop KUSER rewriting in fidelity modes
-1905c75 feat(pe): trace guest import stub first use
+test_address_space_registry       PASS
+test_pool_stubs                   PASS
+test_import_pointer_identity      PASS
+test_address_space_mode           PASS
+test_ntcrt_stubs                  PASS
+test_pe_loader                    PASS
 ```
 
-Estado funcional atual:
+Cobertura relevante:
 
-- cleanup do harness: `exit_code=0`, `final_signal=none`,
-  `cleanup_complete=1` nos tres modos;
-- registry: lookup guest/host, permissoes, generation, overlap rejection,
-  faults e translation metrics cobertos por teste unitario;
-- IMAGE: guest base separado de host backing e secoes registradas como
-  `IMAGE_CODE`/`IMAGE_DATA` em `hybrid/strict`;
-- imports: IAT guest-visible em `hybrid/strict`, code map de stubs executaveis,
-  lookup valido/invalido testado;
-- KUSER: regiao canonica read-only registrada, com API de traducao;
-- pool: cada allocation guest registrado como `POOL/RW` e removido no free;
-- hybrid/strict: probe E2E de POOL atravessa fault e registra `reads=2`,
-  `writes=2`, sem raw fallback; o handler Linux ainda reescreve registradores
-  para repetir a instrução.
-- leaks: policy `LWK_STRICT_LEAK_POLICY=trap|log` e raw fallback read metrics.
-- pool lifetime negativo: allocation registrada desaparece do registry após
-  `ExFreePoolWithTag`.
-- code map: teste dedicado valida execute translation, dispatch modelado e
-  execute guest inválido nas métricas.
-- pointer provenance: o relatório E2E mostra producer, guest VA, backing host,
-  primeiro uso e estado ativo/inativo após lifetime.
-- KUSER: patch de referências desativado em `hybrid/strict`; o canário mantém
-  status/candidatos, mas `first_use=0`, portanto o target ainda não consumiu a
-  região nessa janela.
-- imports: producers `import_guest_stub` agora aparecem no relatório; os
-  stubs são registrados, porém permanecem `first_use=0` e o target tem
-  `execs=0`, confirmando que o code map ainda não é atravessado.
+- Registry: registration, overlap, permissions, generation, translation,
+  first-use e unregister.
+- Pool: allocation, free, multiplas allocations e use-after-unregister.
+- Imports: `85` leituras explicitas dos slots IAT.
+- Code map: execute valido, dispatch modelado e destino guest invalido.
 
-O target continua produzindo `D4494E49` nos tres modos. Isso ainda nao testa
-address fidelity completa: o codigo continua executando no backing host, o
-handler Linux ainda pode reescrever referencias KUSER quando o mapping canonico
-falha, e objetos/buffers/lifetimes ainda nao foram migrados.
+## Probe E2E De Pool
 
-O tradutor central agora consulta regioes registradas antes do caminho legacy
-para reads/writes. O probe E2E de pool em `hybrid/strict` elevou as metricas
-para `reads=2`, `writes=2`, sem raw fallback; o fluxo interno do driver ainda
-nao entrega VAs guest ao tradutor.
+Em `native`, o pool pode continuar identity-mapped. Em `hybrid/strict`, o
+fixed mapping nao e usado, forcando o guest VA a atravessar o backing e o
+fault translator.
+
+Resultado de `hybrid/strict`:
+
+```text
+regions=101
+reads=2
+writes=2
+execs=0
+raw_reads=0
+raw_writes=0
+raw_execs=0
+```
+
+O probe preservou nos tres modos:
+
+```text
+driver_status=0xD4494E49
+candidate_value[1]=0x4009215EC8DC5300
+candidate_value[2]=0x00808156314E6ACC
+cleanup_complete=1
+final_signal=none
+```
+
+Provenance observado:
+
+```text
+producer=ExAllocatePoolWithTag
+guest=0x0000700000010000
+host=<backing host em hybrid/strict>
+first_use=1
+access=WRITE
+```
+
+Esse e um probe E2E real do harness, mas ainda nao prova que o fluxo interno
+do DriverEntry use o namespace guest.
+
+## KUSER
+
+`native` preserva o patch legado por compatibilidade. Em `hybrid/strict`, o
+patch de referencias KUSER foi desativado; a VA canonica permanece registrada.
+
+Os tres modos continuam com status, candidatos e cleanup iguais. O target,
+contudo, reporta:
+
+```text
+producer=KUSER_SHARED_DATA
+first_use=0
+```
+
+Conclusao: a remocao do patch esta validada sem divergencia, mas KUSER ainda
+nao foi consumida pelo target nessa janela.
+
+## Imports E Code Map
+
+O teste dedicado confirma:
+
+```text
+guest code stub -> host modeled function  PASS
+invalid guest code -> NULL + metric      PASS
+explicit IAT reads=85                    PASS
+```
+
+No target principal, `import_guest_stub` aparece como producer, mas os stubs
+permanecem sem primeiro uso:
+
+```text
+execs=0
+modeled_dispatches=0
+invalid_execs=0
+first_use=0
+```
+
+Conclusao: a IAT guest foi materializada e o code map funciona isoladamente,
+mas o target ainda nao demonstrou `call/jmp` por uma VA guest.
+
+## Fault Translation
+
+O handler Linux identifica read/write pelo bit de erro x86, consulta o
+registry e encontra o host backing. O caminho de probe funciona e nao produz
+raw fallback.
+
+Limitacao critica atual:
+
+```text
+probe translation                  PASS
+register-preserving translation    PENDING
+```
+
+Para repetir a instrucao faulting, o fallback atual ainda pode reescrever o
+registrador que continha a guest EA. Isso e redirect operacional, nao ainda
+uma traducao semanticamente transparente. O proximo implementation milestone
+deve emular o acesso ou usar mecanismo equivalente que preserve o registrador
+guest observavel.
+
+## Findings
+
+1. O registry e o translator funcionam quando recebem uma VA guest real.
+2. Pool e o primeiro caminho com `reads > 0` e `writes > 0` em hybrid/strict.
+3. O probe de pool manteve `raw_reads=0` e `raw_writes=0`.
+4. O target pode terminar com `D4494E49` sem atravessar o namespace guest.
+5. KUSER esta registrada e sem patch em hybrid/strict, mas tem `first_use=0`.
+6. Imports guest stubs estao registrados, mas tem `first_use=0` no target.
+7. O code map unitario incrementa execute/dispatch metrics corretamente.
+8. `iat_reads_total=0` e lacuna do harness; o teste dedicado fez 85 leituras.
+9. Adicionar regioes sem first-use aumentaria estrutura, nao evidencia de
+   fidelity. O gargalo atual e escape/consumo no fluxo real.
 
 ## Pendencias Prioritarias
 
-1. Completar diagnosticos e manifesto E2E, incluindo metricas no relatorio do
-   target e uma janela final de 1000-2000 single-steps; o trace ring atual
-   exporta apenas 11 eventos neste fluxo.
-2. Corrigir `iat_reads_total=0`: 85 leituras explicitas dos slots IAT passaram,
-   mas a instrumentacao dinamica do harness ainda nao registrou uma leitura.
-3. Completar IMAGE/code fidelity para `RIP`-relative LEA, return addresses,
-   call/pop e code map de imagem, nao apenas stubs.
-4. Remover patch/redirect KUSER e preservar guest EA no acesso fault-driven.
-5. Integrar fault-driven read/write no fluxo real do driver sem modificar
-    registradores guest.
-6. Migrar DEVICE_OBJECT, IRP, MDL, buffers e callbacks guest-visible.
-7. Completar IMAGE/code execute map no fluxo real, incluindo RIP-relative
-   LEA, return addresses e call/pop.
-8. Promover somente depois `STRICT_POLICY_READY` para
-    `STRICT_FIDELITY_READY`.
+1. Implementar fault translation register-preserving, sem reescrever a guest
+   EA em registrador observavel.
+2. Instrumentar o primeiro escape da IAT, KUSER, IMAGE e pool para distinguir
+   pointer sobrescrito, convertido para host ou simplesmente nao usado.
+3. Fazer o target executar uma leitura KUSER canonica e validar
+   `guest_to_host_reads > 0` com classe `KUSER`.
+4. Fazer o target atravessar `GUEST_CODE_STUB` ou `GUEST_CODE_IMAGE` e validar
+   `execs > 0` e `modeled_dispatches > 0`.
+5. Corrigir a observabilidade de IAT para separar direct read, value escape e
+   guest-code execute.
+6. Migrar DEVICE_OBJECT, IRP, MDL, buffers e callbacks somente depois de
+   memoria e codigo serem exercitados no target.
+7. Implementar identidade de RIP-relative LEA, return address e call/pop.
+8. Gerar manifesto E2E e suffix real de 1000-2000 single-steps.
+9. Corrigir o blocker de build completo pre-existente:
+   `undefined reference to lwk_state_watch_set_image`.
 
-## Metricas Apos O Registry
-
-O target agora imprime `address_space` no relatorio. Nos runs recentes:
+## Ordem Recomendada
 
 ```text
-native:
-  regions=1
-  reads=0 writes=0 execs=0
-  modeled_dispatches=0 invalid_execs=0
-
-hybrid/strict target driver (sem probe):
-  regions=100
-  reads=0 writes=0 execs=0
-  modeled_dispatches=0 invalid_execs=0
+1. register-preserving fault translation
+2. guest pointer escape/first-use no fluxo real
+3. KUSER canonical access no target
+4. guest code map no target
+5. memory/code metrics E2E
+6. OBJECT/IRP/MDL/buffers/callbacks
+7. RIP-relative, return address e call/pop
+8. observabilidade final e trace longo
+9. STRICT_FIDELITY_READY
 ```
 
-As regioes em `hybrid/strict` incluem IMAGE, imports, KUSER e pool. O probe
-separado demonstra que o handler consegue atravessar uma POOL guest, mas o
-target ainda continua executando no backing host. Isso e evidencia da lacuna
-de integração fault-driven, nao evidencia de que guest VA nao importa.
+## Guardrail
+
+Depois de qualquer commit que aumente `reads`, `writes`, `execs` ou
+`modeled_dispatches` no target, executar imediatamente os tres modos:
+
+```text
+native
+hybrid
+strict
+```
+
+Comparar antes de continuar:
+
+```text
+driver_status
+candidate_value[1..N]
+cmov_gates
+selector path
+primeira divergencia de state/control-flow
+```
+
+Se qualquer valor mudar, parar a migracao seguinte e investigar o primeiro
+evento divergente. Nao promover `strict` para `STRICT_FIDELITY_READY` apenas
+porque `D4494E49` continua igual.
