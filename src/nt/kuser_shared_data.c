@@ -41,6 +41,9 @@ static void register_kuser_region(void) {
     (void)lwk_address_space_register(
         KUSER_SHARED_DATA_ADDRESS, g_kuser_page, KUSER_SHARED_DATA_SIZE,
         LWK_REGION_PERM_READ, LWK_REGION_KUSER, 0, NULL);
+    (void)lwk_address_space_record_producer(
+        KUSER_SHARED_DATA_ADDRESS, g_kuser_page, KUSER_SHARED_DATA_SIZE,
+        LWK_REGION_KUSER, "KUSER_SHARED_DATA");
 }
 
 static void runtime_init_kuser_env_config(void) {

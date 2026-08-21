@@ -190,6 +190,8 @@ enquanto `call rax` chega ao stub host correto.
        target; o fallback Linux ainda repete a instrução com host pointer.
  - [x] Registrar producer, guest/backing e primeiro uso das pointers guest
        para diagnosticar escapes que ainda não chegam ao target.
+ - [x] Desativar patch de referências KUSER em `hybrid/strict`; uso real da
+       região pelo target ainda não foi observado (`first_use=0`).
  - [ ] Implementar tradução/emulação do acesso sem reescrever o registrador
        que contém a guest EA.
 - [ ] Traduzir fault EA para backing somente no acesso; nunca alterar o

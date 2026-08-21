@@ -149,6 +149,7 @@ e2b80e8 feat(runtime): exercise guest memory faults
 8257908 test(nt): verify pool unregister on free
 7c35db9 test(pe): assert code map dispatch metrics
 839ea18 feat(runtime): trace guest pointer producers and first use
+pending refactor(nt): stop KUSER rewriting in fidelity modes
 ```
 
 Estado funcional atual:
@@ -173,6 +174,9 @@ Estado funcional atual:
   execute guest inválido nas métricas.
 - pointer provenance: o relatório E2E mostra producer, guest VA, backing host,
   primeiro uso e estado ativo/inativo após lifetime.
+- KUSER: patch de referências desativado em `hybrid/strict`; o canário mantém
+  status/candidatos, mas `first_use=0`, portanto o target ainda não consumiu a
+  região nessa janela.
 
 O target continua produzindo `D4494E49` nos tres modos. Isso ainda nao testa
 address fidelity completa: o codigo continua executando no backing host, o

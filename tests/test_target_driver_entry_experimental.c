@@ -2421,9 +2421,11 @@ int main(void) {
                 "warning: KUSER shadow map failed (%d); canonical reads may crash\n",
                 kuser_result);
     } else {
-        int patched_kuser =
-            runtime_patch_kuser_shared_data_references(
-                (void*)g_image_base, g_image_end - g_image_base);
+        int patched_kuser = 0;
+        if (lwk_address_mode() == LWK_ADDRESS_MODE_NATIVE) {
+            patched_kuser = runtime_patch_kuser_shared_data_references(
+                    (void*)g_image_base, g_image_end - g_image_base);
+        }
         if (patched_kuser < 0) {
             fprintf(stderr, "warning: KUSER reference patching failed\n");
         } else if (patched_kuser == 0) {
