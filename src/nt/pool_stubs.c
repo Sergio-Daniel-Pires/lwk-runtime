@@ -80,10 +80,6 @@ static void kernel_pool_init(void) {
         g_pool_mapped = 1;
         g_pool_ptr = mapped;
         g_pool_inited = 1;
-        (void)lwk_address_space_register(
-            KERNEL_POOL_BASE, g_pool_ptr, total_size,
-            LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
-            LWK_REGION_POOL, 0, NULL);
         LOG_INFO("[KERNEL_POOL] MAPPED at guest VA base=0x%lx size=%zuMB",
                  (unsigned long)KERNEL_POOL_BASE, total_size/(1024*1024));
     } else {
@@ -95,10 +91,6 @@ static void kernel_pool_init(void) {
             g_pool_mapped = 0;
             g_pool_ptr = backing;
             g_pool_inited = 1;
-            (void)lwk_address_space_register(
-                KERNEL_POOL_BASE, g_pool_ptr, total_size,
-                LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
-                LWK_REGION_POOL, 0, NULL);
             LOG_INFO("[KERNEL_POOL] FALLBACK backing=%p size=%zuMB "
                      "(guest VAs not mapped, POOL_REDIR required)",
                      backing, total_size/(1024*1024));
@@ -210,6 +202,14 @@ void* ExAllocatePoolWithTag(int PoolType, size_t NumberOfBytes, unsigned long Ta
 
     // Log: guest=VA, host=actual pointer (same if mapped, backing if fallback)
     void* host = kernel_pool_translate(kaddr);
+    if (lwk_address_space_register(
+            guest, host, NumberOfBytes,
+            LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
+            LWK_REGION_POOL, (uint64_t)Tag, NULL) != 0) {
+        LOG_ERROR("[KERNEL_POOL] guest region registration failed guest=0x%lx size=%zu",
+                  (unsigned long)guest, NumberOfBytes);
+        return NULL;
+    }
     char txt[128];
     snprintf(txt, sizeof(txt), "guest=0x%lx host=%p size=%zu tag=0x%08lX mapped=%d",
              (unsigned long)guest, host, NumberOfBytes, (unsigned long)Tag, g_pool_mapped);
@@ -294,6 +294,7 @@ void ExFreePoolWithTag(void* P, unsigned long Tag) {
     if (host) {
         memset(host, 0, 64);
     }
+    (void)lwk_address_space_unregister(gp);
     TRACE_STUB_EXIT(STUB_EXFREE, 0);
 }
 
@@ -308,4 +309,5 @@ void ExFreePool(void* P) {
     if (host) {
         memset(host, 0, 64);
     }
+    (void)lwk_address_space_unregister(gp);
 }
