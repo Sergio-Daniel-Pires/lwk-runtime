@@ -128,3 +128,54 @@ undefined reference to `lwk_state_watch_set_image`
 2. `feat(pe): preserve guest image address identity`
 3. `feat(pe): map guest import addresses to host code stubs`
 4. `refactor(nt): route KUSER accesses through guest address space`
+
+## Milestones Implementados Depois Do Checkpoint
+
+Commits adicionais:
+
+```text
+b1d113e fix(harness): make experimental driver cleanup deterministic
+63157c3 feat(runtime): add guest address-space registry
+ef4046b feat(pe): preserve guest image address identity
+70ca7d8 feat(pe): map guest import addresses to host code stubs
+e727aea refactor(nt): route KUSER accesses through guest address space
+805869b feat(nt): add guest-addressed pool allocations
+0fd9380 feat(runtime): audit host pointer leaks in strict mode
+```
+
+Estado funcional atual:
+
+- cleanup do harness: `exit_code=0`, `final_signal=none`,
+  `cleanup_complete=1` nos tres modos;
+- registry: lookup guest/host, permissoes, generation, overlap rejection,
+  faults e translation metrics cobertos por teste unitario;
+- IMAGE: guest base separado de host backing e secoes registradas como
+  `IMAGE_CODE`/`IMAGE_DATA` em `hybrid/strict`;
+- imports: IAT guest-visible em `hybrid/strict`, code map de stubs executaveis,
+  lookup valido/invalido testado;
+- KUSER: regiao canonica read-only registrada, com API de traducao;
+- pool: backing global registrado como `POOL/RW`;
+- leaks: policy `LWK_STRICT_LEAK_POLICY=trap|log` e raw fallback read metrics.
+
+O target continua produzindo `D4494E49` nos tres modos. Isso ainda nao testa
+address fidelity completa: o codigo continua executando no backing host, o
+handler Linux ainda pode reescrever referencias KUSER quando o mapping canonico
+falha, e objetos/buffers/lifetimes ainda nao foram migrados.
+
+## Pendencias Prioritarias
+
+1. Completar diagnosticos e manifesto E2E, incluindo metricas no relatorio do
+   target e uma janela final de 1000-2000 single-steps; o trace ring atual
+   exporta apenas 11 eventos neste fluxo.
+2. Corrigir `iat_reads_total=0`: 85 leituras explicitas dos slots IAT passaram,
+   mas a instrumentacao dinamica do harness ainda nao registrou uma leitura.
+3. Completar IMAGE/code fidelity para `RIP`-relative LEA, return addresses,
+   call/pop e code map de imagem, nao apenas stubs.
+4. Remover patch/redirect KUSER e preservar guest EA no acesso fault-driven.
+5. Implementar lifetime por allocation no pool, unregister no free e
+   use-after-free via registry.
+6. Migrar DEVICE_OBJECT, IRP, MDL, buffers e callbacks guest-visible.
+7. Implementar fault-driven read/write/execute translation sem modificar
+   registradores guest.
+8. Promover somente depois `STRICT_POLICY_READY` para
+   `STRICT_FIDELITY_READY`.

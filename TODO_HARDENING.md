@@ -126,11 +126,11 @@ e o modo selecionado deve ser deterministico antes do primeiro DriverEntry.
       depois que o registry de regioes estiver completo.
 - [x] Impedir `LWK_POOL_LEGACY_HOST_ADDR` de escapar um host pointer em
       `strict`.
-- [ ] Registrar `guest_base`, `size`, `host_base`, `perms`, `kind`, `name` e
-      `lifetime` em um registry unico.
-- [ ] Implementar auditoria `HOST_POINTER_LEAK` e `HOST_BACKING_LEAK` com
-      severidade configuravel.
-- [ ] Adicionar `LWK_STRICT_LEAK_POLICY=trap|log`, com `trap` como default de
+- [x] Registrar `guest_base`, `size`, `host_base`, `perms`, `kind`, `owner` e
+      `generation` em um registry unico; lifetime por recurso ainda falta.
+- [x] Implementar auditoria inicial `HOST_POINTER_LEAK` e
+      `HOST_BACKING_LEAK` com severidade configuravel.
+- [x] Adicionar `LWK_STRICT_LEAK_POLICY=trap|log`, com `trap` como default de
       correctness e `log` como modo de migracao/diagnostico.
 - [x] Adicionar teste inicial do seletor `native/hybrid/strict` e do alias
       legado `guest-lazy -> hybrid`.
@@ -141,11 +141,12 @@ em registrador e so o load recebe `host_base + offset`.
 
 ### TIER 2: ALLOCATIONS E REGIOES SEMANTICAS
 
-- [ ] Migrar IMAGE primeiro: registrar base guest, RVA, tamanho, backing e
-      permissoes de code/data antes de pool e objects.
-- [ ] Migrar pool para alocar `guest VA` high-canonical em `hybrid/strict` e
-      manter backing separado.
-- [ ] Registrar KUSER como uma `GuestRegion` comum, sem special case de acesso.
+- [x] Migrar IMAGE primeiro: registrar base guest, RVA, tamanho, backing e
+      permissoes de code/data; materializacao de ponteiros ainda falta.
+- [x] Registrar o backing global do pool como `POOL/RW`; lifetime por allocation
+      e unregister no free ainda faltam.
+- [x] Registrar KUSER como uma `GuestRegion` comum; o handler Linux ainda usa
+      patch/redirect quando o mapping canonico nao esta disponivel.
 - [ ] Registrar image, stack, pool, object, device, IRP, MDL e runtime buffers
       com permissoes e lifetime explicitos.
 - [ ] Remover a necessidade de reescrever referencias KUSER para ponteiros host
@@ -162,13 +163,17 @@ mesmo quando seus backings estao em enderecos host diferentes.
 ### TIER 3: MODULES, IMPORTS E CODE MAP
 
 - [ ] Mapear imagem guest VA -> backing code/data por RVA.
-- [ ] Separar code map em `GUEST_CODE_IMAGE`, `GUEST_CODE_STUB` e
-       `INVALID_GUEST_CODE`.
+- [x] Separar code map de imports em `GUEST_CODE_STUB`; `GUEST_CODE_IMAGE` e
+      `INVALID_GUEST_CODE` completos ainda faltam.
+- [x] Registrar imports virtualizados como regioes executaveis e manter lookup
+      guest -> host stub.
+- [ ] Completar code map em `GUEST_CODE_IMAGE`, `GUEST_CODE_STUB` e
+       `INVALID_GUEST_CODE` para todos os destinos.
 - [ ] Fazer IAT conter guest-visible addresses em `hybrid/strict`, incluindo
       imports de dados quando houver aritmetica sobre eles.
 - [ ] Manter registry guest import -> host stub -> DLL/symbol/kind.
 - [ ] Resolver `call/jmp guest VA` por code map sem alterar o registrador guest.
-- [ ] Auditar `guest IAT -> host C function pointer` como leak em
+- [x] Auditar `guest IAT -> host C function pointer` como leak em
       `hybrid/strict`.
 - [ ] Integrar delay imports e resolver XOR/IAT com a mesma identidade guest.
 
@@ -210,15 +215,16 @@ Acceptance: o target pode executar o caminho relevante em `strict` sem
 
 ### VALIDACAO E2E E LIFECYCLE
 
-- [ ] Corrigir o `SIGTRAP` de cleanup/watchpoint leftover do harness.
-- [ ] Reexecutar cada modo com o mesmo driver, hash, entry, instrumentacao e
+- [x] Corrigir o `SIGTRAP` de cleanup/watchpoint leftover do harness.
+- [x] Reexecutar cada modo com o mesmo driver, hash, entry, instrumentacao e
       manifesto de ambiente.
-- [ ] Exigir exit code zero e cleanup limpo para marcar E2E como aprovado.
+- [x] Exigir exit code zero e cleanup limpo para marcar o lifecycle como
+      aprovado; E2E semantico completo ainda nao.
 - [ ] Validar separadamente execucao do DriverEntry, lifecycle do harness,
       imports, regioes, code dispatch, leaks e faults.
 - [ ] Comparar traces por invariantes semanticos, nao por enderecos host que
       mudam a cada processo.
-- [ ] Registrar `DRIVER_EXECUTION_PASS` quando o DriverEntry chega ao relatorio
+- [x] Registrar `DRIVER_EXECUTION_PASS` quando o DriverEntry chega ao relatorio
       sem crash e `HARNESS_E2E_FAIL` quando o processo termina por signal,
       cleanup incompleto ou exit code nao-zero.
 
