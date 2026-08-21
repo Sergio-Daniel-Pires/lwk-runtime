@@ -149,7 +149,7 @@ e2b80e8 feat(runtime): exercise guest memory faults
 8257908 test(nt): verify pool unregister on free
 7c35db9 test(pe): assert code map dispatch metrics
 839ea18 feat(runtime): trace guest pointer producers and first use
-pending refactor(nt): stop KUSER rewriting in fidelity modes
+785d343 refactor(nt): stop KUSER rewriting in fidelity modes
 ```
 
 Estado funcional atual:
