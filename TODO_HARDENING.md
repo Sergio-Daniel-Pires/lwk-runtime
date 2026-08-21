@@ -128,6 +128,8 @@ e o modo selecionado deve ser deterministico antes do primeiro DriverEntry.
       `strict`.
 - [x] Registrar `guest_base`, `size`, `host_base`, `perms`, `kind`, `owner` e
       `generation` em um registry unico; lifetime por recurso ainda falta.
+- [x] Fazer o tradutor central consultar regioes registradas antes do caminho
+      legacy; fault-driven execute ainda falta.
 - [x] Implementar auditoria inicial `HOST_POINTER_LEAK` e
       `HOST_BACKING_LEAK` com severidade configuravel.
 - [x] Adicionar `LWK_STRICT_LEAK_POLICY=trap|log`, com `trap` como default de

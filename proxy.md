@@ -141,6 +141,9 @@ ef4046b feat(pe): preserve guest image address identity
 e727aea refactor(nt): route KUSER accesses through guest address space
 805869b feat(nt): add guest-addressed pool allocations
 0fd9380 feat(runtime): audit host pointer leaks in strict mode
+7d75d72 feat(runtime): expose address-space execution metrics
+fb1fd26 docs: record address-space runtime metrics
+f698394 feat(runtime): route registered guest accesses through registry
 ```
 
 Estado funcional atual:
@@ -161,6 +164,12 @@ O target continua produzindo `D4494E49` nos tres modos. Isso ainda nao testa
 address fidelity completa: o codigo continua executando no backing host, o
 handler Linux ainda pode reescrever referencias KUSER quando o mapping canonico
 falha, e objetos/buffers/lifetimes ainda nao foram migrados.
+
+O tradutor central agora consulta regioes registradas antes do caminho legacy
+para reads/writes. Nos runs do target isso ainda nao elevou as metricas:
+`reads=0`, `writes=0` e `execs=0`, porque o fluxo atual ainda nao entrega VAs
+guest ao tradutor. A proxima etapa e fault-driven routing/normalizacao de
+ponteiros, nao mais policy parsing.
 
 ## Pendencias Prioritarias
 
