@@ -29,6 +29,16 @@ static int strict_leak_should_trap(void) {
            (!policy || strcmp(policy, "log") != 0);
 }
 
+static guest_region_kind_t guest_kind_from_lwk(LwkRegionClass region_class) {
+    switch (region_class) {
+        case LWK_REGION_KUSER: return GUEST_REGION_KUSER;
+        case LWK_REGION_POOL: return GUEST_REGION_POOL;
+        case LWK_REGION_IMAGE_CODE:
+        case LWK_REGION_IMAGE_DATA: return GUEST_REGION_IMAGE;
+        default: return GUEST_REGION_MEMREGION;
+    }
+}
+
 // === Internal region table (wraps memory_region for now) ===
 
 static const char* region_kind_name(guest_region_kind_t k) {
@@ -106,6 +116,34 @@ guest_ptr_result_t runtime_guest_to_host(
     if (guest_ptr == 0) {
         r.fail_reason = "NULL guest pointer";
         return r;
+    }
+
+    if (lwk_address_mode_is_hybrid() || lwk_address_mode_is_strict()) {
+        const LwkGuestRegion* mapped =
+            lwk_address_space_lookup_guest(guest_ptr);
+        if (mapped) {
+            uint32_t permission =
+                (access == GUEST_ACCESS_WRITE) ? LWK_REGION_PERM_WRITE
+                                                : LWK_REGION_PERM_READ;
+            size_t size = requested_bytes ? requested_bytes : 1;
+            void* host = (access == GUEST_ACCESS_FREE)
+                ? lwk_address_space_translate_write(guest_ptr, size)
+                : ((permission == LWK_REGION_PERM_WRITE)
+                    ? lwk_address_space_translate_write(guest_ptr, size)
+                    : lwk_address_space_translate_read(guest_ptr, size));
+            if (host) {
+                r.host_ptr = host;
+                r.available_bytes = mapped->size -
+                    (size_t)(guest_ptr - mapped->guest_base);
+                r.exact = true;
+                r.region = guest_kind_from_lwk(mapped->region_class);
+                r.region_name = region_kind_name(r.region);
+                r.fail_reason = NULL;
+                return r;
+            }
+            r.fail_reason = "registered guest region permission or bounds fault";
+            return r;
+        }
     }
 
     // Classify
