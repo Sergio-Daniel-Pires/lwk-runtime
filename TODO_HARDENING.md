@@ -191,6 +191,8 @@ enquanto `call rax` chega ao stub host correto.
  - [x] Emular no probe loads/stores guest com base, displacement e SIB/index,
        preservando o registrador EA; instruções fora do escopo ainda precisam
        de fail-closed obrigatório em `strict`.
+ - [x] Distinguir `PRODUCED`, `ESCAPED`, `FIRST_USE` e `RELEASED` para pointers
+       guest; KUSER/imports escapam no target, mas ainda sem dereference.
  - [x] Registrar producer, guest/backing e primeiro uso das pointers guest
        para diagnosticar escapes que ainda não chegam ao target.
  - [x] Desativar patch de referências KUSER em `hybrid/strict`; uso real da

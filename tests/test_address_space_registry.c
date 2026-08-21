@@ -24,6 +24,11 @@ int main(void) {
         fprintf(stderr, "producer record failed\n");
         return 1;
     }
+    if (lwk_address_space_record_escape(0xFFFF000000100004ULL,
+                                        0x12345678, "RAX") != 0) {
+        fprintf(stderr, "escape record failed\n");
+        return 1;
+    }
     if (lwk_address_space_register(0xFFFF000000100010ULL, backing + 8, 8,
                                    LWK_REGION_PERM_READ, LWK_REGION_UNKNOWN,
                                    8, NULL) == 0) {
@@ -57,6 +62,14 @@ int main(void) {
     }
     if (lwk_address_space_pointer_events(&events) != 1 || events[0].active) {
         fprintf(stderr, "producer lifetime event failed\n");
+        return 1;
+    }
+    const LwkGuestPointerLifecycle* lifecycles = NULL;
+    if (lwk_address_space_pointer_lifecycles(&lifecycles) != 1 ||
+        lifecycles[0].state != LWK_POINTER_RELEASED ||
+        lifecycles[0].escape_rip != 0x12345678 ||
+        strcmp(lifecycles[0].escape_destination, "RAX") != 0) {
+        fprintf(stderr, "pointer lifecycle failed\n");
         return 1;
     }
 

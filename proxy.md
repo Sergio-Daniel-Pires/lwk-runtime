@@ -27,6 +27,7 @@ CODE_MAP_UNIT_READY                  PASS
 LEAK_AUDIT_READY                     PASS
 FAULT_TRANSLATOR_PROBE_READY         PASS
 FAULT_TRANSLATOR_REGISTER_PRESERVING PASS (probe operands)
+TARGET_POINTER_ESCAPE_OBSERVED       PASS (register state)
 TARGET_MEMORY_FIDELITY_EXERCISED     PENDING
 TARGET_KUSER_FIDELITY_EXERCISED      PENDING
 TARGET_CODE_FIDELITY_EXERCISED       PENDING
@@ -56,6 +57,7 @@ e2b80e8  probe de faults guest de memoria
 785d343  remove KUSER rewriting em hybrid/strict
 1905c75  producer/first-use de import guest stubs
 6777143 feat(runtime): preserve guest registers across translated memory faults
+pending feat(runtime): track guest pointer escape lifecycle
 ```
 
 Commits de documentacao posteriores registram os milestones no proprio
@@ -152,11 +154,13 @@ contudo, reporta:
 
 ```text
 producer=KUSER_SHARED_DATA
+state=ESCAPED destination=R8
 first_use=0
 ```
 
-Conclusao: a remocao do patch esta validada sem divergencia, mas KUSER ainda
-nao foi consumida pelo target nessa janela.
+Conclusao: a remocao do patch esta validada sem divergencia. KUSER agora
+escapa para estado de registrador do target, mas ainda nao foi dereferenciada
+nessa janela.
 
 ## Imports E Code Map
 
@@ -207,11 +211,12 @@ antes da promocao de fidelity completa.
 2. Pool e o primeiro caminho com `reads > 0` e `writes > 0` em hybrid/strict.
 3. O probe de pool manteve `raw_reads=0` e `raw_writes=0`.
 4. O target pode terminar com `D4494E49` sem atravessar o namespace guest.
-5. KUSER esta registrada e sem patch em hybrid/strict, mas tem `first_use=0`.
-6. Imports guest stubs estao registrados, mas tem `first_use=0` no target.
+5. KUSER e imports escapam para registradores do target, mas ainda tem
+   `first_use=0` nessa janela.
 7. O code map unitario incrementa execute/dispatch metrics corretamente.
 8. `iat_reads_total=0` e lacuna do harness; o teste dedicado fez 85 leituras.
-9. Adicionar regioes sem first-use aumentaria estrutura, nao evidencia de
+9. O lifecycle agora distingue `PRODUCED`, `ESCAPED`, `FIRST_USE` e
+   `RELEASED`; adicionar regioes sem first-use aumentaria estrutura, nao evidencia de
    fidelity. O gargalo atual e escape/consumo no fluxo real.
 
 ## Pendencias Prioritarias

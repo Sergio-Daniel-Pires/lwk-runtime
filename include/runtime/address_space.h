@@ -69,6 +69,20 @@ typedef struct {
     char producer[48];
 } LwkGuestPointerEvent;
 
+typedef enum {
+    LWK_POINTER_PRODUCED = 0,
+    LWK_POINTER_ESCAPED,
+    LWK_POINTER_FIRST_USE,
+    LWK_POINTER_RELEASED,
+} LwkPointerLifecycleState;
+
+typedef struct {
+    LwkGuestPointerEvent event;
+    LwkPointerLifecycleState state;
+    uint64_t escape_rip;
+    char escape_destination[16];
+} LwkGuestPointerLifecycle;
+
 /* The mode is read once, before the first address-space decision. */
 lwk_address_mode_t lwk_address_mode(void);
 const char*        lwk_address_mode_name(void);
@@ -93,6 +107,10 @@ int lwk_address_space_record_producer(uint64_t guest_base, void* host_base,
                                       size_t size, LwkRegionClass region_class,
                                       const char* producer);
 size_t lwk_address_space_pointer_events(const LwkGuestPointerEvent** out);
+int lwk_address_space_record_escape(uint64_t guest_address, uint64_t rip,
+                                    const char* destination);
+size_t lwk_address_space_pointer_lifecycles(
+    const LwkGuestPointerLifecycle** out);
 
 #ifdef __cplusplus
 }

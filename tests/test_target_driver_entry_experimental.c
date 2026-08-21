@@ -1440,6 +1440,22 @@ static int exercise_guest_pool_memory(void) {
            guest_address == (uintptr_t)allocation ? 0 : -1;
 }
 
+static void record_guest_register_escapes(const greg_t* regs) {
+    const LwkGuestPointerEvent* events = NULL;
+    size_t count = lwk_address_space_pointer_events(&events);
+    for (size_t i = 0; i < count; ++i) {
+        if (!events[i].active) continue;
+        for (unsigned r = 0; r < 16; ++r) {
+            uint64_t value = (uint64_t)regs[g_ucontext_regs[r]];
+            if (value < events[i].guest_address ||
+                value - events[i].guest_address >= events[i].size)
+                continue;
+            (void)lwk_address_space_record_escape(
+                value, (uint64_t)regs[REG_RIP], g_reg_names[r]);
+        }
+    }
+}
+
 /* ------------------------------------------------------------------------- */
 /* Signal handlers                                                           */
 /* ------------------------------------------------------------------------- */
@@ -1460,6 +1476,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
 
     ucontext_t* ctx = (ucontext_t*)context_ptr;
     greg_t* raw = ctx->uc_mcontext.gregs;
+    record_guest_register_escapes(raw);
     uintptr_t rip = (uintptr_t)raw[REG_RIP];
     int trap_code = info ? info->si_code : 0;
 
@@ -2292,6 +2309,16 @@ static void print_report(NTSTATUS status, int crashed) {
                         " host=%p first_use=%d access=0x%X\n",
                 event->producer, event->guest_address, event->host_address,
                 event->has_first_use, event->access_kind);
+    }
+    const LwkGuestPointerLifecycle* lifecycles = NULL;
+    size_t lifecycle_count = lwk_address_space_pointer_lifecycles(&lifecycles);
+    fprintf(stderr, "guest_pointer_lifecycles=%zu\n", lifecycle_count);
+    for (size_t i = 0; i < lifecycle_count; ++i) {
+        const LwkGuestPointerLifecycle* lifecycle = &lifecycles[i];
+        fprintf(stderr, "  lifecycle producer=%s state=%d escape_rip=0x%016" PRIX64
+                        " destination=%s\n",
+                lifecycle->event.producer, lifecycle->state,
+                lifecycle->escape_rip, lifecycle->escape_destination);
     }
     if (g_trace_raw) {
         fprintf(stderr, "raw_trace_count=%u\n", g_raw_step_count);

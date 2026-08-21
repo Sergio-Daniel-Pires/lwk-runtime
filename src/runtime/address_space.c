@@ -12,6 +12,7 @@ static uint64_t g_next_generation = 1;
 static LwkAddressSpaceMetrics g_metrics;
 static LwkGuestPointerEvent g_pointer_events[LWK_MAX_POINTER_EVENTS];
 static size_t g_pointer_event_count;
+static LwkGuestPointerLifecycle g_pointer_lifecycles[LWK_MAX_POINTER_EVENTS];
 
 static int g_initialized;
 static lwk_address_mode_t g_mode;
@@ -83,6 +84,7 @@ void lwk_address_space_reset(void) {
     memset(g_regions, 0, sizeof(g_regions));
     memset(&g_metrics, 0, sizeof(g_metrics));
     memset(g_pointer_events, 0, sizeof(g_pointer_events));
+    memset(g_pointer_lifecycles, 0, sizeof(g_pointer_lifecycles));
     g_region_count = 0;
     g_pointer_event_count = 0;
     g_next_generation = 1;
@@ -122,6 +124,9 @@ int lwk_address_space_unregister(uint64_t guest_base) {
         for (size_t j = 0; j < g_pointer_event_count; j++)
             if (g_pointer_events[j].guest_address == guest_base)
                 g_pointer_events[j].active = 0;
+        for (size_t j = 0; j < g_pointer_event_count; j++)
+            if (g_pointer_lifecycles[j].event.guest_address == guest_base)
+                g_pointer_lifecycles[j].state = LWK_POINTER_RELEASED;
         return 0;
     }
     return -1;
@@ -159,6 +164,7 @@ static void* translate(uint64_t guest_address, size_t size, uint32_t permission,
             if (event->guest_address == region->guest_base && !event->has_first_use) {
                 event->has_first_use = 1;
                 event->access_kind = permission;
+                g_pointer_lifecycles[j].state = LWK_POINTER_FIRST_USE;
                 break;
             }
         }
@@ -217,14 +223,45 @@ int lwk_address_space_record_producer(uint64_t guest_base, void* host_base,
     event->size = size;
     event->region_class = region_class;
     event->active = 1;
+    g_pointer_lifecycles[g_pointer_event_count - 1].state = LWK_POINTER_PRODUCED;
     if (producer) {
         strncpy(event->producer, producer, sizeof(event->producer) - 1);
         event->producer[sizeof(event->producer) - 1] = '\0';
     }
+    g_pointer_lifecycles[g_pointer_event_count - 1].event = *event;
     return 0;
 }
 
 size_t lwk_address_space_pointer_events(const LwkGuestPointerEvent** out) {
     if (out) *out = g_pointer_events;
+    return g_pointer_event_count;
+}
+
+int lwk_address_space_record_escape(uint64_t guest_address, uint64_t rip,
+                                    const char* destination) {
+    for (size_t i = 0; i < g_pointer_event_count; i++) {
+        LwkGuestPointerLifecycle* lifecycle = &g_pointer_lifecycles[i];
+        if (!range_contains_u64(lifecycle->event.guest_address,
+                                lifecycle->event.size, guest_address, 1) ||
+            lifecycle->state == LWK_POINTER_RELEASED)
+            continue;
+        if (lifecycle->state == LWK_POINTER_PRODUCED) {
+            lifecycle->state = LWK_POINTER_ESCAPED;
+            lifecycle->escape_rip = rip;
+            if (destination) {
+                strncpy(lifecycle->escape_destination, destination,
+                        sizeof(lifecycle->escape_destination) - 1);
+                lifecycle->escape_destination[
+                    sizeof(lifecycle->escape_destination) - 1] = '\0';
+            }
+        }
+        return 0;
+    }
+    return -1;
+}
+
+size_t lwk_address_space_pointer_lifecycles(
+    const LwkGuestPointerLifecycle** out) {
+    if (out) *out = g_pointer_lifecycles;
     return g_pointer_event_count;
 }
