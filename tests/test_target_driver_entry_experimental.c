@@ -1306,6 +1306,92 @@ static int redirect_legacy_image_fault(siginfo_t* info, ucontext_t* ctx) {
     return changed != 0;
 }
 
+static uint64_t fault_reg_value(const greg_t* regs, unsigned index) {
+    return (uint64_t)regs[g_ucontext_regs[index & 15]];
+}
+
+static void fault_reg_store(greg_t* regs, unsigned index, uint64_t value,
+                            unsigned width) {
+    greg_t* slot = &regs[g_ucontext_regs[index & 15]];
+    if (width == 8) *slot = (greg_t)value;
+    else if (width == 4) *slot = (greg_t)(uint32_t)value;
+    else if (width == 2) *slot = (*slot & ~UINT64_C(0xFFFF)) | (value & 0xFFFF);
+    else *slot = (*slot & ~UINT64_C(0xFF)) | (value & 0xFF);
+}
+
+static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
+    greg_t* regs = ctx->uc_mcontext.gregs;
+    const uint8_t* code = (const uint8_t*)(uintptr_t)regs[REG_RIP];
+    size_t off = 0;
+    uint8_t rex = 0;
+    if ((code[off] & 0xF0) == 0x40) rex = code[off++];
+    uint8_t opcode = code[off++];
+    uint8_t opcode2 = 0;
+    int two_byte = opcode == 0x0F;
+    if (two_byte) opcode2 = code[off++];
+
+    int is_load = opcode == 0x8B || (two_byte &&
+        (opcode2 == 0xB6 || opcode2 == 0xB7 || opcode2 == 0xBE || opcode2 == 0xBF));
+    int is_store = opcode == 0x89 || opcode == 0xC6 || opcode == 0xC7;
+    if (!is_load && !is_store) return 0;
+    if (((regs[REG_ERR] & 0x2) != 0) != is_store) return 0;
+
+    uint8_t modrm = code[off++];
+    unsigned mod = modrm >> 6;
+    unsigned reg = ((modrm >> 3) & 7) | ((rex & 4) ? 8 : 0);
+    unsigned rm = (modrm & 7) | ((rex & 1) ? 8 : 0);
+    if (mod == 3) return 0;
+
+    uint64_t ea = 0;
+    if ((rm & 7) == 4) {
+        uint8_t sib = code[off++];
+        unsigned scale = sib >> 6;
+        unsigned index = ((sib >> 3) & 7) | ((rex & 2) ? 8 : 0);
+        unsigned base = (sib & 7) | ((rex & 1) ? 8 : 0);
+        if ((sib & 7) == 5 && mod == 0) {
+            int32_t disp;
+            memcpy(&disp, code + off, sizeof(disp)); off += sizeof(disp);
+            ea = (uint64_t)(uintptr_t)regs[REG_RIP] + off + disp;
+        } else {
+            ea = fault_reg_value(regs, base);
+            if ((sib & 7) != 5 || mod != 0)
+                ea += fault_reg_value(regs, index) << scale;
+        }
+    } else if ((rm & 7) == 5 && mod == 0) {
+        int32_t disp;
+        memcpy(&disp, code + off, sizeof(disp)); off += sizeof(disp);
+        ea = (uint64_t)(uintptr_t)regs[REG_RIP] + off + disp;
+    } else {
+        ea = fault_reg_value(regs, rm);
+    }
+    if (mod == 1) { int8_t disp = (int8_t)code[off++]; ea += disp; }
+    if (mod == 2) { int32_t disp; memcpy(&disp, code + off, sizeof(disp)); off += sizeof(disp); ea += disp; }
+    if ((uintptr_t)info->si_addr != (uintptr_t)ea) return 0;
+
+    unsigned width = 8;
+    if (two_byte) width = (opcode2 == 0xB6 || opcode2 == 0xBE) ? 1 : 2;
+    else if (opcode == 0xC6) width = 1;
+    else if (!(rex & 8)) width = 4;
+    void* host = runtime_guest_to_host(ea, width,
+        is_store ? GUEST_ACCESS_WRITE : GUEST_ACCESS_READ).host_ptr;
+    if (!host) return 0;
+
+    uint64_t value = 0;
+    if (is_store) {
+        if (opcode == 0xC6 || opcode == 0xC7) {
+            memcpy(&value, code + off, width); off += width;
+        } else {
+            value = fault_reg_value(regs, reg);
+        }
+        memcpy(host, &value, width);
+    } else {
+        memcpy(&value, host, width);
+        fault_reg_store(regs, reg, value, width);
+    }
+    regs[REG_RIP] += off;
+    return 1;
+}
+
 static int redirect_guest_pointer_fault(siginfo_t* info, ucontext_t* ctx) {
     if (!info || !ctx) return 0;
 
@@ -1336,14 +1422,22 @@ static int redirect_guest_pointer_fault(siginfo_t* info, ucontext_t* ctx) {
 }
 
 static int exercise_guest_pool_memory(void) {
-    void* allocation = ExAllocatePoolWithTag(0, 16, 0x46494445UL);
+    void* allocation = ExAllocatePoolWithTag(0, 64, 0x46494445UL);
     if (!allocation) return -1;
 
     volatile uintptr_t guest_address = (uintptr_t)allocation;
     *(volatile uint8_t*)guest_address = 0x5A;
     uint8_t value = *(volatile uint8_t*)guest_address;
+    volatile uint64_t* guest_words = (volatile uint64_t*)guest_address;
+    guest_words[1] = UINT64_C(0x1122334455667788);
+    uint64_t word = guest_words[1];
+    volatile size_t index = 2;
+    guest_words[index] = UINT64_C(0x8877665544332211);
+    uint64_t indexed = guest_words[index];
     ExFreePoolWithTag((void*)(uintptr_t)guest_address, 0x46494445UL);
-    return value == 0x5A ? 0 : -1;
+    return value == 0x5A && word == UINT64_C(0x1122334455667788) &&
+           indexed == UINT64_C(0x8877665544332211) &&
+           guest_address == (uintptr_t)allocation ? 0 : -1;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1533,7 +1627,11 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
 
     if (redirect_kuser_fault(info, ctx)) return;
     if (redirect_legacy_image_fault(info, ctx)) return;
-    if (redirect_guest_pointer_fault(info, ctx)) return;
+    if (emulate_guest_memory_fault(info, ctx)) return;
+    if (redirect_guest_pointer_fault(info, ctx)) {
+        lwk_address_space_record_register_rewrite_fallback();
+        return;
+    }
     if (info && ctx && (uintptr_t)info->si_addr ==
                        (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP]) {
         void* host_target = lwk_import_host_target((uintptr_t)info->si_addr);
@@ -2180,9 +2278,11 @@ static void print_report(NTSTATUS status, int crashed) {
             address_metrics.raw_fallback_execs,
             address_metrics.guest_read_faults,
             address_metrics.guest_write_faults,
-            address_metrics.guest_exec_faults,
+             address_metrics.guest_exec_faults,
              address_metrics.modeled_code_dispatches,
              address_metrics.invalid_guest_execs);
+    fprintf(stderr, "legacy_register_rewrite_fallbacks=%" PRIu64 "\n",
+            address_metrics.legacy_register_rewrite_fallbacks);
     const LwkGuestPointerEvent* pointer_events = NULL;
     size_t pointer_event_count = lwk_address_space_pointer_events(&pointer_events);
     fprintf(stderr, "guest_pointer_events=%zu\n", pointer_event_count);
@@ -2478,6 +2578,15 @@ int main(void) {
             log_mute(0);
             fprintf(stderr, "guest pool read/write probe failed\n");
             goto cleanup;
+        }
+        if (lwk_address_mode_is_strict()) {
+            LwkAddressSpaceMetrics probe_metrics;
+            lwk_address_space_metrics(&probe_metrics);
+            if (probe_metrics.legacy_register_rewrite_fallbacks != 0) {
+                log_mute(0);
+                fprintf(stderr, "strict probe used register rewrite fallback\n");
+                goto cleanup;
+            }
         }
         int call_result = call_driver_entry_on_clean_stack(
             entry, &driver, &registry_path);

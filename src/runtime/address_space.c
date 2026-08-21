@@ -197,6 +197,10 @@ void lwk_address_space_record_code_dispatch(int valid) {
     else g_metrics.invalid_guest_execs++;
 }
 
+void lwk_address_space_record_register_rewrite_fallback(void) {
+    g_metrics.legacy_register_rewrite_fallbacks++;
+}
+
 void lwk_address_space_metrics(LwkAddressSpaceMetrics* out) {
     if (out) *out = g_metrics;
 }

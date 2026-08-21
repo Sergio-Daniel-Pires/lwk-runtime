@@ -188,6 +188,9 @@ enquanto `call rax` chega ao stub host correto.
 
  - [x] Exercitar fault handler para accessos `POOL` guest não mapeados no
        target; o fallback Linux ainda repete a instrução com host pointer.
+ - [x] Emular no probe loads/stores guest com base, displacement e SIB/index,
+       preservando o registrador EA; instruções fora do escopo ainda precisam
+       de fail-closed obrigatório em `strict`.
  - [x] Registrar producer, guest/backing e primeiro uso das pointers guest
        para diagnosticar escapes que ainda não chegam ao target.
  - [x] Desativar patch de referências KUSER em `hybrid/strict`; uso real da

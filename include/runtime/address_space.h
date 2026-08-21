@@ -55,6 +55,7 @@ typedef struct {
     uint64_t guest_exec_faults;
     uint64_t modeled_code_dispatches;
     uint64_t invalid_guest_execs;
+    uint64_t legacy_register_rewrite_fallbacks;
 } LwkAddressSpaceMetrics;
 
 typedef struct {
@@ -86,6 +87,7 @@ void* lwk_address_space_translate_write(uint64_t guest_address, size_t size);
 void* lwk_address_space_translate_exec(uint64_t guest_address, size_t size);
 void lwk_address_space_record_raw_fallback(int access_kind);
 void lwk_address_space_record_code_dispatch(int valid);
+void lwk_address_space_record_register_rewrite_fallback(void);
 void lwk_address_space_metrics(LwkAddressSpaceMetrics* out);
 int lwk_address_space_record_producer(uint64_t guest_base, void* host_base,
                                       size_t size, LwkRegionClass region_class,

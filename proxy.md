@@ -26,7 +26,7 @@ IMPORT_GUEST_IDENTITY_READY          PASS
 CODE_MAP_UNIT_READY                  PASS
 LEAK_AUDIT_READY                     PASS
 FAULT_TRANSLATOR_PROBE_READY         PASS
-FAULT_TRANSLATOR_REGISTER_PRESERVING PENDING
+FAULT_TRANSLATOR_REGISTER_PRESERVING PASS (probe operands)
 TARGET_MEMORY_FIDELITY_EXERCISED     PENDING
 TARGET_KUSER_FIDELITY_EXERCISED      PENDING
 TARGET_CODE_FIDELITY_EXERCISED       PENDING
@@ -55,6 +55,7 @@ e2b80e8  probe de faults guest de memoria
 839ea18  producer/first-use de pointers guest
 785d343  remove KUSER rewriting em hybrid/strict
 1905c75  producer/first-use de import guest stubs
+pending feat(runtime): preserve guest registers across translated memory faults
 ```
 
 Commits de documentacao posteriores registram os milestones no proprio
@@ -106,8 +107,8 @@ Resultado de `hybrid/strict`:
 
 ```text
 regions=101
-reads=2
-writes=2
+reads=3
+writes=3
 execs=0
 raw_reads=0
 raw_writes=0
@@ -134,7 +135,11 @@ first_use=1
 access=WRITE
 ```
 
-Esse e um probe E2E real do harness, mas ainda nao prova que o fluxo interno
+O probe cobre operands base, displacement e indexado, e confirma que o guest
+register usado como EA permanece inalterado. Instrucoes nao suportadas devem
+falhar de forma controlada em `strict`; o contador
+`legacy_register_rewrite_fallbacks` fica separado e foi zero neste probe.
+Isso e um probe E2E real do harness, mas ainda nao prova que o fluxo interno
 do DriverEntry use o namespace guest.
 
 ## KUSER
@@ -182,18 +187,19 @@ O handler Linux identifica read/write pelo bit de erro x86, consulta o
 registry e encontra o host backing. O caminho de probe funciona e nao produz
 raw fallback.
 
-Limitacao critica atual:
+Escopo atual:
 
 ```text
 probe translation                  PASS
-register-preserving translation    PENDING
+register-preserving translation    PASS (supported probe operands)
+unsupported instruction strict     FAIL-CLOSED REQUIRED
 ```
 
-Para repetir a instrucao faulting, o fallback atual ainda pode reescrever o
-registrador que continha a guest EA. Isso e redirect operacional, nao ainda
-uma traducao semanticamente transparente. O proximo implementation milestone
-deve emular o acesso ou usar mecanismo equivalente que preserve o registrador
-guest observavel.
+O decoder atual cobre loads/stores comuns com base, displacement e SIB/index,
+incluindo byte/word/dword/qword e stores imediatos. O caminho legacy permanece
+somente como fallback diagnosticamente contabilizado para instrucoes fora do
+escopo. Em `strict`, esse fallback deve ser convertido para falha controlada
+antes da promocao de fidelity completa.
 
 ## Findings
 
@@ -210,8 +216,8 @@ guest observavel.
 
 ## Pendencias Prioritarias
 
-1. Implementar fault translation register-preserving, sem reescrever a guest
-   EA em registrador observavel.
+1. Completar o fail-closed de instrucoes nao suportadas em `strict` e adicionar
+   logs temporarios de RIP, EA guest, host EA, source register e width.
 2. Instrumentar o primeiro escape da IAT, KUSER, IMAGE e pool para distinguir
    pointer sobrescrito, convertido para host ou simplesmente nao usado.
 3. Fazer o target executar uma leitura KUSER canonica e validar
