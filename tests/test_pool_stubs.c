@@ -1,5 +1,6 @@
 #include "nt/pool_stubs.h"
 #include "nt/pointer_provenance.h"
+#include "runtime/address_space.h"
 #include "driver/log.h"
 #include <stdio.h>
 
@@ -16,7 +17,13 @@ int main(void) {
     /* Allocate from kernel pool and free */
     void* p = ExAllocatePoolWithTag(0, 64, 'PooT');
     if (!p) { printf("FAIL: ExAllocatePoolWithTag\n"); return 1; }
+    if (!lwk_address_space_lookup_guest((uint64_t)(uintptr_t)p)) {
+        printf("FAIL: pool allocation not registered\n"); return 1;
+    }
     ExFreePoolWithTag(p, 'PooT');
+    if (lwk_address_space_lookup_guest((uint64_t)(uintptr_t)p)) {
+        printf("FAIL: freed pool allocation still registered\n"); return 1;
+    }
     ExFreePoolWithTag(NULL, 'PooT');
 
     /* Allocate and free multiple */
