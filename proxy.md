@@ -144,7 +144,10 @@ aed8214 feat(nt): track pool region lifetimes
 0fd9380 feat(runtime): audit host pointer leaks in strict mode
 7d75d72 feat(runtime): expose address-space execution metrics
 fb1fd26 docs: record address-space runtime metrics
-f698394 feat(runtime): route registered guest accesses through registry
+ f698394 feat(runtime): route registered guest accesses through registry
+e2b80e8 feat(runtime): exercise guest memory faults
+8257908 test(nt): verify pool unregister on free
+7c35db9 test(pe): assert code map dispatch metrics
 ```
 
 Estado funcional atual:
@@ -163,6 +166,10 @@ Estado funcional atual:
   `writes=2`, sem raw fallback; o handler Linux ainda reescreve registradores
   para repetir a instrução.
 - leaks: policy `LWK_STRICT_LEAK_POLICY=trap|log` e raw fallback read metrics.
+- pool lifetime negativo: allocation registrada desaparece do registry após
+  `ExFreePoolWithTag`.
+- code map: teste dedicado valida execute translation, dispatch modelado e
+  execute guest inválido nas métricas.
 
 O target continua produzindo `D4494E49` nos tres modos. Isso ainda nao testa
 address fidelity completa: o codigo continua executando no backing host, o
@@ -170,10 +177,9 @@ handler Linux ainda pode reescrever referencias KUSER quando o mapping canonico
 falha, e objetos/buffers/lifetimes ainda nao foram migrados.
 
 O tradutor central agora consulta regioes registradas antes do caminho legacy
-para reads/writes. Nos runs do target isso ainda nao elevou as metricas:
-`reads=0`, `writes=0` e `execs=0`, porque o fluxo atual ainda nao entrega VAs
-guest ao tradutor. A proxima etapa e fault-driven routing/normalizacao de
-ponteiros, nao mais policy parsing.
+para reads/writes. O probe E2E de pool em `hybrid/strict` elevou as metricas
+para `reads=2`, `writes=2`, sem raw fallback; o fluxo interno do driver ainda
+nao entrega VAs guest ao tradutor.
 
 ## Pendencias Prioritarias
 
@@ -185,13 +191,13 @@ ponteiros, nao mais policy parsing.
 3. Completar IMAGE/code fidelity para `RIP`-relative LEA, return addresses,
    call/pop e code map de imagem, nao apenas stubs.
 4. Remover patch/redirect KUSER e preservar guest EA no acesso fault-driven.
-5. Implementar lifetime por allocation no pool, unregister no free e
-   use-after-free via registry.
+5. Integrar fault-driven read/write no fluxo real do driver sem modificar
+    registradores guest.
 6. Migrar DEVICE_OBJECT, IRP, MDL, buffers e callbacks guest-visible.
-7. Implementar fault-driven read/write/execute translation sem modificar
-   registradores guest.
+7. Completar IMAGE/code execute map no fluxo real, incluindo RIP-relative
+   LEA, return addresses e call/pop.
 8. Promover somente depois `STRICT_POLICY_READY` para
-   `STRICT_FIDELITY_READY`.
+    `STRICT_FIDELITY_READY`.
 
 ## Metricas Apos O Registry
 
@@ -203,14 +209,13 @@ native:
   reads=0 writes=0 execs=0
   modeled_dispatches=0 invalid_execs=0
 
-hybrid/strict:
+hybrid/strict target driver (sem probe):
   regions=100
   reads=0 writes=0 execs=0
   modeled_dispatches=0 invalid_execs=0
 ```
 
-As 100 regioes em `hybrid/strict` incluem IMAGE, imports, KUSER e pool. O fato
-de as traducoes e dispatches ainda estarem em zero e esperado neste estágio:
-o target continua executando no backing host e os handlers atuais ainda nao
-roteiam cada acesso pelo registry. Isso e evidencia da lacuna fault-driven,
-nao evidencia de que guest VA nao importa.
+As regioes em `hybrid/strict` incluem IMAGE, imports, KUSER e pool. O probe
+separado demonstra que o handler consegue atravessar uma POOL guest, mas o
+target ainda continua executando no backing host. Isso e evidencia da lacuna
+de integração fault-driven, nao evidencia de que guest VA nao importa.
