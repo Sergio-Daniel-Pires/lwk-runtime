@@ -176,6 +176,11 @@ void lwk_address_space_record_raw_fallback(int access_kind) {
         g_metrics.raw_fallback_reads++;
 }
 
+void lwk_address_space_record_code_dispatch(int valid) {
+    if (valid) g_metrics.modeled_code_dispatches++;
+    else g_metrics.invalid_guest_execs++;
+}
+
 void lwk_address_space_metrics(LwkAddressSpaceMetrics* out) {
     if (out) *out = g_metrics;
 }

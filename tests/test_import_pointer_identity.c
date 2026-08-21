@@ -1,6 +1,7 @@
 #include "pe/pe_loader.h"
 #include "pe/import_audit.h"
 #include "pe/pe_delay_import.h"
+#include "pe/import_address_space.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
@@ -54,6 +55,16 @@ int main(int argc, char** argv) {
         explicit_iat_reads++;
     }
     printf("explicit_iat_reads=%u\n", explicit_iat_reads);
+
+    if (lwk_import_guest_lazy_enabled()) {
+        uintptr_t guest_target = normal.PointerIdentities[0].VisibleValue;
+        if (!lwk_import_host_target(guest_target) ||
+            lwk_import_host_target((uintptr_t)UINT64_C(0xFFFFF80010FFF000)) != NULL) {
+            fprintf(stderr, "guest code map lookup failed\n");
+            return 1;
+        }
+        printf("guest_code_map=ok\n");
+    }
 
     PE_IMPORT_AUDIT_REPORT delay;
     memset(&delay, 0, sizeof(delay));
