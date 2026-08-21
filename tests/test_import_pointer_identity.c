@@ -37,6 +37,24 @@ int main(int argc, char** argv) {
     }
     print_identities("normal", &normal);
 
+    unsigned explicit_iat_reads = 0;
+    for (int i = 0; i < normal.PointerIdentityCount; i++) {
+        const IMPORT_POINTER_IDENTITY* item = &normal.PointerIdentities[i];
+        volatile uint64_t* slot =
+            (volatile uint64_t*)((uint8_t*)image.base_address + item->IatRva);
+        uint64_t observed = *slot;
+        if (observed != item->VisibleValue) {
+            fprintf(stderr,
+                    "IAT read mismatch for %s!%s: got=0x%016" PRIx64
+                    " expected=0x%016" PRIxPTR "\n",
+                    item->DllName, item->SymbolName, observed,
+                    item->VisibleValue);
+            return 1;
+        }
+        explicit_iat_reads++;
+    }
+    printf("explicit_iat_reads=%u\n", explicit_iat_reads);
+
     PE_IMPORT_AUDIT_REPORT delay;
     memset(&delay, 0, sizeof(delay));
     if (pe_resolve_delay_imports_ex(&image, &delay) != 0) {

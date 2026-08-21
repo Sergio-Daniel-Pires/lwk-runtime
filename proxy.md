@@ -1,42 +1,130 @@
-# Ultimo Output: Diff Dos Tres Modos
+# Checkpoint Address Modes
 
-Foram gerados diffs normalizados em:
+## Resultado Dos Testes
 
-```text
-out/address_modes/native-vs-hybrid.normalized.diff
-out/address_modes/native-vs-strict.normalized.diff
-```
+Commit: `2d34068 feat(runtime): add address mode policy scaffolding`.
 
-Campos invariantes nos tres runs:
+Testes unitarios aprovados:
 
 ```text
-driver_status       = 0xD4494E49
-steps_captured      = 230149
-writes              = 23728
-branches            = 38299
-zf_writes           = 68831
-cmov_gates          = 2
-iat_reads_total     = 0
-candidate_value[1]  = 0x4009215EC8DC5300
-candidate_value[2]  = 0x00808156314E6ACC
-import identities   = 85
+native:
+  address-mode=native
+  raw fallback=enabled
+  import guest identity=disabled
+
+hybrid:
+  address-mode=hybrid
+  raw fallback=enabled
+  import guest identity=enabled
+
+strict:
+  address-mode=strict
+  raw fallback=disabled
+  import guest identity=enabled
 ```
 
-`reg_changes` variou:
+`test_import_pointer_identity` tambem passou, cobrindo imports normais e delay
+imports.
+
+O `test_target_driver_entry_experimental` foi executado nos tres modos antes e
+depois da correcao de lifecycle:
 
 ```text
-native = 130282
-hybrid = 130084
-strict = 130112
+native  -> DRIVER_EXECUTION_PASS / HARNESS_E2E_PASS
+hybrid  -> DRIVER_EXECUTION_PASS / HARNESS_E2E_PASS
+strict  -> DRIVER_EXECUTION_PASS / HARNESS_E2E_PASS
 ```
 
-Tambem variaram a ordem/uso dos imports e valores de state derivados de
-ponteiros/backings host. Isso ainda nao prova diferenca semantica causada pelos
-modos, porque foram execucoes separadas com ASLR, stack e seeds potencialmente
-diferentes. O controle necessario e repetir o mesmo modo para medir variacao
-intra-modo antes de atribuir qualquer delta ao address mode.
+Nos tres:
 
-Os logs atuais possuem aproximadamente 351-353 linhas e nao contem steps
-individuais. Ainda nao existe diff das ultimas 1000 instrucoes. Para isso, o
-harness precisa emitir uma janela circular dos steps finais ou captura raw
-limitada ao sufixo da execucao.
+```text
+driver_status   = 0xD4494E49
+crashed         = 0
+candidate       = capturado
+exit_code       = 0
+final_signal    = none
+cleanup_complete= 1
+```
+
+O cleanup agora bloqueia traps pendentes, limpa TF antes de entrar em libc,
+desarma watchpoint/breakpoints e restaura handlers em ordem deterministica.
+O resultado nao e teste negativo de address fidelity. `hybrid` e `strict` ainda
+sao principalmente policy modes; IMAGE, KUSER, pool, objects, buffers e code
+targets ainda nao formam um namespace guest completo.
+
+Foram feitas duas repeticoes de cada modo. Status, writes, branches, ZF, CMOV e
+candidatos permaneceram iguais; `reg_changes` variou dentro do proprio modo.
+Logo, os deltas entre modos nao podem ser interpretados sem controlar a
+variancia intra-modo.
+
+O trace ring existente foi usado para exportar o sufixo em
+`out/address_modes/*.final.trace`. O ring produziu 11 eventos nesta execucao,
+nao 1000-2000 instrucoes; uma janela de single-step ainda precisa ser adicionada
+se o suffix completo for necessario.
+
+O teste `test_import_pointer_identity` fez 85 leituras explicitas dos slots IAT
+e todas coincidiram com `VisibleValue`. Portanto `iat_reads_total=0` do
+harness continua sendo uma lacuna de observabilidade, nao prova de que o
+driver nao usa IAT.
+
+O build completo continua com blocker pre-existente no backend Linux:
+
+```text
+undefined reference to `lwk_state_watch_set_image`
+```
+
+## O Que Falta No TODO_HARDENING
+
+### E2E E Observabilidade
+
+- Adicionar manifesto fixo e mais repeticoes para determinar variancia residual.
+- Exportar 1000-2000 single-steps finais, alem dos eventos do trace ring.
+- Corrigir a observabilidade dinamica de IAT para validar `iat_reads_total`.
+- Fixar manifesto com hash do driver, image base, entry, instrumentacao,
+  breakpoints/watchpoints, env e limites.
+- Adicionar metricas de regioes, traducoes, raw fallback, leaks, faults e code
+  dispatches.
+
+### Registry E Regioes
+
+- Criar registry central guest VA/host backing com tamanho, permissoes, classe,
+  owner, lifetime e generation.
+- Rejeitar overlaps incoerentes, detectar use-after-unregister e contar faults.
+- Fazer `hybrid` registrar regioes semanticas e contabilizar fallback explicito.
+- Fazer `strict` exigir regioes registradas para cada acesso.
+
+### IMAGE E Code Map
+
+- Migrar IMAGE primeiro, separando `.text` como `IMAGE_CODE` e dados como
+  `IMAGE_DATA`.
+- Preservar `guest_base + RVA` em ponteiros visiveis ao driver.
+- Auditar leaks de `RIP`-relative `LEA`, return address e call/pop.
+- Implementar `GUEST_CODE_IMAGE`, `GUEST_CODE_STUB` e
+  `INVALID_GUEST_CODE`.
+- Fazer IAT retornar guest VA e traduzir somente no dispatch.
+
+### KUSER, Pool E Objetos
+
+- Registrar KUSER no registry unificado, sem patch para endereco host.
+- Separar guest pool de host backing e invalidar regioes no free.
+- Migrar DEVICE_OBJECT, IRP, MDL, buffers e callbacks guest-visible.
+- Classificar pointers como `IMAGE_CODE`, `IMAGE_DATA`, `KERNEL_EXPORT`,
+  `KUSER`, `POOL`, `OBJECT`, `STACK`, `BUFFER` ou `UNKNOWN`.
+
+### Fault Translation E Strict Fidelity
+
+- Implementar traducao fault-driven de read/write sem alterar o registrador
+  guest.
+- Implementar execute map para imagem e stubs modelados.
+- Preservar guest RIP/EA em faults invalidos.
+- Adicionar `LWK_STRICT_LEAK_POLICY=trap|log`, com `trap` como default.
+- Detectar `HOST_POINTER_LEAK` por provenance, nao apenas por faixa numerica.
+- Manter separadas as labels `STRICT_POLICY_READY` e
+  `STRICT_FIDELITY_READY`.
+
+## Proximo Commit Recomendado
+
+1. `feat(runtime): add guest address-space registry`
+2. `feat(pe): preserve guest image address identity`
+3. `feat(pe): map guest import addresses to host code stubs`
+4. `refactor(nt): route KUSER accesses through guest address space`
