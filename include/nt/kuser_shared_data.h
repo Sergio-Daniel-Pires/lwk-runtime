@@ -25,6 +25,7 @@ void runtime_unmap_kuser_shared_data(void);
 
 int runtime_kuser_shared_data_is_mapped(void);
 void* runtime_kuser_shared_data_address(void);
+void* runtime_kuser_translate(uint64_t guest_address, size_t size);
 
 int runtime_patch_kuser_shared_data_references(void* image_base, size_t image_size);
 

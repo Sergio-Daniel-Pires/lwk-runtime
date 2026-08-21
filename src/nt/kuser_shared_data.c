@@ -2,6 +2,7 @@
 
 #include "nt/kuser_shared_data.h"
 #include "nt/system_stubs.h"
+#include "runtime/address_space.h"
 #include "driver/log.h"
 
 #include <errno.h>
@@ -35,6 +36,12 @@ typedef struct {
 } kuser_env_config_t;
 
 static kuser_env_config_t g_kuser_env;
+
+static void register_kuser_region(void) {
+    (void)lwk_address_space_register(
+        KUSER_SHARED_DATA_ADDRESS, g_kuser_page, KUSER_SHARED_DATA_SIZE,
+        LWK_REGION_PERM_READ, LWK_REGION_KUSER, 0, NULL);
+}
 
 static void runtime_init_kuser_env_config(void) {
     if (g_kuser_env.initialized) return;
@@ -220,6 +227,7 @@ int runtime_map_kuser_shared_data(void) {
     g_kuser_page_size = KUSER_SHARED_DATA_SIZE;
 
     runtime_fill_kuser_shared_data((uint8_t*)g_kuser_page);
+    register_kuser_region();
 
     LOG_INFO("Mapped modeled KUSER_SHARED_DATA at %p (%lu bytes)",
              g_kuser_page,
@@ -253,6 +261,7 @@ int runtime_map_kuser_shared_data_low(void) {
     g_kuser_page_size = KUSER_SHARED_DATA_SIZE;
 
     runtime_fill_kuser_shared_data((uint8_t*)g_kuser_page);
+    register_kuser_region();
 
     LOG_INFO("Mapped low modeled KUSER_SHARED_DATA at %p (%lu bytes)",
              g_kuser_page,
@@ -267,6 +276,7 @@ void runtime_unmap_kuser_shared_data(void) {
     }
 
     void* old_page = g_kuser_page;
+    (void)lwk_address_space_unregister(KUSER_SHARED_DATA_ADDRESS);
 
     lwk_vm_unmap(g_kuser_page, g_kuser_page_size);
 
@@ -287,6 +297,10 @@ int lwk_kuser_shared_data_init(void) {
 
 void* runtime_kuser_shared_data_address(void) {
     return g_kuser_page;
+}
+
+void* runtime_kuser_translate(uint64_t guest_address, size_t size) {
+    return lwk_address_space_translate_read(guest_address, size);
 }
 
 int runtime_patch_kuser_shared_data_references(void* image_base, size_t image_size) {
