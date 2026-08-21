@@ -145,8 +145,8 @@ em registrador e so o load recebe `host_base + offset`.
 
 - [x] Migrar IMAGE primeiro: registrar base guest, RVA, tamanho, backing e
       permissoes de code/data; materializacao de ponteiros ainda falta.
-- [x] Registrar o backing global do pool como `POOL/RW`; lifetime por allocation
-      e unregister no free ainda faltam.
+- [x] Registrar cada allocation guest do pool como `POOL/RW` e fazer unregister
+      no free; objects/buffers ainda faltam.
 - [x] Registrar KUSER como uma `GuestRegion` comum; o handler Linux ainda usa
       patch/redirect quando o mapping canonico nao esta disponivel.
 - [ ] Registrar image, stack, pool, object, device, IRP, MDL e runtime buffers

@@ -140,6 +140,7 @@ ef4046b feat(pe): preserve guest image address identity
 70ca7d8 feat(pe): map guest import addresses to host code stubs
 e727aea refactor(nt): route KUSER accesses through guest address space
 805869b feat(nt): add guest-addressed pool allocations
+aed8214 feat(nt): track pool region lifetimes
 0fd9380 feat(runtime): audit host pointer leaks in strict mode
 7d75d72 feat(runtime): expose address-space execution metrics
 fb1fd26 docs: record address-space runtime metrics
@@ -157,7 +158,7 @@ Estado funcional atual:
 - imports: IAT guest-visible em `hybrid/strict`, code map de stubs executaveis,
   lookup valido/invalido testado;
 - KUSER: regiao canonica read-only registrada, com API de traducao;
-- pool: backing global registrado como `POOL/RW`;
+- pool: cada allocation guest registrado como `POOL/RW` e removido no free;
 - leaks: policy `LWK_STRICT_LEAK_POLICY=trap|log` e raw fallback read metrics.
 
 O target continua produzindo `D4494E49` nos tres modos. Isso ainda nao testa
