@@ -55,7 +55,7 @@ e2b80e8  probe de faults guest de memoria
 839ea18  producer/first-use de pointers guest
 785d343  remove KUSER rewriting em hybrid/strict
 1905c75  producer/first-use de import guest stubs
-pending feat(runtime): preserve guest registers across translated memory faults
+6777143 feat(runtime): preserve guest registers across translated memory faults
 ```
 
 Commits de documentacao posteriores registram os milestones no proprio
