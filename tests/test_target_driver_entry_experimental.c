@@ -11,6 +11,7 @@
 #include "nt/kuser_shared_data.h"
 #include "nt/trap_stubs.h"
 #include "nt/object_manager.h"
+#include "nt/pool_stubs.h"
 #include "nt/runtime_trace.h"
 #include "nt/runtime_event_trace.h"
 #include "nt/trace_ring.h"
@@ -1309,19 +1310,21 @@ static int redirect_guest_pointer_fault(siginfo_t* info, ucontext_t* ctx) {
     if (!info || !ctx) return 0;
 
     uintptr_t fault = (uintptr_t)info->si_addr;
+    greg_t* regs = ctx->uc_mcontext.gregs;
+    guest_access_t access = (regs[REG_ERR] & 0x2)
+        ? GUEST_ACCESS_WRITE : GUEST_ACCESS_READ;
     guest_ptr_result_t fault_mapping =
-        runtime_guest_to_host(fault, 0, GUEST_ACCESS_READ);
+        runtime_guest_to_host(fault, 0, access);
     if (!fault_mapping.host_ptr || !fault_mapping.exact ||
         fault_mapping.region == GUEST_REGION_STACK) {
         return 0;
     }
 
-    greg_t* regs = ctx->uc_mcontext.gregs;
     int changed = 0;
     for (unsigned i = 0; i < 16; ++i) {
         uintptr_t value = (uintptr_t)regs[g_ucontext_regs[i]];
         guest_ptr_result_t mapping =
-            runtime_guest_to_host(value, 0, GUEST_ACCESS_READ);
+            runtime_guest_to_host(value, 0, access);
         if (mapping.host_ptr && mapping.exact &&
             mapping.host_ptr != (void*)value &&
             mapping.region != GUEST_REGION_STACK) {
@@ -1330,6 +1333,17 @@ static int redirect_guest_pointer_fault(siginfo_t* info, ucontext_t* ctx) {
         }
     }
     return changed != 0;
+}
+
+static int exercise_guest_pool_memory(void) {
+    void* allocation = ExAllocatePoolWithTag(0, 16, 0x46494445UL);
+    if (!allocation) return -1;
+
+    volatile uintptr_t guest_address = (uintptr_t)allocation;
+    *(volatile uint8_t*)guest_address = 0x5A;
+    uint8_t value = *(volatile uint8_t*)guest_address;
+    ExFreePoolWithTag((void*)(uintptr_t)guest_address, 0x46494445UL);
+    return value == 0x5A ? 0 : -1;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2386,6 +2400,9 @@ int main(void) {
 
     runtime_trap_reset();
     lwk_object_manager_init();
+    ptr_classify_init(g_image_base, g_image_end,
+                      0x700000000000ULL, 0x708000000000ULL,
+                      0, 0);
     runtime_trace_init();
 
     int kuser_result = runtime_map_kuser_shared_data_low();
@@ -2445,6 +2462,11 @@ int main(void) {
 
     if (sigsetjmp(g_crash_jump, 1) == 0) {
         log_mute(1);
+        if (exercise_guest_pool_memory() != 0) {
+            log_mute(0);
+            fprintf(stderr, "guest pool read/write probe failed\n");
+            goto cleanup;
+        }
         int call_result = call_driver_entry_on_clean_stack(
             entry, &driver, &registry_path);
         log_mute(0);

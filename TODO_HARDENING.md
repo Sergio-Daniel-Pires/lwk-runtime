@@ -146,7 +146,9 @@ em registrador e so o load recebe `host_base + offset`.
 - [x] Migrar IMAGE primeiro: registrar base guest, RVA, tamanho, backing e
       permissoes de code/data; materializacao de ponteiros ainda falta.
 - [x] Registrar cada allocation guest do pool como `POOL/RW` e fazer unregister
-      no free; objects/buffers ainda faltam.
+       no free; objects/buffers ainda faltam.
+- [ ] Validar lifetime de `POOL` em E2E e adicionar teste negativo de
+       use-after-free via registry.
 - [x] Registrar KUSER como uma `GuestRegion` comum; o handler Linux ainda usa
       patch/redirect quando o mapping canonico nao esta disponivel.
 - [ ] Registrar image, stack, pool, object, device, IRP, MDL e runtime buffers
@@ -184,7 +186,10 @@ enquanto `call rax` chega ao stub host correto.
 
 ### TIER 4: FAULT-DRIVEN TRANSLATION
 
-- [ ] Implementar fault handler para accessos a guest memory não mapeada.
+ - [x] Exercitar fault handler para accessos `POOL` guest não mapeados no
+       target; o fallback Linux ainda repete a instrução com host pointer.
+ - [ ] Implementar tradução/emulação do acesso sem reescrever o registrador
+       que contém a guest EA.
 - [ ] Traduzir fault EA para backing somente no acesso; nunca alterar o
       registrador que contém a guest EA.
 - [ ] Implementar execute map para guest code e APIs modeladas.

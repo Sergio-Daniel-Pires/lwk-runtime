@@ -159,6 +159,9 @@ Estado funcional atual:
   lookup valido/invalido testado;
 - KUSER: regiao canonica read-only registrada, com API de traducao;
 - pool: cada allocation guest registrado como `POOL/RW` e removido no free;
+- hybrid/strict: probe E2E de POOL atravessa fault e registra `reads=2`,
+  `writes=2`, sem raw fallback; o handler Linux ainda reescreve registradores
+  para repetir a instrução.
 - leaks: policy `LWK_STRICT_LEAK_POLICY=trap|log` e raw fallback read metrics.
 
 O target continua produzindo `D4494E49` nos tres modos. Isso ainda nao testa

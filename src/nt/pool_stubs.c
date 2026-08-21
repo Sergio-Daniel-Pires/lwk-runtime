@@ -72,10 +72,14 @@ static void kernel_pool_init(void) {
     if (g_pool_inited) return;
     size_t total_size = KERNEL_POOL_SIZE + KERNEL_POOL_HEADER_SIZE;
 
-    // Try to map at the real guest VA first
-    void* mapped = lwk_vm_map((void*)KERNEL_POOL_BASE, total_size,
-                               LWK_VM_PROT_RW,
-                               LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_FIXED_NOREPLACE);
+    // Native preserves identity mapping; fidelity modes must exercise the
+    // guest-to-backing fault path instead of making guest VAs directly valid.
+    void* mapped = NULL;
+    if (lwk_address_mode() == LWK_ADDRESS_MODE_NATIVE) {
+        mapped = lwk_vm_map((void*)KERNEL_POOL_BASE, total_size,
+                            LWK_VM_PROT_RW,
+                            LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_FIXED_NOREPLACE);
+    }
     if (mapped == (void*)KERNEL_POOL_BASE) {
         g_pool_mapped = 1;
         g_pool_ptr = mapped;
