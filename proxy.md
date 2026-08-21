@@ -148,7 +148,7 @@ fb1fd26 docs: record address-space runtime metrics
 e2b80e8 feat(runtime): exercise guest memory faults
 8257908 test(nt): verify pool unregister on free
 7c35db9 test(pe): assert code map dispatch metrics
-pending feat(runtime): trace guest pointer producers and first use
+839ea18 feat(runtime): trace guest pointer producers and first use
 ```
 
 Estado funcional atual:
