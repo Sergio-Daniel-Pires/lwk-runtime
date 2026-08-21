@@ -179,3 +179,25 @@ falha, e objetos/buffers/lifetimes ainda nao foram migrados.
    registradores guest.
 8. Promover somente depois `STRICT_POLICY_READY` para
    `STRICT_FIDELITY_READY`.
+
+## Metricas Apos O Registry
+
+O target agora imprime `address_space` no relatorio. Nos runs recentes:
+
+```text
+native:
+  regions=1
+  reads=0 writes=0 execs=0
+  modeled_dispatches=0 invalid_execs=0
+
+hybrid/strict:
+  regions=100
+  reads=0 writes=0 execs=0
+  modeled_dispatches=0 invalid_execs=0
+```
+
+As 100 regioes em `hybrid/strict` incluem IMAGE, imports, KUSER e pool. O fato
+de as traducoes e dispatches ainda estarem em zero e esperado neste estágio:
+o target continua executando no backing host e os handlers atuais ainda nao
+roteiam cada acesso pelo registry. Isso e evidencia da lacuna fault-driven,
+nao evidencia de que guest VA nao importa.
