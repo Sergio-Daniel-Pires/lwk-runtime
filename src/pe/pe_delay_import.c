@@ -1,4 +1,5 @@
 #include "pe/pe_delay_import.h"
+#include "pe/import_address_space.h"
 #include "pe/pe_format.h"
 #include "driver/log.h"
 #include <string.h>
@@ -216,7 +217,12 @@ int pe_resolve_delay_imports_ex(PE_IMAGE* image, PE_IMPORT_AUDIT_REPORT* report)
                 DELAY_RESOLUTION_MODE mode = DELAY_MODE_UNRESOLVED;
 
                 if (reg && reg->Address) {
-                    *iat = (uint64_t)reg->Address;
+                    *iat = (uint64_t)lwk_import_resolve_address(
+                        reg, dll_name, ibn->Name);
+                    import_audit_record_pointer_identity(
+                        report, dll_name, ibn->Name, slot_rva,
+                        (uintptr_t)*iat,
+                        (uintptr_t)reg->Address, 1);
                     mode = DELAY_MODE_STANDARD;
 
                     int si = slot_index_for_rva((uint32_t)slot_rva, range_start);
@@ -227,7 +233,7 @@ int pe_resolve_delay_imports_ex(PE_IMAGE* image, PE_IMPORT_AUDIT_REPORT* report)
                          dll_name, ibn->Name,
                          (unsigned long)slot_rva,
                          (unsigned long)entry,
-                         reg && reg->Address ? (void*)*iat : NULL,
+                          reg && reg->Address ? (void*)*iat : NULL,
                          thunk_idx,
                          delay_mode_str(mode));
 
@@ -280,7 +286,12 @@ int pe_resolve_delay_imports_ex(PE_IMAGE* image, PE_IMPORT_AUDIT_REPORT* report)
 
         // Found! Patch it
         uint64_t slot_before = *slot;
-        *slot = (uint64_t)reg->Address;
+        *slot = (uint64_t)lwk_import_resolve_address(
+            reg, found_dll, ibn->Name);
+        import_audit_record_pointer_identity(
+            report, found_dll, ibn->Name, scan_rva,
+            (uintptr_t)*slot,
+            (uintptr_t)reg->Address, 1);
 
         fallback_resolved++;
         if (si >= 0) g_delay_slot_resolved[si] = 1;

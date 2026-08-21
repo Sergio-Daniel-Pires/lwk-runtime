@@ -1,4 +1,5 @@
 #include "nt/guest_ptr.h"
+#include "runtime/address_space.h"
 #include "runtime/memory_region.h"
 #include "driver/log.h"
 #include <string.h>
@@ -134,6 +135,7 @@ guest_ptr_result_t runtime_guest_to_host(
             return r;
         }
         // Fall through to MEMREGION-style lookup for fallback pool
+        __attribute__((fallthrough));
     }
     case GUEST_REGION_KUSER:
     case GUEST_REGION_MEMREGION:
@@ -273,8 +275,13 @@ void guest_ptr_detect_host_backing_leak(uint64_t value, const char* context) {
 // === Raw pointer fallback gate ===
 int guest_ptr_allow_raw_fallback(void) {
     static int checked = 0;
-    static int allowed = 1; // default: allowed (until we've migrated all stubs)
+    static int allowed = 1; // native compatibility default
     if (!checked) {
+        if (lwk_address_mode_is_strict()) {
+            allowed = 0;
+            checked = 1;
+            return allowed;
+        }
         // Opt-out: set LWK_NO_RAW_FALLBACK=1 to disable raw fallback
         const char* env = getenv("LWK_NO_RAW_FALLBACK");
         if (env && atoi(env)) allowed = 0;

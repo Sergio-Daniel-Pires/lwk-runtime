@@ -10,20 +10,31 @@
 - [x] All fprintf/printf gateados, vsprintf_s guest→host fix
 - [x] Pointer provenance: IMAGE/POOL/STACK/KUSER/HOST/LIBC/LOW32/UNKNOWN
 
-### PHASE 2: ABI & STACK INTEGRITY (NEXT)
-- [ ] ABI integrity: snapshot nonvolatile regs before/after stub
-- [ ] ASSERT_STACK_ALIGNED() — 16-byte boundary
-- [ ] Shadow space validation (32 bytes below RSP)
-- [ ] Redzone validation (128 bytes above RSP, SysV)
-- [ ] Guest stack hardening: frame provenance, canaries
-- [ ] Stack ownership tracking (guest frame vs host frame)
+### PHASE 2: ABI & STACK INTEGRITY
+- [x] ABI integrity: snapshot nonvolatile regs before/after stub
+- [x] ASSERT_STACK_ALIGNED() — 16-byte boundary
+- [x] Structural shadow-space/redzone validation without guest-memory dereference
+- [x] Guest stack hardening API: frame provenance and canaries
+- [x] Stack ownership tracking API (guest frame vs host frame)
+
+### PHASE 2A: KERNEL ENVIRONMENT PARITY (NOW PRIORITY)
+- [x] Model `ZwQuerySystemInformation(0x67)` Code Integrity/HVCI state
+- [x] Model `ZwQuerySystemInformation(0xDD)` VSM/VBS state
+- [x] Model `ZwQuerySystemInformation(0xB7)` SecureBoot policy state
+- [x] Add deterministic `PsCreateSystemThread` creation and handle semantics
+- [x] Add configurable `KdDebuggerNotPresent`, `KdEnteredDebugger`, `KdChangeOption`, and `PsGetProcessDebugPort`
+- [x] Add deterministic CPUID/MSR/LBR environment model before adding guesses
+- [x] Add explicit CNG signature modes and trace result provenance
+- [x] Add deterministic callback registration models
+- [x] Static fingerprint XOR-IAT and protocol-specific IOCTL candidates
+- [x] Run environment-dimension matrix against first `STATUS_D4494E49`
 
 ### PHASE 3: LIFETIME & FUZZING
-- [ ] Object ownership enum: BORROWED/OWNED/PINNED/TEMP/COPIED
-- [ ] Stub fuzzing framework (CRT, CNG, UNICODE_STRING, IRP paths)
-- [ ] ASSERT_OWNED / ASSERT_BORROWED
-- [ ] Double-free detection in pool allocator
-- [ ] Fuzz inputs: LOW32 ptr, freed ptr, NULL, misaligned, unterminated strings
+- [x] Object ownership enum: BORROWED/OWNED/PINNED/TEMP/COPIED
+- [x] Stub fuzzing framework (CRT, CNG, UNICODE_STRING, IRP paths)
+- [x] ASSERT_OWNED / ASSERT_BORROWED
+- [x] Double-free detection in pool allocator
+- [x] Fuzz inputs: LOW32 ptr, freed ptr, NULL, misaligned, unterminated strings
 
 ### PHASE 4: SIGNAL-SAFE DEBUGGER
 - [ ] Full signal-safe crash handler (pure write(), no fprintf/malloc)
@@ -57,3 +68,166 @@
 - ✓ Loader bounds: IAT, reloc, image-range checks
 - ✓ Guest ptr API: guest_ptr_read/string/wstring/write
 
+## GUEST VA / HOST BACKING FIDELITY ROADMAP
+
+Motivacao: um endereco visivel ao guest nao pode ser substituido por um
+endereco de backing host quando o driver faz aritmetica, hashing, MBA,
+comparacao ou dispatch com esse valor. A traducao deve ocorrer no acesso, nao
+na identidade do valor mantido em registradores ou estruturas guest.
+
+Contrato de modos:
+
+```text
+native  = comportamento atual/compatibilidade; guest e host podem coincidir
+hybrid  = guest VA preservada para regioes semanticas; scratch pode ser nativo
+strict  = todo valor guest-visible usa namespace guest; backing nunca escapa
+```
+
+Configuracao planejada:
+
+```text
+LWK_ADDRESS_MODE=native|hybrid|strict
+```
+
+### TIER 0: CONTRATO E OBSERVABILIDADE
+
+- [x] Registrar o problema como risco de fidelity, nao apenas de dereferencia.
+- [ ] Definir `guest VA`, `host backing`, `guest region`, `guest code map` e
+      `host pointer leak` como termos canonicos.
+- [x] Criar API unica de consulta do modo e manter compatibilidade controlada
+      com `LWK_IMPORT_ADDRESS_MODE`.
+- [ ] Emitir diagnostics com guest address, backing, region, permissao, RIP e
+       contexto sempre que uma traducao falhar ou um host pointer escapar.
+- [ ] Adicionar matriz de compatibilidade por modo ao CI.
+- [ ] Separar explicitamente os resultados `DRIVER_EXECUTION_PASS` e
+       `HARNESS_E2E_FAIL` no relatorio do target driver.
+- [ ] Fixar o baseline de execucao em `out/steps_full_trace.trace64` (678955
+       eventos); tratar `analysis_v23`, `dispatch_loop_v24` e `selector_v29`
+       como artefatos derivados, nao como baselines de execucao.
+- [ ] Criar manifesto de reproducao com hash do driver, image base, entry,
+       trace start/stop, instrumentacao, modo raw/decoded e limites.
+- [ ] Expor contadores: `guest_regions_registered`,
+       `guest_to_host_translations`, `raw_fallback_reads`,
+       `raw_fallback_writes`, `raw_fallback_execs`, `host_pointer_leaks`,
+       `guest_read_faults`, `guest_write_faults`, `guest_exec_faults` e
+       `modeled_code_dispatches`.
+
+Acceptance: o mesmo objeto deve reportar guest VA e backing host separadamente,
+e o modo selecionado deve ser deterministico antes do primeiro DriverEntry.
+
+### TIER 1: REGISTRY CENTRAL E MODOS
+
+- [x] Implementar `LWK_ADDRESS_MODE` central em vez de flags independentes.
+- [x] Fazer `native` preservar o comportamento legado atual.
+- [ ] Fazer `hybrid` preservar VA de IMAGE, IMPORT, KUSER, POOL e OBJECT, mas
+      permitir host mappings explicitamente marcados como scratch.
+- [x] Fazer `strict` negar raw fallback no caminho legado atual.
+- [ ] Fazer `strict` exigir `GuestRegion` registrada para cada acesso guest
+      depois que o registry de regioes estiver completo.
+- [x] Impedir `LWK_POOL_LEGACY_HOST_ADDR` de escapar um host pointer em
+      `strict`.
+- [ ] Registrar `guest_base`, `size`, `host_base`, `perms`, `kind`, `name` e
+      `lifetime` em um registry unico.
+- [ ] Implementar auditoria `HOST_POINTER_LEAK` e `HOST_BACKING_LEAK` com
+      severidade configuravel.
+- [ ] Adicionar `LWK_STRICT_LEAK_POLICY=trap|log`, com `trap` como default de
+      correctness e `log` como modo de migracao/diagnostico.
+- [x] Adicionar teste inicial do seletor `native/hybrid/strict` e do alias
+      legado `guest-lazy -> hybrid`.
+- [ ] Testar que `base + offset` preserva o valor guest antes da traducao.
+
+Acceptance: um teste deve provar que `guest_base + offset` continua identico
+em registrador e so o load recebe `host_base + offset`.
+
+### TIER 2: ALLOCATIONS E REGIOES SEMANTICAS
+
+- [ ] Migrar IMAGE primeiro: registrar base guest, RVA, tamanho, backing e
+      permissoes de code/data antes de pool e objects.
+- [ ] Migrar pool para alocar `guest VA` high-canonical em `hybrid/strict` e
+      manter backing separado.
+- [ ] Registrar KUSER como uma `GuestRegion` comum, sem special case de acesso.
+- [ ] Registrar image, stack, pool, object, device, IRP, MDL e runtime buffers
+      com permissoes e lifetime explicitos.
+- [ ] Remover a necessidade de reescrever referencias KUSER para ponteiros host
+      em `hybrid/strict`.
+- [ ] Definir politica para ponteiros de stack: identity somente em `native`;
+       frame registrado ou diagnostico explicito nos outros modos.
+- [ ] Classificar cada regiao/pointer como `IMAGE_CODE`, `IMAGE_DATA`,
+       `KERNEL_EXPORT`, `KUSER`, `POOL`, `OBJECT`, `STACK`, `BUFFER` ou
+       `UNKNOWN`.
+
+Acceptance: pool, KUSER e objetos podem ser lidos por guest VA em `strict`
+mesmo quando seus backings estao em enderecos host diferentes.
+
+### TIER 3: MODULES, IMPORTS E CODE MAP
+
+- [ ] Mapear imagem guest VA -> backing code/data por RVA.
+- [ ] Separar code map em `GUEST_CODE_IMAGE`, `GUEST_CODE_STUB` e
+       `INVALID_GUEST_CODE`.
+- [ ] Fazer IAT conter guest-visible addresses em `hybrid/strict`, incluindo
+      imports de dados quando houver aritmetica sobre eles.
+- [ ] Manter registry guest import -> host stub -> DLL/symbol/kind.
+- [ ] Resolver `call/jmp guest VA` por code map sem alterar o registrador guest.
+- [ ] Auditar `guest IAT -> host C function pointer` como leak em
+      `hybrid/strict`.
+- [ ] Integrar delay imports e resolver XOR/IAT com a mesma identidade guest.
+
+Acceptance: `mov rax,[IAT]; sub rax,module_base` produz o RVA guest esperado,
+enquanto `call rax` chega ao stub host correto.
+
+### TIER 4: FAULT-DRIVEN TRANSLATION
+
+- [ ] Implementar fault handler para accessos a guest memory não mapeada.
+- [ ] Traduzir fault EA para backing somente no acesso; nunca alterar o
+      registrador que contém a guest EA.
+- [ ] Implementar execute map para guest code e APIs modeladas.
+- [ ] Diferenciar `GUEST_ACCESS_VIOLATION` de `GUEST_EXEC_FAULT`.
+- [ ] Para target inexistente, falhar com guest RIP/EA preservados; nao criar
+      dynamic region silenciosa.
+- [ ] Integrar SEH/VEH quando aplicavel e fallback diagnostico no Linux.
+
+Acceptance: `mov rax, guest_base; add rax, offset; mov rcx,[rax]` preserva
+`RAX=guest_base+offset` e traduz apenas o load; `jmp` preserva o target guest
+no diagnostic e usa o code map quando existente.
+
+### TIER 5: STRICT FIDELITY E MIGRACAO
+
+- [ ] Rodar o target driver em `strict` sem patches de endereco KUSER/IMPORT.
+- [ ] Eliminar host pointers guest-visible de IAT, pool, objects, modules e
+      callbacks.
+- [ ] Comparar trace native/hybrid/strict por identidade semantica e primeiro
+       ponto de divergencia.
+- [ ] Provar que a igualdade `native == hybrid == strict == D449`, quando
+       ocorrer antes da migracao das regioes semanticas, nao e evidencia contra
+       a hipotese de address fidelity.
+- [ ] Reexecutar os slices de `out/` com addresses guest preservados.
+- [ ] Integrar findings de pointer arithmetic ao roadmap de fidelity Windows.
+- [ ] Tornar `strict` o modo de investigacao recomendado e manter `native`
+      apenas para testes de compatibilidade/performance.
+
+Acceptance: o target pode executar o caminho relevante em `strict` sem
+`HOST_POINTER_LEAK`, e qualquer target inexistente falha de forma explicita.
+
+### VALIDACAO E2E E LIFECYCLE
+
+- [ ] Corrigir o `SIGTRAP` de cleanup/watchpoint leftover do harness.
+- [ ] Reexecutar cada modo com o mesmo driver, hash, entry, instrumentacao e
+      manifesto de ambiente.
+- [ ] Exigir exit code zero e cleanup limpo para marcar E2E como aprovado.
+- [ ] Validar separadamente execucao do DriverEntry, lifecycle do harness,
+      imports, regioes, code dispatch, leaks e faults.
+- [ ] Comparar traces por invariantes semanticos, nao por enderecos host que
+      mudam a cada processo.
+- [ ] Registrar `DRIVER_EXECUTION_PASS` quando o DriverEntry chega ao relatorio
+      sem crash e `HARNESS_E2E_FAIL` quando o processo termina por signal,
+      cleanup incompleto ou exit code nao-zero.
+
+### DEPENDENCIAS E ORDEM
+
+```text
+TIER 0 -> TIER 1 -> TIER 2 -> TIER 3 -> TIER 4 -> TIER 5
+```
+
+Nao implementar fault-driven translation antes do registry/lifetime e do
+diagnostic de leaks. Nao chamar `hybrid/strict` de validos enquanto IAT,
+pool ou KUSER ainda reescreverem guest VA para host VA.

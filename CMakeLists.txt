@@ -153,6 +153,12 @@ target_link_libraries(test_import_audit_sioctl runtime m)
 add_executable(test_import_audit_categories tests/test_import_audit_categories.c)
 target_link_libraries(test_import_audit_categories runtime m)
 
+add_executable(test_import_pointer_identity tests/test_import_pointer_identity.c)
+target_link_libraries(test_import_pointer_identity runtime m)
+
+add_executable(test_address_space_mode tests/test_address_space_mode.c)
+target_link_libraries(test_address_space_mode runtime m)
+
 add_executable(test_ntcrt_stubs tests/test_ntcrt_stubs.c)
 target_link_libraries(test_ntcrt_stubs runtime m)
 

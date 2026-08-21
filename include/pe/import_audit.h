@@ -7,12 +7,22 @@
 #define IMPORT_AUDIT_MAX_UNRESOLVED 256
 #define IMPORT_AUDIT_MAX_BLOCKERS   256
 #define IMPORT_AUDIT_MAX_SAFETY_TRAPS 128
+#define IMPORT_AUDIT_MAX_IDENTITIES 1024
 
 typedef struct _IMPORT_AUDIT_ITEM {
     char DllName[64];
     char SymbolName[128];
     IMPORT_RESOLUTION_KIND Kind;
 } IMPORT_AUDIT_ITEM;
+
+typedef struct _IMPORT_POINTER_IDENTITY {
+    char DllName[64];
+    char SymbolName[128];
+    uintptr_t IatRva;
+    uintptr_t VisibleValue;
+    uintptr_t HostTarget;
+    int IsDelayImport;
+} IMPORT_POINTER_IDENTITY;
 
 typedef struct _PE_IMPORT_AUDIT_REPORT {
     int TotalImports;
@@ -35,6 +45,9 @@ typedef struct _PE_IMPORT_AUDIT_REPORT {
 
     IMPORT_AUDIT_ITEM SafetyTrapItems[IMPORT_AUDIT_MAX_SAFETY_TRAPS];
     int SafetyTrapItemCount;
+
+    IMPORT_POINTER_IDENTITY PointerIdentities[IMPORT_AUDIT_MAX_IDENTITIES];
+    int PointerIdentityCount;
 } PE_IMPORT_AUDIT_REPORT;
 
 void import_audit_init(PE_IMPORT_AUDIT_REPORT* report);
@@ -47,6 +60,16 @@ const char* import_audit_suggest_category(
 
 void import_audit_print_detailed(
     const PE_IMPORT_AUDIT_REPORT* report
+);
+
+void import_audit_record_pointer_identity(
+    PE_IMPORT_AUDIT_REPORT* report,
+    const char* dll_name,
+    const char* symbol_name,
+    uintptr_t iat_rva,
+    uintptr_t visible_value,
+    uintptr_t host_target,
+    int is_delay_import
 );
 
 int pe_resolve_imports_ex(

@@ -1,6 +1,7 @@
 #include "nt/pool_stubs.h"
 #include "nt/runtime_event_trace.h"
 #include "nt/guest_ptr.h"
+#include "runtime/address_space.h"
 #include "nt/trace_ring.h"
 #include "nt/calling_convention_firewall.h"
 #include "nt/object_manager.h"
@@ -177,7 +178,7 @@ void* ExAllocatePoolWithTag(int PoolType, size_t NumberOfBytes, unsigned long Ta
 
     // Legacy mode: use host heap calloc (set LWK_POOL_LEGACY_HOST_ADDR=1)
     const char* legacy_env = getenv("LWK_POOL_LEGACY_HOST_ADDR");
-    if (legacy_env && atoi(legacy_env)) {
+    if (legacy_env && atoi(legacy_env) && !lwk_address_mode_is_strict()) {
         void* p = calloc(1, NumberOfBytes);
         if (!p) return NULL;
         char txt[96];

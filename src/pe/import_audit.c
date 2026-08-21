@@ -1,4 +1,5 @@
 #include "pe/import_audit.h"
+#include "pe/import_address_space.h"
 #include "pe/pe_format.h"
 #include "driver/log.h"
 #include "nt/trap_stubs.h"
@@ -242,6 +243,29 @@ void import_audit_print_detailed(
     }
 }
 
+void import_audit_record_pointer_identity(
+    PE_IMPORT_AUDIT_REPORT* report,
+    const char* dll_name,
+    const char* symbol_name,
+    uintptr_t iat_rva,
+    uintptr_t visible_value,
+    uintptr_t host_target,
+    int is_delay_import
+) {
+    if (!report || !dll_name || !symbol_name ||
+        report->PointerIdentityCount >= IMPORT_AUDIT_MAX_IDENTITIES)
+        return;
+
+    IMPORT_POINTER_IDENTITY* item =
+        &report->PointerIdentities[report->PointerIdentityCount++];
+    snprintf(item->DllName, sizeof(item->DllName), "%s", dll_name);
+    snprintf(item->SymbolName, sizeof(item->SymbolName), "%s", symbol_name);
+    item->IatRva = iat_rva;
+    item->VisibleValue = visible_value;
+    item->HostTarget = host_target;
+    item->IsDelayImport = is_delay_import;
+}
+
 static void add_safety_trap_item(
     PE_IMPORT_AUDIT_REPORT* report,
     const char* dll,
@@ -412,7 +436,13 @@ int pe_resolve_imports_ex(
                     import_registry_lookup(dll_name, import->Name);
 
                 if (reg && reg->Address) {
-                    *iat = (uint64_t)reg->Address;
+                    *iat = (uint64_t)lwk_import_resolve_address(
+                        reg, dll_name, import->Name);
+                    import_audit_record_pointer_identity(
+                        report, dll_name, import->Name,
+                        (uintptr_t)iat - (uintptr_t)base,
+                        (uintptr_t)*iat,
+                        (uintptr_t)reg->Address, 0);
                     if (reg->SymbolKind == IMPORT_SYMBOL_DATA) {
                         LOG_INFO("[IAT-DATA] %s!%s: IAT slot=%p value=%p (data ptr val=%p)",
                                  dll_name, import->Name,
