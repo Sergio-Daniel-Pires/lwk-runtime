@@ -1,6 +1,7 @@
 #include "nt/guest_ptr.h"
 #include "runtime/address_space.h"
 #include "runtime/memory_region.h"
+#include "nt/pointer_provenance.h"
 #include "driver/log.h"
 #include <string.h>
 #include <stdlib.h>
@@ -21,6 +22,12 @@ extern size_t   kernel_pool_total_size(void);
 
 // Forward declaration
 static const char* find_known_backing(uintptr_t hp);
+
+static int strict_leak_should_trap(void) {
+    const char* policy = getenv("LWK_STRICT_LEAK_POLICY");
+    return lwk_address_mode_is_strict() &&
+           (!policy || strcmp(policy, "log") != 0);
+}
 
 // === Internal region table (wraps memory_region for now) ===
 
@@ -249,6 +256,11 @@ static const char* find_known_backing(uintptr_t hp) {
 void guest_ptr_detect_host_leak(uint64_t value, const char* context) {
     const char* backing = find_known_backing((uintptr_t)value);
     if (backing) {
+        if (strict_leak_should_trap()) {
+            ptr_die((uintptr_t)value, PTR_CLASS_HOST, "HOST_POINTER_LEAK",
+                    __FILE__, __LINE__, context ? context : "unknown");
+            return;
+        }
         LOG_WARN("[HOST_PTR_LEAK] value=0x%lx belongs to backing '%s', context=%s",
                  (unsigned long)value, backing, context ? context : "?");
     } else if (value >= 0x7F0000000000ULL && value < 0x800000000000ULL) {
@@ -267,6 +279,11 @@ void guest_ptr_detect_host_leak(uint64_t value, const char* context) {
 void guest_ptr_detect_host_backing_leak(uint64_t value, const char* context) {
     const char* backing = find_known_backing((uintptr_t)value);
     if (backing) {
+        if (strict_leak_should_trap()) {
+            ptr_die((uintptr_t)value, PTR_CLASS_HOST, "HOST_BACKING_LEAK",
+                    __FILE__, __LINE__, context ? context : "unknown");
+            return;
+        }
         LOG_WARN("[HOST_BACKING_LEAK] value=0x%lx is from backing '%s' but appeared in guest context=%s",
                  (unsigned long)value, backing, context ? context : "?");
     }

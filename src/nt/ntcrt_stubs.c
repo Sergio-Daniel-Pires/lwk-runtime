@@ -1,6 +1,7 @@
 #include "nt/ntcrt_stubs.h"
 #include "nt/runtime_event_trace.h"
 #include "nt/guest_ptr.h"
+#include "runtime/address_space.h"
 #include "nt/trace_ring.h"
 #include "nt/runtime_crt_isolated.h"
 #include "driver/log.h"
@@ -68,6 +69,7 @@ static inline const char* safe_str_ptr(const char* p) {
     }
     // If raw fallback is allowed, pass through raw (legacy)
     if (guest_ptr_allow_raw_fallback()) {
+        lwk_address_space_record_raw_fallback(LWK_REGION_PERM_READ);
         return p;
     }
     // Hard fail
@@ -89,6 +91,7 @@ static inline const uint16_t* safe_wstr_ptr(const uint16_t* p) {
         return (const uint16_t*)translated;
     }
     if (guest_ptr_allow_raw_fallback()) {
+        lwk_address_space_record_raw_fallback(LWK_REGION_PERM_READ);
         return p;
     }
     LOG_WARN("[safe_wstr_ptr] translation failed: ptr=%p region=%s reason=%s",
