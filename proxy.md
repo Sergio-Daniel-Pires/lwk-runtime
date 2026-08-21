@@ -150,7 +150,7 @@ e2b80e8 feat(runtime): exercise guest memory faults
 7c35db9 test(pe): assert code map dispatch metrics
 839ea18 feat(runtime): trace guest pointer producers and first use
 785d343 refactor(nt): stop KUSER rewriting in fidelity modes
-pending feat(pe): trace guest import stub first use
+1905c75 feat(pe): trace guest import stub first use
 ```
 
 Estado funcional atual:
