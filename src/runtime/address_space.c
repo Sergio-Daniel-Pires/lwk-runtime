@@ -3,6 +3,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define LWK_MAX_GUEST_REGIONS 256
+
+static LwkGuestRegion g_regions[LWK_MAX_GUEST_REGIONS];
+static size_t g_region_count;
+static uint64_t g_next_generation = 1;
+static LwkAddressSpaceMetrics g_metrics;
+
 static int g_initialized;
 static lwk_address_mode_t g_mode;
 
@@ -47,4 +54,128 @@ int lwk_address_mode_is_hybrid(void) {
 
 int lwk_address_mode_is_strict(void) {
     return lwk_address_mode() == LWK_ADDRESS_MODE_STRICT;
+}
+
+static int range_contains_u64(uint64_t base, size_t size,
+                              uint64_t address, size_t access_size) {
+    if (!size || access_size > size) return 0;
+    if (address < base) return 0;
+    return address - base <= (uint64_t)(size - access_size);
+}
+
+static int range_contains_host(const void* base, size_t size,
+                               const void* address, size_t access_size) {
+    uintptr_t b = (uintptr_t)base;
+    uintptr_t a = (uintptr_t)address;
+    if (!b || !size || access_size > size || a < b) return 0;
+    return a - b <= size - access_size;
+}
+
+static int ranges_overlap(uint64_t a_base, size_t a_size,
+                          uint64_t b_base, size_t b_size) {
+    return a_base < b_base + b_size && b_base < a_base + a_size;
+}
+
+void lwk_address_space_reset(void) {
+    memset(g_regions, 0, sizeof(g_regions));
+    memset(&g_metrics, 0, sizeof(g_metrics));
+    g_region_count = 0;
+    g_next_generation = 1;
+}
+
+int lwk_address_space_register(uint64_t guest_base, void* host_base, size_t size,
+                               uint32_t permissions, LwkRegionClass region_class,
+                               uint64_t owner_id, uint64_t* generation_out) {
+    if (!guest_base || !host_base || !size ||
+        guest_base + size < guest_base || g_region_count >= LWK_MAX_GUEST_REGIONS)
+        return -1;
+    for (size_t i = 0; i < g_region_count; i++) {
+        if (ranges_overlap(guest_base, size, g_regions[i].guest_base,
+                           g_regions[i].size))
+            return -1;
+    }
+
+    LwkGuestRegion* region = &g_regions[g_region_count++];
+    region->guest_base = guest_base;
+    region->host_base = host_base;
+    region->size = size;
+    region->permissions = permissions;
+    region->region_class = region_class;
+    region->owner_id = owner_id;
+    region->generation = g_next_generation++;
+    if (generation_out) *generation_out = region->generation;
+    g_metrics.regions_registered++;
+    return 0;
+}
+
+int lwk_address_space_unregister(uint64_t guest_base) {
+    for (size_t i = 0; i < g_region_count; i++) {
+        if (g_regions[i].guest_base != guest_base) continue;
+        g_regions[i] = g_regions[g_region_count - 1];
+        memset(&g_regions[g_region_count - 1], 0, sizeof(g_regions[0]));
+        g_region_count--;
+        return 0;
+    }
+    return -1;
+}
+
+const LwkGuestRegion* lwk_address_space_lookup_guest(uint64_t guest_address) {
+    for (size_t i = 0; i < g_region_count; i++) {
+        if (range_contains_u64(g_regions[i].guest_base, g_regions[i].size,
+                               guest_address, 1))
+            return &g_regions[i];
+    }
+    return NULL;
+}
+
+const LwkGuestRegion* lwk_address_space_lookup_host(const void* host_address) {
+    for (size_t i = 0; i < g_region_count; i++) {
+        if (range_contains_host(g_regions[i].host_base, g_regions[i].size,
+                                host_address, 1))
+            return &g_regions[i];
+    }
+    return NULL;
+}
+
+static void* translate(uint64_t guest_address, size_t size, uint32_t permission,
+                       uint64_t* success_counter, uint64_t* fault_counter) {
+    for (size_t i = 0; i < g_region_count; i++) {
+        LwkGuestRegion* region = &g_regions[i];
+        if (!range_contains_u64(region->guest_base, region->size,
+                                guest_address, size))
+            continue;
+        if ((region->permissions & permission) != permission) break;
+        *success_counter += 1;
+        return (uint8_t*)region->host_base + (guest_address - region->guest_base);
+    }
+    *fault_counter += 1;
+    return NULL;
+}
+
+void* lwk_address_space_translate_read(uint64_t guest_address, size_t size) {
+    return translate(guest_address, size, LWK_REGION_PERM_READ,
+                     &g_metrics.guest_to_host_reads, &g_metrics.guest_read_faults);
+}
+
+void* lwk_address_space_translate_write(uint64_t guest_address, size_t size) {
+    return translate(guest_address, size, LWK_REGION_PERM_WRITE,
+                     &g_metrics.guest_to_host_writes, &g_metrics.guest_write_faults);
+}
+
+void* lwk_address_space_translate_exec(uint64_t guest_address, size_t size) {
+    return translate(guest_address, size, LWK_REGION_PERM_EXEC,
+                     &g_metrics.guest_to_host_execs, &g_metrics.guest_exec_faults);
+}
+
+void lwk_address_space_record_raw_fallback(int access_kind) {
+    if (access_kind == LWK_REGION_PERM_WRITE)
+        g_metrics.raw_fallback_writes++;
+    else if (access_kind == LWK_REGION_PERM_EXEC)
+        g_metrics.raw_fallback_execs++;
+    else
+        g_metrics.raw_fallback_reads++;
+}
+
+void lwk_address_space_metrics(LwkAddressSpaceMetrics* out) {
+    if (out) *out = g_metrics;
 }

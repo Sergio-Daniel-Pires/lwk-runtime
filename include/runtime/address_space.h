@@ -1,6 +1,9 @@
 #ifndef LWK_ADDRESS_SPACE_H
 #define LWK_ADDRESS_SPACE_H
 
+#include <stddef.h>
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -11,11 +14,65 @@ typedef enum {
     LWK_ADDRESS_MODE_STRICT = 2,
 } lwk_address_mode_t;
 
+typedef enum {
+    LWK_REGION_IMAGE_CODE = 0,
+    LWK_REGION_IMAGE_DATA,
+    LWK_REGION_KERNEL_EXPORT,
+    LWK_REGION_KUSER,
+    LWK_REGION_POOL,
+    LWK_REGION_OBJECT,
+    LWK_REGION_STACK,
+    LWK_REGION_BUFFER,
+    LWK_REGION_UNKNOWN,
+} LwkRegionClass;
+
+enum {
+    LWK_REGION_PERM_READ  = 1u << 0,
+    LWK_REGION_PERM_WRITE = 1u << 1,
+    LWK_REGION_PERM_EXEC  = 1u << 2,
+};
+
+typedef struct {
+    uint64_t guest_base;
+    void*    host_base;
+    size_t   size;
+    uint32_t permissions;
+    LwkRegionClass region_class;
+    uint64_t owner_id;
+    uint64_t generation;
+} LwkGuestRegion;
+
+typedef struct {
+    uint64_t regions_registered;
+    uint64_t guest_to_host_reads;
+    uint64_t guest_to_host_writes;
+    uint64_t guest_to_host_execs;
+    uint64_t raw_fallback_reads;
+    uint64_t raw_fallback_writes;
+    uint64_t raw_fallback_execs;
+    uint64_t guest_read_faults;
+    uint64_t guest_write_faults;
+    uint64_t guest_exec_faults;
+} LwkAddressSpaceMetrics;
+
 /* The mode is read once, before the first address-space decision. */
 lwk_address_mode_t lwk_address_mode(void);
 const char*        lwk_address_mode_name(void);
 int                lwk_address_mode_is_hybrid(void);
 int                lwk_address_mode_is_strict(void);
+
+void lwk_address_space_reset(void);
+int lwk_address_space_register(uint64_t guest_base, void* host_base, size_t size,
+                               uint32_t permissions, LwkRegionClass region_class,
+                               uint64_t owner_id, uint64_t* generation_out);
+int lwk_address_space_unregister(uint64_t guest_base);
+const LwkGuestRegion* lwk_address_space_lookup_guest(uint64_t guest_address);
+const LwkGuestRegion* lwk_address_space_lookup_host(const void* host_address);
+void* lwk_address_space_translate_read(uint64_t guest_address, size_t size);
+void* lwk_address_space_translate_write(uint64_t guest_address, size_t size);
+void* lwk_address_space_translate_exec(uint64_t guest_address, size_t size);
+void lwk_address_space_record_raw_fallback(int access_kind);
+void lwk_address_space_metrics(LwkAddressSpaceMetrics* out);
 
 #ifdef __cplusplus
 }

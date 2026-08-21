@@ -1,0 +1,58 @@
+#include "runtime/address_space.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    uint8_t backing[32] = {0};
+    uint64_t generation = 0;
+    LwkAddressSpaceMetrics metrics;
+
+    lwk_address_space_reset();
+    if (lwk_address_space_register(0xFFFF000000100000ULL, backing,
+                                   sizeof(backing),
+                                   LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
+                                   LWK_REGION_BUFFER, 7, &generation) != 0 ||
+        generation == 0) {
+        fprintf(stderr, "register failed\n");
+        return 1;
+    }
+    if (lwk_address_space_register(0xFFFF000000100010ULL, backing + 8, 8,
+                                   LWK_REGION_PERM_READ, LWK_REGION_UNKNOWN,
+                                   8, NULL) == 0) {
+        fprintf(stderr, "overlap accepted\n");
+        return 1;
+    }
+    if (lwk_address_space_translate_read(0xFFFF000000100004ULL, 4) != backing + 4 ||
+        lwk_address_space_translate_write(0xFFFF000000100004ULL, 4) != backing + 4 ||
+        lwk_address_space_translate_exec(0xFFFF000000100004ULL, 1) != NULL) {
+        fprintf(stderr, "translation or permission check failed\n");
+        return 1;
+    }
+    if (lwk_address_space_lookup_guest(0xFFFF00000010001FULL) == NULL ||
+        lwk_address_space_lookup_host(backing + 20) == NULL) {
+        fprintf(stderr, "lookup failed\n");
+        return 1;
+    }
+    if (lwk_address_space_unregister(0xFFFF000000100000ULL) != 0 ||
+        lwk_address_space_lookup_guest(0xFFFF000000100004ULL) != NULL ||
+        lwk_address_space_translate_read(0xFFFF000000100004ULL, 1) != NULL) {
+        fprintf(stderr, "unregister/use-after-unregister check failed\n");
+        return 1;
+    }
+
+    lwk_address_space_metrics(&metrics);
+    if (metrics.regions_registered != 1 ||
+        metrics.guest_to_host_reads != 1 ||
+        metrics.guest_to_host_writes != 1 ||
+        metrics.guest_to_host_execs != 0 ||
+        metrics.guest_exec_faults != 1 ||
+        metrics.guest_read_faults != 1) {
+        fprintf(stderr, "unexpected metrics\n");
+        return 1;
+    }
+    printf("address-space-registry=ok generation=%llu\n",
+           (unsigned long long)generation);
+    return 0;
+}
