@@ -150,6 +150,7 @@ e2b80e8 feat(runtime): exercise guest memory faults
 7c35db9 test(pe): assert code map dispatch metrics
 839ea18 feat(runtime): trace guest pointer producers and first use
 785d343 refactor(nt): stop KUSER rewriting in fidelity modes
+pending feat(pe): trace guest import stub first use
 ```
 
 Estado funcional atual:
@@ -177,6 +178,9 @@ Estado funcional atual:
 - KUSER: patch de referências desativado em `hybrid/strict`; o canário mantém
   status/candidatos, mas `first_use=0`, portanto o target ainda não consumiu a
   região nessa janela.
+- imports: producers `import_guest_stub` agora aparecem no relatório; os
+  stubs são registrados, porém permanecem `first_use=0` e o target tem
+  `execs=0`, confirmando que o code map ainda não é atravessado.
 
 O target continua produzindo `D4494E49` nos tres modos. Isso ainda nao testa
 address fidelity completa: o codigo continua executando no backing host, o

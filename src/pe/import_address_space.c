@@ -56,6 +56,9 @@ uintptr_t lwk_import_resolve_address(
         g_target_count--;
         return 0;
     }
+    (void)lwk_address_space_record_producer(
+        target->guest_address, target->host_target, 1,
+        LWK_REGION_KERNEL_EXPORT, "import_guest_stub");
     return target->guest_address;
 }
 

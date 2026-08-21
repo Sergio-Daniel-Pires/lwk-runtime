@@ -192,6 +192,8 @@ enquanto `call rax` chega ao stub host correto.
        para diagnosticar escapes que ainda não chegam ao target.
  - [x] Desativar patch de referências KUSER em `hybrid/strict`; uso real da
        região pelo target ainda não foi observado (`first_use=0`).
+ - [x] Registrar imports guest-stub como producers; o target registra os
+       stubs, mas ainda não produz primeiro uso (`first_use=0`, `execs=0`).
  - [ ] Implementar tradução/emulação do acesso sem reescrever o registrador
        que contém a guest EA.
 - [ ] Traduzir fault EA para backing somente no acesso; nunca alterar o
