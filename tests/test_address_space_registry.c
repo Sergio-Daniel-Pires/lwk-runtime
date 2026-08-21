@@ -18,6 +18,12 @@ int main(void) {
         fprintf(stderr, "register failed\n");
         return 1;
     }
+    if (lwk_address_space_record_producer(0xFFFF000000100000ULL, backing,
+                                          sizeof(backing), LWK_REGION_BUFFER,
+                                          "registry-test") != 0) {
+        fprintf(stderr, "producer record failed\n");
+        return 1;
+    }
     if (lwk_address_space_register(0xFFFF000000100010ULL, backing + 8, 8,
                                    LWK_REGION_PERM_READ, LWK_REGION_UNKNOWN,
                                    8, NULL) == 0) {
@@ -35,10 +41,22 @@ int main(void) {
         fprintf(stderr, "lookup failed\n");
         return 1;
     }
+    const LwkGuestPointerEvent* events = NULL;
+    if (lwk_address_space_pointer_events(&events) != 1 ||
+        !events[0].has_first_use ||
+        events[0].access_kind != LWK_REGION_PERM_READ ||
+        strcmp(events[0].producer, "registry-test") != 0) {
+        fprintf(stderr, "producer/first-use event failed\n");
+        return 1;
+    }
     if (lwk_address_space_unregister(0xFFFF000000100000ULL) != 0 ||
         lwk_address_space_lookup_guest(0xFFFF000000100004ULL) != NULL ||
         lwk_address_space_translate_read(0xFFFF000000100004ULL, 1) != NULL) {
         fprintf(stderr, "unregister/use-after-unregister check failed\n");
+        return 1;
+    }
+    if (lwk_address_space_pointer_events(&events) != 1 || events[0].active) {
+        fprintf(stderr, "producer lifetime event failed\n");
         return 1;
     }
 

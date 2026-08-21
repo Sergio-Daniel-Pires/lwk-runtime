@@ -214,6 +214,8 @@ void* ExAllocatePoolWithTag(int PoolType, size_t NumberOfBytes, unsigned long Ta
                   (unsigned long)guest, NumberOfBytes);
         return NULL;
     }
+    (void)lwk_address_space_record_producer(
+        guest, host, NumberOfBytes, LWK_REGION_POOL, "ExAllocatePoolWithTag");
     char txt[128];
     snprintf(txt, sizeof(txt), "guest=0x%lx host=%p size=%zu tag=0x%08lX mapped=%d",
              (unsigned long)guest, host, NumberOfBytes, (unsigned long)Tag, g_pool_mapped);

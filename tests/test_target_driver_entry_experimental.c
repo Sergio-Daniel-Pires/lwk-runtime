@@ -2181,8 +2181,18 @@ static void print_report(NTSTATUS status, int crashed) {
             address_metrics.guest_read_faults,
             address_metrics.guest_write_faults,
             address_metrics.guest_exec_faults,
-            address_metrics.modeled_code_dispatches,
-            address_metrics.invalid_guest_execs);
+             address_metrics.modeled_code_dispatches,
+             address_metrics.invalid_guest_execs);
+    const LwkGuestPointerEvent* pointer_events = NULL;
+    size_t pointer_event_count = lwk_address_space_pointer_events(&pointer_events);
+    fprintf(stderr, "guest_pointer_events=%zu\n", pointer_event_count);
+    for (size_t i = 0; i < pointer_event_count; ++i) {
+        const LwkGuestPointerEvent* event = &pointer_events[i];
+        fprintf(stderr, "  guest_pointer producer=%s guest=0x%016" PRIX64
+                        " host=%p first_use=%d access=0x%X\n",
+                event->producer, event->guest_address, event->host_address,
+                event->has_first_use, event->access_kind);
+    }
     if (g_trace_raw) {
         fprintf(stderr, "raw_trace_count=%u\n", g_raw_step_count);
         for (unsigned i = 0; i < g_raw_step_count; ++i) {

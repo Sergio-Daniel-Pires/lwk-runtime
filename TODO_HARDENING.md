@@ -188,6 +188,8 @@ enquanto `call rax` chega ao stub host correto.
 
  - [x] Exercitar fault handler para accessos `POOL` guest não mapeados no
        target; o fallback Linux ainda repete a instrução com host pointer.
+ - [x] Registrar producer, guest/backing e primeiro uso das pointers guest
+       para diagnosticar escapes que ainda não chegam ao target.
  - [ ] Implementar tradução/emulação do acesso sem reescrever o registrador
        que contém a guest EA.
 - [ ] Traduzir fault EA para backing somente no acesso; nunca alterar o

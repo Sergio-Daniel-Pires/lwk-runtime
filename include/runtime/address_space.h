@@ -57,6 +57,17 @@ typedef struct {
     uint64_t invalid_guest_execs;
 } LwkAddressSpaceMetrics;
 
+typedef struct {
+    uint64_t guest_address;
+    void* host_address;
+    size_t size;
+    LwkRegionClass region_class;
+    uint32_t access_kind;
+    int has_first_use;
+    int active;
+    char producer[48];
+} LwkGuestPointerEvent;
+
 /* The mode is read once, before the first address-space decision. */
 lwk_address_mode_t lwk_address_mode(void);
 const char*        lwk_address_mode_name(void);
@@ -76,6 +87,10 @@ void* lwk_address_space_translate_exec(uint64_t guest_address, size_t size);
 void lwk_address_space_record_raw_fallback(int access_kind);
 void lwk_address_space_record_code_dispatch(int valid);
 void lwk_address_space_metrics(LwkAddressSpaceMetrics* out);
+int lwk_address_space_record_producer(uint64_t guest_base, void* host_base,
+                                      size_t size, LwkRegionClass region_class,
+                                      const char* producer);
+size_t lwk_address_space_pointer_events(const LwkGuestPointerEvent** out);
 
 #ifdef __cplusplus
 }

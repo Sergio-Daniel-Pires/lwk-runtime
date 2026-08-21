@@ -4,11 +4,14 @@
 #include <string.h>
 
 #define LWK_MAX_GUEST_REGIONS 256
+#define LWK_MAX_POINTER_EVENTS 256
 
 static LwkGuestRegion g_regions[LWK_MAX_GUEST_REGIONS];
 static size_t g_region_count;
 static uint64_t g_next_generation = 1;
 static LwkAddressSpaceMetrics g_metrics;
+static LwkGuestPointerEvent g_pointer_events[LWK_MAX_POINTER_EVENTS];
+static size_t g_pointer_event_count;
 
 static int g_initialized;
 static lwk_address_mode_t g_mode;
@@ -79,7 +82,9 @@ static int ranges_overlap(uint64_t a_base, size_t a_size,
 void lwk_address_space_reset(void) {
     memset(g_regions, 0, sizeof(g_regions));
     memset(&g_metrics, 0, sizeof(g_metrics));
+    memset(g_pointer_events, 0, sizeof(g_pointer_events));
     g_region_count = 0;
+    g_pointer_event_count = 0;
     g_next_generation = 1;
 }
 
@@ -114,6 +119,9 @@ int lwk_address_space_unregister(uint64_t guest_base) {
         g_regions[i] = g_regions[g_region_count - 1];
         memset(&g_regions[g_region_count - 1], 0, sizeof(g_regions[0]));
         g_region_count--;
+        for (size_t j = 0; j < g_pointer_event_count; j++)
+            if (g_pointer_events[j].guest_address == guest_base)
+                g_pointer_events[j].active = 0;
         return 0;
     }
     return -1;
@@ -146,6 +154,14 @@ static void* translate(uint64_t guest_address, size_t size, uint32_t permission,
             continue;
         if ((region->permissions & permission) != permission) break;
         *success_counter += 1;
+        for (size_t j = 0; j < g_pointer_event_count; j++) {
+            LwkGuestPointerEvent* event = &g_pointer_events[j];
+            if (event->guest_address == region->guest_base && !event->has_first_use) {
+                event->has_first_use = 1;
+                event->access_kind = permission;
+                break;
+            }
+        }
         return (uint8_t*)region->host_base + (guest_address - region->guest_base);
     }
     *fault_counter += 1;
@@ -183,4 +199,28 @@ void lwk_address_space_record_code_dispatch(int valid) {
 
 void lwk_address_space_metrics(LwkAddressSpaceMetrics* out) {
     if (out) *out = g_metrics;
+}
+
+int lwk_address_space_record_producer(uint64_t guest_base, void* host_base,
+                                      size_t size, LwkRegionClass region_class,
+                                      const char* producer) {
+    if (!guest_base || !host_base || !size ||
+        g_pointer_event_count >= LWK_MAX_POINTER_EVENTS)
+        return -1;
+    LwkGuestPointerEvent* event = &g_pointer_events[g_pointer_event_count++];
+    event->guest_address = guest_base;
+    event->host_address = host_base;
+    event->size = size;
+    event->region_class = region_class;
+    event->active = 1;
+    if (producer) {
+        strncpy(event->producer, producer, sizeof(event->producer) - 1);
+        event->producer[sizeof(event->producer) - 1] = '\0';
+    }
+    return 0;
+}
+
+size_t lwk_address_space_pointer_events(const LwkGuestPointerEvent** out) {
+    if (out) *out = g_pointer_events;
+    return g_pointer_event_count;
 }

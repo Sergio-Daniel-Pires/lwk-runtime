@@ -148,6 +148,7 @@ fb1fd26 docs: record address-space runtime metrics
 e2b80e8 feat(runtime): exercise guest memory faults
 8257908 test(nt): verify pool unregister on free
 7c35db9 test(pe): assert code map dispatch metrics
+pending feat(runtime): trace guest pointer producers and first use
 ```
 
 Estado funcional atual:
@@ -170,6 +171,8 @@ Estado funcional atual:
   `ExFreePoolWithTag`.
 - code map: teste dedicado valida execute translation, dispatch modelado e
   execute guest inválido nas métricas.
+- pointer provenance: o relatório E2E mostra producer, guest VA, backing host,
+  primeiro uso e estado ativo/inativo após lifetime.
 
 O target continua produzindo `D4494E49` nos tres modos. Isso ainda nao testa
 address fidelity completa: o codigo continua executando no backing host, o
