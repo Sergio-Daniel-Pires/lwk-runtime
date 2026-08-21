@@ -14,6 +14,7 @@
 #include "nt/runtime_trace.h"
 #include "nt/runtime_event_trace.h"
 #include "nt/trace_ring.h"
+#include "runtime/address_space.h"
 #include "nt/ntstatus_decode.h"
 
 #include <inttypes.h>
@@ -2123,6 +2124,8 @@ static void print_candidate_value_report(void) {
 }
 
 static void print_report(NTSTATUS status, int crashed) {
+    LwkAddressSpaceMetrics address_metrics;
+    lwk_address_space_metrics(&address_metrics);
     fprintf(stderr, "\n=== CLEAN D449 LAST-WRITER REPORT ===\n");
     fprintf(stderr, "image_base=0x%lX\n", (unsigned long)g_image_base);
     fprintf(stderr, "import_pointer_identities=%d\n",
@@ -2147,6 +2150,25 @@ static void print_report(NTSTATUS status, int crashed) {
             g_mem_write_count, g_reg_event_count, g_branch_count,
             g_zf_write_count, g_gate_count);
     fprintf(stderr, "forced_zero_predicates=%u\n", g_forced_zero_predicate_count);
+    fprintf(stderr,
+            "address_space: regions=%" PRIu64 " reads=%" PRIu64
+            " writes=%" PRIu64 " execs=%" PRIu64
+            " raw_reads=%" PRIu64 " raw_writes=%" PRIu64
+            " raw_execs=%" PRIu64 " read_faults=%" PRIu64
+            " write_faults=%" PRIu64 " exec_faults=%" PRIu64
+            " modeled_dispatches=%" PRIu64 " invalid_execs=%" PRIu64 "\n",
+            address_metrics.regions_registered,
+            address_metrics.guest_to_host_reads,
+            address_metrics.guest_to_host_writes,
+            address_metrics.guest_to_host_execs,
+            address_metrics.raw_fallback_reads,
+            address_metrics.raw_fallback_writes,
+            address_metrics.raw_fallback_execs,
+            address_metrics.guest_read_faults,
+            address_metrics.guest_write_faults,
+            address_metrics.guest_exec_faults,
+            address_metrics.modeled_code_dispatches,
+            address_metrics.invalid_guest_execs);
     if (g_trace_raw) {
         fprintf(stderr, "raw_trace_count=%u\n", g_raw_step_count);
         for (unsigned i = 0; i < g_raw_step_count; ++i) {
