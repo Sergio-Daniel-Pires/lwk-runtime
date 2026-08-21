@@ -57,7 +57,7 @@ e2b80e8  probe de faults guest de memoria
 785d343  remove KUSER rewriting em hybrid/strict
 1905c75  producer/first-use de import guest stubs
 6777143 feat(runtime): preserve guest registers across translated memory faults
-pending feat(runtime): track guest pointer escape lifecycle
+479f505 feat(runtime): track guest pointer escape lifecycle
 ```
 
 Commits de documentacao posteriores registram os milestones no proprio
