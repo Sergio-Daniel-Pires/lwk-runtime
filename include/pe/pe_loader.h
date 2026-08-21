@@ -6,6 +6,9 @@
 
 typedef struct _PE_IMAGE {
     void* base_address;
+    uint64_t guest_base;
+    void* host_backing;
+    uint64_t preferred_base;
     size_t image_size;
     void* guard_before;
     void* guard_after;

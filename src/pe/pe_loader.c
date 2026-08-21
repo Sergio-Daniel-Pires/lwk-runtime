@@ -1,5 +1,6 @@
 #include "pe/pe_loader.h"
 #include "pe/pe_format.h"
+#include "runtime/address_space.h"
 #include "driver/log.h"
 #include "nt/runtime_event_trace.h" // g_bp_image_base/end for crash classification
 #include <stdio.h>
@@ -10,6 +11,10 @@
 #include <unistd.h>
 #endif
 #include "nt/platform/platform.h"
+
+#define IMAGE_SCN_MEM_EXECUTE 0x20000000u
+#define IMAGE_SCN_MEM_READ    0x40000000u
+#define IMAGE_SCN_MEM_WRITE   0x80000000u
 
 static int map_pe_sections(FILE* file, void* base) {
     DOS_HEADER* mdos = (DOS_HEADER*)base;
@@ -37,6 +42,41 @@ static void patch_security_cookie(void* base) {
     uint64_t* cookie = (uint64_t*)((uint8_t*)base + 0x3000);
     if (*cookie == 0 || *cookie == 0x2b992ddfa232)
         *cookie = 0x123456789ABCDEF0;
+}
+
+static uint32_t section_permissions(uint32_t characteristics) {
+    uint32_t permissions = 0;
+    if (characteristics & IMAGE_SCN_MEM_READ) permissions |= LWK_REGION_PERM_READ;
+    if (characteristics & IMAGE_SCN_MEM_WRITE) permissions |= LWK_REGION_PERM_WRITE;
+    if (characteristics & IMAGE_SCN_MEM_EXECUTE) permissions |= LWK_REGION_PERM_EXEC;
+    return permissions ? permissions : LWK_REGION_PERM_READ;
+}
+
+static void register_guest_image(const PE_IMAGE* image, const NT_HEADERS64* nt,
+                                 const SECTION_HEADER* sections) {
+    if (!lwk_address_mode_is_hybrid() && !lwk_address_mode_is_strict()) return;
+
+    uint64_t generation = 0;
+    (void)lwk_address_space_register(
+        image->guest_base, image->host_backing, nt->OptionalHeader.SizeOfHeaders,
+        LWK_REGION_PERM_READ, LWK_REGION_IMAGE_DATA, 0, &generation);
+
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+        size_t size = sections[i].VirtualSize;
+        if (size < sections[i].SizeOfRawData) size = sections[i].SizeOfRawData;
+        if (!size) continue;
+        LwkRegionClass kind =
+            (sections[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)
+                ? LWK_REGION_IMAGE_CODE : LWK_REGION_IMAGE_DATA;
+        if (lwk_address_space_register(
+                image->guest_base + sections[i].VirtualAddress,
+                (uint8_t*)image->host_backing + sections[i].VirtualAddress,
+                size, section_permissions(sections[i].Characteristics), kind,
+                0, &generation) != 0) {
+            LOG_WARN("guest IMAGE region overlap at RVA 0x%X",
+                     sections[i].VirtualAddress);
+        }
+    }
 }
 
 PE_IMAGE pe_load(const char* file_path) {
@@ -135,8 +175,17 @@ PE_IMAGE pe_load(const char* file_path) {
     NT_HEADERS64* mnt = (NT_HEADERS64*)((uint8_t*)base + mdos->e_lfanew);
 
     image.base_address = base;
+    image.host_backing = base;
+    image.preferred_base = preferred_base;
+    image.guest_base = (lwk_address_mode_is_hybrid() || lwk_address_mode_is_strict())
+        ? preferred_base : (uintptr_t)base;
     image.image_size = img_size;
     image.entry_point = (uint8_t*)base + mnt->OptionalHeader.AddressOfEntryPoint;
+
+    SECTION_HEADER* loaded_sections = (SECTION_HEADER*)
+        ((uint8_t*)mnt + sizeof(uint32_t) + sizeof(FILE_HEADER) +
+         mnt->FileHeader.SizeOfOptionalHeader);
+    register_guest_image(&image, mnt, loaded_sections);
 
     // Make guest image bounds available globally (used by Windows crash capture)
     g_bp_image_base = (uintptr_t)base;
