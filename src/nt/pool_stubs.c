@@ -80,6 +80,10 @@ static void kernel_pool_init(void) {
         g_pool_mapped = 1;
         g_pool_ptr = mapped;
         g_pool_inited = 1;
+        (void)lwk_address_space_register(
+            KERNEL_POOL_BASE, g_pool_ptr, total_size,
+            LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
+            LWK_REGION_POOL, 0, NULL);
         LOG_INFO("[KERNEL_POOL] MAPPED at guest VA base=0x%lx size=%zuMB",
                  (unsigned long)KERNEL_POOL_BASE, total_size/(1024*1024));
     } else {
@@ -91,6 +95,10 @@ static void kernel_pool_init(void) {
             g_pool_mapped = 0;
             g_pool_ptr = backing;
             g_pool_inited = 1;
+            (void)lwk_address_space_register(
+                KERNEL_POOL_BASE, g_pool_ptr, total_size,
+                LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
+                LWK_REGION_POOL, 0, NULL);
             LOG_INFO("[KERNEL_POOL] FALLBACK backing=%p size=%zuMB "
                      "(guest VAs not mapped, POOL_REDIR required)",
                      backing, total_size/(1024*1024));
