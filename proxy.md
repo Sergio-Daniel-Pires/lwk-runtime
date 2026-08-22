@@ -58,6 +58,7 @@ e2b80e8  probe de faults guest de memoria
 1905c75  producer/first-use de import guest stubs
 6777143 feat(runtime): preserve guest registers across translated memory faults
 479f505 feat(runtime): track guest pointer escape lifecycle
+pending test(e2e): log canonical KUSER translated faults
 ```
 
 Commits de documentacao posteriores registram os milestones no proprio
@@ -161,6 +162,12 @@ first_use=0
 Conclusao: a remocao do patch esta validada sem divergencia. KUSER agora
 escapa para estado de registrador do target, mas ainda nao foi dereferenciada
 nessa janela.
+
+O run atual nao emitiu `[KUSER_FAULT]`; o pointer escapou, mas nao houve
+dereference KUSER nessa janela. O harness legado registrava `[KUSER_READ]`
+quando o redirect antigo era acionado; o caminho atual agora emite
+`[KUSER_FAULT]` com RIP, access, width, guest EA, host EA e source register
+quando uma fault canonica realmente ocorrer.
 
 ## Imports E Code Map
 

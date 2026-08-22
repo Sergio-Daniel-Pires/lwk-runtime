@@ -193,6 +193,8 @@ enquanto `call rax` chega ao stub host correto.
        de fail-closed obrigatório em `strict`.
  - [x] Distinguir `PRODUCED`, `ESCAPED`, `FIRST_USE` e `RELEASED` para pointers
        guest; KUSER/imports escapam no target, mas ainda sem dereference.
+ - [x] Adicionar log de fault KUSER com guest EA, host EA, RIP, width e acesso;
+       o run atual nao gerou fault KUSER, apenas escape para registrador.
  - [x] Registrar producer, guest/backing e primeiro uso das pointers guest
        para diagnosticar escapes que ainda não chegam ao target.
  - [x] Desativar patch de referências KUSER em `hybrid/strict`; uso real da

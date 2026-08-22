@@ -1372,9 +1372,21 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
     if (two_byte) width = (opcode2 == 0xB6 || opcode2 == 0xBE) ? 1 : 2;
     else if (opcode == 0xC6) width = 1;
     else if (!(rex & 8)) width = 4;
-    void* host = runtime_guest_to_host(ea, width,
-        is_store ? GUEST_ACCESS_WRITE : GUEST_ACCESS_READ).host_ptr;
+    guest_ptr_result_t translation = runtime_guest_to_host(ea, width,
+        is_store ? GUEST_ACCESS_WRITE : GUEST_ACCESS_READ);
+    void* host = translation.host_ptr;
     if (!host) return 0;
+
+    if (translation.region == GUEST_REGION_KUSER) {
+        static unsigned kuser_fault_count;
+        fprintf(stderr,
+                "[KUSER_FAULT #%u] rip=0x%016" PRIX64
+                " access=%s width=%u guest_ea=0x%016" PRIX64
+                " host_ea=%p source_reg=%s source_before=0x%016" PRIX64 "\n",
+                ++kuser_fault_count, (uint64_t)regs[REG_RIP],
+                is_store ? "WRITE" : "READ", width, ea, host,
+                g_reg_names[reg & 15], fault_reg_value(regs, reg));
+    }
 
     uint64_t value = 0;
     if (is_store) {
