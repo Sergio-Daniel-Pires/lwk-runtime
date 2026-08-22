@@ -393,6 +393,8 @@ static CMOV_GATE_OCCURRENCE g_gate_occurrences[8];
 static uint64_t g_mem_write_count = 0;
 static uint64_t g_reg_event_count = 0;
 static uint64_t g_branch_count = 0;
+static uint64_t g_return_addr_pushed = 0;
+static uint64_t g_return_addr_read = 0;
 static uint64_t g_zf_write_count = 0;
 static unsigned g_gate_count = 0;
 static uint64_t g_sequence = 0;
@@ -1203,6 +1205,11 @@ static void record_control_transfer(uintptr_t from,
     }
 
     append_branch(event);
+    if (event.kind == BRANCH_DIRECT_CALL || event.kind == BRANCH_INDIRECT_CALL) {
+        g_return_addr_pushed++;
+    } else if (event.kind == BRANCH_RETURN) {
+        g_return_addr_read++;
+    }
     if (g_jump_log) {
         const char* mnemonic = "jcc";
         if (event.kind == BRANCH_DIRECT_CALL || event.kind == BRANCH_INDIRECT_CALL)
@@ -2466,10 +2473,13 @@ static void print_report(NTSTATUS status, int crashed) {
             crashed, (int)g_trace_active, (int)g_trace_done, (int)g_trace_lost,
             g_p33_step);
     fprintf(stderr, "events: writes=%" PRIu64 " reg_changes=%" PRIu64
-                    " branches=%" PRIu64 " zf_writes=%" PRIu64
-                    " cmov_gates=%u\n",
+                     " branches=%" PRIu64 " zf_writes=%" PRIu64
+                     " cmov_gates=%u\n",
             g_mem_write_count, g_reg_event_count, g_branch_count,
             g_zf_write_count, g_gate_count);
+    fprintf(stderr, "return_address: pushed=%" PRIu64 " read=%" PRIu64
+                    " compared=unknown arithmetic=unknown escaped=unknown\n",
+            g_return_addr_pushed, g_return_addr_read);
     fprintf(stderr, "forced_zero_predicates=%u\n", g_forced_zero_predicate_count);
     fprintf(stderr,
             "address_space: regions=%" PRIu64 " reads=%" PRIu64

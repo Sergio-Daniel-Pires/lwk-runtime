@@ -224,7 +224,9 @@ enquanto `call rax` chega ao stub host correto.
   - [x] Validar `GUEST_CODE_IMAGE` quando guest e host bases divergirem;
         target completo preservou `3034` edges guest normalizados.
   - [ ] Validar materializacao `RIP-relative` com bases divergentes.
-  - [ ] Observar identidade de return addresses (`push/read/compare/escape`).
+  - [x] Instrumentar contagem basica de pushes e reads de return address.
+  - [ ] Detectar compare/arithmetic/escape de return address observado pelo
+        codigo guest.
 - [ ] Diferenciar `GUEST_ACCESS_VIOLATION` de `GUEST_EXEC_FAULT`.
 - [ ] Para target inexistente, falhar com guest RIP/EA preservados; nao criar
       dynamic region silenciosa.

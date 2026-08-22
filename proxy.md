@@ -33,6 +33,7 @@ TARGET_KUSER_FIDELITY_EXERCISED      PASS (2 dynamic canonical loads)
 TARGET_CODE_MAP_DISPATCH_EXERCISED   PASS (GUEST_CODE_STUB modeled dispatch)
 TARGET_GUEST_CODE_STUB_CPU_EXEC      PASS (guest strcmp -> host target)
 TARGET_GUEST_CODE_IMAGE_EXEC         PASS (IMAGE_CODE ret + map lookup)
+TARGET_GUEST_CODE_IMAGE_DIVERGENT_BASE PASS
 TARGET_CODE_FIDELITY_EXERCISED       PENDING
 OBJECT_BUFFER_IDENTITY               PENDING
 RIP_RELATIVE_IDENTITY                PENDING
@@ -201,6 +202,13 @@ normalizados permaneceram iguais ao histórico/native até o retorno externo;
 somente o alvo final do `ret` pertence ao caller host. Isso fecha o execute-map
 divergente, mas ainda nao prova identidade guest para valores RIP-relative ou
 return addresses observados pelo driver.
+
+### Observabilidade de return address
+
+No target completo divergente, a instrumentacao contou `2979` pushes de return
+address e `2981` reads por `ret`, com `D4494E49`, `crashed=0` e `raw_execs=0`.
+Isso fecha a observabilidade basica; ainda nao demonstra
+`read/compare/arithmetic/escape` de um return address pelo codigo guest.
 
 ### Provenance Antiga Depreciada
 
