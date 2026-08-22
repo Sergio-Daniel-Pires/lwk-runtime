@@ -572,6 +572,23 @@ static void exercise_target_guest_code_cpu(void) {
     fprintf(stderr, "[TARGET_GUEST_CODE_CPU] strcmp import not found\n");
 }
 
+static void exercise_target_guest_image_cpu(const PE_IMAGE* image) {
+    if (!lwk_import_guest_lazy_enabled() || !image) return;
+
+    /* This RIP is a known RET in the complete DriverEntry trace. */
+    uintptr_t guest_ret = image->guest_base + UINT64_C(0x2CBE181);
+    typedef void (*guest_ret_fn)(void);
+    void* mapped_ret = lwk_address_space_translate_exec(guest_ret, 1);
+    if (mapped_ret) lwk_address_space_record_code_dispatch(1);
+    fprintf(stderr, "[TARGET_GUEST_IMAGE_MAP] guest_va=0x%016" PRIXPTR
+                    " host_target=%p\n", guest_ret, mapped_ret);
+    fprintf(stderr, "[TARGET_GUEST_IMAGE_CPU_BEGIN] guest_va=0x%016" PRIXPTR "\n",
+            guest_ret);
+    ((guest_ret_fn)guest_ret)();
+    fprintf(stderr, "[TARGET_GUEST_IMAGE_CPU] guest_va=0x%016" PRIXPTR
+                    " returned=1\n", guest_ret);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Small x86-64 decoder                                                       */
 /* ------------------------------------------------------------------------- */
@@ -1806,9 +1823,16 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         fprintf(stderr, "[GUEST_API_FAULT] guest_va=0x%lX\n",
                 (unsigned long)(uintptr_t)info->si_addr);
         void* host_target = lwk_import_host_target((uintptr_t)info->si_addr);
+        const char* target_kind = "stub";
+        if (!host_target) {
+            host_target = lwk_address_space_translate_exec(
+                (uintptr_t)info->si_addr, 1);
+            target_kind = "image";
+            if (host_target) lwk_address_space_record_code_dispatch(1);
+        }
         if (host_target) {
-            fprintf(stderr, "[GUEST_API_EXEC] guest_va=0x%lX host_target=%p\n",
-                    (unsigned long)(uintptr_t)info->si_addr, host_target);
+            fprintf(stderr, "[GUEST_API_EXEC] kind=%s guest_va=0x%lX host_target=%p\n",
+                    target_kind, (unsigned long)(uintptr_t)info->si_addr, host_target);
             ctx->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)host_target;
             return;
         }
@@ -2778,6 +2802,7 @@ int main(void) {
     if (sigsetjmp(g_crash_jump, 1) == 0) {
         log_mute(1);
         exercise_target_guest_code_cpu();
+        exercise_target_guest_image_cpu(&image);
         if (exercise_guest_pool_memory() != 0) {
             log_mute(0);
             fprintf(stderr, "guest pool read/write probe failed\n");

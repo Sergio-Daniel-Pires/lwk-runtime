@@ -32,7 +32,7 @@ TARGET_MEMORY_FIDELITY_EXERCISED     PASS (hybrid/strict KUSER + pool)
 TARGET_KUSER_FIDELITY_EXERCISED      PASS (2 dynamic canonical loads)
 TARGET_CODE_MAP_DISPATCH_EXERCISED   PASS (GUEST_CODE_STUB modeled dispatch)
 TARGET_GUEST_CODE_STUB_CPU_EXEC      PASS (guest strcmp -> host target)
-TARGET_GUEST_CODE_IMAGE_EXEC         PENDING
+TARGET_GUEST_CODE_IMAGE_EXEC         PASS (IMAGE_CODE ret + map lookup)
 TARGET_CODE_FIDELITY_EXERCISED       PENDING
 OBJECT_BUFFER_IDENTITY               PENDING
 RIP_RELATIVE_IDENTITY                PENDING
@@ -393,13 +393,17 @@ O target agora exercita o lookup/dispatch do primeiro `GUEST_CODE_STUB` em
 guest_map_lookup=0xFFFFF80010000100
 cpu_guest_call=0xFFFFF80010000A00 -> host strcmp
 cpu_result=1
-execs=3
-modeled_dispatches=3
+image_code_lookup=0x0000000142CBE181 -> host same address
+image_code_ret=returned
+execs=4
+modeled_dispatches=4
 invalid_execs=1
 ```
 
-Isso valida o caminho modelado e um `call` CPU-level por guest VA para
-`GUEST_CODE_STUB`; ainda nao cobre `GUEST_CODE_IMAGE`.
+Isso valida o caminho modelado, um `call` CPU-level por guest VA para
+`GUEST_CODE_STUB` e um `ret` real de `GUEST_CODE_IMAGE`. Como o loader estava
+no preferred base, o IMAGE nao exigiu redirect guest->host nesse run; esse
+caso de base divergente continua pendente.
 
 ## Fault Translation
 
@@ -428,8 +432,8 @@ antes da promocao de fidelity completa.
 3. O probe de pool manteve `raw_reads=0` e `raw_writes=0`.
 4. O target continua terminando com `D4494E49` mesmo com os dois loads KUSER
    canonicos traduzidos em `hybrid/strict`.
-5. KUSER tem first-use dinamico confirmado; `GUEST_CODE_STUB` agora tem
-   `call` CPU-level confirmado, mas `GUEST_CODE_IMAGE` continua pendente.
+5. KUSER tem first-use dinamico confirmado; `GUEST_CODE_STUB` tem `call`
+   CPU-level confirmado e `GUEST_CODE_IMAGE` tem lookup/`ret` confirmado.
 6. O code map incrementa execute/dispatch metrics e redireciona o RIP guest
    para o host target modelado sem alterar o retorno.
 7. `iat_reads_total=0` e lacuna do harness; o teste dedicado fez 85 leituras.
@@ -444,8 +448,9 @@ antes da promocao de fidelity completa.
 2. Instrumentar o primeiro escape da IAT, IMAGE e pool para distinguir pointer
     sobrescrito, convertido para host ou simplesmente nao usado; KUSER esta
     fechado para os dois loads canonicos.
-3. Fazer o target atravessar `GUEST_CODE_STUB` por `call/jmp` CPU-level e
-    exercitar `GUEST_CODE_IMAGE`; o dispatch modelado ja esta PASS.
+3. Exercitar `GUEST_CODE_STUB` por `call/jmp` CPU-level e `GUEST_CODE_IMAGE`;
+    ambos PASS na base preferida, mas IMAGE com guest/host bases divergentes
+    continua pendente.
 4. Comparar checkpoints de registradores, RFLAGS e state slots por landmark
     entre historical/native/hybrid/strict; control-flow ja esta 3034/3034.
 4. Fazer o target atravessar `GUEST_CODE_STUB` ou `GUEST_CODE_IMAGE` e validar

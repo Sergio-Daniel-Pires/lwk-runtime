@@ -218,7 +218,10 @@ enquanto `call rax` chega ao stub host correto.
         `execs=1`, `modeled_dispatches=1` e `invalid_execs=1` no target.
   - [x] Observar `call` CPU-level para guest `strcmp` stub, redirecionar o RIP
         guest para o host target e retornar com resultado `1`.
-  - [ ] Implementar execute map para `GUEST_CODE_IMAGE` e APIs modeladas reais.
+  - [x] Implementar e validar execute map para `GUEST_CODE_IMAGE` com `ret`
+        CPU-level e lookup `IMAGE_CODE` (`execs=4`, `modeled_dispatches=4` em
+        `hybrid/strict`).
+  - [ ] Validar `GUEST_CODE_IMAGE` quando guest e host bases divergirem.
 - [ ] Diferenciar `GUEST_ACCESS_VIOLATION` de `GUEST_EXEC_FAULT`.
 - [ ] Para target inexistente, falhar com guest RIP/EA preservados; nao criar
       dynamic region silenciosa.
