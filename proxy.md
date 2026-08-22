@@ -60,7 +60,7 @@ e2b80e8  probe de faults guest de memoria
 479f505 feat(runtime): track guest pointer escape lifecycle
  d2271ed test(e2e): log canonical KUSER translated faults
 ab4d584 feat(runtime): emulate provenance-observed KUSER compares
-pending test(e2e): export single-step jump logs for callstack collapse
+dc803a2 test(e2e): export single-step jump logs for callstack collapse
 ```
 
 Commits de documentacao posteriores registram os milestones no proprio
