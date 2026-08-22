@@ -231,6 +231,11 @@ enquanto `call rax` chega ao stub host correto.
         `guest == preferred` relocation delta).
   - [x] Full target `strict` com alias: `3034` guest edges, `host_rips=0`,
         `host_image_pointer_leaks=0`, raw/rewrite fallbacks zero.
+  - [x] Instrumentar argumentos `DriverObject`/`RegistryPath` e seus ranges;
+        ambos foram observados na entrada como host pointers, mas nenhum acesso
+        direto decodificado aos campos apareceu nesta janela.
+  - [ ] Eliminar ou formalizar guest identity para `DriverObject` e
+        `RegistryPath` antes do gate global de host backing.
   - [x] Instrumentar contagem basica de pushes e reads de return address.
   - [ ] Detectar compare/arithmetic/escape de return address observado pelo
         codigo guest.

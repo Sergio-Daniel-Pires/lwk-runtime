@@ -36,11 +36,13 @@ TARGET_GUEST_CODE_IMAGE_EXEC         PASS (IMAGE_CODE ret + map lookup)
 TARGET_GUEST_CODE_IMAGE_DIVERGENT_BASE PASS
 IMAGE_ALIAS_IDENTITY_PROBE            PASS (LEA/CALL-POP/CALL-RSP-RET)
 IMAGE_EXEC_ALIAS_FULL_TARGET          PASS (guest RIP, 3034/3034 edges)
-STRICT_IMAGE_ALIAS_RUNTIME_GATE       PASS (raw/rewrite/host-rip/leak zero)
+STRICT_IMAGE_ALIAS_RUNTIME_GATE       PASS (raw/rewrite/host-rip/image-leak zero)
+ENTRY_OBJECT_POINTER_PROVENANCE       OBSERVED (DriverObject + RegistryPath args)
 TARGET_CODE_FIDELITY_EXERCISED       PENDING
 OBJECT_BUFFER_IDENTITY               PENDING
 RIP_RELATIVE_IDENTITY                PASS_BY_EXEC_ALIAS (legacy path FAIL_KNOWN)
-RETURN_ADDRESS_IDENTITY              PENDING
+RETURN_ADDRESS_IDENTITY              PASS_BY_EXEC_ALIAS
+RETURN_ADDRESS_AS_DATA               PASS (593 guest observations, 0 host)
 RETURN_ADDRESS_EXEC_ALIAS            PASS_BY_EXEC_ALIAS
 STRICT_FIDELITY_READY                PENDING
 ```
@@ -240,13 +242,22 @@ host backing RIPs=0
 host image pointer leaks=0
 raw_reads=0 raw_writes=0 raw_execs=0
 legacy rewrites=0
-strict_runtime_gate=PASS
+strict_image_runtime_gate=PASS
 driver_status=0xD4494E49 crashed=0 cleanup_complete=1
 guest control edges=3034
 ```
 
 As relocations agora calculam delta usando `guest_base - preferred_base`; no
 caso alias/preferred o delta observado foi `0`, independente do host alias.
+
+O target tambem recebeu observabilidade dos argumentos de entrada. No full
+run, `DriverObject` e `RegistryPath` foram observados como ponteiros host na
+entrada (`host_entry_pointer_observations=2`), enquanto `RegistryPath.Buffer`
+nao foi observado em registradores. O decoder atual nao identificou loads/stores
+diretos nos ranges dos dois objetos (`entry_object_accesses=0`); isso nao prova
+que chamadas importadas nao os consumam, apenas que o proprio IMAGE nao fez
+um acesso decodificado a esses ranges nesta janela. Portanto o gate global de
+host backing continua pendente, mesmo com `host_image_pointer_leaks=0`.
 
 ### Provenance Antiga Depreciada
 
