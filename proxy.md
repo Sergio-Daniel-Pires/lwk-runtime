@@ -210,6 +210,15 @@ address e `2981` reads por `ret`, com `D4494E49`, `crashed=0` e `raw_execs=0`.
 Isso fecha a observabilidade basica; ainda nao demonstra
 `read/compare/arithmetic/escape` de um return address pelo codigo guest.
 
+### RIP-relative: leak reproduzido
+
+O probe controlado `lea rax,[rip+1]; ret` em uma IMAGE divergente retornou o
+backing host (`result_host=host_base+8`) em vez de `guest_base+8`. Portanto o
+milestone nao esta apenas pendente: o leak foi reproduzido diretamente. Uma
+rewrite global de resultados RIP-relative nao e segura, pois o target atual
+usa esses valores para acessar o backing Linux; a correção precisa distinguir
+valor guest-observável de ponteiro interno de execução.
+
 ### Provenance Antiga Depreciada
 
 Os cinco offsets abaixo vieram de correlacao de provenance nao dinamica e nao

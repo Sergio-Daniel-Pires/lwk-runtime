@@ -224,6 +224,8 @@ enquanto `call rax` chega ao stub host correto.
   - [x] Validar `GUEST_CODE_IMAGE` quando guest e host bases divergirem;
         target completo preservou `3034` edges guest normalizados.
   - [ ] Validar materializacao `RIP-relative` com bases divergentes.
+        Probe `lea rax,[rip+1]` reproduz `host_base+8` onde o guest espera
+        `guest_base+8`; falta definir/aplicar a fronteira de materializacao.
   - [x] Instrumentar contagem basica de pushes e reads de return address.
   - [ ] Detectar compare/arithmetic/escape de return address observado pelo
         codigo guest.

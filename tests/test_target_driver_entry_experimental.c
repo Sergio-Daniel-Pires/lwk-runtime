@@ -591,6 +591,37 @@ static void exercise_target_guest_image_cpu(const PE_IMAGE* image) {
                     " returned=1\n", guest_ret);
 }
 
+static void exercise_divergent_rip_relative_identity(void) {
+#ifndef _WIN32
+    if (!lwk_import_guest_lazy_enabled()) return;
+
+    const uint64_t guest_base = UINT64_C(0x150000000);
+    uint8_t* host = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (host == MAP_FAILED) return;
+
+    /* lea rax,[rip+1]; ret: native execution returns host+8. */
+    const uint8_t code[] = {0x48, 0x8D, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3};
+    memcpy(host, code, sizeof(code));
+    if (lwk_address_space_register(guest_base, host, sizeof(code),
+                                   LWK_REGION_PERM_READ | LWK_REGION_PERM_EXEC,
+                                   LWK_REGION_IMAGE_CODE, 0, NULL) != 0) {
+        munmap(host, 0x1000);
+        return;
+    }
+
+    typedef uintptr_t (*rip_fn)(void);
+    uintptr_t result = ((rip_fn)(uintptr_t)guest_base)();
+    fprintf(stderr, "[TARGET_RIP_RELATIVE] guest_base=0x%016" PRIX64
+                    " host_base=%p expected_guest=0x%016" PRIX64
+                    " result_host=0x%016" PRIXPTR " leaked=%d\n",
+            guest_base, (void*)host, guest_base + 8, result,
+            result != guest_base + 8);
+    lwk_address_space_unregister(guest_base);
+    munmap(host, 0x1000);
+#endif
+}
+
 /* ------------------------------------------------------------------------- */
 /* Small x86-64 decoder                                                       */
 /* ------------------------------------------------------------------------- */
@@ -2817,6 +2848,7 @@ int main(void) {
         log_mute(1);
         exercise_target_guest_code_cpu();
         exercise_target_guest_image_cpu(&image);
+        exercise_divergent_rip_relative_identity();
         if (exercise_guest_pool_memory() != 0) {
             log_mute(0);
             fprintf(stderr, "guest pool read/write probe failed\n");
