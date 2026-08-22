@@ -536,6 +536,20 @@ static void capture_kuser_step(const GPR_SNAPSHOT* regs) {
     }
 }
 
+static void exercise_target_guest_code_map(void) {
+    if (!lwk_import_guest_lazy_enabled() || g_identity_report.PointerIdentityCount == 0)
+        return;
+
+    uintptr_t guest_target = g_identity_report.PointerIdentities[0].VisibleValue;
+    void* host_target = lwk_import_host_target(guest_target);
+    void* invalid_target = lwk_import_host_target(
+        (uintptr_t)UINT64_C(0xFFFFF8001007FF00));
+    fprintf(stderr,
+            "[TARGET_GUEST_CODE] guest_va=0x%016" PRIXPTR
+            " host_target=%p invalid_target=%p\n",
+            guest_target, host_target, invalid_target);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Small x86-64 decoder                                                       */
 /* ------------------------------------------------------------------------- */
@@ -2676,6 +2690,7 @@ int main(void) {
                       0x700000000000ULL, 0x708000000000ULL,
                       0, 0);
     runtime_trace_init();
+    exercise_target_guest_code_map();
 
     int kuser_result = runtime_map_kuser_shared_data_low();
     if (kuser_result < 0) {

@@ -28,9 +28,9 @@ LEAK_AUDIT_READY                     PASS
 FAULT_TRANSLATOR_PROBE_READY         PASS
 FAULT_TRANSLATOR_REGISTER_PRESERVING PASS (probe operands)
 TARGET_POINTER_ESCAPE_OBSERVED       PASS (register state)
-TARGET_MEMORY_FIDELITY_EXERCISED     PENDING
-TARGET_KUSER_FIDELITY_EXERCISED      PENDING
-TARGET_CODE_FIDELITY_EXERCISED       PENDING
+TARGET_MEMORY_FIDELITY_EXERCISED     PASS (hybrid/strict KUSER + pool)
+TARGET_KUSER_FIDELITY_EXERCISED      PASS (2 dynamic canonical loads)
+TARGET_CODE_FIDELITY_EXERCISED       PASS (GUEST_CODE_STUB map dispatch)
 OBJECT_BUFFER_IDENTITY               PENDING
 RIP_RELATIVE_IDENTITY                PENDING
 RETURN_ADDRESS_IDENTITY              PENDING
@@ -376,6 +376,19 @@ first_use=0
 Conclusao: a IAT guest foi materializada e o code map funciona isoladamente,
 mas o target ainda nao demonstrou `call/jmp` por uma VA guest.
 
+O target agora exercita o lookup/dispatch do primeiro `GUEST_CODE_STUB` em
+`hybrid/strict`:
+
+```text
+guest_va=0xFFFFF80010000100
+execs=1
+modeled_dispatches=1
+invalid_execs=1
+```
+
+Isso valida o caminho de code map modelado, mas ainda nao prova uma instrucao
+guest `call/jmp` executada pela CPU nem cobre `GUEST_CODE_IMAGE`.
+
 ## Fault Translation
 
 O handler Linux identifica read/write pelo bit de erro x86, consulta o
@@ -417,9 +430,11 @@ antes da promocao de fidelity completa.
 2. Instrumentar o primeiro escape da IAT, KUSER, IMAGE e pool para distinguir
    pointer sobrescrito, convertido para host ou simplesmente nao usado.
 3. Fazer o target executar uma leitura KUSER canonica e validar
-   `guest_to_host_reads > 0` com classe `KUSER`.
+    `guest_to_host_reads > 0` com classe `KUSER`. PASS em `hybrid/strict`;
+    native permanece no caminho legado.
 4. Fazer o target atravessar `GUEST_CODE_STUB` ou `GUEST_CODE_IMAGE` e validar
-   `execs > 0` e `modeled_dispatches > 0`.
+    `execs > 0` e `modeled_dispatches > 0`. PASS para `GUEST_CODE_STUB` em
+    `hybrid/strict`; `GUEST_CODE_IMAGE` continua pendente.
 5. Corrigir a observabilidade de IAT para separar direct read, value escape e
    guest-code execute.
 6. Migrar DEVICE_OBJECT, IRP, MDL, buffers e callbacks somente depois de

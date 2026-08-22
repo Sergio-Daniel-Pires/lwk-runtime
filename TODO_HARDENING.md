@@ -167,8 +167,9 @@ mesmo quando seus backings estao em enderecos host diferentes.
 ### TIER 3: MODULES, IMPORTS E CODE MAP
 
 - [ ] Mapear imagem guest VA -> backing code/data por RVA.
-- [x] Separar code map de imports em `GUEST_CODE_STUB`; `GUEST_CODE_IMAGE` e
-      `INVALID_GUEST_CODE` completos ainda faltam.
+- [x] Separar code map de imports em `GUEST_CODE_STUB`; o target agora valida
+      dispatch valido e invalido em `hybrid/strict`.
+- [ ] Completar `GUEST_CODE_IMAGE` e a cobertura integral de `INVALID_GUEST_CODE`.
 - [x] Registrar imports virtualizados como regioes executaveis e manter lookup
       guest -> host stub.
 - [ ] Completar code map em `GUEST_CODE_IMAGE`, `GUEST_CODE_STUB` e
@@ -191,27 +192,30 @@ enquanto `call rax` chega ao stub host correto.
  - [x] Emular no probe loads/stores guest com base, displacement e SIB/index,
        preservando o registrador EA; instruções fora do escopo ainda precisam
        de fail-closed obrigatório em `strict`.
- - [x] Distinguir `PRODUCED`, `ESCAPED`, `FIRST_USE` e `RELEASED` para pointers
-       guest; KUSER/imports escapam no target, mas ainda sem dereference.
- - [x] Adicionar log de fault KUSER com guest EA, host EA, RIP, width e acesso;
-       o run atual nao gerou fault KUSER, apenas escape para registrador.
- - [x] Correlacionar provenance historico KUSER com disassembly e suportar
-       reads de `CMP` no decoder de fault, incluindo flags aritmeticas.
+  - [x] Distinguir `PRODUCED`, `ESCAPED`, `FIRST_USE` e `RELEASED` para pointers
+        guest; KUSER/imports escapam no target.
+  - [x] Adicionar log de fault KUSER com guest EA, host EA, RIP, width e acesso;
+        capturar os dois loads canonicos dinamicos em `image+0x2F7D0A4` e
+        `image+0x2F7D7F7`.
+  - [x] Suportar reads de `CMP` no decoder de fault, incluindo flags
+        aritmeticas; provenance antiga nao dinamica foi descartada.
  - [x] Exportar transfers de controle do single-step em formato compativel com
        `collapse_jumps_callstack_v2.py` e comparar edges guest entre modos.
  - [x] Reconstruir o calltree historico a partir de `steps_full_trace.trace64`
        com Python 3.10/Triton e localizar divergencia de root/control-flow.
  - [x] Registrar producer, guest/backing e primeiro uso das pointers guest
        para diagnosticar escapes que ainda não chegam ao target.
- - [x] Desativar patch de referências KUSER em `hybrid/strict`; uso real da
-       região pelo target ainda não foi observado (`first_use=0`).
+  - [x] Desativar patch de referências KUSER em `hybrid/strict`; os dois
+        loads canonicos agora sao observados no target (`hits=1` cada).
  - [x] Registrar imports guest-stub como producers; o target registra os
        stubs, mas ainda não produz primeiro uso (`first_use=0`, `execs=0`).
  - [ ] Implementar tradução/emulação do acesso sem reescrever o registrador
        que contém a guest EA.
 - [ ] Traduzir fault EA para backing somente no acesso; nunca alterar o
       registrador que contém a guest EA.
-- [ ] Implementar execute map para guest code e APIs modeladas.
+  - [x] Implementar execute map modelado para `GUEST_CODE_STUB` e validar
+        `execs=1`, `modeled_dispatches=1` e `invalid_execs=1` no target.
+  - [ ] Implementar execute map para `GUEST_CODE_IMAGE` e APIs modeladas reais.
 - [ ] Diferenciar `GUEST_ACCESS_VIOLATION` de `GUEST_EXEC_FAULT`.
 - [ ] Para target inexistente, falhar com guest RIP/EA preservados; nao criar
       dynamic region silenciosa.
