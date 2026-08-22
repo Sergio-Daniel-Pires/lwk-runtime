@@ -34,9 +34,10 @@ TARGET_CODE_MAP_DISPATCH_EXERCISED   PASS (GUEST_CODE_STUB modeled dispatch)
 TARGET_GUEST_CODE_STUB_CPU_EXEC      PASS (guest strcmp -> host target)
 TARGET_GUEST_CODE_IMAGE_EXEC         PASS (IMAGE_CODE ret + map lookup)
 TARGET_GUEST_CODE_IMAGE_DIVERGENT_BASE PASS
+IMAGE_ALIAS_IDENTITY_PROBE            PASS (LEA/CALL-POP/CALL-RSP-RET)
 TARGET_CODE_FIDELITY_EXERCISED       PENDING
 OBJECT_BUFFER_IDENTITY               PENDING
-RIP_RELATIVE_IDENTITY                PENDING
+RIP_RELATIVE_IDENTITY                FAIL_KNOWN (host pointer leak reproduced)
 RETURN_ADDRESS_IDENTITY              PENDING
 STRICT_FIDELITY_READY                PENDING
 ```
@@ -219,6 +220,12 @@ rewrite global de resultados RIP-relative nao e segura, pois o target atual
 usa esses valores para acessar o backing Linux; a correção precisa distinguir
 valor guest-observável de ponteiro interno de execução.
 
+Um probe separado com o mesmo backing compartilhado mapeado em host e guest
+confirmou a alternativa de alias: `LEA`, `CALL/POP` e `CALL -> [RSP] -> RET`
+retornaram exclusivamente VAs guest (`pass=1`). Isso ainda nao foi integrado
+ao `DriverEntry`, pois o harness atual instala breakpoints e decodifica o trace
+assumindo RIP no host backing.
+
 ### Provenance Antiga Depreciada
 
 Os cinco offsets abaixo vieram de correlacao de provenance nao dinamica e nao
@@ -385,18 +392,11 @@ correlacao de provenance nao dinamica e nao devem ser usados como pontos KUSER.
 
 ### SGM E Terminal
 
-- SGM1 caller `image+0x2D444D0` nao aparece no run atual; ele esta antes do
-  inicio da janela atual.
-- SGM2 caller `image+0x2D2B075 -> image+0x2E7CE6F` aparece nos tres modos,
-  com `RAX=RDX=0xD4494E49`.
-- O terminal conhecido `image+0x2D5A490` continua fora do trace; o run atual
-  chega a `image+0x2D5A47D`, mas nao ao terminal final.
-
-Conclusao: o trace completo cobre Entry->Return e os dois loads KUSER
-canonicos. Nesses pontos, `hybrid/strict` traduzem a guest EA e todos os modos
-mantem o mesmo control-flow guest ate `D4494E49`. Isso reduz a hipotese de que
-esses dois loads KUSER sejam a causa do resultado, sem descartar outras classes
-de address fidelity.
+Os comentarios historicos sobre uma janela que excluia o SGM1 e o terminal nao
+se aplicam ao trace atual. O run `DriverEntry -> Return` captura `3034/3034`
+edges de controle guest, incluindo os caminhos SGM observados, e chega ao
+retorno externo com `D4494E49`. A equivalencia continua sendo somente de
+control-flow; data-state e identidade de ponteiros permanecem gates separados.
 
 ## Imports E Code Map
 
@@ -408,19 +408,19 @@ invalid guest code -> NULL + metric      PASS
 explicit IAT reads=85                    PASS
 ```
 
-No target principal, a identidade guest de imports e o dispatch modelado do
-primeiro `GUEST_CODE_STUB` agora sao exercitados em `hybrid/strict`:
+No target principal, a identidade guest de imports e o dispatch do primeiro
+`GUEST_CODE_STUB` sao exercitados em `hybrid/strict`:
 
 ```text
-execs=1
-modeled_dispatches=1
+execs=5
+modeled_dispatches=5
 invalid_execs=1
-IAT CPU-level guest call/jmp=0
+IAT CPU-level guest call/jmp=1
 ```
 
-Conclusao: o code map modelado foi exercitado, mas o target ainda nao
-demonstrou `call/jmp` CPU-level por uma VA guest; `GUEST_CODE_IMAGE` tambem
-continua pendente.
+Conclusao: o code map modelado, o `call` CPU-level do stub e o `ret` CPU-level
+da `GUEST_CODE_IMAGE` foram exercitados. O teste divergente adicional prova o
+lookup guest->host quando as bases diferem.
 
 O target agora exercita o lookup/dispatch do primeiro `GUEST_CODE_STUB` em
 `hybrid/strict`:
@@ -437,9 +437,9 @@ invalid_execs=1
 ```
 
 Isso valida o caminho modelado, um `call` CPU-level por guest VA para
-`GUEST_CODE_STUB` e um `ret` real de `GUEST_CODE_IMAGE`. Como o loader estava
-no preferred base, o IMAGE nao exigiu redirect guest->host nesse run; esse
-caso de base divergente continua pendente.
+`GUEST_CODE_STUB` e um `ret` real de `GUEST_CODE_IMAGE`, inclusive com bases
+divergentes. A alias executavel compartilhada foi validada separadamente; sua
+integracao no target completo ainda e pendente.
 
 ## Fault Translation
 

@@ -207,9 +207,8 @@ enquanto `call rax` chega ao stub host correto.
        para diagnosticar escapes que ainda não chegam ao target.
   - [x] Desativar patch de referências KUSER em `hybrid/strict`; os dois
         loads canonicos agora sao observados no target (`hits=1` cada).
-  - [x] Registrar imports guest-stub como producers; o target valida dispatch
-        modelado (`execs=1`, `modeled_dispatches=1`), mas ainda nao produz
-        `call/jmp` CPU-level por guest VA.
+   - [x] Registrar imports guest-stub como producers; o target valida dispatch
+         modelado e `call` CPU-level por guest VA (`IAT CPU-level guest call/jmp=1`).
  - [ ] Implementar tradução/emulação do acesso sem reescrever o registrador
        que contém a guest EA.
 - [ ] Traduzir fault EA para backing somente no acesso; nunca alterar o
@@ -226,6 +225,10 @@ enquanto `call rax` chega ao stub host correto.
   - [ ] Validar materializacao `RIP-relative` com bases divergentes.
         Probe `lea rax,[rip+1]` reproduz `host_base+8` onde o guest espera
         `guest_base+8`; falta definir/aplicar a fronteira de materializacao.
+  - [x] Validar alias executavel compartilhado em probe isolado:
+        `LEA`, `CALL/POP` e `CALL -> [RSP] -> RET` preservam guest VA.
+  - [ ] Integrar alias executavel ao `DriverEntry` sem quebrar breakpoints,
+        trace RIP e relocations.
   - [x] Instrumentar contagem basica de pushes e reads de return address.
   - [ ] Detectar compare/arithmetic/escape de return address observado pelo
         codigo guest.

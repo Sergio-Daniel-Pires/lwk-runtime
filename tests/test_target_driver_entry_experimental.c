@@ -622,6 +622,62 @@ static void exercise_divergent_rip_relative_identity(void) {
 #endif
 }
 
+static void exercise_shared_image_alias_identity(void) {
+#ifndef _WIN32
+    if (!lwk_import_guest_lazy_enabled()) return;
+
+    const uint64_t guest_base = UINT64_C(0x160000000);
+    const size_t page_size = 0x1000;
+    int fd = (int)syscall(SYS_memfd_create, "lwk-image-alias", 1u);
+    if (fd < 0 || ftruncate(fd, (off_t)page_size) != 0) {
+        if (fd >= 0) close(fd);
+        return;
+    }
+    uint8_t* host = mmap(NULL, page_size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                         MAP_SHARED, fd, 0);
+    uint8_t* guest = mmap((void*)(uintptr_t)guest_base, page_size,
+                          PROT_READ | PROT_WRITE | PROT_EXEC,
+                          MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
+    if (host == MAP_FAILED || guest == MAP_FAILED) {
+        if (host != MAP_FAILED) munmap(host, page_size);
+        if (guest != MAP_FAILED) munmap(guest, page_size);
+        close(fd);
+        return;
+    }
+
+    /* LEA/RIP, CALL/POP, and CALL -> [RSP] -> RET in one shared image. */
+    const uint8_t lea_code[] = {0x48, 0x8D, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3};
+    const uint8_t pop_code[] = {0xE8, 0x00, 0x00, 0x00, 0x00, 0x58, 0xC3};
+    const uint8_t stack_code[] = {
+        0xE8, 0x06, 0x00, 0x00, 0x00, 0xC3,
+        0x90, 0x90, 0x90, 0x90, 0x90,
+        0x48, 0x8B, 0x04, 0x24, 0xC3
+    };
+    memcpy(host + 0x00, lea_code, sizeof(lea_code));
+    memcpy(host + 0x20, pop_code, sizeof(pop_code));
+    memcpy(host + 0x40, stack_code, sizeof(stack_code));
+    if (lwk_address_space_register(guest_base, host, page_size,
+                                   LWK_REGION_PERM_READ | LWK_REGION_PERM_EXEC,
+                                   LWK_REGION_IMAGE_CODE, 0, NULL) == 0) {
+        typedef uintptr_t (*alias_fn)(void);
+        uintptr_t lea = ((alias_fn)(uintptr_t)(guest_base + 0x00))();
+        uintptr_t pop = ((alias_fn)(uintptr_t)(guest_base + 0x20))();
+        uintptr_t stack = ((alias_fn)(uintptr_t)(guest_base + 0x40))();
+        fprintf(stderr, "[TARGET_IMAGE_ALIAS] guest=0x%016" PRIX64
+                        " host=%p lea=0x%016" PRIXPTR
+                        " pop=0x%016" PRIXPTR
+                        " stack=0x%016" PRIXPTR
+                        " pass=%d\n", guest_base, (void*)host, lea, pop,
+                stack, lea == guest_base + 8 && pop == guest_base + 0x25 &&
+                stack == guest_base + 0x45);
+        lwk_address_space_unregister(guest_base);
+    }
+    munmap(guest, page_size);
+    munmap(host, page_size);
+    close(fd);
+#endif
+}
+
 /* ------------------------------------------------------------------------- */
 /* Small x86-64 decoder                                                       */
 /* ------------------------------------------------------------------------- */
@@ -2849,6 +2905,7 @@ int main(void) {
         exercise_target_guest_code_cpu();
         exercise_target_guest_image_cpu(&image);
         exercise_divergent_rip_relative_identity();
+        exercise_shared_image_alias_identity();
         if (exercise_guest_pool_memory() != 0) {
             log_mute(0);
             fprintf(stderr, "guest pool read/write probe failed\n");
