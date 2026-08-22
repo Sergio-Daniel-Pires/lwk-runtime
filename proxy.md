@@ -61,7 +61,7 @@ e2b80e8  probe de faults guest de memoria
  d2271ed test(e2e): log canonical KUSER translated faults
 ab4d584 feat(runtime): emulate provenance-observed KUSER compares
 dc803a2 test(e2e): export single-step jump logs for callstack collapse
-pending analyze(trace64): compare reconstructed historical calltree with native
+bd412ee analyze(trace64): compare reconstructed historical calltree with native
 ```
 
 Commits de documentacao posteriores registram os milestones no proprio
