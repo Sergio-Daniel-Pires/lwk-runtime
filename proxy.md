@@ -60,6 +60,7 @@ e2b80e8  probe de faults guest de memoria
 479f505 feat(runtime): track guest pointer escape lifecycle
  d2271ed test(e2e): log canonical KUSER translated faults
 ab4d584 feat(runtime): emulate provenance-observed KUSER compares
+pending test(e2e): export single-step jump logs for callstack collapse
 ```
 
 Commits de documentacao posteriores registram os milestones no proprio
@@ -191,6 +192,43 @@ offset 0x0270  RIP image+0x24d0d1c   39 08          cmp [rax],ecx
 O decoder de fault agora suporta tambem os reads de `CMP` e atualiza CF, PF,
 AF, ZF, SF e OF. Os runs atuais continuam sem `[KUSER_FAULT]`, mas a lacuna
 de instrucao observada no provenance historico foi eliminada.
+
+## Jump Logs E Comparacao De Runs
+
+O harness agora aceita:
+
+```text
+LWK_JUMP_LOG=/tmp/jumps-native.log
+```
+
+Durante o single-step, cada transferencia de controle observada e exportada
+no formato aceito por `collapse_jumps_callstack_v2.py`:
+
+```text
+Jump from <src> to <mnem> <target>
+  rax:... rdx:... rcx:... r8:... r9:... r10:... r11:...
+```
+
+Runs recentes:
+
+```text
+mode    steps_captured  raw jump lines  guest edges
+native  230255          720658          167
+hybrid  230255          816534          167
+strict  230255          819151          167
+```
+
+As linhas brutas incluem transfers para runtime/host, que naturalmente mudam
+entre processos. Filtrando source guest, mantendo targets guest ou registrador,
+a sequencia normalizada de `src,mnemonic,target` foi identica entre native,
+hybrid e strict. Isso confirma que a trajetoria guest observada ainda nao
+diverge.
+
+O colapso completo do native foi gerado com sucesso. O script v2 excedeu a
+memoria ao colapsar diretamente os logs hybrid/strict, que sao maiores por
+transfers host; a comparacao guest normalizada foi feita diretamente no raw
+output. Um output historico colapsado equivalente nao esta presente no
+workspace atual para uma comparacao automatica adicional.
 
 ## Imports E Code Map
 

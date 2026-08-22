@@ -397,6 +397,7 @@ static uint64_t g_zf_write_count = 0;
 static unsigned g_gate_count = 0;
 static uint64_t g_sequence = 0;
 static uint64_t g_p33_step = 0;
+static FILE* g_jump_log = NULL;
 static int g_invert_zf_at_gate = 0;
 static CMOV_GATE_OCCURRENCE* g_pending_gate = NULL;
 
@@ -1111,6 +1112,38 @@ static void record_control_transfer(uintptr_t from,
     }
 
     append_branch(event);
+    if (g_jump_log) {
+        const char* mnemonic = "jcc";
+        if (event.kind == BRANCH_DIRECT_CALL || event.kind == BRANCH_INDIRECT_CALL)
+            mnemonic = "call";
+        else if (event.kind == BRANCH_DIRECT_JMP || event.kind == BRANCH_INDIRECT_JMP)
+            mnemonic = "jmp";
+        else if (event.kind == BRANCH_RETURN)
+            mnemonic = "ret";
+
+        char operand[32];
+        snprintf(operand, sizeof(operand), "0x%016" PRIXPTR, to);
+        if (event.kind == BRANCH_INDIRECT_CALL || event.kind == BRANCH_INDIRECT_JMP) {
+            size_t p = prefix.length;
+            if (bytes[p] == 0xFF) {
+                uint8_t rex = p ? bytes[p - 1] : 0;
+                uint8_t modrm = bytes[p + 1];
+                if ((modrm >> 6) == 3) {
+                    unsigned reg = (modrm & 7) | ((rex & 1) ? 8 : 0);
+                    snprintf(operand, sizeof(operand), "%s", g_reg_names[reg & 15]);
+                }
+            }
+        }
+        fprintf(g_jump_log,
+                "Jump from %016" PRIXPTR " to %s %s"
+                " rax:%016" PRIX64 " rdx:%016" PRIX64
+                " rcx:%016" PRIX64 " r8:%016" PRIX64
+                " r9:%016" PRIX64 " r10:%016" PRIX64
+                " r11:%016" PRIX64 "\n",
+                from, mnemonic, operand, pre->gpr[0], pre->gpr[2],
+                pre->gpr[1], pre->gpr[8], pre->gpr[9], pre->gpr[10],
+                pre->gpr[11]);
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2525,6 +2558,7 @@ int main(void) {
     const char* trace_entry_offset_env = getenv("LWK_TRACE_ENTRY_OFFSET");
     const char* trace_raw_env = getenv("LWK_TRACE_RAW");
     const char* force_predicates_env = getenv("LWK_FORCE_ZERO_PREDICATES");
+    const char* jump_log_path = getenv("LWK_JUMP_LOG");
     int trace_from_entry = trace_from_entry_env && trace_from_entry_env[0] != '\0';
     g_trace_raw = trace_raw_env && trace_raw_env[0] != '\0';
     g_force_zero_predicates = force_predicates_env && force_predicates_env[0] != '\0';
@@ -2533,6 +2567,12 @@ int main(void) {
         g_trace_max_steps = strtoull(trace_max_steps_env, NULL, 0);
     if (trace_entry_offset_env && trace_entry_offset_env[0] != '\0')
         trace_entry_offset = strtoull(trace_entry_offset_env, NULL, 0);
+    if (jump_log_path && jump_log_path[0]) {
+        g_jump_log = fopen(jump_log_path, "w");
+        if (!g_jump_log) fprintf(stderr, "failed to open jump log %s: %s\n",
+                                 jump_log_path, strerror(errno));
+        else setvbuf(g_jump_log, NULL, _IOFBF, 1 << 20);
+    }
     fprintf(stderr, "trace_from_entry=%d trace_entry_offset=%" PRIu64
                     " trace_max_steps=%" PRIu64 " trace_raw=%d force_zero_predicates=%d\n",
             trace_from_entry, trace_entry_offset, g_trace_max_steps, g_trace_raw,
@@ -2693,6 +2733,10 @@ cleanup:
     /* The trace may leave TF set in the caller context.  Let the trap handler
      * clear it before entering ordinary libc/syscall cleanup code. */
     g_trace_active = 0;
+    if (g_jump_log) {
+        fclose(g_jump_log);
+        g_jump_log = NULL;
+    }
     cleanup_runtime(&old_segv, &old_trap);
     return exit_code;
 }
