@@ -519,7 +519,8 @@ invalid_execs=1
 Isso valida o caminho modelado, um `call` CPU-level por guest VA para
 `GUEST_CODE_STUB` e um `ret` real de `GUEST_CODE_IMAGE`, inclusive com bases
 divergentes. A alias executavel compartilhada foi validada separadamente; sua
-integracao no target completo ainda e pendente.
+integracao no target completo foi validada no full run (`guest RIPs=678955`,
+`host backing RIPs=0`).
 
 ## Fault Translation
 
