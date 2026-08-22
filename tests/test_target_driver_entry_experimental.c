@@ -395,6 +395,9 @@ static uint64_t g_reg_event_count = 0;
 static uint64_t g_branch_count = 0;
 static uint64_t g_return_addr_pushed = 0;
 static uint64_t g_return_addr_read = 0;
+static uint64_t g_executed_host_image_rips = 0;
+static uint64_t g_executed_guest_image_rips = 0;
+static uintptr_t g_host_image_base = 0;
 static uint64_t g_zf_write_count = 0;
 static unsigned g_gate_count = 0;
 static uint64_t g_sequence = 0;
@@ -1828,6 +1831,11 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
     GPR_SNAPSHOT current;
     snapshot_regs(raw, &current);
     capture_kuser_step(&current);
+    if (g_host_image_base && current.rip >= g_host_image_base &&
+        current.rip < g_host_image_base + (g_image_end - g_image_base))
+        ++g_executed_host_image_rips;
+    if (g_image_base && current.rip >= g_image_base && current.rip < g_image_end)
+        ++g_executed_guest_image_rips;
 
     uintptr_t rax_window_start = g_image_base + (uintptr_t)0x304BE00;
     uintptr_t rax_window_end = g_image_base + (uintptr_t)0x304BF20;
@@ -2567,6 +2575,9 @@ static void print_report(NTSTATUS status, int crashed) {
     fprintf(stderr, "return_address: pushed=%" PRIu64 " read=%" PRIu64
                     " compared=unknown arithmetic=unknown escaped=unknown\n",
             g_return_addr_pushed, g_return_addr_read);
+    fprintf(stderr, "image_execution: guest_alias_rips=%" PRIu64
+                    " host_backing_rips=%" PRIu64 "\n",
+            g_executed_guest_image_rips, g_executed_host_image_rips);
     fprintf(stderr, "forced_zero_predicates=%u\n", g_forced_zero_predicate_count);
     fprintf(stderr,
             "address_space: regions=%" PRIu64 " reads=%" PRIu64
@@ -2808,12 +2819,19 @@ int main(void) {
     }
     g_identity_report = audit;
 
-    g_image_base = (uintptr_t)image.base_address;
+    g_host_image_base = (uintptr_t)image.base_address;
+    g_image_base = (uintptr_t)image.executable_base;
     g_image_end = g_image_base + image.image_size;
     fprintf(stderr, "[IMAGE_BASES] guest_base=0x%016" PRIX64
                     " host_base=0x%016" PRIXPTR " divergent=%d\n",
-            image.guest_base, g_image_base,
-            image.guest_base != (uint64_t)g_image_base);
+            image.guest_base, g_host_image_base,
+            image.guest_base != (uint64_t)g_host_image_base);
+    fprintf(stderr, "[IMAGE_EXECUTION_BASE] executable=%p entry=%p alias=%d\n",
+            image.executable_base, image.entry_point, image.executable_alias);
+    fprintf(stderr, "[IMAGE_RELOCATION_IDENTITY] guest=0x%016" PRIX64
+                    " preferred=0x%016" PRIX64 " delta=%" PRId64 "\n",
+            image.guest_base, image.preferred_base,
+            (int64_t)(image.guest_base - image.preferred_base));
 
     if (TRACE_START_RVA >= image.image_size ||
         CANDIDATE_READ_RVA >= image.image_size) {
@@ -2852,7 +2870,7 @@ int main(void) {
         int patched_kuser = 0;
         if (lwk_address_mode() == LWK_ADDRESS_MODE_NATIVE) {
             patched_kuser = runtime_patch_kuser_shared_data_references(
-                    (void*)g_image_base, g_image_end - g_image_base);
+                    (void*)g_host_image_base, image.image_size);
         }
         if (patched_kuser < 0) {
             fprintf(stderr, "warning: KUSER reference patching failed\n");

@@ -12,7 +12,14 @@ int pe_apply_relocations(PE_IMAGE* image) {
     DOS_HEADER* dos = (DOS_HEADER*)base;
     NT_HEADERS64* nt = (NT_HEADERS64*)(base + dos->e_lfanew);
 
-    uint64_t delta = (uint64_t)base - nt->OptionalHeader.ImageBase;
+    uint64_t guest_base = image->guest_base
+        ? image->guest_base : (uint64_t)(uintptr_t)base;
+    int64_t signed_delta = (int64_t)(guest_base - nt->OptionalHeader.ImageBase);
+    uint64_t delta = (uint64_t)signed_delta;
+    LOG_INFO("PE relocation identity: guest=0x%lX preferred=0x%lX delta=%ld",
+             (unsigned long)guest_base,
+             (unsigned long)nt->OptionalHeader.ImageBase,
+             (long)signed_delta);
 
     if (delta == 0) {
         LOG_INFO("Delta é zero (carregado no ImageBase preferido). Pulando realocações.");
@@ -34,8 +41,8 @@ int pe_apply_relocations(PE_IMAGE* image) {
     uint8_t* reloc_base = base + reloc_dir.VirtualAddress;
     uint8_t* reloc_end  = reloc_base + reloc_dir.Size;
 
-    LOG_DEBUG("Aplicando realocações (Real: %p, Pref: 0x%lX, Delta: 0x%lX)...",
-              base, nt->OptionalHeader.ImageBase, delta);
+    LOG_DEBUG("Aplicando realocações (Host: %p, Guest: 0x%lX, Pref: 0x%lX, Delta: 0x%lX)...",
+              base, (unsigned long)guest_base, nt->OptionalHeader.ImageBase, delta);
 
     while (reloc_base < reloc_end) {
         IMAGE_BASE_RELOCATION* block = (IMAGE_BASE_RELOCATION*)reloc_base;

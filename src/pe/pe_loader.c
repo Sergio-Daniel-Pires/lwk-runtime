@@ -8,7 +8,11 @@
 #include <string.h>
 #ifndef _WIN32
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
 #endif
 #include "nt/platform/platform.h"
 
@@ -108,20 +112,57 @@ PE_IMAGE pe_load(const char* file_path) {
 
     // Test mode deliberately separates guest identity from executable backing.
     int force_divergent_base = getenv("LWK_FORCE_IMAGE_DIVERGENT_BASE") != NULL;
+    int executable_alias = getenv("LWK_IMAGE_EXEC_ALIAS") != NULL &&
+                           (lwk_address_mode_is_hybrid() || lwk_address_mode_is_strict());
     void* base = NULL;
-    if (!force_divergent_base) {
+    void* executable_base = NULL;
+#ifndef _WIN32
+    int shared_fd = -1;
+    if (executable_alias) {
+        shared_fd = (int)syscall(SYS_memfd_create, "lwk-pe-image", MFD_CLOEXEC);
+        if (shared_fd >= 0 && ftruncate(shared_fd, (off_t)img_size) == 0) {
+            base = mmap(NULL, img_size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                        MAP_SHARED, shared_fd, 0);
+            executable_base = mmap((void*)(uintptr_t)preferred_base, img_size,
+                                   PROT_READ | PROT_WRITE | PROT_EXEC,
+                                   MAP_SHARED | MAP_FIXED_NOREPLACE, shared_fd, 0);
+            if (base == MAP_FAILED || executable_base == MAP_FAILED ||
+                (uintptr_t)executable_base != preferred_base) {
+                if (base != MAP_FAILED && base) munmap(base, img_size);
+                if (executable_base != MAP_FAILED && executable_base)
+                    munmap(executable_base, img_size);
+                base = NULL;
+                executable_base = NULL;
+            }
+        }
+        if (shared_fd >= 0) close(shared_fd);
+        if (!base) {
+            LOG_ERROR("Failed to create shared guest IMAGE alias at 0x%lx",
+                      (unsigned long)preferred_base);
+            fclose(file);
+            return image;
+        }
+        LOG_INFO("IMAGE executable alias: host=%p guest=%p size=0x%X",
+                 base, executable_base, (unsigned)img_size);
+    }
+#endif
+
+    if (!executable_alias && !force_divergent_base) {
         base = lwk_vm_map((void*)(uintptr_t)preferred_base, img_size,
                           LWK_VM_PROT_RWX,
                           LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_FIXED_NOREPLACE);
     }
 
-    if (!base && !force_divergent_base) {
+    if (!executable_alias && !base && !force_divergent_base) {
         base = lwk_vm_map((void*)(uintptr_t)preferred_base, img_size,
                           LWK_VM_PROT_RWX,
                           LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_FIXED);
     }
 
-    if (base && (uintptr_t)base == preferred_base) {
+    if (executable_alias) {
+        image.fixed_base = 1;
+        image.executable_alias = 1;
+    } else if (base && (uintptr_t)base == preferred_base) {
         LOG_INFO("Loaded at preferred ImageBase 0x%lx (delta=0)", (unsigned long)preferred_base);
         image.fixed_base = 1;
     } else {
@@ -180,11 +221,13 @@ PE_IMAGE pe_load(const char* file_path) {
 
     image.base_address = base;
     image.host_backing = base;
+    image.executable_base = executable_base ? executable_base : base;
     image.preferred_base = preferred_base;
     image.guest_base = (lwk_address_mode_is_hybrid() || lwk_address_mode_is_strict())
         ? preferred_base : (uintptr_t)base;
     image.image_size = img_size;
-    image.entry_point = (uint8_t*)base + mnt->OptionalHeader.AddressOfEntryPoint;
+    image.entry_point = (uint8_t*)image.executable_base +
+                        mnt->OptionalHeader.AddressOfEntryPoint;
 
     SECTION_HEADER* loaded_sections = (SECTION_HEADER*)
         ((uint8_t*)mnt + sizeof(uint32_t) + sizeof(FILE_HEADER) +
@@ -192,8 +235,8 @@ PE_IMAGE pe_load(const char* file_path) {
     register_guest_image(&image, mnt, loaded_sections);
 
     // Make guest image bounds available globally (used by Windows crash capture)
-    g_bp_image_base = (uintptr_t)base;
-    g_bp_image_end  = (uintptr_t)base + img_size;
+    g_bp_image_base = (uintptr_t)image.executable_base;
+    g_bp_image_end  = (uintptr_t)image.executable_base + img_size;
 
     patch_security_cookie(base);
 

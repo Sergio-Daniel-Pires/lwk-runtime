@@ -209,10 +209,9 @@ enquanto `call rax` chega ao stub host correto.
         loads canonicos agora sao observados no target (`hits=1` cada).
    - [x] Registrar imports guest-stub como producers; o target valida dispatch
          modelado e `call` CPU-level por guest VA (`IAT CPU-level guest call/jmp=1`).
- - [ ] Implementar tradução/emulação do acesso sem reescrever o registrador
-       que contém a guest EA.
-- [ ] Traduzir fault EA para backing somente no acesso; nunca alterar o
-      registrador que contém a guest EA.
+  - [x] Implementar tradução/emulação sem reescrever o registrador que contém
+        a guest EA para o conjunto de instruções suportado pelo probe.
+  - [ ] Fazer instruções não suportadas falharem sem legacy rewrite em `strict`.
   - [x] Implementar execute map modelado para `GUEST_CODE_STUB` e validar
         `execs=1`, `modeled_dispatches=1` e `invalid_execs=1` no target.
   - [x] Observar `call` CPU-level para guest `strcmp` stub, redirecionar o RIP
@@ -222,13 +221,14 @@ enquanto `call rax` chega ao stub host correto.
         `hybrid/strict`).
   - [x] Validar `GUEST_CODE_IMAGE` quando guest e host bases divergirem;
         target completo preservou `3034` edges guest normalizados.
-  - [ ] Validar materializacao `RIP-relative` com bases divergentes.
+  - [x] Validar materializacao `RIP-relative` com bases divergentes via alias;
         Probe `lea rax,[rip+1]` reproduz `host_base+8` onde o guest espera
-        `guest_base+8`; falta definir/aplicar a fronteira de materializacao.
+        `guest_base+8` no caminho legado, enquanto o alias retorna `guest_base+8`.
   - [x] Validar alias executavel compartilhado em probe isolado:
         `LEA`, `CALL/POP` e `CALL -> [RSP] -> RET` preservam guest VA.
-  - [ ] Integrar alias executavel ao `DriverEntry` sem quebrar breakpoints,
-        trace RIP e relocations.
+  - [x] Integrar alias executavel ao `DriverEntry` sem quebrar breakpoints,
+        trace RIP e relocations (`LWK_IMAGE_EXEC_ALIAS=1`, guest RIPs e
+        `guest == preferred` relocation delta).
   - [x] Instrumentar contagem basica de pushes e reads de return address.
   - [ ] Detectar compare/arithmetic/escape de return address observado pelo
         codigo guest.
