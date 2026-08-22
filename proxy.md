@@ -337,10 +337,12 @@ image+0x24D0D1C  cmp [rax],ecx       hits=0
 ```
 
 Nenhum desses RIPs foi executado; portanto nao ha EA guest, registradores ou
-valor de memoria observado nesses pontos. O `KUSER` foi apenas
-produzido/escapado (`first_use=0`). Isso confirma que a lista anterior vinha de
-provenance de outros runs ou de correlacao estatico-historica, e nao do fluxo
-executado neste trace atual.
+valor de memoria observado nesses pontos. O mesmo teste, registro por registro,
+no `steps_full_trace.trace64` tambem encontrou zero ocorrencias para os cinco
+RIPs. O `KUSER` foi apenas produzido/escapado (`first_use=0`). Isso confirma
+que a lista anterior vinha de provenance de outros runs ou de correlacao
+estatico-historica, e nao de uma instrucao executada neste trace atual ou no
+baseline `trace64`.
 
 ### SGM E Terminal
 
