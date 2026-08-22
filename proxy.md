@@ -1,4 +1,4 @@
-# Fidelity Runtime Report
+d# Fidelity Runtime Report
 
 ## Objetivo
 
@@ -325,24 +325,19 @@ historico foi executado no run atual.
 
 ### KUSER Single-Step Points
 
-Os cinco RIPs da provenance foram capturados diretamente no single-step no
-trace completo. Resultado identico em `native`, `hybrid` e `strict`:
+O `steps_full.log` foi filtrado por `FFFFF780` e os acessos reais foram
+recalculados a partir dos operandos e registradores de cada `STEP`. Os dois
+RIPs KUSER dinamicos foram capturados diretamente no single-step atual, uma
+vez em cada modo:
 
 ```text
-image+0x63B433   mov r14,[r14]       hits=0
-image+0x181FB5E  cmp [rax],di        hits=0
-image+0x821CBA   mov r11d,[r10+rax]  hits=0
-image+0x821CCB   mov r10d,[rax]      hits=0
-image+0x24D0D1C  cmp [rax],ecx       hits=0
+image+0x2F7D0A4  mov r8,[rax+rcx]    EA=0xFFFFF78000000320  hits=1
+image+0x2F7D7F7  mov r9d,[r8]        EA=0xFFFFF78000000004  hits=1
 ```
 
-Nenhum desses RIPs foi executado; portanto nao ha EA guest, registradores ou
-valor de memoria observado nesses pontos. O mesmo teste, registro por registro,
-no `steps_full_trace.trace64` tambem encontrou zero ocorrencias para os cinco
-RIPs. O `KUSER` foi apenas produzido/escapado (`first_use=0`). Isso confirma
-que a lista anterior vinha de provenance de outros runs ou de correlacao
-estatico-historica, e nao de uma instrucao executada neste trace atual ou no
-baseline `trace64`.
+No baseline, os valores observados apos os loads foram `R8=0x75695CCC` e
+`R9D=0x0FA00000`, respectivamente. Os cinco offsets antigos eram uma
+correlacao de provenance nao dinamica e nao devem ser usados como pontos KUSER.
 
 ### SGM E Terminal
 

@@ -498,11 +498,8 @@ typedef struct _KUSER_STEP_POINT {
 } KUSER_STEP_POINT;
 
 static KUSER_STEP_POINT g_kuser_step_points[] = {
-    {0x63B433,  "mov r14,[r14]",     0, 0, 0, 0, 0},
-    {0x181FB5E, "cmp [rax],di",      0, 0, 0, 0, 0},
-    {0x821CBA,  "mov r11d,[r10+rax]",0, 0, 0, 0, 0},
-    {0x821CCB,  "mov r10d,[rax]",    0, 0, 0, 0, 0},
-    {0x24D0D1C, "cmp [rax],ecx",     0, 0, 0, 0, 0},
+    {0x2F7D0A4, "mov r8,[rax+rcx]", 0, 0, 0, 0, 0},
+    {0x2F7D7F7, "mov r9d,[r8]",     0, 0, 0, 0, 0},
 };
 
 static const uintptr_t g_predicate_slot_offsets[7] = {
@@ -523,9 +520,8 @@ static void capture_kuser_step(const GPR_SNAPSHOT* regs) {
         if (offset != point->offset) continue;
 
         uint64_t ea = 0;
-        if (i == 0) ea = regs->gpr[14];
-        else if (i == 2) ea = regs->gpr[10] + regs->gpr[0];
-        else ea = regs->gpr[0];
+        if (i == 0) ea = regs->gpr[0] + regs->gpr[1];
+        else ea = regs->gpr[8];
         point->hits++;
         point->last_ea = ea;
         point->last_rax = regs->gpr[0];
