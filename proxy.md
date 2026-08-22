@@ -33,6 +33,8 @@ TARGET_KUSER_FIDELITY_EXERCISED      PASS (2 dynamic canonical loads)
 TARGET_CODE_MAP_DISPATCH_EXERCISED   PASS (GUEST_CODE_STUB modeled dispatch)
 TARGET_GUEST_CODE_STUB_CPU_EXEC      PASS (guest strcmp -> host target)
 TARGET_IAT_INVOCATION                PENDING (full target iat_reads=0)
+IMPORT_SEED_SNAPSHOT                 PASS (85 guest-visible static IAT seeds)
+IMAGE_EXTERNAL_CONTROL_CENSUS        PASS (unknown guest exits=0)
 TARGET_GUEST_CODE_IMAGE_EXEC         PASS (IMAGE_CODE ret + map lookup)
 TARGET_GUEST_CODE_IMAGE_DIVERGENT_BASE PASS
 IMAGE_ALIAS_IDENTITY_PROBE            PASS (LEA/CALL-POP/CALL-RSP-RET)
@@ -276,6 +278,27 @@ trace completo. Em `hybrid/strict`, o decoder suportado contou
 `reads=75840`, `writes=59683`, `external_reads=0` e `external_writes=0`.
 Accessos `GS`/KPCR modelados e stack sao classificados separadamente; isso nao
 afirma cobertura de todos os opcodes x86 ainda nao suportados pelo decoder.
+
+### Seeds de imports e saídas de controle
+
+Antes do primeiro breakpoint do `DriverEntry`, o harness exporta os imports
+resolvidos em formato guest-visible. Com `LWK_IMPORT_SEEDS_TSV=PATH`, o mesmo
+snapshot e salvo em TSV com `slot_guest`, `slot_rva`, `target_guest` e
+`host_target`. O run atual produziu `85` seeds `STATIC_IAT`.
+
+O census do single-step filtrando sources dentro da IMAGE guest encontrou:
+
+```text
+guest control transfers = 3034
+exact import-target controls = 0
+unknown external CALL/JMP = 0
+full DriverEntry iat_reads_total = 0
+```
+
+Assim, a chamada CPU-level de `strcmp` continua sendo um probe dedicado, nao
+uma invocacao da IAT pelo caminho real do `DriverEntry`. Provenance de valores
+de imports copiados para LUT/cache ou usados como dados ainda requer o scan
+de todos os registradores e loads, nao apenas dos control transfers.
 
 ### Provenance Antiga Depreciada
 

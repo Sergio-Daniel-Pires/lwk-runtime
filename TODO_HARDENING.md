@@ -242,6 +242,11 @@ enquanto `call rax` chega ao stub host correto.
   - [x] Auditar reads/writes por single-step no conjunto de opcodes suportado;
         full target registrou `external_reads=0` e `external_writes=0` nos
         dois modos com alias.
+  - [x] Exportar snapshot pre-`DriverEntry` dos `85` seeds guest-visible da
+        IAT e fazer census de saídas IMAGE->non-IMAGE; nenhum `CALL/JMP` guest
+        externo foi observado no full trace.
+  - [ ] Propagar seeds de imports por cópias, LUT/cache, aritmetica e dados até
+        usos DATA/CONTROL.
   - [ ] Completar cobertura do auditor para opcodes de memoria ainda fora do
         decoder suportado.
   - [x] Bloquear o redirect KUSER legado em `hybrid/strict`; os faults canonicos

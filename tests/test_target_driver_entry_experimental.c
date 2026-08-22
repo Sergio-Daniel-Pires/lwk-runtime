@@ -590,6 +590,33 @@ static void exercise_target_guest_code_map(void) {
             guest_target, host_target, invalid_target);
 }
 
+static void print_import_seed_snapshot(const PE_IMAGE* image) {
+    if (!image) return;
+    const char* tsv_path = getenv("LWK_IMPORT_SEEDS_TSV");
+    FILE* tsv = tsv_path && tsv_path[0] ? fopen(tsv_path, "w") : NULL;
+    fprintf(stderr, "=== IMPORT SEEDS AT DRIVERENTRY ===\n");
+    fprintf(stderr, "id\tkind\tmodule\tsymbol\tslot_guest\tslot_rva\t"
+                    "target_guest\thost_target\n");
+    if (tsv) fprintf(tsv, "id\tkind\tmodule\tsymbol\tslot_guest\tslot_rva\t"
+                         "target_guest\thost_target\n");
+    for (int i = 0; i < g_identity_report.PointerIdentityCount; ++i) {
+        const IMPORT_POINTER_IDENTITY* item = &g_identity_report.PointerIdentities[i];
+        uint64_t slot_guest = image->guest_base + item->IatRva;
+        const char* id = "STATIC_IAT";
+        fprintf(stderr, "IMP-%03d\t%s\t%s\t%s\t0x%016" PRIX64
+                        "\t0x%08lX\t0x%016" PRIXPTR "\t0x%016" PRIXPTR "\n",
+                i + 1, id, item->DllName, item->SymbolName, slot_guest,
+                (unsigned long)item->IatRva, item->VisibleValue,
+                item->HostTarget);
+        if (tsv) fprintf(tsv, "IMP-%03d\t%s\t%s\t%s\t0x%016" PRIX64
+                         "\t0x%08lX\t0x%016" PRIXPTR "\t0x%016" PRIXPTR "\n",
+                         i + 1, id, item->DllName, item->SymbolName, slot_guest,
+                         (unsigned long)item->IatRva, item->VisibleValue,
+                         item->HostTarget);
+    }
+    if (tsv) fclose(tsv);
+}
+
 static void exercise_target_guest_code_cpu(void) {
     if (!lwk_import_guest_lazy_enabled()) return;
 
@@ -3216,6 +3243,7 @@ int main(void) {
                     " preferred=0x%016" PRIX64 " delta=%" PRId64 "\n",
             image.guest_base, image.preferred_base,
             (int64_t)(image.guest_base - image.preferred_base));
+    print_import_seed_snapshot(&image);
 
     if (TRACE_START_RVA >= image.image_size ||
         CANDIDATE_READ_RVA >= image.image_size) {
