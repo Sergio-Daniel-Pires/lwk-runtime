@@ -257,6 +257,8 @@ enquanto `call rax` chega ao stub host correto.
          dados; full target teve `594` valores guest e `0` host.
    - [ ] Classificar compare/arithmetic/escape de return address além da leitura.
 - [ ] Diferenciar `GUEST_ACCESS_VIOLATION` de `GUEST_EXEC_FAULT`.
+ - [x] Classificar faults observados como guest read/write/exec/unknown;
+       permission-negative tests para cada region continuam pendentes.
 - [ ] Para target inexistente, falhar com guest RIP/EA preservados; nao criar
       dynamic region silenciosa.
 - [ ] Integrar SEH/VEH quando aplicavel e fallback diagnostico no Linux.

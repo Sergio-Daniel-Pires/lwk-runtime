@@ -417,6 +417,10 @@ static unsigned g_single_step_external_log_count = 0;
 static uint64_t g_unsupported_faults_seen = 0;
 static uint64_t g_unsupported_faults_fail_closed = 0;
 static int g_strict_negative_test_pass = 0;
+static uint64_t g_guest_read_faults = 0;
+static uint64_t g_guest_write_faults = 0;
+static uint64_t g_guest_exec_faults = 0;
+static uint64_t g_guest_unknown_faults = 0;
 static uintptr_t g_host_image_base = 0;
 static uintptr_t g_driver_object_host = 0;
 static uintptr_t g_registry_path_host = 0;
@@ -2301,6 +2305,24 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
 static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) {
     ucontext_t* ctx = (ucontext_t*)context_ptr;
 
+    if (info && ctx) {
+        uint64_t fault = (uint64_t)(uintptr_t)info->si_addr;
+        const LwkGuestRegion* region = lwk_address_space_lookup_guest(fault);
+        if (region) {
+            if ((uintptr_t)info->si_addr ==
+                (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP]) {
+                ++g_guest_exec_faults;
+            } else if (ctx->uc_mcontext.gregs[REG_ERR] & 0x2) {
+                ++g_guest_write_faults;
+            } else {
+                ++g_guest_read_faults;
+            }
+        } else if ((uintptr_t)info->si_addr !=
+                   (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP]) {
+            ++g_guest_unknown_faults;
+        }
+    }
+
     if (redirect_kuser_fault(info, ctx)) return;
     if (redirect_legacy_image_fault(info, ctx)) return;
     if (info && ctx && (uintptr_t)info->si_addr ==
@@ -3065,6 +3087,10 @@ static void print_report(NTSTATUS status, int crashed) {
     fprintf(stderr, "strict_unsupported_faults: seen=%" PRIu64
                     " fail_closed=%" PRIu64 "\n",
             g_unsupported_faults_seen, g_unsupported_faults_fail_closed);
+    fprintf(stderr, "guest_faults: read=%" PRIu64 " write=%" PRIu64
+                    " exec=%" PRIu64 " unknown_access=%" PRIu64 "\n",
+            g_guest_read_faults, g_guest_write_faults,
+            g_guest_exec_faults, g_guest_unknown_faults);
     fprintf(stderr, "forced_zero_predicates=%u\n", g_forced_zero_predicate_count);
     fprintf(stderr,
             "address_space: regions=%" PRIu64 " reads=%" PRIu64
