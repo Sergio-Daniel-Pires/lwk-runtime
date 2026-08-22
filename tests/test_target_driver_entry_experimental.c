@@ -1319,10 +1319,38 @@ static void fault_reg_store(greg_t* regs, unsigned index, uint64_t value,
     else *slot = (*slot & ~UINT64_C(0xFF)) | (value & 0xFF);
 }
 
+static uint64_t fault_width_mask(unsigned width) {
+    return width == 8 ? UINT64_MAX : ((UINT64_C(1) << (width * 8)) - 1);
+}
+
+static unsigned fault_parity8(uint8_t value) {
+    unsigned ones = 0;
+    for (unsigned i = 0; i < 8; ++i) ones += (value >> i) & 1;
+    return (ones & 1) == 0;
+}
+
+static void fault_set_sub_flags(greg_t* regs, uint64_t left, uint64_t right,
+                                unsigned width) {
+    uint64_t mask = fault_width_mask(width);
+    uint64_t result = (left - right) & mask;
+    uint64_t sign = UINT64_C(1) << (width * 8 - 1);
+    uint64_t flags = (uint64_t)regs[REG_EFL];
+    flags &= ~(UINT64_C(0x8D5)); /* CF,PF,AF,ZF,SF,OF */
+    if (left < right) flags |= UINT64_C(0x001);
+    if (fault_parity8((uint8_t)result) == 0) flags |= UINT64_C(0x004);
+    if (((left ^ right ^ result) & UINT64_C(0x10)) != 0) flags |= UINT64_C(0x010);
+    if (result == 0) flags |= UINT64_C(0x040);
+    if (result & sign) flags |= UINT64_C(0x080);
+    if (((left ^ right) & (left ^ result) & sign) != 0) flags |= UINT64_C(0x800);
+    regs[REG_EFL] = (greg_t)flags;
+}
+
 static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
     greg_t* regs = ctx->uc_mcontext.gregs;
     const uint8_t* code = (const uint8_t*)(uintptr_t)regs[REG_RIP];
     size_t off = 0;
+    int operand16 = 0;
+    if (code[off] == 0x66) { operand16 = 1; off++; }
     uint8_t rex = 0;
     if ((code[off] & 0xF0) == 0x40) rex = code[off++];
     uint8_t opcode = code[off++];
@@ -1330,7 +1358,8 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
     int two_byte = opcode == 0x0F;
     if (two_byte) opcode2 = code[off++];
 
-    int is_load = opcode == 0x8B || (two_byte &&
+    int is_compare = opcode == 0x39 || opcode == 0x3B;
+    int is_load = opcode == 0x8B || is_compare || (two_byte &&
         (opcode2 == 0xB6 || opcode2 == 0xB7 || opcode2 == 0xBE || opcode2 == 0xBF));
     int is_store = opcode == 0x89 || opcode == 0xC6 || opcode == 0xC7;
     if (!is_load && !is_store) return 0;
@@ -1368,10 +1397,11 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
     if (mod == 2) { int32_t disp; memcpy(&disp, code + off, sizeof(disp)); off += sizeof(disp); ea += disp; }
     if ((uintptr_t)info->si_addr != (uintptr_t)ea) return 0;
 
-    unsigned width = 8;
+    unsigned width = operand16 ? 2 : 8;
     if (two_byte) width = (opcode2 == 0xB6 || opcode2 == 0xBE) ? 1 : 2;
     else if (opcode == 0xC6) width = 1;
-    else if (!(rex & 8)) width = 4;
+    else if (is_compare || opcode == 0x8B || opcode == 0x89)
+        width = (rex & 8) ? 8 : (operand16 ? 2 : 4);
     guest_ptr_result_t translation = runtime_guest_to_host(ea, width,
         is_store ? GUEST_ACCESS_WRITE : GUEST_ACCESS_READ);
     void* host = translation.host_ptr;
@@ -1389,7 +1419,13 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
     }
 
     uint64_t value = 0;
-    if (is_store) {
+    if (is_compare) {
+        memcpy(&value, host, width);
+        uint64_t reg_value = fault_reg_value(regs, reg) & fault_width_mask(width);
+        uint64_t left = opcode == 0x39 ? value : reg_value;
+        uint64_t right = opcode == 0x39 ? reg_value : value;
+        fault_set_sub_flags(regs, left, right, width);
+    } else if (is_store) {
         if (opcode == 0xC6 || opcode == 0xC7) {
             memcpy(&value, code + off, width); off += width;
         } else {

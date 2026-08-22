@@ -58,7 +58,8 @@ e2b80e8  probe de faults guest de memoria
 1905c75  producer/first-use de import guest stubs
 6777143 feat(runtime): preserve guest registers across translated memory faults
 479f505 feat(runtime): track guest pointer escape lifecycle
-d2271ed test(e2e): log canonical KUSER translated faults
+ d2271ed test(e2e): log canonical KUSER translated faults
+pending feat(runtime): emulate provenance-observed KUSER compares
 ```
 
 Commits de documentacao posteriores registram os milestones no proprio
@@ -168,6 +169,28 @@ dereference KUSER nessa janela. O harness legado registrava `[KUSER_READ]`
 quando o redirect antigo era acionado; o caminho atual agora emite
 `[KUSER_FAULT]` com RIP, access, width, guest EA, host EA e source register
 quando uma fault canonica realmente ocorrer.
+
+### Provenance Historico Do KUSER
+
+Os logs historicos `status_prov_baseline.log`/`status_audit_probe.log` provam
+que o target ja atravessou KUSER em runs anteriores. Correlacao com o
+disassembly:
+
+```text
+offset 0x0014  RIP image+0x63b433   4d 8b 36       mov r14,[r14]
+offset 0x0030  RIP image+0x181fb5e   66 39 38       cmp [rax],di
+offset 0x0032  RIP image+0x181fb5e   66 39 38       cmp [rax],di
+offset 0x0034  RIP image+0x181fb5e   66 39 38       cmp [rax],di
+offset 0x0036  RIP image+0x181fb5e   66 39 38       cmp [rax],di
+offset 0x0038  RIP image+0x181fb5e   66 39 38       cmp [rax],di
+offset 0x026c  RIP image+0x821cba    45 8b 1c 02    mov r11d,[r10+rax]
+offset 0x0260  RIP image+0x821ccb   44 8b 10       mov r10d,[rax]
+offset 0x0270  RIP image+0x24d0d1c   39 08          cmp [rax],ecx
+```
+
+O decoder de fault agora suporta tambem os reads de `CMP` e atualiza CF, PF,
+AF, ZF, SF e OF. Os runs atuais continuam sem `[KUSER_FAULT]`, mas a lacuna
+de instrucao observada no provenance historico foi eliminada.
 
 ## Imports E Code Map
 

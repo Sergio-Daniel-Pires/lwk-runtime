@@ -195,6 +195,8 @@ enquanto `call rax` chega ao stub host correto.
        guest; KUSER/imports escapam no target, mas ainda sem dereference.
  - [x] Adicionar log de fault KUSER com guest EA, host EA, RIP, width e acesso;
        o run atual nao gerou fault KUSER, apenas escape para registrador.
+ - [x] Correlacionar provenance historico KUSER com disassembly e suportar
+       reads de `CMP` no decoder de fault, incluindo flags aritmeticas.
  - [x] Registrar producer, guest/backing e primeiro uso das pointers guest
        para diagnosticar escapes que ainda não chegam ao target.
  - [x] Desativar patch de referências KUSER em `hybrid/strict`; uso real da
