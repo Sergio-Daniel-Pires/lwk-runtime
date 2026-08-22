@@ -31,7 +31,7 @@ TARGET_POINTER_ESCAPE_OBSERVED       PASS (register state)
 TARGET_MEMORY_FIDELITY_EXERCISED     PASS (hybrid/strict KUSER + pool)
 TARGET_KUSER_FIDELITY_EXERCISED      PASS (2 dynamic canonical loads)
 TARGET_CODE_MAP_DISPATCH_EXERCISED   PASS (GUEST_CODE_STUB modeled dispatch)
-TARGET_GUEST_CODE_STUB_CPU_EXEC      PENDING
+TARGET_GUEST_CODE_STUB_CPU_EXEC      PASS (guest strcmp -> host target)
 TARGET_GUEST_CODE_IMAGE_EXEC         PENDING
 TARGET_CODE_FIDELITY_EXERCISED       PENDING
 OBJECT_BUFFER_IDENTITY               PENDING
@@ -390,14 +390,16 @@ O target agora exercita o lookup/dispatch do primeiro `GUEST_CODE_STUB` em
 `hybrid/strict`:
 
 ```text
-guest_va=0xFFFFF80010000100
-execs=1
-modeled_dispatches=1
+guest_map_lookup=0xFFFFF80010000100
+cpu_guest_call=0xFFFFF80010000A00 -> host strcmp
+cpu_result=1
+execs=3
+modeled_dispatches=3
 invalid_execs=1
 ```
 
-Isso valida o caminho de code map modelado, mas ainda nao prova uma instrucao
-guest `call/jmp` executada pela CPU nem cobre `GUEST_CODE_IMAGE`.
+Isso valida o caminho modelado e um `call` CPU-level por guest VA para
+`GUEST_CODE_STUB`; ainda nao cobre `GUEST_CODE_IMAGE`.
 
 ## Fault Translation
 
@@ -426,10 +428,10 @@ antes da promocao de fidelity completa.
 3. O probe de pool manteve `raw_reads=0` e `raw_writes=0`.
 4. O target continua terminando com `D4494E49` mesmo com os dois loads KUSER
    canonicos traduzidos em `hybrid/strict`.
-5. KUSER tem first-use dinamico confirmado; imports ainda nao tem
-   `call/jmp` CPU-level por guest VA.
-6. O code map unitario incrementa execute/dispatch metrics corretamente, mas
-   isso ainda e dispatch modelado, nao execucao guest `call/jmp`.
+5. KUSER tem first-use dinamico confirmado; `GUEST_CODE_STUB` agora tem
+   `call` CPU-level confirmado, mas `GUEST_CODE_IMAGE` continua pendente.
+6. O code map incrementa execute/dispatch metrics e redireciona o RIP guest
+   para o host target modelado sem alterar o retorno.
 7. `iat_reads_total=0` e lacuna do harness; o teste dedicado fez 85 leituras.
 8. O lifecycle agora distingue `PRODUCED`, `ESCAPED`, `FIRST_USE` e
    `RELEASED`; adicionar regioes sem first-use aumentaria estrutura, nao evidencia de

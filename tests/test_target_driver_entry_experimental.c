@@ -550,6 +550,28 @@ static void exercise_target_guest_code_map(void) {
             guest_target, host_target, invalid_target);
 }
 
+static void exercise_target_guest_code_cpu(void) {
+    if (!lwk_import_guest_lazy_enabled()) return;
+
+    for (int i = 0; i < g_identity_report.PointerIdentityCount; ++i) {
+        const IMPORT_POINTER_IDENTITY* item = &g_identity_report.PointerIdentities[i];
+        if (strcmp(item->SymbolName, "strcmp") != 0) continue;
+
+        typedef int (*guest_strcmp_fn)(const char*, const char*);
+        guest_strcmp_fn guest_strcmp = (guest_strcmp_fn)item->VisibleValue;
+        fprintf(stderr, "[TARGET_GUEST_CODE_CPU_BEGIN] guest_va=0x%016" PRIXPTR
+                        " mapped_host=%p\n", item->VisibleValue,
+                lwk_import_host_target(item->VisibleValue));
+        int result = guest_strcmp("lwk-guest-code", "lwk-guest-code");
+        fprintf(stderr,
+                "[TARGET_GUEST_CODE_CPU] guest_va=0x%016" PRIXPTR
+                " result=%d\n", item->VisibleValue, result);
+        return;
+    }
+
+    fprintf(stderr, "[TARGET_GUEST_CODE_CPU] strcmp import not found\n");
+}
+
 /* ------------------------------------------------------------------------- */
 /* Small x86-64 decoder                                                       */
 /* ------------------------------------------------------------------------- */
@@ -1779,13 +1801,10 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
 
     if (redirect_kuser_fault(info, ctx)) return;
     if (redirect_legacy_image_fault(info, ctx)) return;
-    if (emulate_guest_memory_fault(info, ctx)) return;
-    if (redirect_guest_pointer_fault(info, ctx)) {
-        lwk_address_space_record_register_rewrite_fallback();
-        return;
-    }
     if (info && ctx && (uintptr_t)info->si_addr ==
                        (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP]) {
+        fprintf(stderr, "[GUEST_API_FAULT] guest_va=0x%lX\n",
+                (unsigned long)(uintptr_t)info->si_addr);
         void* host_target = lwk_import_host_target((uintptr_t)info->si_addr);
         if (host_target) {
             fprintf(stderr, "[GUEST_API_EXEC] guest_va=0x%lX host_target=%p\n",
@@ -1793,6 +1812,13 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
             ctx->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)host_target;
             return;
         }
+        fprintf(stderr, "[GUEST_API_UNMAPPED] guest_va=0x%lX\n",
+                (unsigned long)(uintptr_t)info->si_addr);
+    }
+    if (emulate_guest_memory_fault(info, ctx)) return;
+    if (redirect_guest_pointer_fault(info, ctx)) {
+        lwk_address_space_record_register_rewrite_fallback();
+        return;
     }
 
     g_crash.signal_number = signal_number;
@@ -2751,6 +2777,7 @@ int main(void) {
 
     if (sigsetjmp(g_crash_jump, 1) == 0) {
         log_mute(1);
+        exercise_target_guest_code_cpu();
         if (exercise_guest_pool_memory() != 0) {
             log_mute(0);
             fprintf(stderr, "guest pool read/write probe failed\n");
