@@ -59,7 +59,7 @@ e2b80e8  probe de faults guest de memoria
 6777143 feat(runtime): preserve guest registers across translated memory faults
 479f505 feat(runtime): track guest pointer escape lifecycle
  d2271ed test(e2e): log canonical KUSER translated faults
-pending feat(runtime): emulate provenance-observed KUSER compares
+ab4d584 feat(runtime): emulate provenance-observed KUSER compares
 ```
 
 Commits de documentacao posteriores registram os milestones no proprio
