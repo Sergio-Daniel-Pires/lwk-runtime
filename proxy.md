@@ -62,6 +62,7 @@ e2b80e8  probe de faults guest de memoria
 ab4d584 feat(runtime): emulate provenance-observed KUSER compares
 dc803a2 test(e2e): export single-step jump logs for callstack collapse
 bd412ee analyze(trace64): compare reconstructed historical calltree with native
+pending analyze(trace64): align actual-next-RIP edge sequences and landmarks
 ```
 
 Commits de documentacao posteriores registram os milestones no proprio
@@ -271,24 +272,45 @@ image+0x2E817C4 -> image+0x2E817D4
 image+0x2E8171F -> image+0x2E81734
 ```
 
-Comparacao de edges guest normalizados (`src,mnemonic,target`), usando o
-native atual colapsado e o trace historico:
+Comparacao de edges guest normalizados (`src,mnemonic,actual_next_rip`), usando
+o native atual colapsado e o trace historico. Para JCC foi usado o destino
+real observado no proximo RIP, e nao o branch target estatico:
 
 ```text
 historical unique guest edges=518
 native unique guest edges=151
 common normalized edges=135
-historical-only edges=383
-native-only edges=16
+static-target comparison (invalid for JCC): historical-only=383,
+native-only=16; these numbers are superseded by actual-next-RIP alignment.
 ```
 
-Conclusao: o run atual nao esta apenas deixando de chegar aos loads KUSER;
-ele diverge antes, no root/control-flow path. Os RIPs historicos KUSER
-(`image+0x63b433`, `image+0x821cba`, `image+0x821ccb`,
-`image+0x181fb5e`, `image+0x24d0d1c`) nao aparecem no calltree native atual.
-O proximo diagnostico deve comparar o primeiro edge divergente entre o root
-historico `image+0x2CBE13C` e o root atual `image+0x2E8129F`, antes de tentar
-forcar KUSER.
+Essa primeira comparacao estava incorreta para JCC porque usava o target
+estatico. Com `actual_next_rip`, o alinhamento correto e:
+
+```text
+historical guest control edges = 3034
+native guest control edges     = 172
+native sequence exact slice    = historical[2862:3034]
+prefix mismatches inside slice = 0
+```
+
+Portanto nao existe divergencia entre os 172 edges observados no native e o
+historico. O run atual inicia diretamente num suffix avancado do trace
+historico; o historico e mais completo, pois contem os 2862 edges anteriores.
+
+### SGM E Terminal
+
+- SGM1 caller `image+0x2D444D0` nao aparece no run atual; ele esta antes do
+  inicio da janela atual.
+- SGM2 caller `image+0x2D2B075 -> image+0x2E7CE6F` aparece nos tres modos,
+  com `RAX=RDX=0xD4494E49`.
+- O terminal conhecido `image+0x2D5A490` continua fora do trace; o run atual
+  chega a `image+0x2D5A47D`, mas nao ao terminal final.
+
+Conclusao: o atual nao diverge dentro do suffix comparavel. Ele e uma janela
+mais avancada/curta do mesmo fluxo historico, nao uma execucao que cobre o
+prefixo que leva aos loads KUSER. Os RIPs historicos KUSER continuam fora da
+janela atual, antes ou em outro segmento do trace.
 
 ## Imports E Code Map
 
