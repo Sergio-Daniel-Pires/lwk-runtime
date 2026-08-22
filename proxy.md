@@ -58,7 +58,7 @@ e2b80e8  probe de faults guest de memoria
 1905c75  producer/first-use de import guest stubs
 6777143 feat(runtime): preserve guest registers across translated memory faults
 479f505 feat(runtime): track guest pointer escape lifecycle
-pending test(e2e): log canonical KUSER translated faults
+d2271ed test(e2e): log canonical KUSER translated faults
 ```
 
 Commits de documentacao posteriores registram os milestones no proprio
