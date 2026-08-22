@@ -323,6 +323,25 @@ projecao de edges. Isso nao prova igualdade de cada instrucao, registradores,
 memoria ou operandos; portanto ainda nao prova que um dereference KUSER
 historico foi executado no run atual.
 
+### KUSER Single-Step Points
+
+Os cinco RIPs da provenance foram capturados diretamente no single-step no
+trace completo. Resultado identico em `native`, `hybrid` e `strict`:
+
+```text
+image+0x63B433   mov r14,[r14]       hits=0
+image+0x181FB5E  cmp [rax],di        hits=0
+image+0x821CBA   mov r11d,[r10+rax]  hits=0
+image+0x821CCB   mov r10d,[rax]      hits=0
+image+0x24D0D1C  cmp [rax],ecx       hits=0
+```
+
+Nenhum desses RIPs foi executado; portanto nao ha EA guest, registradores ou
+valor de memoria observado nesses pontos. O `KUSER` foi apenas
+produzido/escapado (`first_use=0`). Isso confirma que a lista anterior vinha de
+provenance de outros runs ou de correlacao estatico-historica, e nao do fluxo
+executado neste trace atual.
+
 ### SGM E Terminal
 
 - SGM1 caller `image+0x2D444D0` nao aparece no run atual; ele esta antes do

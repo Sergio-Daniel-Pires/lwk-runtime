@@ -487,6 +487,24 @@ static uint8_t g_raw_predicate_slots[64][7];
 static uint8_t g_raw_after_predicate_slots[1024][7];
 static void* g_gs_page = NULL;
 
+typedef struct _KUSER_STEP_POINT {
+    uintptr_t offset;
+    const char* name;
+    unsigned hits;
+    uint64_t last_ea;
+    uint64_t last_rax;
+    uint64_t last_r10;
+    uint64_t last_r14;
+} KUSER_STEP_POINT;
+
+static KUSER_STEP_POINT g_kuser_step_points[] = {
+    {0x63B433,  "mov r14,[r14]",     0, 0, 0, 0, 0},
+    {0x181FB5E, "cmp [rax],di",      0, 0, 0, 0, 0},
+    {0x821CBA,  "mov r11d,[r10+rax]",0, 0, 0, 0, 0},
+    {0x821CCB,  "mov r10d,[rax]",    0, 0, 0, 0, 0},
+    {0x24D0D1C, "cmp [rax],ecx",     0, 0, 0, 0, 0},
+};
+
 static const uintptr_t g_predicate_slot_offsets[7] = {
     0x30, 0x18, 0x10, 0x1C8, 0xA0, 0x170, 0xC8
 };
@@ -496,6 +514,30 @@ static void capture_raw_predicate_slots(const GPR_SNAPSHOT* regs,
     uintptr_t rsp = (uintptr_t)regs->gpr[4];
     for (unsigned i = 0; i < 7; ++i)
         slots[i] = *(volatile uint8_t*)(rsp + g_predicate_slot_offsets[i]);
+}
+
+static void capture_kuser_step(const GPR_SNAPSHOT* regs) {
+    uintptr_t offset = regs->rip - g_image_base;
+    for (unsigned i = 0; i < sizeof(g_kuser_step_points) / sizeof(g_kuser_step_points[0]); ++i) {
+        KUSER_STEP_POINT* point = &g_kuser_step_points[i];
+        if (offset != point->offset) continue;
+
+        uint64_t ea = 0;
+        if (i == 0) ea = regs->gpr[14];
+        else if (i == 2) ea = regs->gpr[10] + regs->gpr[0];
+        else ea = regs->gpr[0];
+        point->hits++;
+        point->last_ea = ea;
+        point->last_rax = regs->gpr[0];
+        point->last_r10 = regs->gpr[10];
+        point->last_r14 = regs->gpr[14];
+        fprintf(stderr,
+                "[KUSER_STEP] rip=image+0x%lX ins=%s hit=%u guest_ea=0x%016" PRIX64
+                " RAX=0x%016" PRIX64 " R10=0x%016" PRIX64
+                " R14=0x%016" PRIX64 "\n",
+                (unsigned long)point->offset, point->name, point->hits,
+                point->last_ea, point->last_rax, point->last_r10, point->last_r14);
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1139,10 +1181,11 @@ static void record_control_transfer(uintptr_t from,
                 " rax:%016" PRIX64 " rdx:%016" PRIX64
                 " rcx:%016" PRIX64 " r8:%016" PRIX64
                 " r9:%016" PRIX64 " r10:%016" PRIX64
-                " r11:%016" PRIX64 "\n",
+                " r11:%016" PRIX64 " rflags:%016" PRIX64
+                " pf:%u\n",
                 from, mnemonic, operand, pre->gpr[0], pre->gpr[2],
                 pre->gpr[1], pre->gpr[8], pre->gpr[9], pre->gpr[10],
-                pre->gpr[11]);
+                pre->gpr[11], pre->rflags, (unsigned)((pre->rflags >> 2) & 1));
     }
 }
 
@@ -1641,6 +1684,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
 
     GPR_SNAPSHOT current;
     snapshot_regs(raw, &current);
+    capture_kuser_step(&current);
 
     uintptr_t rax_window_start = g_image_base + (uintptr_t)0x304BE00;
     uintptr_t rax_window_end = g_image_base + (uintptr_t)0x304BF20;
@@ -2143,6 +2187,13 @@ static void print_state_snapshot_report(void) {
 static void print_register_provenance(const MEM_WRITE_EVENT* writer);
 
 static void print_import_pointer_uses(void) {
+    fprintf(stderr, "\n=== KUSER SINGLE-STEP POINTS ===\n");
+    for (unsigned i = 0; i < sizeof(g_kuser_step_points) / sizeof(g_kuser_step_points[0]); ++i) {
+        const KUSER_STEP_POINT* point = &g_kuser_step_points[i];
+        fprintf(stderr, "  image+0x%lX %s hits=%u last_guest_ea=0x%016" PRIX64 "\n",
+                (unsigned long)point->offset, point->name, point->hits, point->last_ea);
+    }
+
     fprintf(stderr, "\n=== IMPORT POINTER USES ===\n");
     enum { IDENTITY_HASH_SIZE = 2048 };
     uint64_t keys[IDENTITY_HASH_SIZE] = {0};
