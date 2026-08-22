@@ -298,6 +298,28 @@ Portanto nao existe divergencia entre os 172 edges observados no native e o
 historico. O run atual inicia diretamente num suffix avancado do trace
 historico; o historico e mais completo, pois contem os 2862 edges anteriores.
 
+### Trace Completo Entry -> Return
+
+Com `LWK_TRACE_FROM_ENTRY=1`, `LWK_TRACE_MAX_STEPS=4000000` e
+`LWK_JUMP_LOG`, o harness agora captura a chamada inteira do `DriverEntry` ate
+o retorno no clean stack:
+
+```text
+trace_start=0x142CBE13C
+steps_captured ~= 874k
+guest control edges = 3034
+historical control edges = 3034
+native/hybrid/strict sequences = identicas ao historico, 3034/3034
+first edge = image+0x2CBE151 -> image+0x2CB5E27
+last edge = image+0x2CBE181 -> return to host
+crashed=0, cleanup_complete=1
+```
+
+O `trace_active=1` no relatório final não indica que o entry ficou preso: o
+cleanup desliga a flag depois que `driver_context_entry` já recebeu o retorno
+de `DriverEntry`. O fluxo de controle guest completo está, portanto,
+reproduzido nos três modos e coincide integralmente com o `trace64`.
+
 ### SGM E Terminal
 
 - SGM1 caller `image+0x2D444D0` nao aparece no run atual; ele esta antes do
