@@ -37,7 +37,9 @@ TARGET_GUEST_CODE_IMAGE_DIVERGENT_BASE PASS
 IMAGE_ALIAS_IDENTITY_PROBE            PASS (LEA/CALL-POP/CALL-RSP-RET)
 IMAGE_EXEC_ALIAS_FULL_TARGET          PASS (guest RIP, 3034/3034 edges)
 STRICT_IMAGE_ALIAS_RUNTIME_GATE       PASS (raw/rewrite/host-rip/image-leak zero)
-ENTRY_OBJECT_POINTER_PROVENANCE       OBSERVED (DriverObject + RegistryPath args)
+ENTRY_OBJECT_POINTER_PROVENANCE       PASS (guest DriverObject + RegistryPath)
+ENTRY_ARGUMENT_HOST_LEAK_GATE          PASS (object/buffer backing zero)
+TARGET_HOST_BACKING_LEAK_GATE          PASS (target window zero)
 TARGET_CODE_FIDELITY_EXERCISED       PENDING
 OBJECT_BUFFER_IDENTITY               PENDING
 RIP_RELATIVE_IDENTITY                PASS_BY_EXEC_ALIAS (legacy path FAIL_KNOWN)
@@ -189,6 +191,9 @@ alterar a guest EA mantida nos registradores.
 
 O harness continua emitindo `[KUSER_FAULT]` quando a traducao fault-driven e
 acionada, com RIP, access, width, guest EA, host EA e source register.
+O redirect legado para o shadow host permanece restrito a `native`; em
+`hybrid/strict` ele foi bloqueado para que os dois loads usem emulacao
+register-preserving e nao deixem o backing KUSER em `RCX/R12` ou outro GPR.
 
 ### IMAGE com bases divergentes
 
@@ -251,13 +256,18 @@ As relocations agora calculam delta usando `guest_base - preferred_base`; no
 caso alias/preferred o delta observado foi `0`, independente do host alias.
 
 O target tambem recebeu observabilidade dos argumentos de entrada. No full
-run, `DriverObject` e `RegistryPath` foram observados como ponteiros host na
-entrada (`host_entry_pointer_observations=2`), enquanto `RegistryPath.Buffer`
-nao foi observado em registradores. O decoder atual nao identificou loads/stores
-diretos nos ranges dos dois objetos (`entry_object_accesses=0`); isso nao prova
-que chamadas importadas nao os consumam, apenas que o proprio IMAGE nao fez
-um acesso decodificado a esses ranges nesta janela. Portanto o gate global de
-host backing continua pendente, mesmo com `host_image_pointer_leaks=0`.
+run, `DriverObject` e `RegistryPath` foram observados como guest pointers na
+entrada (`entry_pointer_observations=2`), com `host_entry_backing_leaks=0`.
+`RegistryPath.Buffer` nao foi observado em registradores. O decoder atual nao
+identificou loads/stores diretos nos ranges dos dois objetos
+(`entry_object_accesses=0`); isso nao prova que chamadas importadas nao os
+consumam, apenas que o proprio IMAGE nao fez um acesso decodificado a esses
+ranges nesta janela.
+
+O gate global do target usa os backings registrados, incluindo IMAGE, imports,
+objects e buffers. O snapshot feito imediatamente apos `DriverEntry` foi
+`target_host_backing_leaks=0`; contagens posteriores podem incluir plumbing de
+cleanup/probes do processo e nao sao usadas para o acceptance do guest.
 
 ### Provenance Antiga Depreciada
 

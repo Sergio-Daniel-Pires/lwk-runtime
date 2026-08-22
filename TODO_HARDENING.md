@@ -231,11 +231,15 @@ enquanto `call rax` chega ao stub host correto.
         `guest == preferred` relocation delta).
   - [x] Full target `strict` com alias: `3034` guest edges, `host_rips=0`,
         `host_image_pointer_leaks=0`, raw/rewrite fallbacks zero.
-  - [x] Instrumentar argumentos `DriverObject`/`RegistryPath` e seus ranges;
-        ambos foram observados na entrada como host pointers, mas nenhum acesso
-        direto decodificado aos campos apareceu nesta janela.
-  - [ ] Eliminar ou formalizar guest identity para `DriverObject` e
-        `RegistryPath` antes do gate global de host backing.
+  - [x] Dar guest identity a `DriverObject`, `RegistryPath` e
+        `RegistryPath.Buffer` usando backing compartilhado; full target observa
+        dois argumentos guest e registra zero host object/buffer leaks.
+  - [x] Ativar gate de host object/buffer backing para o full target.
+  - [x] Gate target global sobre backings registrados: zero leaks no retorno do
+        `DriverEntry` (`strict/hybrid` com alias).
+  - [x] Bloquear o redirect KUSER legado em `hybrid/strict`; os faults canonicos
+        agora passam pelo emulador register-preserving e o target mantém zero
+        `target_host_backing_leaks`.
   - [x] Instrumentar contagem basica de pushes e reads de return address.
   - [ ] Detectar compare/arithmetic/escape de return address observado pelo
         codigo guest.

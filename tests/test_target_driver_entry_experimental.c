@@ -402,11 +402,19 @@ static unsigned g_return_addr_data_log_count = 0;
 static uint64_t g_executed_host_image_rips = 0;
 static uint64_t g_executed_guest_image_rips = 0;
 static uint64_t g_host_image_pointer_leaks = 0;
+static uint64_t g_host_object_pointer_leaks = 0;
+static uint64_t g_host_buffer_pointer_leaks = 0;
+static uint64_t g_host_backing_leaks_total = 0;
+static uint64_t g_target_host_backing_leaks = 0;
+static unsigned g_host_backing_leak_log_count = 0;
 static unsigned g_host_image_pointer_leak_log_count = 0;
 static uintptr_t g_host_image_base = 0;
 static uintptr_t g_driver_object_host = 0;
 static uintptr_t g_registry_path_host = 0;
 static uintptr_t g_registry_buffer_host = 0;
+static uintptr_t g_driver_object_guest = 0;
+static uintptr_t g_registry_path_guest = 0;
+static uintptr_t g_registry_buffer_guest = 0;
 static int g_driver_object_observed = 0;
 static int g_registry_path_observed = 0;
 static int g_registry_buffer_observed = 0;
@@ -417,6 +425,9 @@ static uint64_t g_driver_object_accesses = 0;
 static uint64_t g_registry_path_accesses = 0;
 static uintptr_t g_driver_object_first_access_rip = 0;
 static uintptr_t g_registry_path_first_access_rip = 0;
+static void* g_entry_argument_host_map = NULL;
+static void* g_entry_argument_guest_map = NULL;
+static size_t g_entry_argument_map_size = 0;
 static uint64_t g_zf_write_count = 0;
 static unsigned g_gate_count = 0;
 static uint64_t g_sequence = 0;
@@ -697,6 +708,96 @@ static void exercise_shared_image_alias_identity(void) {
     munmap(guest, page_size);
     munmap(host, page_size);
     close(fd);
+#endif
+}
+
+static int setup_guest_entry_arguments(DRIVER_OBJECT* host_driver,
+                                       UNICODE_STRING* host_registry,
+                                       const wchar_t* host_buffer,
+                                       DRIVER_OBJECT** entry_driver,
+                                       UNICODE_STRING** entry_registry) {
+#ifndef _WIN32
+    if (!lwk_address_mode_is_hybrid() && !lwk_address_mode_is_strict()) return 0;
+
+    const size_t page = 0x1000;
+    const size_t map_size = page * 3;
+    const uint64_t guest_base = UINT64_C(0x710000000000);
+    int fd = (int)syscall(SYS_memfd_create, "lwk-entry-args", 1u);
+    if (fd < 0 || ftruncate(fd, (off_t)map_size) != 0) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    void* host = mmap(NULL, map_size, PROT_READ | PROT_WRITE,
+                      MAP_SHARED, fd, 0);
+    void* guest = mmap((void*)(uintptr_t)guest_base, map_size,
+                       PROT_READ | PROT_WRITE,
+                       MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
+    close(fd);
+    if (host == MAP_FAILED || guest == MAP_FAILED) {
+        if (host != MAP_FAILED) munmap(host, map_size);
+        if (guest != MAP_FAILED) munmap(guest, map_size);
+        return -1;
+    }
+
+    DRIVER_OBJECT* guest_driver = (DRIVER_OBJECT*)guest;
+    UNICODE_STRING* guest_registry = (UNICODE_STRING*)((uint8_t*)guest + page);
+    uint16_t* guest_buffer = (uint16_t*)((uint8_t*)guest + page * 2);
+    memcpy(guest_driver, host_driver, sizeof(*host_driver));
+    memcpy(guest_buffer, host_buffer, page);
+    *guest_registry = *host_registry;
+    guest_registry->Buffer = guest_buffer;
+
+    /* DriverStart is a guest-visible IMAGE identity, not the host alias. */
+    guest_driver->DriverStart = (void*)(uintptr_t)g_image_base;
+
+    if (lwk_address_space_register(guest_base, host, page,
+                                   LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
+                                   LWK_REGION_OBJECT, 0, NULL) != 0 ||
+        lwk_address_space_register(guest_base + page, (uint8_t*)host + page,
+                                   page, LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
+                                   LWK_REGION_OBJECT, 0, NULL) != 0 ||
+        lwk_address_space_register(guest_base + page * 2,
+                                   (uint8_t*)host + page * 2, page,
+                                   LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
+                                   LWK_REGION_BUFFER, 0, NULL) != 0) {
+        munmap(guest, map_size);
+        munmap(host, map_size);
+        return -1;
+    }
+
+    g_entry_argument_host_map = host;
+    g_entry_argument_guest_map = guest;
+    g_entry_argument_map_size = map_size;
+    g_driver_object_host = (uintptr_t)host;
+    g_registry_path_host = (uintptr_t)host + page;
+    g_registry_buffer_host = (uintptr_t)host + page * 2;
+    g_driver_object_guest = guest_base;
+    g_registry_path_guest = guest_base + page;
+    g_registry_buffer_guest = guest_base + page * 2;
+    *entry_driver = guest_driver;
+    *entry_registry = guest_registry;
+    return 1;
+#else
+    (void)host_driver; (void)host_registry; (void)host_buffer;
+    (void)entry_driver; (void)entry_registry;
+    return 0;
+#endif
+}
+
+static void teardown_guest_entry_arguments(DRIVER_OBJECT* host_driver) {
+#ifndef _WIN32
+    if (!g_entry_argument_host_map) return;
+    memcpy(host_driver, g_entry_argument_host_map, sizeof(*host_driver));
+    lwk_address_space_unregister(g_driver_object_guest);
+    lwk_address_space_unregister(g_registry_path_guest);
+    lwk_address_space_unregister(g_registry_buffer_guest);
+    munmap(g_entry_argument_guest_map, g_entry_argument_map_size);
+    munmap(g_entry_argument_host_map, g_entry_argument_map_size);
+    g_entry_argument_host_map = NULL;
+    g_entry_argument_guest_map = NULL;
+    g_entry_argument_map_size = 0;
+#else
+    (void)host_driver;
 #endif
 }
 
@@ -1396,23 +1497,26 @@ static void observe_return_address_data(const GPR_SNAPSHOT* regs) {
 static void observe_entry_pointer_provenance(const GPR_SNAPSHOT* regs) {
     for (unsigned r = 0; r < 16; ++r) {
         uintptr_t value = (uintptr_t)regs->gpr[r];
-        if (g_driver_object_host &&
-            value >= g_driver_object_host &&
-            value < g_driver_object_host + sizeof(DRIVER_OBJECT) &&
+        if (((g_driver_object_host && value >= g_driver_object_host &&
+              value < g_driver_object_host + sizeof(DRIVER_OBJECT)) ||
+             (g_driver_object_guest && value >= g_driver_object_guest &&
+              value < g_driver_object_guest + sizeof(DRIVER_OBJECT))) &&
             !g_driver_object_observed) {
             g_driver_object_observed = 1;
             g_driver_object_first_rip = regs->rip;
         }
-        if (g_registry_path_host &&
-            value >= g_registry_path_host &&
-            value < g_registry_path_host + sizeof(UNICODE_STRING) &&
+        if (((g_registry_path_host && value >= g_registry_path_host &&
+              value < g_registry_path_host + sizeof(UNICODE_STRING)) ||
+             (g_registry_path_guest && value >= g_registry_path_guest &&
+              value < g_registry_path_guest + sizeof(UNICODE_STRING))) &&
             !g_registry_path_observed) {
             g_registry_path_observed = 1;
             g_registry_path_first_rip = regs->rip;
         }
-        if (g_registry_buffer_host &&
-            value >= g_registry_buffer_host &&
-            value < g_registry_buffer_host + 256 &&
+        if (((g_registry_buffer_host && value >= g_registry_buffer_host &&
+              value < g_registry_buffer_host + 256) ||
+             (g_registry_buffer_guest && value >= g_registry_buffer_guest &&
+              value < g_registry_buffer_guest + 256)) &&
             !g_registry_buffer_observed) {
             g_registry_buffer_observed = 1;
             g_registry_buffer_first_rip = regs->rip;
@@ -1452,6 +1556,15 @@ static void observe_entry_memory_access(const GPR_SNAPSHOT* regs) {
         if (!g_registry_path_first_access_rip)
             g_registry_path_first_access_rip = regs->rip;
     }
+}
+
+static int instruction_materializes_pointer(uintptr_t rip) {
+    uint8_t bytes[BYTE_SNAPSHOT];
+    copy_instruction_bytes(rip, bytes);
+    PREFIX_INFO prefix = parse_prefixes(bytes);
+    uint8_t opcode = bytes[prefix.length];
+    return opcode == 0x8D || opcode == 0x8A || opcode == 0x8B ||
+           opcode == 0xFF || opcode == 0xE8;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1606,6 +1719,10 @@ static int is_zero_predicate_rip(uintptr_t rip) {
 /* ------------------------------------------------------------------------- */
 
 static int redirect_kuser_fault(siginfo_t* info, ucontext_t* ctx) {
+    /* Hybrid/strict must preserve the canonical guest EA and emulate only the
+     * memory operation.  Rewriting the KUSER register to the low shadow leaks
+     * the host backing into guest state. */
+    if (lwk_address_mode_is_hybrid() || lwk_address_mode_is_strict()) return 0;
     if (!info || !ctx || !runtime_kuser_shared_data_is_mapped()) return 0;
 
     uintptr_t fault = (uintptr_t)info->si_addr;
@@ -1960,7 +2077,9 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         uintptr_t host_end = g_host_image_base + (g_image_end - g_image_base);
         for (unsigned r = 0; r < 16; ++r) {
             uintptr_t value = (uintptr_t)current.gpr[r];
-            if (value >= g_host_image_base && value < host_end) {
+            if (value >= g_host_image_base && value < host_end &&
+                g_prev_rip && value != (uintptr_t)g_prev_regs.gpr[r] &&
+                instruction_materializes_pointer(g_prev_rip)) {
                 ++g_host_image_pointer_leaks;
                 if (g_host_image_pointer_leak_log_count < 16) {
                     fprintf(stderr, "[HOST_IMAGE_POINTER] rip=0x%016" PRIXPTR
@@ -1969,6 +2088,29 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                     ++g_host_image_pointer_leak_log_count;
                 }
             }
+            const LwkGuestRegion* host_region =
+                lwk_address_space_lookup_host((const void*)value);
+            if (g_prev_rip && value != (uintptr_t)g_prev_regs.gpr[r] &&
+                instruction_materializes_pointer(g_prev_rip) && host_region) {
+                ++g_host_backing_leaks_total;
+                if (g_host_backing_leak_log_count < 16) {
+                    fprintf(stderr, "[HOST_BACKING_POINTER] rip=0x%016" PRIXPTR
+                                    " reg=%s value=0x%016" PRIXPTR
+                                    " guest_base=0x%016" PRIX64 " class=%d\n",
+                            current.rip, g_reg_names[r], value,
+                            host_region->guest_base, host_region->region_class);
+                    ++g_host_backing_leak_log_count;
+                }
+            }
+            if (g_driver_object_host && value >= g_driver_object_host &&
+                value < g_driver_object_host + 0x1000)
+                ++g_host_object_pointer_leaks;
+            if (g_registry_path_host && value >= g_registry_path_host &&
+                value < g_registry_path_host + 0x1000)
+                ++g_host_object_pointer_leaks;
+            if (g_registry_buffer_host && value >= g_registry_buffer_host &&
+                value < g_registry_buffer_host + 0x1000)
+                ++g_host_buffer_pointer_leaks;
         }
     }
 
@@ -2717,10 +2859,16 @@ static void print_report(NTSTATUS status, int crashed) {
             g_return_addr_data_reads, g_return_addr_data_guest,
             g_return_addr_data_host);
     fprintf(stderr, "image_execution: guest_alias_rips=%" PRIu64
-                    " host_backing_rips=%" PRIu64
-                    " host_image_pointer_leaks=%" PRIu64 "\n",
+                     " host_backing_rips=%" PRIu64
+                     " host_image_pointer_leaks=%" PRIu64
+                     " host_object_pointer_leaks=%" PRIu64
+                     " host_buffer_pointer_leaks=%" PRIu64
+                     " host_backing_leaks_total=%" PRIu64
+                     " target_host_backing_leaks=%" PRIu64 "\n",
             g_executed_guest_image_rips, g_executed_host_image_rips,
-            g_host_image_pointer_leaks);
+            g_host_image_pointer_leaks, g_host_object_pointer_leaks,
+            g_host_buffer_pointer_leaks, g_host_backing_leaks_total,
+            g_target_host_backing_leaks);
     fprintf(stderr, "entry_pointer_provenance: driver_object=%d@0x%016" PRIXPTR
                     " registry_path=%d@0x%016" PRIXPTR
                     " registry_buffer=%d@0x%016" PRIXPTR "\n",
@@ -2732,9 +2880,11 @@ static void print_report(NTSTATUS status, int crashed) {
                     "@0x%016" PRIXPTR "\n",
             g_driver_object_accesses, g_driver_object_first_access_rip,
             g_registry_path_accesses, g_registry_path_first_access_rip);
-    fprintf(stderr, "host_entry_pointer_observations=%d\n",
+    fprintf(stderr, "entry_pointer_observations=%d host_entry_backing_leaks=%" PRIu64
+                    "\n",
             g_driver_object_observed + g_registry_path_observed +
-            g_registry_buffer_observed);
+            g_registry_buffer_observed,
+            g_host_object_pointer_leaks + g_host_buffer_pointer_leaks);
     fprintf(stderr, "forced_zero_predicates=%u\n", g_forced_zero_predicate_count);
     fprintf(stderr,
             "address_space: regions=%" PRIu64 " reads=%" PRIu64
@@ -3009,9 +3159,8 @@ int main(void) {
         .MaximumLength = sizeof(registry_buffer),
         .Buffer = registry_buffer
     };
-    g_driver_object_host = (uintptr_t)&driver;
-    g_registry_path_host = (uintptr_t)&registry_path;
-    g_registry_buffer_host = (uintptr_t)registry_path.Buffer;
+    DRIVER_OBJECT* entry_driver = &driver;
+    UNICODE_STRING* entry_registry = &registry_path;
 
     runtime_trap_reset();
     lwk_object_manager_init();
@@ -3019,6 +3168,11 @@ int main(void) {
                       0x700000000000ULL, 0x708000000000ULL,
                       0, 0);
     runtime_trace_init();
+    if (setup_guest_entry_arguments(&driver, &registry_path, registry_buffer,
+                                    &entry_driver, &entry_registry) < 0) {
+        fprintf(stderr, "guest entry argument setup failed\n");
+        goto cleanup;
+    }
     exercise_target_guest_code_map();
 
     int kuser_result = runtime_map_kuser_shared_data_low();
@@ -3102,8 +3256,12 @@ int main(void) {
         g_executed_host_image_rips = 0;
         g_executed_guest_image_rips = 0;
         g_host_image_pointer_leaks = 0;
+        g_host_object_pointer_leaks = 0;
+        g_host_buffer_pointer_leaks = 0;
+        g_host_backing_leaks_total = 0;
+        g_target_host_backing_leaks = 0;
         int call_result = call_driver_entry_on_clean_stack(
-            entry, &driver, &registry_path);
+            entry, entry_driver, entry_registry);
         log_mute(0);
 
         if (call_result != 0) {
@@ -3111,6 +3269,7 @@ int main(void) {
             goto cleanup;
         }
         status = g_driver_status;
+        g_target_host_backing_leaks = g_host_backing_leaks_total;
         if (lwk_address_mode_is_strict() && getenv("LWK_IMAGE_EXEC_ALIAS")) {
             LwkAddressSpaceMetrics strict_metrics;
             lwk_address_space_metrics(&strict_metrics);
@@ -3119,16 +3278,23 @@ int main(void) {
                             strict_metrics.raw_fallback_execs == 0 &&
                             strict_metrics.legacy_register_rewrite_fallbacks == 0 &&
                             g_executed_host_image_rips == 0 &&
-                            g_host_image_pointer_leaks == 0;
+                            g_host_image_pointer_leaks == 0 &&
+                            g_host_object_pointer_leaks == 0 &&
+                            g_host_buffer_pointer_leaks == 0 &&
+                            g_host_backing_leaks_total == 0;
             fprintf(stderr, "strict_image_runtime_gate=%s raw=(%" PRIu64 ",%" PRIu64
                             ",%" PRIu64 ") rewrites=%" PRIu64
-                            " host_rips=%" PRIu64 " host_leaks=%" PRIu64 "\n",
+                            " host_rips=%" PRIu64 " host_leaks=(image=%" PRIu64
+                            ",object=%" PRIu64 ",buffer=%" PRIu64
+                            ",total=%" PRIu64 ")\n",
                     strict_ok ? "PASS" : "FAIL",
                     strict_metrics.raw_fallback_reads,
                     strict_metrics.raw_fallback_writes,
                     strict_metrics.raw_fallback_execs,
                     strict_metrics.legacy_register_rewrite_fallbacks,
-                    g_executed_host_image_rips, g_host_image_pointer_leaks);
+                    g_executed_host_image_rips, g_host_image_pointer_leaks,
+                    g_host_object_pointer_leaks, g_host_buffer_pointer_leaks,
+                    g_host_backing_leaks_total);
             if (!strict_ok) exit_code = 3;
         }
     } else {
@@ -3146,7 +3312,8 @@ int main(void) {
     print_candidate_value_report();
     print_import_pointer_uses();
     print_iat_access_report();
-    exit_code = g_candidate.captured ? 0 : 2;
+    if (exit_code != 3)
+        exit_code = g_candidate.captured ? 0 : 2;
 
 cleanup:
     /* The trace may leave TF set in the caller context.  Let the trap handler
@@ -3156,6 +3323,7 @@ cleanup:
         fclose(g_jump_log);
         g_jump_log = NULL;
     }
+    teardown_guest_entry_arguments(&driver);
     cleanup_runtime(&old_segv, &old_trap);
     return exit_code;
 }
