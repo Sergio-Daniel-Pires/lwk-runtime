@@ -229,6 +229,8 @@ enquanto `call rax` chega ao stub host correto.
   - [x] Integrar alias executavel ao `DriverEntry` sem quebrar breakpoints,
         trace RIP e relocations (`LWK_IMAGE_EXEC_ALIAS=1`, guest RIPs e
         `guest == preferred` relocation delta).
+  - [x] Full target `strict` com alias: `3034` guest edges, `host_rips=0`,
+        `host_image_pointer_leaks=0`, raw/rewrite fallbacks zero.
   - [x] Instrumentar contagem basica de pushes e reads de return address.
   - [ ] Detectar compare/arithmetic/escape de return address observado pelo
         codigo guest.

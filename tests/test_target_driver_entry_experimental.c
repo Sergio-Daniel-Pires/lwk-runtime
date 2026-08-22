@@ -397,6 +397,7 @@ static uint64_t g_return_addr_pushed = 0;
 static uint64_t g_return_addr_read = 0;
 static uint64_t g_executed_host_image_rips = 0;
 static uint64_t g_executed_guest_image_rips = 0;
+static uint64_t g_host_image_pointer_leaks = 0;
 static uintptr_t g_host_image_base = 0;
 static uint64_t g_zf_write_count = 0;
 static unsigned g_gate_count = 0;
@@ -1836,6 +1837,14 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         ++g_executed_host_image_rips;
     if (g_image_base && current.rip >= g_image_base && current.rip < g_image_end)
         ++g_executed_guest_image_rips;
+    if (g_host_image_base) {
+        uintptr_t host_end = g_host_image_base + (g_image_end - g_image_base);
+        for (unsigned r = 0; r < 16; ++r) {
+            uintptr_t value = (uintptr_t)current.gpr[r];
+            if (value >= g_host_image_base && value < host_end)
+                ++g_host_image_pointer_leaks;
+        }
+    }
 
     uintptr_t rax_window_start = g_image_base + (uintptr_t)0x304BE00;
     uintptr_t rax_window_end = g_image_base + (uintptr_t)0x304BF20;
@@ -2576,8 +2585,10 @@ static void print_report(NTSTATUS status, int crashed) {
                     " compared=unknown arithmetic=unknown escaped=unknown\n",
             g_return_addr_pushed, g_return_addr_read);
     fprintf(stderr, "image_execution: guest_alias_rips=%" PRIu64
-                    " host_backing_rips=%" PRIu64 "\n",
-            g_executed_guest_image_rips, g_executed_host_image_rips);
+                    " host_backing_rips=%" PRIu64
+                    " host_image_pointer_leaks=%" PRIu64 "\n",
+            g_executed_guest_image_rips, g_executed_host_image_rips,
+            g_host_image_pointer_leaks);
     fprintf(stderr, "forced_zero_predicates=%u\n", g_forced_zero_predicate_count);
     fprintf(stderr,
             "address_space: regions=%" PRIu64 " reads=%" PRIu64
@@ -2938,6 +2949,10 @@ int main(void) {
                 goto cleanup;
             }
         }
+        /* Exclude the standalone fidelity probes from full-target leak gates. */
+        g_executed_host_image_rips = 0;
+        g_executed_guest_image_rips = 0;
+        g_host_image_pointer_leaks = 0;
         int call_result = call_driver_entry_on_clean_stack(
             entry, &driver, &registry_path);
         log_mute(0);
@@ -2947,6 +2962,26 @@ int main(void) {
             goto cleanup;
         }
         status = g_driver_status;
+        if (lwk_address_mode_is_strict() && getenv("LWK_IMAGE_EXEC_ALIAS")) {
+            LwkAddressSpaceMetrics strict_metrics;
+            lwk_address_space_metrics(&strict_metrics);
+            int strict_ok = strict_metrics.raw_fallback_reads == 0 &&
+                            strict_metrics.raw_fallback_writes == 0 &&
+                            strict_metrics.raw_fallback_execs == 0 &&
+                            strict_metrics.legacy_register_rewrite_fallbacks == 0 &&
+                            g_executed_host_image_rips == 0 &&
+                            g_host_image_pointer_leaks == 0;
+            fprintf(stderr, "strict_runtime_gate=%s raw=(%" PRIu64 ",%" PRIu64
+                            ",%" PRIu64 ") rewrites=%" PRIu64
+                            " host_rips=%" PRIu64 " host_leaks=%" PRIu64 "\n",
+                    strict_ok ? "PASS" : "FAIL",
+                    strict_metrics.raw_fallback_reads,
+                    strict_metrics.raw_fallback_writes,
+                    strict_metrics.raw_fallback_execs,
+                    strict_metrics.legacy_register_rewrite_fallbacks,
+                    g_executed_host_image_rips, g_host_image_pointer_leaks);
+            if (!strict_ok) exit_code = 3;
+        }
     } else {
         log_mute(0);
         crashed = 1;

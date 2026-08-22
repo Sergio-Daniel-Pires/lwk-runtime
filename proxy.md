@@ -36,6 +36,7 @@ TARGET_GUEST_CODE_IMAGE_EXEC         PASS (IMAGE_CODE ret + map lookup)
 TARGET_GUEST_CODE_IMAGE_DIVERGENT_BASE PASS
 IMAGE_ALIAS_IDENTITY_PROBE            PASS (LEA/CALL-POP/CALL-RSP-RET)
 IMAGE_EXEC_ALIAS_FULL_TARGET          PASS (guest RIP, 3034/3034 edges)
+STRICT_IMAGE_ALIAS_RUNTIME_GATE       PASS (raw/rewrite/host-rip/leak zero)
 TARGET_CODE_FIDELITY_EXERCISED       PENDING
 OBJECT_BUFFER_IDENTITY               PENDING
 RIP_RELATIVE_IDENTITY                PASS_BY_EXEC_ALIAS (legacy path FAIL_KNOWN)
@@ -227,6 +228,25 @@ confirmou a alternativa de alias: `LEA`, `CALL/POP` e `CALL -> [RSP] -> RET`
 retornaram exclusivamente VAs guest (`pass=1`). Isso ainda nao foi integrado
 ao `DriverEntry`, pois o harness atual instala breakpoints e decodifica o trace
 assumindo RIP no host backing.
+
+O modo opt-in `LWK_IMAGE_EXEC_ALIAS=1` foi integrado ao `DriverEntry`. O loader
+usa um memfd compartilhado, mantendo `host_backing` para o runtime e mapeando
+o mesmo conteudo no `guest_base`; `entry_point`, breakpoints e single-step
+passam a operar no guest RIP. No full run `strict` divergente:
+
+```text
+guest RIPs=678955
+host backing RIPs=0
+host image pointer leaks=0
+raw_reads=0 raw_writes=0 raw_execs=0
+legacy rewrites=0
+strict_runtime_gate=PASS
+driver_status=0xD4494E49 crashed=0 cleanup_complete=1
+guest control edges=3034
+```
+
+As relocations agora calculam delta usando `guest_base - preferred_base`; no
+caso alias/preferred o delta observado foi `0`, independente do host alias.
 
 ### Provenance Antiga Depreciada
 
