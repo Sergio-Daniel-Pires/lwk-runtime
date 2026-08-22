@@ -44,7 +44,7 @@ TARGET_CODE_FIDELITY_EXERCISED       PENDING
 OBJECT_BUFFER_IDENTITY               PENDING
 RIP_RELATIVE_IDENTITY                PASS_BY_EXEC_ALIAS (legacy path FAIL_KNOWN)
 RETURN_ADDRESS_IDENTITY              PASS_BY_EXEC_ALIAS
-RETURN_ADDRESS_AS_DATA               PASS (593 guest observations, 0 host)
+RETURN_ADDRESS_AS_DATA               PASS (594 guest observations, 0 host)
 RETURN_ADDRESS_EXEC_ALIAS            PASS_BY_EXEC_ALIAS
 STRICT_FIDELITY_READY                PENDING
 ```
@@ -522,40 +522,28 @@ antes da promocao de fidelity completa.
 
 ## Pendencias Prioritarias
 
-1. Completar o fail-closed de instrucoes nao suportadas em `strict` e adicionar
-   logs temporarios de RIP, EA guest, host EA, source register e width.
-2. Instrumentar o primeiro escape da IAT, IMAGE e pool para distinguir pointer
-    sobrescrito, convertido para host ou simplesmente nao usado; KUSER esta
-    fechado para os dois loads canonicos.
-3. Exercitar `GUEST_CODE_STUB` por `call/jmp` CPU-level e `GUEST_CODE_IMAGE`;
-    ambos PASS na base preferida, mas IMAGE com guest/host bases divergentes
-    continua pendente.
-4. Comparar checkpoints de registradores, RFLAGS e state slots por landmark
-    entre historical/native/hybrid/strict; control-flow ja esta 3034/3034.
-4. Fazer o target atravessar `GUEST_CODE_STUB` ou `GUEST_CODE_IMAGE` e validar
-    `execs > 0` e `modeled_dispatches > 0`. PASS para `GUEST_CODE_STUB` em
-    `hybrid/strict`; `GUEST_CODE_IMAGE` continua pendente.
-5. Corrigir a observabilidade de IAT para separar direct read, value escape e
-   guest-code execute.
-6. Migrar DEVICE_OBJECT, IRP, MDL, buffers e callbacks somente depois de
-   memoria e codigo serem exercitados no target.
-7. Implementar identidade de RIP-relative LEA, return address e call/pop.
-8. Gerar manifesto E2E e suffix real de 1000-2000 single-steps.
-9. Corrigir o blocker de build completo pre-existente:
+1. Completar fail-closed de instrucoes nao suportadas em `strict`, sem raw
+   fallback, legacy rewrite ou dynamic mapping silencioso.
+2. Comparar checkpoints de registradores, RFLAGS e state slots por landmark
+   entre historical/native/hybrid/strict; control-flow ja esta `3034/3034`.
+3. Expandir auditoria de IAT para separar direct read, value escape e execute
+   guest; o stub CPU-level ja foi validado.
+4. Migrar `DEVICE_OBJECT`, IRP, MDL, buffers e callbacks somente quando forem
+   observados no caminho do target; os argumentos atuais do entry ja possuem
+   guest identity.
+5. Diferenciar `GUEST_ACCESS_VIOLATION` de `GUEST_EXEC_FAULT` e preservar RIP/EA
+   em targets inexistentes.
+6. Corrigir o blocker de build completo pre-existente:
    `undefined reference to lwk_state_watch_set_image`.
 
 ## Ordem Recomendada
 
 ```text
-1. register-preserving fault translation
-2. guest pointer escape/first-use no fluxo real
-3. KUSER canonical access no target
-4. guest code map no target
-5. memory/code metrics E2E
-6. OBJECT/IRP/MDL/buffers/callbacks
-7. RIP-relative, return address e call/pop
-8. observabilidade final e trace longo
-9. STRICT_FIDELITY_READY
+1. strict fail-closed para instrucoes nao suportadas
+2. checkpoints de data-state e RFLAGS por landmark
+3. auditoria adicional de IAT e fault classification
+4. OBJECT/IRP/MDL/buffers somente se observados
+5. STRICT_FIDELITY_READY
 ```
 
 ## Guardrail

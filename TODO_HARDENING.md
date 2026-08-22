@@ -177,7 +177,9 @@ mesmo quando seus backings estao em enderecos host diferentes.
 - [ ] Fazer IAT conter guest-visible addresses em `hybrid/strict`, incluindo
       imports de dados quando houver aritmetica sobre eles.
 - [ ] Manter registry guest import -> host stub -> DLL/symbol/kind.
-- [ ] Resolver `call/jmp guest VA` por code map sem alterar o registrador guest.
+ - [x] Resolver `call/jmp guest VA` por code map sem alterar o registrador guest
+       para o stub CPU-level exercitado; generalizar para todos os imports ainda
+       requer cobertura adicional.
 - [x] Auditar `guest IAT -> host C function pointer` como leak em
       `hybrid/strict`.
 - [ ] Integrar delay imports e resolver XOR/IAT com a mesma identidade guest.
@@ -187,8 +189,8 @@ enquanto `call rax` chega ao stub host correto.
 
 ### TIER 4: FAULT-DRIVEN TRANSLATION
 
- - [x] Exercitar fault handler para accessos `POOL` guest não mapeados no
-       target; o fallback Linux ainda repete a instrução com host pointer.
+  - [x] Exercitar fault handler para acessos `POOL` guest não mapeados no
+       target; o conjunto suportado traduz o acesso sem reescrever a guest EA.
  - [x] Emular no probe loads/stores guest com base, displacement e SIB/index,
        preservando o registrador EA; instruções fora do escopo ainda precisam
        de fail-closed obrigatório em `strict`.
@@ -240,9 +242,9 @@ enquanto `call rax` chega ao stub host correto.
   - [x] Bloquear o redirect KUSER legado em `hybrid/strict`; os faults canonicos
         agora passam pelo emulador register-preserving e o target mantém zero
         `target_host_backing_leaks`.
-  - [x] Instrumentar contagem basica de pushes e reads de return address.
-  - [ ] Detectar compare/arithmetic/escape de return address observado pelo
-        codigo guest.
+   - [x] Instrumentar pushes/reads e observar return addresses usados como
+         dados; full target teve `594` valores guest e `0` host.
+   - [ ] Classificar compare/arithmetic/escape de return address além da leitura.
 - [ ] Diferenciar `GUEST_ACCESS_VIOLATION` de `GUEST_EXEC_FAULT`.
 - [ ] Para target inexistente, falhar com guest RIP/EA preservados; nao criar
       dynamic region silenciosa.
