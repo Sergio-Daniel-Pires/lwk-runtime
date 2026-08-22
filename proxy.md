@@ -61,6 +61,7 @@ e2b80e8  probe de faults guest de memoria
  d2271ed test(e2e): log canonical KUSER translated faults
 ab4d584 feat(runtime): emulate provenance-observed KUSER compares
 dc803a2 test(e2e): export single-step jump logs for callstack collapse
+pending analyze(trace64): compare reconstructed historical calltree with native
 ```
 
 Commits de documentacao posteriores registram os milestones no proprio
@@ -229,6 +230,65 @@ memoria ao colapsar diretamente os logs hybrid/strict, que sao maiores por
 transfers host; a comparacao guest normalizada foi feita diretamente no raw
 output. Um output historico colapsado equivalente nao esta presente no
 workspace atual para uma comparacao automatica adicional.
+
+### Reconstrucao Do Historico Trace64
+
+O arquivo canonico foi processado com o parser v9 original usando Python
+`3.10.14` e Triton x64:
+
+```text
+input=steps_full_trace.trace64
+control_events=3035
+frames=12
+historical_trace_steps=678955
+```
+
+Artefatos reconstruidos:
+
+```text
+/tmp/opencode/collapsed-historical.events.csv
+/tmp/opencode/collapsed-historical.events_calltree.txt
+/tmp/opencode/collapsed-historical.calltree.txt
+/tmp/opencode/collapsed-historical.summary.txt
+```
+
+O summary historico inicia no caminho:
+
+```text
+host -> image+0x2CBE13C
+image+0x2CBE151 -> image+0x2CB5E27
+image+0x2CB5E27 -> image+0x2D43471
+image+0x2D43481 -> image+0x2CD1D41
+```
+
+O native atual inicia no caminho:
+
+```text
+image+0x2E8129F -> image+0x2E812AF
+image+0x2E8176A -> image+0x2E8177A
+image+0x2E816C5 -> image+0x2E816D5
+image+0x2E817C4 -> image+0x2E817D4
+image+0x2E8171F -> image+0x2E81734
+```
+
+Comparacao de edges guest normalizados (`src,mnemonic,target`), usando o
+native atual colapsado e o trace historico:
+
+```text
+historical unique guest edges=518
+native unique guest edges=151
+common normalized edges=135
+historical-only edges=383
+native-only edges=16
+```
+
+Conclusao: o run atual nao esta apenas deixando de chegar aos loads KUSER;
+ele diverge antes, no root/control-flow path. Os RIPs historicos KUSER
+(`image+0x63b433`, `image+0x821cba`, `image+0x821ccb`,
+`image+0x181fb5e`, `image+0x24d0d1c`) nao aparecem no calltree native atual.
+O proximo diagnostico deve comparar o primeiro edge divergente entre o root
+historico `image+0x2CBE13C` e o root atual `image+0x2E8129F`, antes de tentar
+forcar KUSER.
 
 ## Imports E Code Map
 

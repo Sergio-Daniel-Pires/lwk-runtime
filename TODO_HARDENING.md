@@ -199,6 +199,8 @@ enquanto `call rax` chega ao stub host correto.
        reads de `CMP` no decoder de fault, incluindo flags aritmeticas.
  - [x] Exportar transfers de controle do single-step em formato compativel com
        `collapse_jumps_callstack_v2.py` e comparar edges guest entre modos.
+ - [x] Reconstruir o calltree historico a partir de `steps_full_trace.trace64`
+       com Python 3.10/Triton e localizar divergencia de root/control-flow.
  - [x] Registrar producer, guest/backing e primeiro uso das pointers guest
        para diagnosticar escapes que ainda não chegam ao target.
  - [x] Desativar patch de referências KUSER em `hybrid/strict`; uso real da
