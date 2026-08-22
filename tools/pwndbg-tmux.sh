@@ -228,10 +228,13 @@ backtrace_tty="$(tmux display-message -p -t "$BACKTRACE_PANE" '#{pane_tty}')"
     #
     # Stop and visibly report important crash signals.
     #
-    # Let the harness signal handlers translate guest faults after GDB stops.
-    # With "nopass", continuing from a KUSER SIGSEGV skips the emulator and
-    # retries the faulting instruction as a real process crash.
-    printf 'handle SIGSEGV stop print pass\n'
+    # Let the harness translate expected guest faults without requiring a
+    # manual continue. Set PWNDBG_STOP_SIGSEGV=1 to inspect each fault.
+    if [[ "${PWNDBG_STOP_SIGSEGV:-0}" == "1" ]]; then
+        printf 'handle SIGSEGV stop print pass\n'
+    else
+        printf 'handle SIGSEGV nostop noprint pass\n'
+    fi
     printf 'handle SIGBUS stop print pass\n'
     printf 'handle SIGILL stop print pass\n'
 
