@@ -239,6 +239,11 @@ enquanto `call rax` chega ao stub host correto.
   - [x] Ativar gate de host object/buffer backing para o full target.
   - [x] Gate target global sobre backings registrados: zero leaks no retorno do
         `DriverEntry` (`strict/hybrid` com alias).
+  - [x] Auditar reads/writes por single-step no conjunto de opcodes suportado;
+        full target registrou `external_reads=0` e `external_writes=0` nos
+        dois modos com alias.
+  - [ ] Completar cobertura do auditor para opcodes de memoria ainda fora do
+        decoder suportado.
   - [x] Bloquear o redirect KUSER legado em `hybrid/strict`; os faults canonicos
         agora passam pelo emulador register-preserving e o target mantém zero
         `target_host_backing_leaks`.

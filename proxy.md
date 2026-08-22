@@ -32,6 +32,7 @@ TARGET_MEMORY_FIDELITY_EXERCISED     PASS (hybrid/strict KUSER + pool)
 TARGET_KUSER_FIDELITY_EXERCISED      PASS (2 dynamic canonical loads)
 TARGET_CODE_MAP_DISPATCH_EXERCISED   PASS (GUEST_CODE_STUB modeled dispatch)
 TARGET_GUEST_CODE_STUB_CPU_EXEC      PASS (guest strcmp -> host target)
+TARGET_IAT_INVOCATION                PENDING (full target iat_reads=0)
 TARGET_GUEST_CODE_IMAGE_EXEC         PASS (IMAGE_CODE ret + map lookup)
 TARGET_GUEST_CODE_IMAGE_DIVERGENT_BASE PASS
 IMAGE_ALIAS_IDENTITY_PROBE            PASS (LEA/CALL-POP/CALL-RSP-RET)
@@ -40,6 +41,7 @@ STRICT_IMAGE_ALIAS_RUNTIME_GATE       PASS (raw/rewrite/host-rip/image-leak zero
 ENTRY_OBJECT_POINTER_PROVENANCE       PASS (guest DriverObject + RegistryPath)
 ENTRY_ARGUMENT_HOST_LEAK_GATE          PASS (object/buffer backing zero)
 TARGET_HOST_BACKING_LEAK_GATE          PASS (target window zero)
+TARGET_SINGLE_STEP_MEMORY_AUDIT        PASS (supported decoder: external R/W=0)
 TARGET_CODE_FIDELITY_EXERCISED       PENDING
 OBJECT_BUFFER_IDENTITY               PENDING
 RIP_RELATIVE_IDENTITY                PASS_BY_EXEC_ALIAS (legacy path FAIL_KNOWN)
@@ -268,6 +270,12 @@ O gate global do target usa os backings registrados, incluindo IMAGE, imports,
 objects e buffers. O snapshot feito imediatamente apos `DriverEntry` foi
 `target_host_backing_leaks=0`; contagens posteriores podem incluir plumbing de
 cleanup/probes do processo e nao sao usadas para o acceptance do guest.
+
+O single-step agora audita operandos de memoria de cada instrucao guest no
+trace completo. Em `hybrid/strict`, o decoder suportado contou
+`reads=75840`, `writes=59683`, `external_reads=0` e `external_writes=0`.
+Accessos `GS`/KPCR modelados e stack sao classificados separadamente; isso nao
+afirma cobertura de todos os opcodes x86 ainda nao suportados pelo decoder.
 
 ### Provenance Antiga Depreciada
 
@@ -535,6 +543,7 @@ antes da promocao de fidelity completa.
    em targets inexistentes.
 6. Corrigir o blocker de build completo pre-existente:
    `undefined reference to lwk_state_watch_set_image`.
+7. Expandir o auditor de memoria para opcodes nao cobertos pelo decoder atual.
 
 ## Ordem Recomendada
 

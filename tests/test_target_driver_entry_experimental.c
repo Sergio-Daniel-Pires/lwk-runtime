@@ -408,6 +408,11 @@ static uint64_t g_host_backing_leaks_total = 0;
 static uint64_t g_target_host_backing_leaks = 0;
 static unsigned g_host_backing_leak_log_count = 0;
 static unsigned g_host_image_pointer_leak_log_count = 0;
+static uint64_t g_single_step_memory_reads = 0;
+static uint64_t g_single_step_memory_writes = 0;
+static uint64_t g_single_step_external_reads = 0;
+static uint64_t g_single_step_external_writes = 0;
+static unsigned g_single_step_external_log_count = 0;
 static uintptr_t g_host_image_base = 0;
 static uintptr_t g_driver_object_host = 0;
 static uintptr_t g_registry_path_host = 0;
@@ -1008,6 +1013,72 @@ static int decode_memory_store(uintptr_t rip,
     event->pre = *regs;
     memcpy(event->bytes, bytes, BYTE_SNAPSHOT);
     return 1;
+}
+
+static void audit_single_step_memory_operand(const GPR_SNAPSHOT* regs) {
+    if (!regs || regs->rip < g_image_base || regs->rip >= g_image_end) return;
+
+    uint8_t bytes[BYTE_SNAPSHOT];
+    copy_instruction_bytes(regs->rip, bytes);
+    PREFIX_INFO prefix = parse_prefixes(bytes);
+    size_t p = prefix.length;
+    uint8_t opcode = bytes[p];
+    size_t opcode_length = opcode == 0x0F ? 2 : 1;
+    int is_read = 0;
+    int is_write = 0;
+
+    if (opcode == 0x0F) {
+        uint8_t op2 = bytes[p + 1];
+        is_read = op2 == 0x10 || op2 == 0x28 || op2 == 0x2B ||
+                  op2 == 0x6E || op2 == 0x7E || op2 == 0xB6 ||
+                  op2 == 0xB7 || op2 == 0xBE || op2 == 0xBF;
+        is_write = op2 == 0x11 || op2 == 0x29 || op2 == 0x7F;
+    } else if (opcode == 0x8D) {
+        return;
+    } else if (opcode == 0x8A || opcode == 0x8B || opcode == 0x38 ||
+               opcode == 0x39 || opcode == 0x3A || opcode == 0x3B ||
+               opcode == 0x84 || opcode == 0x85 || opcode == 0xFF) {
+        is_read = 1;
+    } else if (opcode == 0x88 || opcode == 0x89 || opcode == 0xC6 ||
+               opcode == 0xC7) {
+        is_write = 1;
+    } else if (opcode >= 0x00 && opcode <= 0x3B &&
+               (opcode & 7u) <= 3u) {
+        is_read = 1;
+        is_write = (opcode & 2u) == 0;
+    } else if (opcode >= 0x80 && opcode <= 0x83) {
+        is_read = 1;
+        is_write = ((bytes[p + 1] >> 3) & 7u) != 7u;
+    } else {
+        return;
+    }
+    if (!is_read && !is_write) return;
+
+    MEM_DECODE mem = decode_memory_operand(regs->rip, bytes, prefix,
+                                           opcode_length, 0, regs);
+    if (!mem.valid || ((mem.modrm >> 6) & 3u) == 3u) return;
+
+    const LwkGuestRegion* region = lwk_address_space_lookup_guest(mem.ea);
+    uintptr_t rsp = (uintptr_t)regs->gpr[4];
+    int stack = mem.ea >= rsp - 0x100000 && mem.ea < rsp + 0x100000;
+    int gs_segment = 0;
+    for (size_t i = 0; i < prefix.length; ++i)
+        if (bytes[i] == 0x65) gs_segment = 1;
+    int gs_page = g_gs_page &&
+                  mem.ea >= (uintptr_t)g_gs_page &&
+                  mem.ea < (uintptr_t)g_gs_page + 0x2000;
+    int external = !region && !stack && !gs_segment && !gs_page;
+    if (is_read) ++g_single_step_memory_reads;
+    if (is_write) ++g_single_step_memory_writes;
+    if (!external) return;
+    if (is_read) ++g_single_step_external_reads;
+    if (is_write) ++g_single_step_external_writes;
+    if (g_single_step_external_log_count < 24) {
+        fprintf(stderr, "[SINGLE_STEP_EXTERNAL_MEMORY] rip=0x%016" PRIXPTR
+                        " read=%d write=%d ea=0x%016" PRIXPTR "\n",
+                regs->rip, is_read, is_write, mem.ea);
+        ++g_single_step_external_log_count;
+    }
 }
 
 static int decode_mov_memory_read(uintptr_t rip,
@@ -2128,6 +2199,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
     }
 
     if (!g_trace_raw && g_prev_rip) {
+        audit_single_step_memory_operand(&g_prev_regs);
         observe_entry_memory_access(&g_prev_regs);
         observe_return_address_data(&g_prev_regs);
         audit_iat_access(g_prev_rip, &g_prev_regs);
@@ -2885,6 +2957,11 @@ static void print_report(NTSTATUS status, int crashed) {
             g_driver_object_observed + g_registry_path_observed +
             g_registry_buffer_observed,
             g_host_object_pointer_leaks + g_host_buffer_pointer_leaks);
+    fprintf(stderr, "single_step_memory: reads=%" PRIu64 " writes=%" PRIu64
+                    " external_reads=%" PRIu64 " external_writes=%" PRIu64
+                    "\n",
+            g_single_step_memory_reads, g_single_step_memory_writes,
+            g_single_step_external_reads, g_single_step_external_writes);
     fprintf(stderr, "forced_zero_predicates=%u\n", g_forced_zero_predicate_count);
     fprintf(stderr,
             "address_space: regions=%" PRIu64 " reads=%" PRIu64
