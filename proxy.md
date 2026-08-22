@@ -183,6 +183,25 @@ alterar a guest EA mantida nos registradores.
 O harness continua emitindo `[KUSER_FAULT]` quando a traducao fault-driven e
 acionada, com RIP, access, width, guest EA, host EA e source register.
 
+### IMAGE com bases divergentes
+
+Com `LWK_FORCE_IMAGE_DIVERGENT_BASE=1`, a IMAGE manteve a identidade guest
+preferida enquanto o backing executavel foi alocado em endereco host diferente:
+
+```text
+guest_base=0x0000000140000000
+host_base=0x00007FA0CBDA0000  (exemplo)
+guest image VA=0x0000000142CBE181
+host target =0x00007FA0CEA5E181
+```
+
+O `ret` CPU-level da IMAGE retornou `1` em `hybrid` e `strict`, com
+`raw_execs=0` e `exec_faults=0`. No target completo, os `3034` edges guest
+normalizados permaneceram iguais ao histórico/native até o retorno externo;
+somente o alvo final do `ret` pertence ao caller host. Isso fecha o execute-map
+divergente, mas ainda nao prova identidade guest para valores RIP-relative ou
+return addresses observados pelo driver.
+
 ### Provenance Antiga Depreciada
 
 Os cinco offsets abaixo vieram de correlacao de provenance nao dinamica e nao

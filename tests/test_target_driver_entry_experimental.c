@@ -2713,6 +2713,10 @@ int main(void) {
 
     g_image_base = (uintptr_t)image.base_address;
     g_image_end = g_image_base + image.image_size;
+    fprintf(stderr, "[IMAGE_BASES] guest_base=0x%016" PRIX64
+                    " host_base=0x%016" PRIXPTR " divergent=%d\n",
+            image.guest_base, g_image_base,
+            image.guest_base != (uint64_t)g_image_base);
 
     if (TRACE_START_RVA >= image.image_size ||
         CANDIDATE_READ_RVA >= image.image_size) {

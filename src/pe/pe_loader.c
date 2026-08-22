@@ -106,12 +106,16 @@ PE_IMAGE pe_load(const char* file_path) {
     uint64_t preferred_base = nt.OptionalHeader.ImageBase;
     LOG_INFO("Loading PE: %s SizeOfImage=0x%X ImageBase=0x%lx", file_path, img_size, (unsigned long)preferred_base);
 
-    // Try loading at preferred ImageBase
-    void* base = lwk_vm_map((void*)(uintptr_t)preferred_base, img_size,
-                            LWK_VM_PROT_RWX,
-                            LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_FIXED_NOREPLACE);
+    // Test mode deliberately separates guest identity from executable backing.
+    int force_divergent_base = getenv("LWK_FORCE_IMAGE_DIVERGENT_BASE") != NULL;
+    void* base = NULL;
+    if (!force_divergent_base) {
+        base = lwk_vm_map((void*)(uintptr_t)preferred_base, img_size,
+                          LWK_VM_PROT_RWX,
+                          LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_FIXED_NOREPLACE);
+    }
 
-    if (!base) {
+    if (!base && !force_divergent_base) {
         base = lwk_vm_map((void*)(uintptr_t)preferred_base, img_size,
                           LWK_VM_PROT_RWX,
                           LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_FIXED);

@@ -221,7 +221,10 @@ enquanto `call rax` chega ao stub host correto.
   - [x] Implementar e validar execute map para `GUEST_CODE_IMAGE` com `ret`
         CPU-level e lookup `IMAGE_CODE` (`execs=4`, `modeled_dispatches=4` em
         `hybrid/strict`).
-  - [ ] Validar `GUEST_CODE_IMAGE` quando guest e host bases divergirem.
+  - [x] Validar `GUEST_CODE_IMAGE` quando guest e host bases divergirem;
+        target completo preservou `3034` edges guest normalizados.
+  - [ ] Validar materializacao `RIP-relative` com bases divergentes.
+  - [ ] Observar identidade de return addresses (`push/read/compare/escape`).
 - [ ] Diferenciar `GUEST_ACCESS_VIOLATION` de `GUEST_EXEC_FAULT`.
 - [ ] Para target inexistente, falhar com guest RIP/EA preservados; nao criar
       dynamic region silenciosa.
