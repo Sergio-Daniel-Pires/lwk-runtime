@@ -40,6 +40,7 @@ TARGET_GUEST_CODE_IMAGE_DIVERGENT_BASE PASS
 IMAGE_ALIAS_IDENTITY_PROBE            PASS (LEA/CALL-POP/CALL-RSP-RET)
 IMAGE_EXEC_ALIAS_FULL_TARGET          PASS (guest RIP, 3034/3034 edges)
 STRICT_IMAGE_ALIAS_RUNTIME_GATE       PASS (raw/rewrite/host-rip/image-leak zero)
+STRICT_UNSUPPORTED_FAIL_CLOSED        PASS (negative XCHG memory test)
 ENTRY_OBJECT_POINTER_PROVENANCE       PASS (guest DriverObject + RegistryPath)
 ENTRY_ARGUMENT_HOST_LEAK_GATE          PASS (object/buffer backing zero)
 TARGET_HOST_BACKING_LEAK_GATE          PASS (target window zero)
@@ -294,6 +295,10 @@ exact import-target controls = 0
 unknown external CALL/JMP = 0
 full DriverEntry iat_reads_total = 0
 ```
+
+O teste negativo `XCHG [RAX],RCX`, fora do decoder suportado, falha em
+`strict` dentro de subprocesso controlado: `pass=1`, sem raw access, dynamic
+mapping ou register rewrite.
 
 Assim, a chamada CPU-level de `strcmp` continua sendo um probe dedicado, nao
 uma invocacao da IAT pelo caminho real do `DriverEntry`. Provenance de valores

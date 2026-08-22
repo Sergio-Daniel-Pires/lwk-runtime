@@ -36,6 +36,7 @@
 #include <errno.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <sys/ioctl.h>
 #include <fcntl.h>
 #include <linux/perf_event.h>
@@ -413,6 +414,9 @@ static uint64_t g_single_step_memory_writes = 0;
 static uint64_t g_single_step_external_reads = 0;
 static uint64_t g_single_step_external_writes = 0;
 static unsigned g_single_step_external_log_count = 0;
+static uint64_t g_unsupported_faults_seen = 0;
+static uint64_t g_unsupported_faults_fail_closed = 0;
+static int g_strict_negative_test_pass = 0;
 static uintptr_t g_host_image_base = 0;
 static uintptr_t g_driver_object_host = 0;
 static uintptr_t g_registry_path_host = 0;
@@ -1998,6 +2002,7 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
 
 static int redirect_guest_pointer_fault(siginfo_t* info, ucontext_t* ctx) {
     if (!info || !ctx) return 0;
+    if (lwk_address_mode_is_strict()) return 0;
 
     uintptr_t fault = (uintptr_t)info->si_addr;
     greg_t* regs = ctx->uc_mcontext.gregs;
@@ -2320,6 +2325,20 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                 (unsigned long)(uintptr_t)info->si_addr);
     }
     if (emulate_guest_memory_fault(info, ctx)) return;
+    if (lwk_address_mode_is_strict() && info && ctx &&
+        (uintptr_t)info->si_addr != (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP] &&
+        lwk_address_space_lookup_guest((uint64_t)(uintptr_t)info->si_addr)) {
+        ++g_unsupported_faults_seen;
+        ++g_unsupported_faults_fail_closed;
+        fprintf(stderr, "[STRICT_UNSUPPORTED_MEMORY_OP] rip=0x%016" PRIXPTR
+                        " guest_ea=0x%016" PRIXPTR " action=FAIL_CLOSED\n",
+                (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP],
+                (uintptr_t)info->si_addr);
+        g_crash.signal_number = signal_number;
+        g_crash.fault_address = (uintptr_t)info->si_addr;
+        snapshot_regs(ctx->uc_mcontext.gregs, &g_crash.regs);
+        siglongjmp(g_crash_jump, 1);
+    }
     if (redirect_guest_pointer_fault(info, ctx)) {
         lwk_address_space_record_register_rewrite_fallback();
         return;
@@ -2329,6 +2348,60 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
     g_crash.fault_address = info ? (uintptr_t)info->si_addr : 0;
     if (ctx) snapshot_regs(ctx->uc_mcontext.gregs, &g_crash.regs);
     siglongjmp(g_crash_jump, 1);
+}
+
+static void run_strict_unsupported_negative_test(void) {
+#ifndef _WIN32
+    if (!lwk_address_mode_is_strict()) return;
+
+    pid_t child = fork();
+    if (child < 0) return;
+    if (child == 0) {
+        const size_t page = 0x1000;
+        const uint64_t code_guest = UINT64_C(0x180000000);
+        const uint64_t data_guest = UINT64_C(0x181000000);
+        int fd = (int)syscall(SYS_memfd_create, "lwk-negative-code", 1u);
+        if (fd < 0 || ftruncate(fd, (off_t)page) != 0) _exit(2);
+        uint8_t* host = mmap(NULL, page, PROT_READ | PROT_WRITE | PROT_EXEC,
+                             MAP_SHARED, fd, 0);
+        uint8_t* guest = mmap((void*)(uintptr_t)code_guest, page,
+                              PROT_READ | PROT_WRITE | PROT_EXEC,
+                              MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
+        close(fd);
+        uint8_t* data = mmap(NULL, page, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (host == MAP_FAILED || guest == MAP_FAILED || data == MAP_FAILED)
+            _exit(2);
+
+        /* mov rax,data_guest; xchg [rax],rcx; ret. XCHG memory is unsupported. */
+        uint8_t code[32] = {0x48, 0xB8};
+        memcpy(code + 2, &data_guest, sizeof(data_guest));
+        code[10] = 0x48; code[11] = 0x87; code[12] = 0x08; code[13] = 0xC3;
+        memcpy(host, code, 14);
+        if (lwk_address_space_register(code_guest, host, page,
+                                       LWK_REGION_PERM_READ | LWK_REGION_PERM_EXEC,
+                                       LWK_REGION_IMAGE_CODE, 0, NULL) != 0 ||
+            lwk_address_space_register(data_guest, data, page,
+                                       LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
+                                       LWK_REGION_OBJECT, 0, NULL) != 0)
+            _exit(2);
+
+        g_trace_active = 0;
+        if (sigsetjmp(g_crash_jump, 1) == 0) {
+            ((void (*)(void))(uintptr_t)code_guest)();
+            _exit(1); /* unsupported operation unexpectedly completed */
+        }
+        _exit(0); /* strict handler failed closed */
+    }
+
+    int status = 0;
+    if (waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+        WEXITSTATUS(status) == 0) {
+        g_strict_negative_test_pass = 1;
+    }
+    fprintf(stderr, "[STRICT_NEGATIVE_UNSUPPORTED] pass=%d\n",
+            g_strict_negative_test_pass);
+#endif
 }
 
 static int install_signal_handlers(struct sigaction* old_segv,
@@ -2989,6 +3062,9 @@ static void print_report(NTSTATUS status, int crashed) {
                     "\n",
             g_single_step_memory_reads, g_single_step_memory_writes,
             g_single_step_external_reads, g_single_step_external_writes);
+    fprintf(stderr, "strict_unsupported_faults: seen=%" PRIu64
+                    " fail_closed=%" PRIu64 "\n",
+            g_unsupported_faults_seen, g_unsupported_faults_fail_closed);
     fprintf(stderr, "forced_zero_predicates=%u\n", g_forced_zero_predicate_count);
     fprintf(stderr,
             "address_space: regions=%" PRIu64 " reads=%" PRIu64
@@ -3375,6 +3451,7 @@ int main(void) {
         }
         status = g_driver_status;
         g_target_host_backing_leaks = g_host_backing_leaks_total;
+        run_strict_unsupported_negative_test();
         if (lwk_address_mode_is_strict() && getenv("LWK_IMAGE_EXEC_ALIAS")) {
             LwkAddressSpaceMetrics strict_metrics;
             lwk_address_space_metrics(&strict_metrics);
@@ -3386,12 +3463,16 @@ int main(void) {
                             g_host_image_pointer_leaks == 0 &&
                             g_host_object_pointer_leaks == 0 &&
                             g_host_buffer_pointer_leaks == 0 &&
-                            g_host_backing_leaks_total == 0;
+                            g_host_backing_leaks_total == 0 &&
+                            g_unsupported_faults_seen ==
+                                g_unsupported_faults_fail_closed &&
+                            g_strict_negative_test_pass;
             fprintf(stderr, "strict_image_runtime_gate=%s raw=(%" PRIu64 ",%" PRIu64
                             ",%" PRIu64 ") rewrites=%" PRIu64
                             " host_rips=%" PRIu64 " host_leaks=(image=%" PRIu64
                             ",object=%" PRIu64 ",buffer=%" PRIu64
-                            ",total=%" PRIu64 ")\n",
+                            ",total=%" PRIu64 ") unsupported=(%" PRIu64
+                            "/%" PRIu64 ") negative=%d\n",
                     strict_ok ? "PASS" : "FAIL",
                     strict_metrics.raw_fallback_reads,
                     strict_metrics.raw_fallback_writes,
@@ -3399,7 +3480,9 @@ int main(void) {
                     strict_metrics.legacy_register_rewrite_fallbacks,
                     g_executed_host_image_rips, g_host_image_pointer_leaks,
                     g_host_object_pointer_leaks, g_host_buffer_pointer_leaks,
-                    g_host_backing_leaks_total);
+                    g_host_backing_leaks_total, g_unsupported_faults_seen,
+                    g_unsupported_faults_fail_closed,
+                    g_strict_negative_test_pass);
             if (!strict_ok) exit_code = 3;
         }
     } else {

@@ -213,7 +213,8 @@ enquanto `call rax` chega ao stub host correto.
          modelado e `call` CPU-level por guest VA (`IAT CPU-level guest call/jmp=1`).
   - [x] Implementar tradução/emulação sem reescrever o registrador que contém
         a guest EA para o conjunto de instruções suportado pelo probe.
-  - [ ] Fazer instruções não suportadas falharem sem legacy rewrite em `strict`.
+  - [x] Fazer instruções não suportadas falharem sem legacy rewrite em
+        `strict`; teste negativo `XCHG [RAX],RCX` retorna controlled failure.
   - [x] Implementar execute map modelado para `GUEST_CODE_STUB` e validar
         `execs=1`, `modeled_dispatches=1` e `invalid_execs=1` no target.
   - [x] Observar `call` CPU-level para guest `strcmp` stub, redirecionar o RIP
