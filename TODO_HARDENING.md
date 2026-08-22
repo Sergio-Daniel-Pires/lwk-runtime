@@ -153,8 +153,8 @@ em registrador e so o load recebe `host_base + offset`.
       patch/redirect quando o mapping canonico nao esta disponivel.
 - [ ] Registrar image, stack, pool, object, device, IRP, MDL e runtime buffers
       com permissoes e lifetime explicitos.
-- [ ] Remover a necessidade de reescrever referencias KUSER para ponteiros host
-      em `hybrid/strict`.
+- [x] Remover a necessidade de reescrever referencias KUSER para ponteiros host
+        nos dois loads canonicos observados em `hybrid/strict`.
 - [ ] Definir politica para ponteiros de stack: identity somente em `native`;
        frame registrado ou diagnostico explicito nos outros modos.
 - [ ] Classificar cada regiao/pointer como `IMAGE_CODE`, `IMAGE_DATA`,
@@ -207,14 +207,16 @@ enquanto `call rax` chega ao stub host correto.
        para diagnosticar escapes que ainda não chegam ao target.
   - [x] Desativar patch de referências KUSER em `hybrid/strict`; os dois
         loads canonicos agora sao observados no target (`hits=1` cada).
- - [x] Registrar imports guest-stub como producers; o target registra os
-       stubs, mas ainda não produz primeiro uso (`first_use=0`, `execs=0`).
+  - [x] Registrar imports guest-stub como producers; o target valida dispatch
+        modelado (`execs=1`, `modeled_dispatches=1`), mas ainda nao produz
+        `call/jmp` CPU-level por guest VA.
  - [ ] Implementar tradução/emulação do acesso sem reescrever o registrador
        que contém a guest EA.
 - [ ] Traduzir fault EA para backing somente no acesso; nunca alterar o
       registrador que contém a guest EA.
   - [x] Implementar execute map modelado para `GUEST_CODE_STUB` e validar
         `execs=1`, `modeled_dispatches=1` e `invalid_execs=1` no target.
+  - [ ] Observar `call/jmp` CPU-level para guest stub sem alterar o registrador.
   - [ ] Implementar execute map para `GUEST_CODE_IMAGE` e APIs modeladas reais.
 - [ ] Diferenciar `GUEST_ACCESS_VIOLATION` de `GUEST_EXEC_FAULT`.
 - [ ] Para target inexistente, falhar com guest RIP/EA preservados; nao criar

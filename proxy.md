@@ -30,7 +30,10 @@ FAULT_TRANSLATOR_REGISTER_PRESERVING PASS (probe operands)
 TARGET_POINTER_ESCAPE_OBSERVED       PASS (register state)
 TARGET_MEMORY_FIDELITY_EXERCISED     PASS (hybrid/strict KUSER + pool)
 TARGET_KUSER_FIDELITY_EXERCISED      PASS (2 dynamic canonical loads)
-TARGET_CODE_FIDELITY_EXERCISED       PASS (GUEST_CODE_STUB map dispatch)
+TARGET_CODE_MAP_DISPATCH_EXERCISED   PASS (GUEST_CODE_STUB modeled dispatch)
+TARGET_GUEST_CODE_STUB_CPU_EXEC      PENDING
+TARGET_GUEST_CODE_IMAGE_EXEC         PENDING
+TARGET_CODE_FIDELITY_EXERCISED       PENDING
 OBJECT_BUFFER_IDENTITY               PENDING
 RIP_RELATIVE_IDENTITY                PENDING
 RETURN_ADDRESS_IDENTITY              PENDING
@@ -154,30 +157,36 @@ do DriverEntry use o namespace guest.
 `native` preserva o patch legado por compatibilidade. Em `hybrid/strict`, o
 patch de referencias KUSER foi desativado; a VA canonica permanece registrada.
 
-Os tres modos continuam com status, candidatos e cleanup iguais. O target,
-contudo, reporta:
+Historico da instrumentacao: em runs parciais anteriores, o pointer escapava
+para `R8` sem first-use observado. Esse bloco nao descreve o checkpoint atual.
+
+Estado atual do trace completo:
 
 ```text
 producer=KUSER_SHARED_DATA
-state=ESCAPED destination=R8
-first_use=0
+dynamic_points=2
+first_use=confirmed
+guest_to_host_reads=3 (hybrid/strict)
 ```
 
-Conclusao: a remocao do patch esta validada sem divergencia. KUSER agora
-escapa para estado de registrador do target, mas ainda nao foi dereferenciada
-nessa janela.
+Os pontos canonicos dinamicos sao:
 
-O run atual nao emitiu `[KUSER_FAULT]`; o pointer escapou, mas nao houve
-dereference KUSER nessa janela. O harness legado registrava `[KUSER_READ]`
-quando o redirect antigo era acionado; o caminho atual agora emite
-`[KUSER_FAULT]` com RIP, access, width, guest EA, host EA e source register
-quando uma fault canonica realmente ocorrer.
+```text
+image+0x2F7D0A4 -> 0xFFFFF78000000320 -> R8=0x75695CCC
+image+0x2F7D7F7 -> 0xFFFFF78000000004 -> R9D=0x0FA00000
+```
 
-### Provenance Historico Do KUSER
+O patch legado continua sendo comportamento de compatibilidade em `native`.
+Em `hybrid/strict`, os loads canonicos sao traduzidos pelo registry sem
+alterar a guest EA mantida nos registradores.
 
-Os logs historicos `status_prov_baseline.log`/`status_audit_probe.log` provam
-que o target ja atravessou KUSER em runs anteriores. Correlacao com o
-disassembly:
+O harness continua emitindo `[KUSER_FAULT]` quando a traducao fault-driven e
+acionada, com RIP, access, width, guest EA, host EA e source register.
+
+### Provenance Antiga Depreciada
+
+Os cinco offsets abaixo vieram de correlacao de provenance nao dinamica e nao
+devem ser tratados como acessos KUSER:
 
 ```text
 offset 0x0014  RIP image+0x63b433   4d 8b 36       mov r14,[r14]
@@ -191,9 +200,8 @@ offset 0x0260  RIP image+0x821ccb   44 8b 10       mov r10d,[rax]
 offset 0x0270  RIP image+0x24d0d1c   39 08          cmp [rax],ecx
 ```
 
-O decoder de fault agora suporta tambem os reads de `CMP` e atualiza CF, PF,
-AF, ZF, SF e OF. Os runs atuais continuam sem `[KUSER_FAULT]`, mas a lacuna
-de instrucao observada no provenance historico foi eliminada.
+O decoder ainda suporta reads de `CMP` e atualiza CF, PF, AF, ZF, SF e OF,
+mas esses offsets nao pertencem aos pontos dinamicos fechados acima.
 
 ## Jump Logs E Comparacao De Runs
 
@@ -272,9 +280,10 @@ image+0x2E817C4 -> image+0x2E817D4
 image+0x2E8171F -> image+0x2E81734
 ```
 
-Comparacao de edges guest normalizados (`src,mnemonic,actual_next_rip`), usando
-o native atual colapsado e o trace historico. Para JCC foi usado o destino
-real observado no proximo RIP, e nao o branch target estatico:
+Comparacao parcial antiga de edges guest normalizados
+(`src,mnemonic,actual_next_rip`), usando uma janela native que nao iniciava no
+entry. Para JCC foi usado o destino real observado no proximo RIP, e nao o
+branch target estatico. Essa tabela e mantida apenas como historico:
 
 ```text
 historical unique guest edges=518
@@ -294,9 +303,8 @@ native sequence exact slice    = historical[2862:3034]
 prefix mismatches inside slice = 0
 ```
 
-Portanto nao existe divergencia entre os 172 edges observados no native e o
-historico. O run atual inicia diretamente num suffix avancado do trace
-historico; o historico e mais completo, pois contem os 2862 edges anteriores.
+Essa analise foi supersedida pelo trace completo Entry->Return abaixo, que
+compara `3034/3034` edges em todos os modos.
 
 ### Trace Completo Entry -> Return
 
@@ -320,8 +328,8 @@ cleanup desliga a flag depois que `driver_context_entry` já recebeu o retorno
 de `DriverEntry`. O fluxo de controle guest completo está, portanto,
 reproduzido nos três modos e coincide integralmente com o `trace64` na
 projecao de edges. Isso nao prova igualdade de cada instrucao, registradores,
-memoria ou operandos; portanto ainda nao prova que um dereference KUSER
-historico foi executado no run atual.
+memoria ou operandos; os dois loads KUSER dinamicos foram validados
+separadamente no `steps_full.log` e no single-step atual.
 
 ### KUSER Single-Step Points
 
@@ -348,10 +356,11 @@ correlacao de provenance nao dinamica e nao devem ser usados como pontos KUSER.
 - O terminal conhecido `image+0x2D5A490` continua fora do trace; o run atual
   chega a `image+0x2D5A47D`, mas nao ao terminal final.
 
-Conclusao: o atual nao diverge dentro do suffix comparavel. Ele e uma janela
-mais avancada/curta do mesmo fluxo historico, nao uma execucao que cobre o
-prefixo que leva aos loads KUSER. Os RIPs historicos KUSER continuam fora da
-janela atual, antes ou em outro segmento do trace.
+Conclusao: o trace completo cobre Entry->Return e os dois loads KUSER
+canonicos. Nesses pontos, `hybrid/strict` traduzem a guest EA e todos os modos
+mantem o mesmo control-flow guest ate `D4494E49`. Isso reduz a hipotese de que
+esses dois loads KUSER sejam a causa do resultado, sem descartar outras classes
+de address fidelity.
 
 ## Imports E Code Map
 
@@ -363,18 +372,19 @@ invalid guest code -> NULL + metric      PASS
 explicit IAT reads=85                    PASS
 ```
 
-No target principal, `import_guest_stub` aparece como producer, mas os stubs
-permanecem sem primeiro uso:
+No target principal, a identidade guest de imports e o dispatch modelado do
+primeiro `GUEST_CODE_STUB` agora sao exercitados em `hybrid/strict`:
 
 ```text
-execs=0
-modeled_dispatches=0
-invalid_execs=0
-first_use=0
+execs=1
+modeled_dispatches=1
+invalid_execs=1
+IAT CPU-level guest call/jmp=0
 ```
 
-Conclusao: a IAT guest foi materializada e o code map funciona isoladamente,
-mas o target ainda nao demonstrou `call/jmp` por uma VA guest.
+Conclusao: o code map modelado foi exercitado, mas o target ainda nao
+demonstrou `call/jmp` CPU-level por uma VA guest; `GUEST_CODE_IMAGE` tambem
+continua pendente.
 
 O target agora exercita o lookup/dispatch do primeiro `GUEST_CODE_STUB` em
 `hybrid/strict`:
@@ -414,12 +424,14 @@ antes da promocao de fidelity completa.
 1. O registry e o translator funcionam quando recebem uma VA guest real.
 2. Pool e o primeiro caminho com `reads > 0` e `writes > 0` em hybrid/strict.
 3. O probe de pool manteve `raw_reads=0` e `raw_writes=0`.
-4. O target pode terminar com `D4494E49` sem atravessar o namespace guest.
-5. KUSER e imports escapam para registradores do target, mas ainda tem
-   `first_use=0` nessa janela.
-7. O code map unitario incrementa execute/dispatch metrics corretamente.
-8. `iat_reads_total=0` e lacuna do harness; o teste dedicado fez 85 leituras.
-9. O lifecycle agora distingue `PRODUCED`, `ESCAPED`, `FIRST_USE` e
+4. O target continua terminando com `D4494E49` mesmo com os dois loads KUSER
+   canonicos traduzidos em `hybrid/strict`.
+5. KUSER tem first-use dinamico confirmado; imports ainda nao tem
+   `call/jmp` CPU-level por guest VA.
+6. O code map unitario incrementa execute/dispatch metrics corretamente, mas
+   isso ainda e dispatch modelado, nao execucao guest `call/jmp`.
+7. `iat_reads_total=0` e lacuna do harness; o teste dedicado fez 85 leituras.
+8. O lifecycle agora distingue `PRODUCED`, `ESCAPED`, `FIRST_USE` e
    `RELEASED`; adicionar regioes sem first-use aumentaria estrutura, nao evidencia de
    fidelity. O gargalo atual e escape/consumo no fluxo real.
 
@@ -427,11 +439,13 @@ antes da promocao de fidelity completa.
 
 1. Completar o fail-closed de instrucoes nao suportadas em `strict` e adicionar
    logs temporarios de RIP, EA guest, host EA, source register e width.
-2. Instrumentar o primeiro escape da IAT, KUSER, IMAGE e pool para distinguir
-   pointer sobrescrito, convertido para host ou simplesmente nao usado.
-3. Fazer o target executar uma leitura KUSER canonica e validar
-    `guest_to_host_reads > 0` com classe `KUSER`. PASS em `hybrid/strict`;
-    native permanece no caminho legado.
+2. Instrumentar o primeiro escape da IAT, IMAGE e pool para distinguir pointer
+    sobrescrito, convertido para host ou simplesmente nao usado; KUSER esta
+    fechado para os dois loads canonicos.
+3. Fazer o target atravessar `GUEST_CODE_STUB` por `call/jmp` CPU-level e
+    exercitar `GUEST_CODE_IMAGE`; o dispatch modelado ja esta PASS.
+4. Comparar checkpoints de registradores, RFLAGS e state slots por landmark
+    entre historical/native/hybrid/strict; control-flow ja esta 3034/3034.
 4. Fazer o target atravessar `GUEST_CODE_STUB` ou `GUEST_CODE_IMAGE` e validar
     `execs > 0` e `modeled_dispatches > 0`. PASS para `GUEST_CODE_STUB` em
     `hybrid/strict`; `GUEST_CODE_IMAGE` continua pendente.
