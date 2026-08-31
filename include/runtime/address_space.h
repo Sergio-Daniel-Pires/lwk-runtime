@@ -12,6 +12,7 @@ typedef enum {
     LWK_ADDRESS_MODE_NATIVE = 0,
     LWK_ADDRESS_MODE_HYBRID = 1,
     LWK_ADDRESS_MODE_STRICT = 2,
+    LWK_ADDRESS_MODE_WINDOWS_PROFILE = 3,
 } lwk_address_mode_t;
 
 typedef enum {
@@ -88,12 +89,15 @@ lwk_address_mode_t lwk_address_mode(void);
 const char*        lwk_address_mode_name(void);
 int                lwk_address_mode_is_hybrid(void);
 int                lwk_address_mode_is_strict(void);
+int                lwk_address_mode_is_windows_profile(void);
 
 void lwk_address_space_reset(void);
 int lwk_address_space_register(uint64_t guest_base, void* host_base, size_t size,
                                uint32_t permissions, LwkRegionClass region_class,
                                uint64_t owner_id, uint64_t* generation_out);
 int lwk_address_space_unregister(uint64_t guest_base);
+size_t lwk_address_space_region_count(void);
+const LwkGuestRegion* lwk_address_space_region_at(size_t index);
 const LwkGuestRegion* lwk_address_space_lookup_guest(uint64_t guest_address);
 const LwkGuestRegion* lwk_address_space_lookup_host(const void* host_address);
 void* lwk_address_space_translate_read(uint64_t guest_address, size_t size);

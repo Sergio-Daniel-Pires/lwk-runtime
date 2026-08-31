@@ -37,6 +37,27 @@ typedef struct {
 
 static kuser_env_config_t g_kuser_env;
 
+typedef struct {
+    int64_t system_time;
+    int64_t interrupt_time;
+    uint64_t uptime_ms;
+} LWK_TIME_SNAPSHOT;
+
+static LWK_TIME_SNAPSHOT capture_time_snapshot(void) {
+    LWK_TIME_SNAPSHOT snapshot = {0};
+    struct timespec realtime;
+    struct timespec monotonic;
+    clock_gettime(CLOCK_REALTIME, &realtime);
+    clock_gettime(CLOCK_MONOTONIC, &monotonic);
+    snapshot.system_time = ((int64_t)realtime.tv_sec + 11644473600LL) * 10000000LL
+                         + realtime.tv_nsec / 100;
+    snapshot.interrupt_time = (int64_t)monotonic.tv_sec * 10000000LL
+                            + monotonic.tv_nsec / 100;
+    snapshot.uptime_ms = (uint64_t)monotonic.tv_sec * 1000
+                       + (uint64_t)monotonic.tv_nsec / 1000000;
+    return snapshot;
+}
+
 static void register_kuser_region(void) {
     (void)lwk_address_space_register(
         KUSER_SHARED_DATA_ADDRESS, g_kuser_page, KUSER_SHARED_DATA_SIZE,
@@ -73,33 +94,30 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
     int fixed_cookie = g_kuser_env.fixed_cookie;
     int fixed_time = g_kuser_env.fixed_time;
 
-    struct timespec ts_real, ts_mono;
-    clock_gettime(CLOCK_REALTIME, &ts_real);
-    clock_gettime(CLOCK_MONOTONIC, &ts_mono);
-
     // Windows FILETIME: 100ns intervals since 1601-01-01
     #define EPOCH_OFFSET_SEC 11644473600ULL
     #define NS100_PER_SEC   10000000ULL
 
     int64_t system_time, interrupt_time;
-    uint32_t tick_count;
+    uint64_t uptime_ms;
+
+    const uint32_t tick_count_multiplier = 0x0FA00000u;
 
     if (fixed_time) {
         // Fixed Windows 10 era timestamp: 2026-01-01 00:00:00 UTC
         system_time = ((int64_t)(1973289600 + EPOCH_OFFSET_SEC)) * NS100_PER_SEC;
         interrupt_time = (int64_t)3600 * NS100_PER_SEC; // 1 hour uptime
-        tick_count = 3600000; // 1 hour in ms
+        uptime_ms = 3600000; // 1 hour in ms
     } else if (g_kuser_env.tick_fast) {
         // Fast-forward: 30 days uptime to break time-based init polls
         system_time = ((int64_t)time(NULL) + 86400*30 + EPOCH_OFFSET_SEC) * NS100_PER_SEC;
         interrupt_time = (int64_t)86400 * 30 * NS100_PER_SEC;
-        tick_count = 86400 * 30 * 1000;
+        uptime_ms = 86400ULL * 30 * 1000;
     } else {
-        system_time = ((int64_t)ts_real.tv_sec + EPOCH_OFFSET_SEC) * NS100_PER_SEC
-                     + ts_real.tv_nsec / 100;
-        interrupt_time = (int64_t)ts_mono.tv_sec * NS100_PER_SEC
-                        + ts_mono.tv_nsec / 100;
-        tick_count = (uint32_t)(ts_mono.tv_sec * 1000 + ts_mono.tv_nsec / 1000000);
+        LWK_TIME_SNAPSHOT snapshot = capture_time_snapshot();
+        system_time = snapshot.system_time;
+        interrupt_time = snapshot.interrupt_time;
+        uptime_ms = snapshot.uptime_ms;
     }
 
     /* Escreve um KSYSTEM_TIME como 3x ULONG (LowPart, High1Time, High2Time)
@@ -112,12 +130,17 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
         *(uint32_t*)((p) + (off) + 8) = hi_; \
     } while (0)
 
-    // 0x000: TickCountLowDeprecated (ULONG) — approximate from system time
-    *(uint32_t*)(page + 0x000) = tick_count;
+    /* TickCountQuad is the raw counter consumed with TickCountMultiplier.
+       InterruptTime is in 100ns units, while TickCount is in milliseconds. */
+    uint64_t tick_count_quad =
+        (uint64_t)(((__uint128_t)uptime_ms << 24) / tick_count_multiplier);
+
+    // 0x000: TickCountLowDeprecated (ULONG), low half of TickCountQuad
+    *(uint32_t*)(page + 0x000) = (uint32_t)tick_count_quad;
     // 0x004: TickCountMultiplier (ULONG) — realistic Win10 value
     // InterruptTime = TickCount * Multiplier >> 24
     // Real Windows: ~0x0FA00000. We use a close power-of-2 for consistency.
-    *(uint32_t*)(page + 0x004) = 0x0FA00000u;
+    *(uint32_t*)(page + 0x004) = tick_count_multiplier;
 
     // 0x008: InterruptTime (KSYSTEM_TIME)
     WRITE_KSYSTEM_TIME(page, 0x008, (uint64_t)interrupt_time);
@@ -161,13 +184,7 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
     *(uint64_t*)(page + 0x300) = 10000000;
 
     // 0x320: TickCount (KSYSTEM_TIME) / TickCountQuad
-    // Must satisfy: InterruptTime ≈ TickCount * TickCountMultiplier >> 24
-    // With Multiplier = 0x0FA00000: TickCount = InterruptTime << 24 / Multiplier
-    {
-        uint64_t it = (uint64_t)interrupt_time;
-        uint64_t tc = (it << 24) / 0x0FA00000ULL;
-        WRITE_KSYSTEM_TIME(page, 0x320, tc);
-    }
+    WRITE_KSYSTEM_TIME(page, 0x320, tick_count_quad);
 
     // 0x330: Cookie (security cookie)
     if (fixed_cookie) {

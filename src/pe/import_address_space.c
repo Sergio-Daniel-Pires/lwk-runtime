@@ -20,7 +20,8 @@ static LWK_IMPORT_TARGET g_targets[LWK_IMPORT_MAX_TARGETS];
 static size_t g_target_count;
 
 int lwk_import_guest_lazy_enabled(void) {
-    return lwk_address_mode_is_hybrid() || lwk_address_mode_is_strict();
+    return lwk_address_mode_is_hybrid() || lwk_address_mode_is_strict() ||
+           lwk_address_mode_is_windows_profile();
 }
 
 uintptr_t lwk_import_resolve_address(

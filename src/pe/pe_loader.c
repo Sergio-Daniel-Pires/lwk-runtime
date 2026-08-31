@@ -58,7 +58,8 @@ static uint32_t section_permissions(uint32_t characteristics) {
 
 static void register_guest_image(const PE_IMAGE* image, const NT_HEADERS64* nt,
                                  const SECTION_HEADER* sections) {
-    if (!lwk_address_mode_is_hybrid() && !lwk_address_mode_is_strict()) return;
+    if (!lwk_address_mode_is_hybrid() && !lwk_address_mode_is_strict() &&
+        !lwk_address_mode_is_windows_profile()) return;
 
     uint64_t generation = 0;
     (void)lwk_address_space_register(
@@ -225,6 +226,11 @@ PE_IMAGE pe_load(const char* file_path) {
     image.preferred_base = preferred_base;
     image.guest_base = (lwk_address_mode_is_hybrid() || lwk_address_mode_is_strict())
         ? preferred_base : (uintptr_t)base;
+    if (lwk_address_mode_is_windows_profile()) {
+        const char* profile_base = getenv("LWK_WINDOWS_IMAGE_BASE");
+        if (profile_base && *profile_base)
+            image.guest_base = (uintptr_t)strtoull(profile_base, NULL, 0);
+    }
     image.image_size = img_size;
     image.entry_point = (uint8_t*)image.executable_base +
                         mnt->OptionalHeader.AddressOfEntryPoint;

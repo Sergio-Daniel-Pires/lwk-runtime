@@ -41,6 +41,17 @@ static DWORD WINAPI driverentry_thread_start(LPVOID param) {
     if (a->NoLibcDuringDriverEntry)
         runtime_crt_set_libc_allowed(0);
 
+    if (getenv("LWK_WINDOWS_ENTRY_PROFILE")) {
+        LOG_INFO("[WINDOWS_ENTRY_PROFILE] RCX=%p RDX=%p R8=0x%016llX "
+                 "R9=0x%016llX RAX=0x%016llX R10=%p R11=0x%016llX",
+                 (void*)a->DriverObject, (void*)a->RegistryPath,
+                 (unsigned long long)a->EntryR8,
+                 (unsigned long long)a->EntryR9,
+                 (unsigned long long)a->EntryRax,
+                 (void*)a->Entry,
+                 (unsigned long long)a->EntryR11);
+    }
+
     a->Result = lwk_driver_entry_call(a->Entry, a->DriverObject, a->RegistryPath,
                                       a->EntryR8, a->EntryR9, a->EntryRax, a->EntryR11);
 

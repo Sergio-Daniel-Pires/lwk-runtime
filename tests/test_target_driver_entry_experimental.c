@@ -199,7 +199,7 @@ int main(void) {
  * base and therefore must not be used for RVA conversion. */
 #define TARGET_PE_BASE         UINT64_C(0x140000000)
 #define TRACE_START_ABS        UINT64_C(0x142E7D29D) /* first state[0x140] read */
-#define CANDIDATE_READ_ABS     UINT64_C(0x142E7D29D) /* mov r15,[rsp+rax+688] */
+#define CANDIDATE_READ_ABS     UINT64_C(0x142E7E50A) /* mov rdx,[rsp+rcx+688] */
 #define TRACE_START_RVA        ((uintptr_t)(TRACE_START_ABS - TARGET_PE_BASE))
 #define CANDIDATE_READ_RVA     ((uintptr_t)(CANDIDATE_READ_ABS - TARGET_PE_BASE))
 
@@ -217,9 +217,14 @@ int main(void) {
 #define REG_EVENT_RING_SIZE    32768u
 #define BRANCH_RING_SIZE       8192u
 #define ZF_WRITE_RING_SIZE     32768u
+#define GS_ACCESS_RING_SIZE    4096u
 #define CMOV_GATE_ABS          UINT64_C(0x142E7D64D)
+#define ROUTE_R15_BT_ABS       UINT64_C(0x142E7D5F9)
 #define SELECTOR_STORE_ABS     UINT64_C(0x142E7D651)
 #define DISPATCHER_ABS         UINT64_C(0x142E81693)
+#define SGM_ENTRY_ABS          UINT64_C(0x142E7CE6F)
+#define SGM1_JMP_ABS            UINT64_C(0x142D444D0)
+#define SGM2_JMP_ABS            UINT64_C(0x142D2B075)
 #define BYTE_SNAPSHOT          15u
 #define STATE_SELECTOR_OFFSET  UINT64_C(0x140)
 #define STATE_BASE_OFFSET      UINT64_C(0x688)
@@ -358,6 +363,20 @@ typedef struct _CMOV_GATE_OCCURRENCE {
     int dispatcher_valid;
 } CMOV_GATE_OCCURRENCE;
 
+typedef struct _GS_ACCESS_EVENT {
+    uint64_t step;
+    uintptr_t rip;
+    uintptr_t root_gs;
+    uintptr_t base_pointer;
+    uintptr_t ea;
+    uint64_t gs_offset;
+    int64_t struct_offset;
+    uint64_t value;
+    uint8_t width;
+    uint8_t access;
+    uint8_t derived;
+} GS_ACCESS_EVENT;
+
 typedef struct _PENDING_WRITE {
     int valid;
     MEM_WRITE_EVENT event;
@@ -390,6 +409,12 @@ static REG_EVENT g_reg_events[REG_EVENT_RING_SIZE];
 static BRANCH_EVENT g_branches[BRANCH_RING_SIZE];
 static ZF_WRITE_EVENT g_zf_writes[ZF_WRITE_RING_SIZE];
 static CMOV_GATE_OCCURRENCE g_gate_occurrences[8];
+static GS_ACCESS_EVENT g_gs_accesses[GS_ACCESS_RING_SIZE];
+static uint64_t g_gs_access_count = 0;
+static uintptr_t g_gs_kpcr = 0;
+static uintptr_t g_gs_workspace = 0;
+static uintptr_t g_gs_derived_roots[32];
+static unsigned g_gs_derived_root_count = 0;
 
 static uint64_t g_mem_write_count = 0;
 static uint64_t g_reg_event_count = 0;
@@ -447,14 +472,32 @@ static uint64_t g_sequence = 0;
 static uint64_t g_p33_step = 0;
 static FILE* g_jump_log = NULL;
 static int g_invert_zf_at_gate = 0;
+static int g_mut_route_r15_bit54 = 0;
+static unsigned g_mut_route_r15_applied = 0;
 static CMOV_GATE_OCCURRENCE* g_pending_gate = NULL;
 
 static PENDING_WRITE g_pending_write = {0};
 static BREAKPOINT g_start_bp = {0};
 static BREAKPOINT g_candidate_bp = {0};
+static BREAKPOINT g_sgm1_bp = {0};
+static BREAKPOINT g_host_swap_bp[4] = {0};
+static const char* g_host_swap_bp_names[4] = {
+    "B1_SWAP_ENTRY", "B2_PRE_RSP", "B3_MOV_RSP", "B4_POST_RSP"
+};
+static int g_host_swap_step_active = 0;
+static unsigned g_host_swap_step_bp = 0;
 static CANDIDATE_RESULT g_candidate = {0};
 static uint64_t g_candidate_values[2] = {0};
 static unsigned g_candidate_value_count = 0;
+static unsigned g_frame_edge_648_occurrence = 0;
+static int g_frame_edge_648_seen = 0;
+static int g_frame_geometry_reacquired = 0;
+static uint64_t g_final_cell_last_value = 0;
+static int g_final_cell_value_valid = 0;
+static uintptr_t g_tracked_cell_ea = 0;
+static uint64_t g_tracked_cell_initial = 0;
+static int g_cell_trace_armed = 0;
+static void stack_write_trace_enable(void);
 static int g_second_state_writer_found = 0;
 static MEM_WRITE_EVENT g_second_state_writer = {0};
 static int g_predicate_writer_found = 0;
@@ -488,9 +531,242 @@ static volatile sig_atomic_t g_trace_done = 0;
 static volatile sig_atomic_t g_trace_lost = 0;
 static uintptr_t g_prev_rip = 0;
 static GPR_SNAPSHOT g_prev_regs = {0};
-
 static uintptr_t g_image_base = 0;
 static uintptr_t g_image_end = 0;
+
+/* Opt-in Runtime Kernel Trace V1. Records are written with write(2) from the
+ * trap path, so tracing does not depend on stdio or heap allocation. */
+#define RKTRACE_MAGIC "RKTR"
+#define RKTRACE_ARCH_X64 0x8664u
+#define RKTRACE_PRE_STATE 1u
+#define RKTRACE_STEP_TF 1u
+static int g_rktrace_fd = -1;
+static uint64_t g_rktrace_sequence = 0;
+static int g_rktrace_v2 = 1;
+static uint8_t g_rktrace_block[256 * 1024];
+static size_t g_rktrace_block_used = 0;
+static uint32_t g_rktrace_block_records = 0;
+static uint64_t g_rktrace_block_first_sequence = 0;
+static GPR_SNAPSHOT g_rktrace_previous;
+static int g_rktrace_previous_valid = 0;
+
+typedef struct __attribute__((packed)) _RKTRACE_HEADER_V1 {
+    char magic[4];
+    uint16_t version;
+    uint16_t arch;
+    uint32_t header_size;
+    uint64_t preferred_image_base;
+    uint64_t runtime_image_base;
+    uint64_t image_size;
+    uint8_t image_sha256[32];
+    uint32_t record_semantics;
+    uint32_t flags;
+} RKTRACE_HEADER_V1;
+
+typedef struct __attribute__((packed)) _RKTRACE_RECORD_V1 {
+    uint64_t seq;
+    uint32_t tid;
+    uint32_t flags;
+    uint64_t rip;
+    uint64_t gpr[16];
+    uint64_t logical_rflags;
+    uint64_t raw_rflags;
+    uint8_t opcode_len;
+    uint8_t opcode[15];
+    uint8_t step_kind;
+    uint8_t reserved[3];
+} RKTRACE_RECORD_V1;
+
+_Static_assert(sizeof(RKTRACE_HEADER_V1) == 76, "RKTR header layout changed");
+_Static_assert(sizeof(RKTRACE_RECORD_V1) == 188, "RKTR record layout changed");
+
+typedef struct __attribute__((packed)) _RKTRACE_HEADER_V2 {
+    char magic[4]; uint16_t version; uint16_t arch; uint32_t header_size;
+    uint64_t preferred_image_base; uint64_t runtime_image_base;
+    uint64_t image_size; uint8_t image_sha256[32]; uint32_t record_semantics;
+    uint32_t full_interval; uint32_t flags; uint32_t reserved;
+} RKTRACE_HEADER_V2;
+
+_Static_assert(sizeof(RKTRACE_HEADER_V2) == 84, "RKTR V2 header layout changed");
+
+static int rktrace_write_all(const void* data, size_t size);
+static void rktrace_close(void);
+static void rktrace_put16(uint8_t* p, uint16_t value) { memcpy(p, &value, 2); }
+static void rktrace_put32(uint8_t* p, uint32_t value) { memcpy(p, &value, 4); }
+static void rktrace_put64(uint8_t* p, uint64_t value) { memcpy(p, &value, 8); }
+
+static int rktrace_v2_flush_block(void) {
+    if (!g_rktrace_block_records) return 0;
+    uint8_t header[16];
+    rktrace_put32(header, (uint32_t)(sizeof(header) + g_rktrace_block_used));
+    rktrace_put32(header + 4, g_rktrace_block_records);
+    rktrace_put64(header + 8, g_rktrace_block_first_sequence);
+    if (rktrace_write_all(header, sizeof(header)) != 0 ||
+        rktrace_write_all(g_rktrace_block, g_rktrace_block_used) != 0)
+        return -1;
+    g_rktrace_block_used = 0;
+    g_rktrace_block_records = 0;
+    return 0;
+}
+
+static int rktrace_v2_emit(const GPR_SNAPSHOT* regs) {
+    uint8_t payload[512];
+    uint16_t changed = 0;
+    uint16_t metadata = 0;
+    size_t pos = 12;
+    int full = !g_rktrace_previous_valid || g_rktrace_block_records >= 1024;
+    if (full) {
+        if (rktrace_v2_flush_block() != 0) return -1;
+        g_rktrace_block_first_sequence = g_rktrace_sequence;
+        changed = 0xFFFF;
+        metadata = 0x3F;
+    } else {
+        for (unsigned i = 0; i < 16; ++i)
+            if (regs->gpr[i] != g_rktrace_previous.gpr[i]) changed |= (uint16_t)(1u << i);
+        if (regs->rflags != g_rktrace_previous.rflags) metadata |= 3;
+    }
+    rktrace_put16(payload, changed);
+    rktrace_put16(payload + 2, metadata);
+    rktrace_put64(payload + 4, regs->rip);
+    payload[pos++] = BYTE_SNAPSHOT;
+    memcpy(payload + pos, (const void*)(uintptr_t)regs->rip, BYTE_SNAPSHOT);
+    pos += BYTE_SNAPSHOT;
+    for (unsigned i = 0; i < 16; ++i)
+        if (changed & (1u << i)) { rktrace_put64(payload + pos, regs->gpr[i]); pos += 8; }
+    if (metadata & 1) { rktrace_put64(payload + pos, regs->rflags & ~UINT64_C(0x100)); pos += 8; }
+    if (metadata & 2) { rktrace_put64(payload + pos, regs->rflags); pos += 8; }
+    if (metadata & 4) { rktrace_put32(payload + pos, (uint32_t)getpid()); pos += 4; }
+    if (metadata & 8) { rktrace_put32(payload + pos, 0); pos += 4; }
+    if (metadata & 16) payload[pos++] = RKTRACE_STEP_TF;
+    if (metadata & 32) { rktrace_put32(payload + pos, 0); pos += 4; }
+    size_t record_size = 4 + pos;
+    if (record_size > 0xFFFF || g_rktrace_block_used + record_size > sizeof(g_rktrace_block)) return -1;
+    g_rktrace_block[g_rktrace_block_used++] = full ? 1 : 2;
+    g_rktrace_block[g_rktrace_block_used++] = 0;
+    rktrace_put16(g_rktrace_block + g_rktrace_block_used, (uint16_t)record_size);
+    g_rktrace_block_used += 2;
+    memcpy(g_rktrace_block + g_rktrace_block_used, payload, pos);
+    g_rktrace_block_used += pos;
+    ++g_rktrace_block_records;
+    g_rktrace_previous = *regs;
+    g_rktrace_previous_valid = 1;
+    ++g_rktrace_sequence;
+    return 0;
+}
+
+static int rktrace_write_all(const void* data, size_t size) {
+    const uint8_t* bytes = (const uint8_t*)data;
+    while (size != 0) {
+        ssize_t written = write(g_rktrace_fd, bytes, size);
+        if (written <= 0) return -1;
+        bytes += written;
+        size -= (size_t)written;
+    }
+    return 0;
+}
+
+static void rktrace_emit_pre(const GPR_SNAPSHOT* regs) {
+    if (g_rktrace_fd < 0 || !regs ||
+        regs->rip < g_image_base || regs->rip >= g_image_end)
+        return;
+    if (g_rktrace_v2) {
+        if (rktrace_v2_emit(regs) != 0) {
+            g_trace_lost = 1;
+            rktrace_close();
+        }
+        return;
+    }
+    RKTRACE_RECORD_V1 record;
+    memset(&record, 0, sizeof(record));
+    record.seq = g_rktrace_sequence++;
+    record.tid = (uint32_t)getpid();
+    record.rip = regs->rip;
+    memcpy(record.gpr, regs->gpr, sizeof(record.gpr));
+    record.raw_rflags = regs->rflags;
+    record.logical_rflags = regs->rflags & ~UINT64_C(0x100);
+    record.opcode_len = BYTE_SNAPSHOT;
+    memcpy(record.opcode, (const void*)(uintptr_t)regs->rip,
+           sizeof(record.opcode));
+    record.step_kind = RKTRACE_STEP_TF;
+    (void)rktrace_write_all(&record, sizeof(record));
+}
+
+static void rktrace_close(void) {
+    if (g_rktrace_fd >= 0) {
+        if (g_rktrace_v2) (void)rktrace_v2_flush_block();
+        close(g_rktrace_fd);
+        g_rktrace_fd = -1;
+    }
+}
+
+static int rktrace_fill_sha256(uint8_t digest[32]) {
+    char command[512];
+    char hex[65] = {0};
+    snprintf(command, sizeof(command), "sha256sum -- %s", TARGET_DRIVER_PATH);
+    FILE* pipe = popen(command, "r");
+    if (!pipe || fscanf(pipe, "%64[0-9A-Fa-f]", hex) != 1) {
+        if (pipe) pclose(pipe);
+        return -1;
+    }
+    int status = pclose(pipe);
+    if (status != 0) return -1;
+    for (unsigned i = 0; i < 32; ++i) {
+        unsigned value;
+        if (sscanf(hex + i * 2, "%2x", &value) != 1) return -1;
+        digest[i] = (uint8_t)value;
+    }
+    return 0;
+}
+
+static void rktrace_open(const PE_IMAGE* image) {
+    const char* path = getenv("LWK_RKTRACE");
+    if (!path || !*path || !image) return;
+    g_rktrace_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (g_rktrace_fd < 0) {
+        fprintf(stderr, "warning: cannot open RKTRACE %s: %s\n",
+                path, strerror(errno));
+        return;
+    }
+    const char* format = getenv("RKTRACE_FORMAT");
+    g_rktrace_v2 = !format || strcmp(format, "v1") != 0;
+    if (g_rktrace_v2) {
+        RKTRACE_HEADER_V2 header;
+        memset(&header, 0, sizeof(header));
+        memcpy(header.magic, RKTRACE_MAGIC, sizeof(header.magic));
+        header.version = 2;
+        header.arch = RKTRACE_ARCH_X64;
+        header.header_size = sizeof(header);
+        header.preferred_image_base = image->preferred_base;
+        header.runtime_image_base = (uint64_t)(uintptr_t)image->executable_base;
+        header.image_size = image->image_size;
+        header.record_semantics = RKTRACE_PRE_STATE;
+        header.full_interval = 1024;
+        if (rktrace_fill_sha256(header.image_sha256) == 0) header.flags |= 1u;
+        if (rktrace_write_all(&header, sizeof(header)) != 0) { rktrace_close(); return; }
+        fprintf(stderr, "[RKTRACE] path=%s version=2 header=%zu interval=1024\n",
+                path, sizeof(header));
+        return;
+    }
+    RKTRACE_HEADER_V1 header;
+    memset(&header, 0, sizeof(header));
+    memcpy(header.magic, RKTRACE_MAGIC, sizeof(header.magic));
+    header.version = 1;
+    header.arch = RKTRACE_ARCH_X64;
+    header.header_size = sizeof(header);
+    header.preferred_image_base = image->preferred_base;
+    header.runtime_image_base = (uint64_t)(uintptr_t)image->executable_base;
+    header.image_size = image->image_size;
+    header.record_semantics = RKTRACE_PRE_STATE;
+    if (rktrace_fill_sha256(header.image_sha256) == 0)
+        header.flags |= 1u; /* image_sha256_present */
+    if (rktrace_write_all(&header, sizeof(header)) != 0) {
+        rktrace_close();
+        return;
+    }
+    fprintf(stderr, "[RKTRACE] path=%s header=%zu record=%zu\n",
+            path, sizeof(header), sizeof(RKTRACE_RECORD_V1));
+}
+
 static PE_IMPORT_AUDIT_REPORT g_identity_report;
 
 typedef struct _IAT_ACCESS_COUNTER {
@@ -524,8 +800,26 @@ static uintptr_t g_trace_start_address = 0;
 static uint64_t g_trace_max_steps = 0;
 static int g_trace_raw = 0;
 static int g_force_zero_predicates = 0;
+static int g_force_one_predicates = 0;
 static unsigned g_forced_zero_predicate_count = 0;
-static GPR_SNAPSHOT g_raw_steps[512];
+static int g_mut_sgm_r8_enabled = 0;
+static int g_mut_sgm_rax_enabled = 0;
+static uint64_t g_mut_sgm_r8 = 0;
+static uint64_t g_mut_sgm_rax = 0;
+static unsigned g_mut_sgm_occurrence = 0;
+static unsigned g_mut_sgm_target_occurrence = 1;
+static unsigned g_mut_sgm_applied = 0;
+static int g_mut_sgm1_r8_enabled = 0;
+static int g_mut_sgm1_rax_enabled = 0;
+static int g_mut_sgm2_r8_enabled = 0;
+static int g_mut_sgm2_rax_enabled = 0;
+static uint64_t g_mut_sgm1_r8 = 0;
+static uint64_t g_mut_sgm1_rax = 0;
+static uint64_t g_mut_sgm2_r8 = 0;
+static uint64_t g_mut_sgm2_rax = 0;
+/* Keep enough samples for a complete short native run, not just the first
+ * 512 instructions used by the original diagnostic. */
+static GPR_SNAPSHOT g_raw_steps[400000];
 static unsigned g_raw_step_count = 0;
 static GPR_SNAPSHOT g_raw_predicates[64];
 static unsigned g_raw_predicate_count = 0;
@@ -534,6 +828,11 @@ static unsigned g_raw_after_predicate_count = 0;
 static uint8_t g_raw_predicate_slots[64][7];
 static uint8_t g_raw_after_predicate_slots[1024][7];
 static void* g_gs_page = NULL;
+static void* g_gs_prcb = NULL;
+static void* g_gs_object28_page = NULL;
+static void* g_gs_objectb_page = NULL;
+static uint64_t g_gs_kpcr_guest = UINT64_C(0xFFFFF80000000000);
+static size_t g_gs_map_size = 0;
 
 typedef struct _KUSER_STEP_POINT {
     uintptr_t offset;
@@ -582,6 +881,197 @@ static void capture_kuser_step(const GPR_SNAPSHOT* regs) {
                 (unsigned long)point->offset, point->name, point->hits,
                 point->last_ea, point->last_rax, point->last_r10, point->last_r14);
     }
+}
+
+static void apply_kuser_mutations(void) {
+    uint8_t* page = (uint8_t*)runtime_kuser_shared_data_address();
+    if (!page) return;
+    const char* value = getenv("LWK_MUT_KUSER_320");
+    if (value && *value) {
+        uint64_t v = strtoull(value, NULL, 0);
+        memcpy(page + 0x320, &v, sizeof(v));
+        fprintf(stderr, "[KUSER_MUTATION] offset=0x320 value=0x%016" PRIX64 "\n", v);
+    }
+    value = getenv("LWK_MUT_KUSER_004");
+    if (value && *value) {
+        uint32_t v = (uint32_t)strtoul(value, NULL, 0);
+        memcpy(page + 0x004, &v, sizeof(v));
+        fprintf(stderr, "[KUSER_MUTATION] offset=0x004 value=0x%08" PRIX32 "\n", v);
+    }
+}
+
+static void apply_gs_mutation(void) {
+    const char* value = getenv("LWK_MUT_GS_030");
+    if (value && *value && g_gs_kpcr) {
+        uintptr_t replacement = (uintptr_t)strtoull(value, NULL, 0);
+        if (replacement == 1) replacement = (uintptr_t)g_gs_page;
+        ((uint64_t*)g_gs_kpcr)[0x30 / 8] = replacement;
+        fprintf(stderr, "[GS_MUTATION] offset=0x30 value=0x%016" PRIXPTR "\n",
+                replacement);
+    }
+    value = getenv("LWK_MUT_GS_018");
+    if (value && *value && g_gs_kpcr) {
+        uintptr_t replacement = (uintptr_t)strtoull(value, NULL, 0);
+        if (replacement == 1) replacement = g_gs_kpcr;
+        ((uint64_t*)g_gs_kpcr)[0x18 / 8] = replacement;
+        fprintf(stderr, "[GS_MUTATION] offset=0x18 value=0x%016" PRIXPTR "\n",
+                replacement);
+    }
+    value = getenv("LWK_MUT_GS_028");
+    if (value && *value && g_gs_kpcr) {
+        uintptr_t replacement = (uintptr_t)strtoull(value, NULL, 0);
+        if (replacement == 1) replacement = (uintptr_t)g_gs_page;
+        ((uint64_t*)g_gs_kpcr)[0x28 / 8] = replacement;
+        fprintf(stderr, "[GS_MUTATION] offset=0x28 value=0x%016" PRIXPTR "\n",
+                replacement);
+    }
+}
+
+static uint64_t gs_backing_qword(uintptr_t offset) {
+    uint64_t value = 0;
+    if (!g_gs_kpcr || offset + sizeof(value) > g_gs_map_size)
+        return 0;
+    memcpy(&value, (const uint8_t*)g_gs_kpcr + offset, sizeof(value));
+    return value;
+}
+
+static void log_gs_backing_snapshot(const char* phase) {
+    if (!g_gs_kpcr) return;
+    fprintf(stderr,
+            "[GS_BACKING_%s] base=0x%016" PRIXPTR
+            " +18=0x%016" PRIX64 " +20=0x%016" PRIX64
+            " +28=0x%016" PRIX64 " +30=0x%016" PRIX64 "\n",
+            phase, g_gs_kpcr,
+            gs_backing_qword(0x18), gs_backing_qword(0x20),
+            gs_backing_qword(0x28), gs_backing_qword(0x30));
+}
+
+static void register_gs_guest_alias(void) {
+    const char* value = getenv("LWK_GS_GUEST_BASE");
+    if (!g_gs_kpcr) return;
+    uint64_t guest_base = value && *value
+        ? strtoull(value, NULL, 0) : g_gs_kpcr_guest;
+    if (!guest_base || (guest_base & 0xFFFu)) {
+        fprintf(stderr, "warning: ignoring invalid LWK_GS_GUEST_BASE=%s\n",
+                value);
+        return;
+    }
+    guest_ptr_register_region(guest_base, 0x1000, (void*)g_gs_kpcr,
+                              GUEST_REGION_MEMREGION, "GS_KPCR");
+    fprintf(stderr, "[GS_GUEST_ALIAS] guest_base=0x%016" PRIX64
+                    " host_base=0x%016" PRIXPTR " size=0x1000\n",
+            guest_base, g_gs_kpcr);
+}
+
+static void register_gs_object28_alias(void) {
+    const char* value = getenv("LWK_GS_OBJECT28_GUEST_BASE");
+    if (!value || !*value || !g_gs_kpcr) return;
+    uint64_t guest_base = strtoull(value, NULL, 0);
+    if (!guest_base) {
+        fprintf(stderr,
+                "warning: ignoring invalid LWK_GS_OBJECT28_GUEST_BASE=%s\n",
+                value);
+        return;
+    }
+    uint64_t guest_page = guest_base & ~UINT64_C(0xFFF);
+    size_t object_offset = (size_t)(guest_base - guest_page);
+    g_gs_object28_page = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (g_gs_object28_page == MAP_FAILED) {
+        fprintf(stderr, "warning: GS OBJECT_A backing map failed (%s)\n",
+                strerror(errno));
+        g_gs_object28_page = NULL;
+        return;
+    }
+    memset(g_gs_object28_page, 0, 0x1000);
+    guest_ptr_register_region(guest_page, 0x1000, g_gs_object28_page,
+                              GUEST_REGION_MEMREGION, "GS_OBJECT28");
+    value = getenv("LWK_GS_OBJECT28_FIELD68");
+    if (value && *value && object_offset + 0x68 + sizeof(uint64_t) <= 0x1000) {
+        uint64_t field = strtoull(value, NULL, 0);
+        memcpy((uint8_t*)g_gs_object28_page + object_offset + 0x68,
+               &field, sizeof(field));
+        fprintf(stderr, "[GS_OBJECT28_FIELD] offset=0x68 value=0x%016" PRIX64
+                        "\n", field);
+    }
+    fprintf(stderr, "[GS_OBJECT28_ALIAS] object=0x%016" PRIX64
+                    " page=0x%016" PRIX64 " object_offset=0x%zX"
+                    " host_page=0x%016" PRIXPTR " size=0x1000\n",
+            guest_base, guest_page, object_offset,
+            (uintptr_t)g_gs_object28_page);
+}
+
+static void register_gs_objectb_alias(void) {
+    const char* value = getenv("LWK_GS_OBJECTB_GUEST_BASE");
+    if (!value || !*value || !g_gs_kpcr) return;
+    uint64_t guest_base = strtoull(value, NULL, 0);
+    if (!guest_base) return;
+    uint64_t guest_page = guest_base & ~UINT64_C(0xFFF);
+    g_gs_objectb_page = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (g_gs_objectb_page == MAP_FAILED) {
+        fprintf(stderr, "warning: GS OBJECT_B backing map failed (%s)\n",
+                strerror(errno));
+        g_gs_objectb_page = NULL;
+        return;
+    }
+    memset(g_gs_objectb_page, 0, 0x1000);
+    guest_ptr_register_region(guest_page, 0x1000, g_gs_objectb_page,
+                              GUEST_REGION_MEMREGION, "GS_OBJECTB");
+    fprintf(stderr, "[GS_OBJECTB_ALIAS] object=0x%016" PRIX64
+                    " page=0x%016" PRIX64 " host_page=0x%016" PRIXPTR
+                    " size=0x1000\n",
+            guest_base, guest_page, (uintptr_t)g_gs_objectb_page);
+}
+
+static void audit_guest_host_leaks(void) {
+    unsigned leaks = 0;
+    struct modeled_region {
+        const char* name;
+        const uint8_t* base;
+        size_t size;
+    } modeled[] = {
+        {"GS_KPCR", (const uint8_t*)g_gs_kpcr, 0x1000},
+        {"GS_OBJECT_A", (const uint8_t*)g_gs_object28_page, 0x1000},
+        {"GS_OBJECT_B", (const uint8_t*)g_gs_objectb_page, 0x1000},
+    };
+    for (size_t i = 0; i < sizeof(modeled) / sizeof(modeled[0]); ++i) {
+        if (!modeled[i].base) continue;
+        for (size_t offset = 0; offset + sizeof(uint64_t) <= modeled[i].size;
+             offset += sizeof(uint64_t)) {
+            uint64_t value = 0;
+            memcpy(&value, modeled[i].base + offset, sizeof(value));
+            int is_host = 0;
+            const char* backing_name = NULL;
+            const struct {
+                const void* base;
+                size_t size;
+                const char* name;
+            } backings[] = {
+                {g_gs_page, g_gs_map_size, "GS_HOST_BACKING"},
+                {g_gs_prcb, 0x1000, "GS_PRCB_HOST_BACKING"},
+                {g_gs_object28_page, 0x1000, "OBJECT_A_HOST_BACKING"},
+                {g_gs_objectb_page, 0x1000, "OBJECT_B_HOST_BACKING"},
+            };
+            for (size_t j = 0; j < sizeof(backings) / sizeof(backings[0]); ++j) {
+                uintptr_t begin = (uintptr_t)backings[j].base;
+                uintptr_t end = begin + backings[j].size;
+                if (begin && value >= begin && value < end) {
+                    is_host = 1;
+                    backing_name = backings[j].name;
+                    break;
+                }
+            }
+            if (is_host) {
+                ++leaks;
+                fprintf(stderr, "[HOST_LEAK] region=%s offset=0x%zX"
+                                " value=0x%016" PRIX64 " backing=%s\n",
+                        modeled[i].name, offset, value, backing_name);
+            }
+        }
+    }
+    fprintf(stderr, "[HOST_LEAK_AUDIT] modeled_regions=%zu leaks=%u\n",
+            sizeof(modeled) / sizeof(modeled[0]), leaks);
 }
 
 static void exercise_target_guest_code_map(void) {
@@ -849,6 +1339,7 @@ typedef struct _PREFIX_INFO {
     size_t length;
     uint8_t rex;
     int operand_16;
+    int gs_segment;
 } PREFIX_INFO;
 
 typedef struct _MEM_DECODE {
@@ -857,7 +1348,26 @@ typedef struct _MEM_DECODE {
     size_t end_offset;
     uint8_t modrm;
     unsigned reg_field;
+    int8_t base_reg;
+    int8_t index_reg;
 } MEM_DECODE;
+
+static void intervene_gap_load(const GPR_SNAPSHOT* regs);
+static void intervene_state_bit62(const GPR_SNAPSHOT* regs);
+static void intervene_reducer_inputs(const GPR_SNAPSHOT* regs);
+
+static int trace_rip_is_plausible(uintptr_t rip) {
+    if (rip < UINT64_C(0x100000000)) return 0;
+    if (g_image_base && rip >= g_image_base && rip + BYTE_SNAPSHOT <= g_image_end)
+        return 1;
+    if (g_host_image_base &&
+        rip >= g_host_image_base &&
+        rip + BYTE_SNAPSHOT <= g_host_image_base + (g_image_end - g_image_base))
+        return 1;
+    /* Runtime text is high in the process address space.  Low values are
+     * never valid executable addresses on the supported Linux harness. */
+    return 1;
+}
 
 typedef struct _REG_WRITE_DECODE {
     int valid;
@@ -869,6 +1379,14 @@ typedef struct _REG_WRITE_DECODE {
 } REG_WRITE_DECODE;
 
 static void copy_instruction_bytes(uintptr_t rip, uint8_t out[BYTE_SNAPSHOT]) {
+    if (!trace_rip_is_plausible(rip)) {
+        fprintf(stderr, "[INVALID_TRACE_RIP] rip=0x%016" PRIXPTR
+                        " prev_rip=0x%016" PRIXPTR
+                        " caller=%p\n", rip, g_prev_rip,
+                __builtin_return_address(0));
+        memset(out, 0, BYTE_SNAPSHOT);
+        return;
+    }
     const volatile uint8_t* p = (const volatile uint8_t*)rip;
     for (unsigned i = 0; i < BYTE_SNAPSHOT; ++i) out[i] = p[i];
 }
@@ -885,6 +1403,7 @@ static PREFIX_INFO parse_prefixes(const uint8_t* p) {
         }
         if (b == 0xF2 || b == 0xF3 || b == 0x2E || b == 0x36 ||
             b == 0x3E || b == 0x26 || b == 0x64 || b == 0x65 || b == 0x67) {
+            if (b == 0x65) info.gs_segment = 1;
             ++info.length;
             continue;
         }
@@ -926,6 +1445,8 @@ static MEM_DECODE decode_memory_operand(uintptr_t rip,
 
     out.modrm = modrm;
     out.reg_field = reg_raw + ((prefix.rex & 0x04u) ? 8u : 0u);
+    out.base_reg = -1;
+    out.index_reg = -1;
 
     if (mod == 3u) return out;
 
@@ -943,11 +1464,13 @@ static MEM_DECODE decode_memory_operand(uintptr_t rip,
 
         if (!(index_raw == 4u && !(prefix.rex & 0x02u))) {
             unsigned index_reg = index_raw + ((prefix.rex & 0x02u) ? 8u : 0u);
+            out.index_reg = (int8_t)index_reg;
             index = regs->gpr[index_reg] * scale;
         }
 
         if (!(mod == 0u && base_raw == 5u)) {
             unsigned base_reg = base_raw + ((prefix.rex & 0x01u) ? 8u : 0u);
+            out.base_reg = (int8_t)base_reg;
             base = regs->gpr[base_reg];
             have_base = 1;
         }
@@ -955,6 +1478,7 @@ static MEM_DECODE decode_memory_operand(uintptr_t rip,
         rip_relative = 1;
     } else {
         unsigned base_reg = rm_raw + ((prefix.rex & 0x01u) ? 8u : 0u);
+        out.base_reg = (int8_t)base_reg;
         base = regs->gpr[base_reg];
         have_base = 1;
     }
@@ -970,6 +1494,11 @@ static MEM_DECODE decode_memory_operand(uintptr_t rip,
     size_t full_length = pos + immediate_length;
     if (rip_relative) {
         base = rip + full_length;
+        have_base = 1;
+    }
+
+    if (prefix.gs_segment) {
+        base += g_gs_kpcr;
         have_base = 1;
     }
 
@@ -1077,8 +1606,7 @@ static void audit_single_step_memory_operand(const GPR_SNAPSHOT* regs) {
     } else if (opcode == 0x88 || opcode == 0x89 || opcode == 0xC6 ||
                opcode == 0xC7) {
         is_write = 1;
-    } else if (opcode >= 0x00 && opcode <= 0x3B &&
-               (opcode & 7u) <= 3u) {
+    } else if (opcode <= 0x3B && (opcode & 7u) <= 3u) {
         is_read = 1;
         is_write = (opcode & 2u) == 0;
     } else if (opcode >= 0x80 && opcode <= 0x83) {
@@ -1101,7 +1629,7 @@ static void audit_single_step_memory_operand(const GPR_SNAPSHOT* regs) {
         if (bytes[i] == 0x65) gs_segment = 1;
     int gs_page = g_gs_page &&
                   mem.ea >= (uintptr_t)g_gs_page &&
-                  mem.ea < (uintptr_t)g_gs_page + 0x2000;
+                  mem.ea < (uintptr_t)g_gs_page + g_gs_map_size;
     int external = !region && !stack && !gs_segment && !gs_page;
     if (is_read) ++g_single_step_memory_reads;
     if (is_write) ++g_single_step_memory_writes;
@@ -1114,6 +1642,217 @@ static void audit_single_step_memory_operand(const GPR_SNAPSHOT* regs) {
                 regs->rip, is_read, is_write, mem.ea);
         ++g_single_step_external_log_count;
     }
+}
+
+static int d49_rip_log_enabled(void) {
+    const char* value = getenv("LWK_D49_RIP_LOG");
+    return value && value[0] && strcmp(value, "0") != 0;
+}
+
+static uint64_t g_stack_write_sequence;
+static int stack_snapshot_value(unsigned phase, uintptr_t ea, uint64_t* value);
+static int d49_root_rip(uintptr_t rip, uintptr_t* offset_out) {
+    static const uintptr_t offsets[] = {
+        UINT64_C(0x02F7A28D),
+        UINT64_C(0x03285061), UINT64_C(0x03285371),
+        UINT64_C(0x03284AEC), UINT64_C(0x03284C0F),
+        UINT64_C(0x032850E2), UINT64_C(0x03285268),
+        UINT64_C(0x03284B5C), UINT64_C(0x032853D0),
+        UINT64_C(0x03284F4E), UINT64_C(0x03284F3E),
+        UINT64_C(0x03285ECC),
+        UINT64_C(0x02D43477), UINT64_C(0x02D43475),
+        UINT64_C(0x02D43473), UINT64_C(0x02D43471),
+        UINT64_C(0x02D4347B), UINT64_C(0x02D4347A),
+        UINT64_C(0x02D43479), UINT64_C(0x02CD1D42),
+    };
+    if (!g_image_base || rip < g_image_base) return 0;
+    uintptr_t offset = rip - g_image_base;
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+        if (offset == offsets[i]) {
+            if (offset_out) *offset_out = offset;
+            return (int)i + 1;
+        }
+    }
+    return 0;
+}
+
+static void log_d49_root_rip(const GPR_SNAPSHOT* regs) {
+    if (!regs || !d49_rip_log_enabled()) return;
+    uintptr_t offset = 0;
+    int root = d49_root_rip((uintptr_t)regs->rip, &offset);
+    if (!root) return;
+
+    fprintf(stderr, "[D49_ROOT] root=%d rip=0x%016" PRIX64
+                    " rva=0x%08" PRIXPTR
+                    " consumer_seq=%" PRIu64
+                    " rax=0x%016" PRIX64 " r12=0x%016" PRIX64
+                    " r13=0x%016" PRIX64 " r14=0x%016" PRIX64
+                    " r15=0x%016" PRIX64 " rbp=0x%016" PRIX64
+                    " rdi=0x%016" PRIX64 " rsi=0x%016" PRIX64
+                    " rsp=0x%016" PRIX64 "\n",
+            root, regs->rip, offset, g_stack_write_sequence,
+            regs->gpr[0], regs->gpr[12],
+            regs->gpr[13], regs->gpr[14], regs->gpr[15], regs->gpr[5],
+            regs->gpr[7], regs->gpr[6], regs->gpr[4]);
+
+    if (root <= 12) {
+        uint8_t bytes[BYTE_SNAPSHOT];
+        copy_instruction_bytes((uintptr_t)regs->rip, bytes);
+        PREFIX_INFO prefix = parse_prefixes(bytes);
+        MEM_DECODE mem = decode_memory_operand((uintptr_t)regs->rip, bytes,
+                                               prefix, 1, 0, regs);
+        if (mem.valid) {
+            MEM_WRITE_EVENT store;
+            int is_store = decode_memory_store((uintptr_t)regs->rip, regs, &store);
+            fprintf(stderr, "[D49_ROOT_ACCESS] root=%d access=%s\n",
+                    root, is_store ? "STORE" : "READ_OR_RMW_UNKNOWN");
+            uint64_t value = 0;
+            memcpy(&value, (const void*)mem.ea, sizeof(value));
+            fprintf(stderr, "[D49_ROOT_MEMORY] root=%d ea=0x%016" PRIXPTR
+                            " value=0x%016" PRIX64
+                            " consumer_seq=%" PRIu64 "\n",
+                    root, mem.ea, value, g_stack_write_sequence);
+            fprintf(stderr, "[D49_ROOT_ORIGIN] root=%d", root);
+            for (unsigned phase = 0; phase < 4; ++phase) {
+                uint64_t snapshot_value = 0;
+                if (stack_snapshot_value(phase, mem.ea, &snapshot_value))
+                    fprintf(stderr, " S%u=0x%016" PRIX64, phase,
+                            snapshot_value);
+                else
+                    fprintf(stderr, " S%u=NA", phase);
+            }
+            fprintf(stderr, "\n");
+        }
+    }
+}
+
+static unsigned gs_audit_width(const uint8_t* bytes, PREFIX_INFO prefix,
+                               uint8_t opcode) {
+    if (opcode == 0x8A || opcode == 0x88) return 1;
+    if (opcode == 0x0F && (bytes[prefix.length + 1] == 0xB6 ||
+                           bytes[prefix.length + 1] == 0xBE)) return 1;
+    if (opcode == 0x0F && (bytes[prefix.length + 1] == 0xB7 ||
+                           bytes[prefix.length + 1] == 0xBF)) return 2;
+    return operand_width(prefix, 4);
+}
+
+static void record_gs_access(const GPR_SNAPSHOT* regs) {
+    if (!regs || !g_gs_kpcr || regs->rip < g_image_base || regs->rip >= g_image_end)
+        return;
+
+    uint8_t bytes[BYTE_SNAPSHOT];
+    copy_instruction_bytes(regs->rip, bytes);
+    PREFIX_INFO prefix = parse_prefixes(bytes);
+    uint8_t opcode = bytes[prefix.length];
+    int is_read = opcode == 0x8A || opcode == 0x8B || opcode == 0x0F ||
+                  opcode == 0x38 || opcode == 0x39 || opcode == 0x3A ||
+                  opcode == 0x3B || opcode == 0x80 || opcode == 0x81 ||
+                  opcode == 0x82 || opcode == 0x83 || opcode == 0x84 ||
+                  opcode == 0x85;
+    int is_write = opcode == 0x88 || opcode == 0x89 || opcode == 0xC6 ||
+                   opcode == 0xC7;
+    if (opcode <= 0x3B && (opcode & 7u) <= 3u) is_read = 1;
+    if (!prefix.gs_segment || (!is_read && !is_write)) return;
+
+    MEM_DECODE mem = decode_memory_operand(regs->rip, bytes, prefix,
+                                           opcode == 0x0F ? 2 : 1, 0, regs);
+    if (!mem.valid) return;
+    unsigned width = gs_audit_width(bytes, prefix, opcode);
+    uint64_t value = 0;
+    if (mem.ea >= (uintptr_t)g_gs_page && mem.ea + width <=
+        (uintptr_t)g_gs_page + 0x2000)
+        memcpy(&value, (const void*)mem.ea, width);
+
+    GS_ACCESS_EVENT event = {0};
+    event.step = g_p33_step;
+    event.rip = regs->rip;
+    event.root_gs = g_gs_kpcr;
+    event.ea = mem.ea;
+    event.gs_offset = mem.ea - g_gs_kpcr;
+    event.struct_offset = (int64_t)event.gs_offset;
+    event.value = value;
+    event.width = (uint8_t)width;
+    event.access = (uint8_t)((is_read ? 1 : 0) | (is_write ? 2 : 0));
+
+    if (is_read && width >= sizeof(uintptr_t) && value != 0 &&
+        g_gs_derived_root_count < sizeof(g_gs_derived_roots) /
+                                  sizeof(g_gs_derived_roots[0]))
+        g_gs_derived_roots[g_gs_derived_root_count++] = (uintptr_t)value;
+
+    if (g_gs_access_count < GS_ACCESS_RING_SIZE)
+        g_gs_accesses[g_gs_access_count++] = event;
+    fprintf(stderr, "[GS_ACCESS] step=%" PRIu64 " rip=0x%016" PRIXPTR
+                    " base=0x%016" PRIXPTR " offset=0x%03" PRIX64
+                    " ea=0x%016" PRIXPTR " access=%s width=%u"
+                    " backing=0x%016" PRIX64 " consumed=0x%016" PRIX64
+                    " derived=0\n",
+            event.step, event.rip, g_gs_kpcr, event.gs_offset, event.ea,
+            is_write ? (is_read ? "RW" : "W") : "R", width, value, value);
+}
+
+static void record_gs_derived_access(const GPR_SNAPSHOT* regs,
+                                     const GPR_SNAPSHOT* after) {
+    if (!regs || !g_gs_kpcr || regs->rip < g_image_base || regs->rip >= g_image_end)
+        return;
+    uint8_t bytes[BYTE_SNAPSHOT];
+    copy_instruction_bytes(regs->rip, bytes);
+    PREFIX_INFO prefix = parse_prefixes(bytes);
+    if (prefix.gs_segment) return;
+    uint8_t opcode = bytes[prefix.length];
+    int is_read = opcode == 0x8A || opcode == 0x8B || opcode == 0x0F ||
+                  opcode == 0x38 || opcode == 0x39 || opcode == 0x3A ||
+                  opcode == 0x3B || opcode == 0x80 || opcode == 0x81 ||
+                  opcode == 0x82 || opcode == 0x83 || opcode == 0x84 ||
+                  opcode == 0x85;
+    int is_write = opcode == 0x88 || opcode == 0x89 || opcode == 0xC6 ||
+                   opcode == 0xC7;
+    if (opcode <= 0x3B && (opcode & 7u) <= 3u) is_read = 1;
+    if (!is_read && !is_write) return;
+    MEM_DECODE mem = decode_memory_operand(regs->rip, bytes, prefix,
+                                           opcode == 0x0F ? 2 : 1, 0, regs);
+    if (!mem.valid) return;
+    uintptr_t root = 0;
+    for (unsigned i = 0; i < g_gs_derived_root_count; ++i) {
+        uintptr_t candidate = g_gs_derived_roots[i];
+        if (mem.ea >= candidate && mem.ea - candidate < 0x4000) {
+            root = candidate;
+            break;
+        }
+    }
+    if (!root) return;
+
+    unsigned width = gs_audit_width(bytes, prefix, opcode);
+    uint64_t value = 0;
+    if (mem.ea >= root && mem.ea + width < root + 0x4000)
+        memcpy(&value, (const void*)mem.ea, width);
+    GS_ACCESS_EVENT event = {0};
+    event.step = g_p33_step;
+    event.rip = regs->rip;
+    event.root_gs = g_gs_kpcr;
+    event.base_pointer = root;
+    event.ea = mem.ea;
+    event.struct_offset = (int64_t)(mem.ea - root);
+    event.value = value;
+    event.width = (uint8_t)width;
+    event.access = (uint8_t)((is_read ? 1 : 0) | (is_write ? 2 : 0));
+    event.derived = 1;
+    if (is_read && width >= sizeof(uintptr_t) && value != 0 &&
+        g_gs_derived_root_count < sizeof(g_gs_derived_roots) /
+                                  sizeof(g_gs_derived_roots[0]))
+        g_gs_derived_roots[g_gs_derived_root_count++] = (uintptr_t)value;
+    if (g_gs_access_count < GS_ACCESS_RING_SIZE)
+        g_gs_accesses[g_gs_access_count++] = event;
+    fprintf(stderr, "[GS_DERIVED_ACCESS] step=%" PRIu64
+                    " root=0x%016" PRIXPTR " offset=0x%03" PRIX64
+                    " rip=0x%016" PRIXPTR " base_reg=%d"
+                    " base_value=0x%016" PRIX64
+                    " access=%s width=%u value=0x%016" PRIX64
+                    " pre_rax=0x%016" PRIX64 " post_rax=0x%016" PRIX64 "\n",
+            event.step, root, (uint64_t)event.struct_offset, event.rip,
+            mem.base_reg,
+            mem.base_reg >= 0 ? regs->gpr[mem.base_reg] : 0,
+            is_write ? (is_read ? "RW" : "W") : "R", width, value,
+            regs->gpr[0], after ? after->gpr[0] : regs->gpr[0]);
 }
 
 static int decode_mov_memory_read(uintptr_t rip,
@@ -1409,6 +2148,23 @@ static void capture_gate_before(const GPR_SNAPSHOT* current) {
     occurrence->zf_writer_valid = last_zf_writer() != NULL;
     occurrence->selected = ((current->rflags & UINT64_C(0x40)) == 0)
                          ? current->gpr[0] : current->gpr[1];
+    uint64_t state_140 = 0;
+    memcpy(&state_140,
+           (const void*)(current->gpr[4] + STATE_BASE_OFFSET + STATE_SELECTOR_OFFSET),
+           sizeof(state_140));
+    fprintf(stderr, "[LOCAL_GATE] step=%" PRIu64
+                    " state_140=0x%016" PRIX64 " bit62=%u"
+                    " r15_bit54=%u dl=%u bl=%u zf=%u"
+                    " rax=0x%016" PRIX64 " rdx=0x%016" PRIX64
+                    " r14=0x%016" PRIX64 " selected=0x%016" PRIX64 "\n",
+            occurrence->step,
+            state_140, (unsigned)((state_140 >> 62) & 1u),
+            (unsigned)((current->gpr[15] >> 54) & 1u),
+            (unsigned)(current->gpr[2] & 0xFFu),
+            (unsigned)(current->gpr[3] & 0xFFu),
+            (unsigned)((current->rflags >> 6) & 1u),
+            current->gpr[0], current->gpr[2], current->gpr[14],
+            occurrence->selected);
     g_pending_gate = occurrence;
 }
 
@@ -1677,6 +2433,162 @@ static int instruction_materializes_pointer(uintptr_t rip) {
 /* Candidate capture                                                         */
 /* ------------------------------------------------------------------------- */
 
+enum {
+    STACK_SNAPSHOT_S0 = 0,
+    STACK_SNAPSHOT_S1 = 1,
+    STACK_SNAPSHOT_S2 = 2,
+    STACK_SNAPSHOT_S3 = 3,
+    STACK_SNAPSHOT_S4 = 4,
+    STACK_SNAPSHOT_S5 = 5,
+    STACK_SNAPSHOT_S6 = 6,
+    STACK_SNAPSHOT_S7 = 7,
+    STACK_SNAPSHOT_S8 = 8,
+    STACK_SNAPSHOT_COUNT = 9,
+};
+
+enum {
+    EARLY_SNAPSHOT_A0 = 0,
+    EARLY_SNAPSHOT_A1,
+    EARLY_SNAPSHOT_A2,
+    EARLY_SNAPSHOT_A3,
+    EARLY_SNAPSHOT_A4,
+    EARLY_SNAPSHOT_A5,
+    EARLY_SNAPSHOT_A6,
+    EARLY_SNAPSHOT_COUNT,
+};
+
+static uint8_t* g_stack_snapshots[STACK_SNAPSHOT_COUNT] = {0};
+static uint8_t* g_early_snapshots[EARLY_SNAPSHOT_COUNT] = {0};
+static uintptr_t g_stack_snapshot_base = 0;
+static size_t g_stack_snapshot_size = 0;
+static uintptr_t g_critical_ea = 0;
+static uintptr_t g_saved_critical_ea = 0;
+static ucontext_t g_context_before_make;
+static int g_context_before_make_valid = 0;
+static ucontext_t g_driver_context;
+static void* g_driver_stack = NULL;
+static PDRIVER_INITIALIZE g_driver_entry = NULL;
+static PDRIVER_OBJECT g_driver_object = NULL;
+static PUNICODE_STRING g_registry_path = NULL;
+
+static void stack_snapshot_capture(unsigned phase, const char* name);
+static void stack_snapshot_print_critical(void);
+static int stack_snapshot_value(unsigned phase, uintptr_t ea, uint64_t* value);
+
+static void early_snapshot_capture(unsigned phase, const char* name) {
+    if (phase >= EARLY_SNAPSHOT_COUNT || !g_stack_snapshot_base ||
+        !g_stack_snapshot_size || !name) return;
+    if (!g_early_snapshots[phase])
+        g_early_snapshots[phase] = malloc(g_stack_snapshot_size);
+    if (!g_early_snapshots[phase]) return;
+    memcpy(g_early_snapshots[phase], (const void*)g_stack_snapshot_base,
+           g_stack_snapshot_size);
+    fprintf(stderr, "[STACK_EARLY_SNAPSHOT] phase=%s\n", name);
+}
+
+static void early_snapshot_print_candidate(uintptr_t ea) {
+    if (!ea || ea < g_stack_snapshot_base ||
+        ea > g_stack_snapshot_base + g_stack_snapshot_size - sizeof(uint64_t))
+        return;
+    fprintf(stderr, "[STACK_EARLY_CANDIDATE] ea=0x%016" PRIXPTR
+                    " offset=0x%zX\n", ea,
+            (size_t)(ea - g_stack_snapshot_base));
+    for (unsigned phase = 0; phase < EARLY_SNAPSHOT_COUNT; ++phase) {
+        if (!g_early_snapshots[phase]) continue;
+        uint64_t value = 0;
+        memcpy(&value, g_early_snapshots[phase] + (ea - g_stack_snapshot_base),
+               sizeof(value));
+        fprintf(stderr, "[STACK_EARLY_VALUE] phase=A%u value=0x%016" PRIX64 "\n",
+                phase, value);
+    }
+}
+
+static void print_context_registers(const char* phase, const ucontext_t* context) {
+    if (!context) return;
+    const greg_t* regs = context->uc_mcontext.gregs;
+    fprintf(stderr, "[STACK_CONTEXT] phase=%s RIP=0x%016" PRIXPTR
+                    " RSP=0x%016" PRIXPTR " RBP=0x%016" PRIXPTR,
+            phase, (uintptr_t)regs[REG_RIP], (uintptr_t)regs[REG_RSP],
+            (uintptr_t)regs[REG_RBP]);
+    for (unsigned i = 0; i < NGREG; ++i)
+        fprintf(stderr, " g%u=0x%016" PRIXPTR, i, (uintptr_t)regs[i]);
+    fprintf(stderr, "\n");
+}
+
+static void print_stack_aliases(const char* phase, uintptr_t rsp,
+                                uintptr_t recalculated_ea) {
+    fprintf(stderr, "[STACK_ALIAS] phase=%s saved=0x%016" PRIXPTR
+                    " recalculated=0x%016" PRIXPTR
+                    " rsp=0x%016" PRIXPTR
+                    " saved_minus_base=0x%zX saved_minus_rsp=0x%zX\n",
+            phase, g_saved_critical_ea, recalculated_ea, rsp,
+            (size_t)(g_saved_critical_ea - g_stack_snapshot_base),
+            (size_t)(g_saved_critical_ea - rsp));
+}
+
+static void dump_restored_frame(const char* phase, unsigned snapshot_phase,
+                                uintptr_t rsp, const ucontext_t* context) {
+    if (!phase || !rsp || !g_stack_snapshot_base) return;
+    fprintf(stderr, "[RESTORED_FRAME] phase=%s rsp=0x%016" PRIXPTR
+                    " range=[-0x200,+0x100]\n", phase, rsp);
+    for (int64_t relative = -0x200; relative <= 0x100; relative += 8) {
+        uintptr_t ea = (uintptr_t)((int64_t)rsp + relative);
+        uint64_t value = 0;
+        if (!stack_snapshot_value(snapshot_phase, ea, &value)) continue;
+        int match = -1;
+        if (context) {
+            for (unsigned i = 0; i < NGREG; ++i) {
+                if ((uint64_t)context->uc_mcontext.gregs[i] == value) {
+                    match = (int)i;
+                    break;
+                }
+            }
+        }
+        fprintf(stderr, "[RESTORED_FRAME_WORD] phase=%s rel=%+04" PRIX64
+                        " ea=0x%016" PRIXPTR " value=0x%016" PRIX64,
+                phase, (uint64_t)relative, ea, value);
+        if (match >= 0) fprintf(stderr, " matches_ucontext_g%u", match);
+        fprintf(stderr, "\n");
+    }
+}
+
+static void print_context_diff(void) {
+    if (!g_context_before_make_valid) return;
+    const uint8_t* before = (const uint8_t*)&g_context_before_make;
+    const uint8_t* after = (const uint8_t*)&g_driver_context;
+    size_t changed = 0;
+    for (size_t i = 0; i < sizeof(g_driver_context); ++i)
+        if (before[i] != after[i]) ++changed;
+    fprintf(stderr, "[STACK_CONTEXT_DIFF] before_make_vs_after_make changed=%zu/%zu\n",
+            changed, sizeof(g_driver_context));
+}
+
+static void print_stack_page_diff(void) {
+    if (!g_stack_snapshots[STACK_SNAPSHOT_S3] ||
+        !g_stack_snapshots[STACK_SNAPSHOT_S4]) return;
+    uintptr_t page = g_saved_critical_ea & ~(uintptr_t)0xFFF;
+    size_t page_offset = (size_t)(page - g_stack_snapshot_base);
+    unsigned count = 0;
+    for (size_t offset = 0; offset + sizeof(uint64_t) <= 0x1000;
+         offset += sizeof(uint64_t)) {
+        uint64_t before = 0;
+        uint64_t after = 0;
+        memcpy(&before, g_stack_snapshots[STACK_SNAPSHOT_S3] + page_offset + offset,
+               sizeof(before));
+        memcpy(&after, g_stack_snapshots[STACK_SNAPSHOT_S4] + page_offset + offset,
+               sizeof(after));
+        if (before == after) continue;
+        fprintf(stderr, "[STACK_PAGE_DIFF] ea=0x%016" PRIXPTR
+                        " offset=0x%03zX before=0x%016" PRIX64
+                        " after=0x%016" PRIX64 "\n",
+                page + offset, offset, before, after);
+        if (++count == 128) {
+            fprintf(stderr, "[STACK_PAGE_DIFF] truncated\n");
+            break;
+        }
+    }
+}
+
 static uint64_t load_memory_value(uintptr_t ea, unsigned width) {
     uint64_t value = 0;
     if (width > sizeof(value)) width = sizeof(value);
@@ -1684,11 +2596,85 @@ static uint64_t load_memory_value(uintptr_t ea, unsigned width) {
     return value;
 }
 
+static void log_rsp_edge(const GPR_SNAPSHOT* before,
+                         const GPR_SNAPSHOT* after) {
+    if (!before || !after || before->gpr[4] == after->gpr[4]) return;
+    uintptr_t cell = (uintptr_t)after->gpr[4] - UINT64_C(0xF0);
+    int64_t delta = (int64_t)(after->gpr[4] - before->gpr[4]);
+    int is_frame_pop = delta == INT64_C(0x648);
+    uintptr_t instruction_rip = before->rip;
+    if (is_frame_pop) {
+        ++g_frame_edge_648_occurrence;
+        g_frame_edge_648_seen = 1;
+        fprintf(stderr, "[FRAME_EDGE_0x648] occurrence=%u\n",
+                g_frame_edge_648_occurrence);
+        if (g_frame_edge_648_occurrence == 1 && g_critical_ea) {
+            g_tracked_cell_ea = g_critical_ea;
+            g_tracked_cell_initial = load_memory_value(g_tracked_cell_ea, 8);
+            g_cell_trace_armed = 1;
+            fprintf(stderr, "[CELL_ARM] occurrence=1 ea=0x%016" PRIXPTR
+                            " rsp=0x%016" PRIX64 " offset=%+" PRId64
+                            " initial_qword=0x%016" PRIX64 "\n",
+                    g_tracked_cell_ea, after->gpr[4],
+                    (int64_t)g_tracked_cell_ea - (int64_t)after->gpr[4],
+                    g_tracked_cell_initial);
+            if (getenv("LWK_STACK_WRITE_TRACE"))
+                stack_write_trace_enable();
+        }
+    }
+    uintptr_t tracked_ea = g_tracked_cell_ea ? g_tracked_cell_ea : g_critical_ea;
+    int64_t before_offset = (int64_t)tracked_ea - (int64_t)before->gpr[4];
+    int64_t after_offset = (int64_t)tracked_ea - (int64_t)after->gpr[4];
+    if (g_frame_edge_648_seen && !g_frame_geometry_reacquired &&
+        after_offset == INT64_C(0x8A8) && !is_frame_pop) {
+        g_frame_geometry_reacquired = 1;
+        fprintf(stderr, "[FRAME_GEOMETRY_REACQUIRED] rip=0x%016" PRIXPTR
+                        " rsp=0x%016" PRIX64 " final_ea=0x%016" PRIXPTR
+                        " offset=0x8A8\n",
+                after->rip, after->gpr[4], tracked_ea);
+    }
+    uint64_t final_value = load_memory_value(tracked_ea, 8);
+    if (g_frame_edge_648_seen && (!g_final_cell_value_valid ||
+                                  final_value != g_final_cell_last_value)) {
+        fprintf(stderr, "[FINAL_EA_VALUE_CHANGE] edge_occurrence=%u"
+                        " rip=0x%016" PRIXPTR " rsp=0x%016" PRIX64
+                        " final_ea=0x%016" PRIXPTR
+                        " old=0x%016" PRIX64 " new=0x%016" PRIX64
+                        " final_minus_rsp=%+" PRId64 "\n",
+                g_frame_edge_648_occurrence, after->rip, after->gpr[4],
+                tracked_ea, g_final_cell_value_valid ? g_final_cell_last_value : 0,
+                final_value, after_offset);
+        g_final_cell_last_value = final_value;
+        g_final_cell_value_valid = 1;
+    }
+    fprintf(stderr, "[RSP_EDGE] rip=0x%016" PRIXPTR
+                    " instruction_rip=0x%016" PRIXPTR
+                    " insn=%s"
+                    " old_rsp=0x%016" PRIX64 " new_rsp=0x%016" PRIX64
+                    " delta=%+" PRId64 " final_ea=0x%016" PRIXPTR
+                    " final_value=0x%016" PRIX64
+                    " final_minus_old=%+" PRId64
+                    " final_minus_new=%+" PRId64
+                    " rsp_minus_f0=0x%016" PRIXPTR
+                    " rsp_minus_f0_value=0x%016" PRIX64 "\n",
+            after->rip, instruction_rip,
+            is_frame_pop ? "add rsp,0x648" : "rsp-adjust",
+            before->gpr[4], after->gpr[4], delta, tracked_ea,
+            final_value, before_offset, after_offset, cell,
+            load_memory_value(cell, 8));
+}
+
 static void capture_candidate(const GPR_SNAPSHOT* regs) {
     uintptr_t ea = 0;
     unsigned destination = 0;
     unsigned width = 0;
     uintptr_t rip = g_image_base + CANDIDATE_READ_RVA;
+
+    /* The target load is mov rdx,[rsp+rcx+0x688], with rcx=0x220 in
+     * the reference occurrence. Keep temporal provenance available even
+     * when the generic decoder does not recognize this addressing form. */
+    if (regs)
+        g_critical_ea = (uintptr_t)regs->gpr[4] + UINT64_C(0x8A8);
 
     if (g_candidate.captured) {
         if (g_candidate_value_count >= 2 ||
@@ -1703,13 +2689,25 @@ static void capture_candidate(const GPR_SNAPSHOT* regs) {
     g_candidate.regs = *regs;
 
     if (!decode_mov_memory_read(rip, regs, &ea, &destination, &width)) {
-        g_candidate.ea = 0;
-        g_candidate.value = 0;
-        return;
+        ea = g_critical_ea;
+        width = 8;
     }
+
+    g_critical_ea = ea;
+    stack_snapshot_capture(STACK_SNAPSHOT_S8, "S8");
 
     g_candidate.ea = ea;
     g_candidate.value = load_memory_value(ea, width);
+    fprintf(stderr, "[RUNTIME_POINTER_ORIGIN] value=0x%016" PRIX64
+                    " context=0x%016" PRIXPTR " stack=0x%016" PRIXPTR
+                    " stack_base=0x%016" PRIXPTR " stack_end=0x%016" PRIXPTR
+                    " uc_link=0x%016" PRIXPTR " entry=0x%016" PRIXPTR
+                    " driver=0x%016" PRIXPTR " registry=0x%016" PRIXPTR "\n",
+            g_candidate.value, (uintptr_t)&g_driver_context,
+            (uintptr_t)g_driver_stack, g_stack_snapshot_base,
+            g_stack_snapshot_base + g_stack_snapshot_size,
+            (uintptr_t)g_driver_context.uc_link, (uintptr_t)g_driver_entry,
+            (uintptr_t)g_driver_object, (uintptr_t)g_registry_path);
     g_candidate_values[g_candidate_value_count++] = g_candidate.value;
     g_candidate.writer_found = find_last_writer(ea, width, &g_candidate.writer);
 }
@@ -1795,18 +2793,109 @@ static void restore_breakpoint(BREAKPOINT* bp) {
     bp->installed = 0;
 }
 
+static int host_swap_bp_index(uintptr_t address) {
+    for (unsigned i = 0; i < 4; ++i)
+        if (g_host_swap_bp[i].installed && g_host_swap_bp[i].address == address)
+            return (int)i;
+    return -1;
+}
+
+static void host_swap_log(const char* phase, unsigned id,
+                          const GPR_SNAPSHOT* regs) {
+    if (!phase || !regs || id >= 4) return;
+    uintptr_t rsp_cell = regs->gpr[4] - UINT64_C(0xF0);
+    fprintf(stderr, "[HOST_CONTEXT_BP] phase=%s name=%s rip=0x%016" PRIXPTR
+                    " rsp=0x%016" PRIX64 " delta_from_uc=0x%016" PRIX64
+                    " final_ea=0x%016" PRIXPTR " final_value=0x%016" PRIX64
+                    " rsp_minus_f0=0x%016" PRIXPTR
+                    " rsp_minus_f0_value=0x%016" PRIX64 "\n",
+            phase, g_host_swap_bp_names[id], regs->rip, regs->gpr[4],
+            (uint64_t)(regs->gpr[4] - g_driver_context.uc_mcontext.gregs[REG_RSP]),
+            g_critical_ea, load_memory_value(g_critical_ea, 8), rsp_cell,
+            load_memory_value(rsp_cell, 8));
+}
+
+static int host_swap_bp_dispatch(greg_t* raw, int is_breakpoint, int trap_code) {
+    if (!raw) return 0;
+    if (g_host_swap_step_active && trap_code == TRAP_TRACE) {
+        GPR_SNAPSHOT post;
+        snapshot_regs(raw, &post);
+        host_swap_log("POST", g_host_swap_step_bp, &post);
+        install_breakpoint(&g_host_swap_bp[g_host_swap_step_bp],
+                           g_host_swap_bp[g_host_swap_step_bp].address);
+        g_host_swap_step_active = 0;
+        raw[REG_EFL] &= ~((greg_t)0x100);
+        return 1;
+    }
+    if (!is_breakpoint) return 0;
+    uintptr_t address = (uintptr_t)raw[REG_RIP] - 1;
+    int id = host_swap_bp_index(address);
+    if (id < 0) return 0;
+    restore_breakpoint(&g_host_swap_bp[id]);
+    raw[REG_RIP] = (greg_t)address;
+    GPR_SNAPSHOT pre;
+    snapshot_regs(raw, &pre);
+    pre.rip = address;
+    host_swap_log("PRE", (unsigned)id, &pre);
+    g_host_swap_step_bp = (unsigned)id;
+    g_host_swap_step_active = 1;
+    raw[REG_EFL] |= (greg_t)0x100;
+    return 1;
+}
+
 static void prepare_current_instruction(uintptr_t rip,
                                         const GPR_SNAPSHOT* regs) {
     g_pending_write.valid = decode_memory_store(rip, regs, &g_pending_write.event);
 
-    /* POPFQ is used to clear TF in obfuscated epilogues.  Preserve every flag
-     * chosen by the guest and force only the tracing bit in the value it is
-     * about to pop.  This is debugger instrumentation, not a semantic patch. */
-    uint8_t first = *(volatile uint8_t*)rip;
-    if (first == 0x9D) {
-        volatile uint64_t* saved_flags = (volatile uint64_t*)regs->gpr[4];
-        *saved_flags |= UINT64_C(0x100);
+    /* Never write the instrumentation TF bit into guest-visible stack data. */
+}
+
+static void apply_sgm_mutation(greg_t* raw, uintptr_t rip) {
+    uintptr_t entry = g_image_base + (SGM_ENTRY_ABS - TARGET_PE_BASE);
+    if (!raw || rip != entry) return;
+    uintptr_t previous = g_prev_rip;
+    uintptr_t sgm1_jmp = g_image_base + (SGM1_JMP_ABS - TARGET_PE_BASE);
+    uintptr_t sgm2_jmp = g_image_base + (SGM2_JMP_ABS - TARGET_PE_BASE);
+    int is_sgm1 = previous == sgm1_jmp;
+    int is_sgm2 = previous == sgm2_jmp;
+    ++g_mut_sgm_occurrence;
+    fprintf(stderr, "[SGM_ENTRY] occurrence=%u source=0x%016" PRIXPTR
+                    " sgm=%s R8=0x%016" PRIX64 " RAX=0x%016" PRIX64 "\n",
+            g_mut_sgm_occurrence, previous,
+            is_sgm1 ? "1" : (is_sgm2 ? "2" : "?"),
+            (uint64_t)raw[REG_R8], (uint64_t)raw[REG_RAX]);
+
+    if (is_sgm1 && (g_mut_sgm1_r8_enabled || g_mut_sgm1_rax_enabled)) {
+        if (g_mut_sgm1_r8_enabled) raw[REG_R8] = (greg_t)g_mut_sgm1_r8;
+        if (g_mut_sgm1_rax_enabled) raw[REG_RAX] = (greg_t)g_mut_sgm1_rax;
+        fprintf(stderr, "[MUTATION] SGM1 R8=0x%016" PRIX64
+                        " RAX=0x%016" PRIX64 "\n",
+                (uint64_t)raw[REG_R8], (uint64_t)raw[REG_RAX]);
+        ++g_mut_sgm_applied;
+        return;
     }
+    if (is_sgm2 && (g_mut_sgm2_r8_enabled || g_mut_sgm2_rax_enabled)) {
+        if (g_mut_sgm2_r8_enabled) raw[REG_R8] = (greg_t)g_mut_sgm2_r8;
+        if (g_mut_sgm2_rax_enabled) raw[REG_RAX] = (greg_t)g_mut_sgm2_rax;
+        fprintf(stderr, "[MUTATION] SGM2 R8=0x%016" PRIX64
+                        " RAX=0x%016" PRIX64 "\n",
+                (uint64_t)raw[REG_R8], (uint64_t)raw[REG_RAX]);
+        ++g_mut_sgm_applied;
+        return;
+    }
+    if (g_mut_sgm_occurrence != g_mut_sgm_target_occurrence) return;
+
+    if (g_mut_sgm_r8_enabled) {
+        raw[REG_R8] = (greg_t)g_mut_sgm_r8;
+        fprintf(stderr, "[MUTATION] SGM occurrence=%u R8=0x%016" PRIX64 "\n",
+                g_mut_sgm_occurrence, g_mut_sgm_r8);
+    }
+    if (g_mut_sgm_rax_enabled) {
+        raw[REG_RAX] = (greg_t)g_mut_sgm_rax;
+        fprintf(stderr, "[MUTATION] SGM occurrence=%u RAX=0x%016" PRIX64 "\n",
+                g_mut_sgm_occurrence, g_mut_sgm_rax);
+    }
+    if (g_mut_sgm_r8_enabled || g_mut_sgm_rax_enabled) ++g_mut_sgm_applied;
 }
 
 static int is_zero_predicate_rip(uintptr_t rip) {
@@ -1820,35 +2909,14 @@ static int is_zero_predicate_rip(uintptr_t rip) {
     return 0;
 }
 
+static void force_one_predicate(greg_t* raw, uintptr_t rip) {
+    if (!g_force_one_predicates || !is_zero_predicate_rip(rip)) return;
+    raw[REG_EFL] |= (greg_t)0x40;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Fault redirection                                                         */
 /* ------------------------------------------------------------------------- */
-
-static int redirect_kuser_fault(siginfo_t* info, ucontext_t* ctx) {
-    /* Hybrid/strict must preserve the canonical guest EA and emulate only the
-     * memory operation.  Rewriting the KUSER register to the low shadow leaks
-     * the host backing into guest state. */
-    if (lwk_address_mode_is_hybrid() || lwk_address_mode_is_strict()) return 0;
-    if (!info || !ctx || !runtime_kuser_shared_data_is_mapped()) return 0;
-
-    uintptr_t fault = (uintptr_t)info->si_addr;
-    uintptr_t begin = (uintptr_t)KUSER_SHARED_DATA_ADDRESS;
-    uintptr_t end = begin + KUSER_SHARED_DATA_SIZE;
-    if (fault < begin || fault >= end) return 0;
-
-    greg_t* regs = ctx->uc_mcontext.gregs;
-    uintptr_t shadow = (uintptr_t)runtime_kuser_shared_data_address();
-    int changed = 0;
-
-    for (unsigned i = 0; i < 16; ++i) {
-        uintptr_t value = (uintptr_t)regs[g_ucontext_regs[i]];
-        if (value >= begin && value < end) {
-            regs[g_ucontext_regs[i]] = (greg_t)(shadow + (value - begin));
-            ++changed;
-        }
-    }
-    return changed != 0;
-}
 
 static int redirect_legacy_image_fault(siginfo_t* info, ucontext_t* ctx) {
     if (!info || !ctx || !g_image_base) return 0;
@@ -1962,8 +3030,18 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
     if ((uintptr_t)info->si_addr != (uintptr_t)ea) return 0;
 
     unsigned width = operand16 ? 2 : 8;
+    unsigned immediate_width = 0;
     if (two_byte) width = (opcode2 == 0xB6 || opcode2 == 0xBE) ? 1 : 2;
-    else if (opcode == 0xC6) width = 1;
+    else if (opcode == 0xC6) {
+        width = 1;
+        immediate_width = 1;
+    }
+    else if (opcode == 0xC7) {
+        /* C7 r/m64, imm32 has an 8-byte architectural result but only a
+         * 4-byte encoded immediate.  Keep those widths distinct for resume. */
+        width = rex & 8 ? 8 : (operand16 ? 2 : 4);
+        immediate_width = operand16 ? 2 : 4;
+    }
     else if (is_compare || opcode == 0x8B || opcode == 0x89)
         width = (rex & 8) ? 8 : (operand16 ? 2 : 4);
     guest_ptr_result_t translation = runtime_guest_to_host(ea, width,
@@ -1991,7 +3069,14 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
         fault_set_sub_flags(regs, left, right, width);
     } else if (is_store) {
         if (opcode == 0xC6 || opcode == 0xC7) {
-            memcpy(&value, code + off, width); off += width;
+            if (opcode == 0xC7 && width == 8 && immediate_width == 4) {
+                uint32_t immediate = 0;
+                memcpy(&immediate, code + off, sizeof(immediate));
+                value = (uint64_t)(int64_t)(int32_t)immediate;
+            } else {
+                memcpy(&value, code + off, immediate_width);
+            }
+            off += immediate_width;
         } else {
             value = fault_reg_value(regs, reg);
         }
@@ -2083,12 +3168,85 @@ static sigjmp_buf g_crash_jump;
 static CRASH_RESULT g_crash = {0};
 static uint8_t g_signal_stack[SIGNAL_STACK_SIZE];
 
+typedef struct _STACK_WRITE_EVENT {
+    uintptr_t rip;
+    uintptr_t ea;
+    uintptr_t rsp;
+    uint64_t old_value;
+    uint64_t new_value;
+    uint64_t target_old_value;
+    uint64_t sequence;
+    uint8_t width;
+    uint8_t access_kind;
+    GPR_SNAPSHOT pre;
+} STACK_WRITE_EVENT;
+
+static int g_stack_write_trace_enabled = 0;
+static volatile sig_atomic_t g_stack_write_pending = 0;
+static STACK_WRITE_EVENT g_stack_write_pending_event;
+static STACK_WRITE_EVENT g_stack_write_events[8192];
+static unsigned g_stack_write_event_count = 0;
+static uint64_t g_stack_write_sequence = 0;
+
+static int stack_write_address(uintptr_t ea);
+static void stack_write_trace_print(const STACK_WRITE_EVENT* event);
+
 static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) {
     (void)signal_number;
     if (!context_ptr) return;
 
     ucontext_t* ctx = (ucontext_t*)context_ptr;
     greg_t* raw = ctx->uc_mcontext.gregs;
+
+    if (g_stack_write_pending) {
+        STACK_WRITE_EVENT event = g_stack_write_pending_event;
+        MEM_WRITE_EVENT decoded;
+        if (decode_memory_store(event.rip, &event.pre, &decoded)) {
+            event.width = decoded.width;
+            event.access_kind = 1; /* plain store */
+        } else {
+            event.width = 8;
+            event.access_kind = 2; /* RMW or instruction not decoded as a store */
+        }
+        memcpy(&event.new_value, (const void*)event.ea, sizeof(event.new_value));
+        int target_only = getenv("LWK_STACK_WRITE_TARGET_ONLY") != NULL;
+        uintptr_t target_ea = g_tracked_cell_ea ? g_tracked_cell_ea : g_critical_ea;
+        int overlaps_target = event.ea < target_ea + sizeof(uint64_t) &&
+                              event.ea + event.width > target_ea;
+        if (g_cell_trace_armed && g_tracked_cell_ea &&
+            event.ea < g_tracked_cell_ea + sizeof(uint64_t) &&
+            event.ea + event.width > g_tracked_cell_ea) {
+            fprintf(stderr, "[CELL_WRITE] seq=%" PRIu64
+                            " rip=0x%016" PRIXPTR " write_ea=0x%016" PRIXPTR
+                            " width=%u target_ea=0x%016" PRIXPTR
+                            " qword_before=0x%016" PRIX64
+                            " qword_after=0x%016" PRIX64
+                            " rsp=0x%016" PRIXPTR " target_minus_rsp=%+" PRId64 "\n",
+                    event.sequence, event.rip, event.ea, event.width,
+                    g_tracked_cell_ea, event.target_old_value,
+                    load_memory_value(g_tracked_cell_ea, 8), event.rsp,
+                    (int64_t)g_tracked_cell_ea - (int64_t)event.rsp);
+            fprintf(stderr, "[CELL_WRITE_SOURCE] bytes=%02X %02X %02X %02X"
+                            " rdi=0x%016" PRIX64 " r11=0x%016" PRIX64
+                            " rdx=0x%016" PRIX64 " computed_ea=0x%016" PRIX64
+                            " source_class=%s\n",
+                    ((const uint8_t*)event.rip)[0], ((const uint8_t*)event.rip)[1],
+                    ((const uint8_t*)event.rip)[2], ((const uint8_t*)event.rip)[3],
+                    event.pre.gpr[REG_RDI], event.pre.gpr[REG_R11],
+                    event.pre.gpr[REG_RDX], event.pre.gpr[REG_RDI] + event.pre.gpr[REG_R11],
+                    event.rip >= g_image_base && event.rip < g_image_end
+                        ? "TARGET_IMAGE" : "HOST_OR_RUNTIME");
+        }
+        if (!target_only || overlaps_target) {
+            if (g_stack_write_event_count <
+                sizeof(g_stack_write_events) / sizeof(g_stack_write_events[0]))
+                g_stack_write_events[g_stack_write_event_count++] = event;
+            stack_write_trace_print(&event);
+        }
+        mprotect((void*)(event.ea & ~(uintptr_t)0xFFF), 0x1000, PROT_READ);
+        g_stack_write_pending = 0;
+    }
+
     record_guest_register_escapes(raw);
     uintptr_t rip = (uintptr_t)raw[REG_RIP];
     int trap_code = info ? info->si_code : 0;
@@ -2106,6 +3264,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         is_watchpoint = 1;
     int is_breakpoint = (trap_code == TRAP_BRKPT ||
                          (trap_code == SI_KERNEL && !is_watchpoint));
+    if (host_swap_bp_dispatch(raw, is_breakpoint, trap_code)) return;
     if (is_watchpoint) {
         GPR_SNAPSHOT current;
         snapshot_regs(raw, &current);
@@ -2115,6 +3274,20 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
 
     if (is_breakpoint) {
         uintptr_t bp_address = rip - 1;
+
+        if (g_sgm1_bp.installed && bp_address == g_sgm1_bp.address) {
+            restore_breakpoint(&g_sgm1_bp);
+            raw[REG_RIP] = (greg_t)bp_address;
+            raw[REG_R8] = (greg_t)g_mut_sgm1_r8;
+            raw[REG_RAX] = (greg_t)g_mut_sgm1_rax;
+            fprintf(stderr, "[MUTATION] SGM1 caller=0x%016" PRIXPTR
+                            " R8=0x%016" PRIX64 " RAX=0x%016" PRIX64 "\n",
+                    bp_address, (uint64_t)raw[REG_R8],
+                    (uint64_t)raw[REG_RAX]);
+            ++g_mut_sgm_applied;
+            raw[REG_EFL] |= 0x100;
+            return;
+        }
 
         if (g_start_bp.installed && bp_address == g_start_bp.address) {
             restore_breakpoint(&g_start_bp);
@@ -2126,6 +3299,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
             g_prev_rip = bp_address;
             g_prev_regs = current;
             g_trace_active = 1;
+            rktrace_emit_pre(&current);
             /* The normal trace starts at the candidate read, but an entry
              * trace must not decode that later instruction with entry regs. */
             if (g_start_bp.address == g_candidate_bp.address) {
@@ -2173,6 +3347,89 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
 
     GPR_SNAPSHOT current;
     snapshot_regs(raw, &current);
+    rktrace_emit_pre(&current);
+    if (g_prev_rip)
+        log_rsp_edge(&g_prev_regs, &current);
+    if (current.rip == g_image_base + UINT64_C(0x2F5FA4C)) {
+        fprintf(stderr, "[NATIVE_COMPARE] rip=0x%016" PRIXPTR
+                        " rsp=0x%016" PRIX64
+                        " rax=0x%016" PRIX64 " rbx=0x%016" PRIX64
+                        " rcx=0x%016" PRIX64 " rdx=0x%016" PRIX64
+                        " r8=0x%016" PRIX64 " r9=0x%016" PRIX64
+                        " r10=0x%016" PRIX64 " r11=0x%016" PRIX64
+                        " r12=0x%016" PRIX64 " r13=0x%016" PRIX64
+                        " r14=0x%016" PRIX64 " r15=0x%016" PRIX64
+                        " rflags=0x%016" PRIX64 "\n",
+                current.rip, current.gpr[4], current.gpr[0], current.gpr[3],
+                current.gpr[1], current.gpr[2], current.gpr[8], current.gpr[9],
+                current.gpr[10], current.gpr[11], current.gpr[12], current.gpr[13],
+                current.gpr[14], current.gpr[15], current.rflags);
+    }
+    snapshot_regs(raw, &current);
+    apply_sgm_mutation(raw, current.rip);
+    force_one_predicate(raw, current.rip);
+    if (getenv("LWK_FORCE_REDUCER_INPUTS") &&
+        current.rip == g_image_base + UINT64_C(0x2F606DF)) {
+        raw[REG_RDI] = (raw[REG_RDI] & ~((greg_t)0xFF)) | 1;
+        fprintf(stderr, "[REDUCER_INPUT_INTERVENTION] dil=1\n");
+    }
+    if (g_mut_route_r15_bit54 &&
+        current.rip == g_image_base + (ROUTE_R15_BT_ABS - TARGET_PE_BASE) &&
+        g_mut_route_r15_applied == 0) {
+        raw[REG_R15] |= (greg_t)(UINT64_C(1) << 54);
+        ++g_mut_route_r15_applied;
+        fprintf(stderr, "[MUTATION] route R15.bit54=1 before BT rip=0x%016" PRIXPTR "\n",
+                current.rip);
+    }
+    snapshot_regs(raw, &current);
+    intervene_state_bit62(&current);
+    intervene_reducer_inputs(&current);
+    if (current.rip == g_image_base + UINT64_C(0x2F606B2)) {
+        uint8_t slots[4] = {0};
+        slots[0] = *(const uint8_t*)(current.gpr[4] + 0x08);
+        slots[1] = *(const uint8_t*)(current.gpr[4] + 0x30);
+        slots[2] = *(const uint8_t*)(current.gpr[4] + 0x48);
+        slots[3] = (uint8_t)(current.gpr[7] & 0xFFu);
+        fprintf(stderr, "[PREDICATE_REDUCER] rsp08=%u rsp30=%u rsp48=%u"
+                        " dil=%u r13b=%u\n", slots[0], slots[1], slots[2],
+                slots[3], (unsigned)(current.gpr[13] & 0xFFu));
+    }
+    if (current.rip == g_image_base + UINT64_C(0x2F606F3)) {
+        fprintf(stderr, "[PREDICATE_REDUCER_RESULT] al=%u rsp18=%u\n",
+                (unsigned)(current.gpr[0] & 0xFFu),
+                (unsigned)(*(const uint8_t*)(current.gpr[4] + 0x18)));
+    }
+    if (current.rip >= g_image_base + UINT64_C(0x2F606DF) &&
+        current.rip <= g_image_base + UINT64_C(0x2F606F3)) {
+        fprintf(stderr, "[REDUCER_STEP] rip=0x%016" PRIXPTR
+                        " al=%u rsp08=%u rsp18=%u rsp30=%u rsp48=%u dil=%u\n",
+                current.rip, (unsigned)(current.gpr[0] & 0xFFu),
+                (unsigned)(*(const uint8_t*)(current.gpr[4] + 0x08)),
+                (unsigned)(*(const uint8_t*)(current.gpr[4] + 0x18)),
+                (unsigned)(*(const uint8_t*)(current.gpr[4] + 0x30)),
+                (unsigned)(*(const uint8_t*)(current.gpr[4] + 0x48)),
+                (unsigned)(current.gpr[7] & 0xFFu));
+    }
+    if (g_prev_rip == g_image_base + UINT64_C(0x2D782C6)) {
+        fprintf(stderr, "[STATE_SINK] step=%" PRIu64
+                        " pre_rax=0x%016" PRIX64
+                        " pre_rdx=0x%016" PRIX64
+                        " pre_r14=0x%016" PRIX64
+                        " post_rax=0x%016" PRIX64
+                        " post_rdx=0x%016" PRIX64
+                        " post_r14=0x%016" PRIX64 "\n",
+                g_p33_step, g_prev_regs.gpr[0], g_prev_regs.gpr[2],
+                g_prev_regs.gpr[14], current.gpr[0], current.gpr[2],
+                current.gpr[14]);
+    }
+    if (g_prev_rip)
+        log_d49_root_rip(&g_prev_regs);
+    if (g_prev_rip == g_image_base + 0x2F7D0A4)
+        fprintf(stderr, "[KUSER_VALUE] offset=0x320 value=0x%016" PRIX64 "\n",
+                current.gpr[8]);
+    if (g_prev_rip == g_image_base + 0x2F7D7F7)
+        fprintf(stderr, "[KUSER_VALUE] offset=0x004 value=0x%08" PRIX64 "\n",
+                current.gpr[9] & 0xFFFFFFFFu);
     capture_kuser_step(&current);
     observe_entry_pointer_provenance(&current);
     if (g_host_image_base && current.rip >= g_host_image_base &&
@@ -2236,6 +3493,8 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
 
     if (!g_trace_raw && g_prev_rip) {
         audit_single_step_memory_operand(&g_prev_regs);
+        record_gs_access(&g_prev_regs);
+        record_gs_derived_access(&g_prev_regs, &current);
         observe_entry_memory_access(&g_prev_regs);
         observe_return_address_data(&g_prev_regs);
         audit_iat_access(g_prev_rip, &g_prev_regs);
@@ -2264,6 +3523,8 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         ++g_forced_zero_predicate_count;
     }
 
+    intervene_gap_load(&current);
+
     if (!g_trace_raw && current.rip == g_candidate_bp.address) {
         capture_candidate(&current);
         capture_state_snapshot(&current);
@@ -2274,6 +3535,14 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         }
     }
 
+    if (!trace_rip_is_plausible(current.rip)) {
+        fprintf(stderr, "[TRACE_RIP_ESCAPE] previous=0x%016" PRIXPTR
+                        " current=0x%016" PRIXPTR
+                        " rsp=0x%016" PRIX64 " rax=0x%016" PRIX64
+                        " r9=0x%016" PRIX64 "\n",
+                g_prev_rip, current.rip, current.gpr[4], current.gpr[0],
+                current.gpr[9]);
+    }
     g_prev_rip = current.rip;
     g_prev_regs = current;
     if (g_trace_raw && g_raw_step_count < sizeof(g_raw_steps) / sizeof(g_raw_steps[0]))
@@ -2305,6 +3574,29 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
 static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) {
     ucontext_t* ctx = (ucontext_t*)context_ptr;
 
+    if (info && ctx && !g_stack_write_pending &&
+        (ctx->uc_mcontext.gregs[REG_ERR] & 0x2) &&
+        stack_write_address((uintptr_t)info->si_addr)) {
+        uintptr_t ea = (uintptr_t)info->si_addr;
+        STACK_WRITE_EVENT event = {0};
+        event.rip = (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP];
+        event.ea = ea;
+        event.rsp = (uintptr_t)ctx->uc_mcontext.gregs[REG_RSP];
+        snapshot_regs(ctx->uc_mcontext.gregs, &event.pre);
+        memcpy(&event.old_value, (const void*)ea, sizeof(event.old_value));
+        if (g_cell_trace_armed && g_tracked_cell_ea &&
+            ea < g_tracked_cell_ea + sizeof(uint64_t) &&
+            ea + 8 > g_tracked_cell_ea)
+            event.target_old_value = load_memory_value(g_tracked_cell_ea, 8);
+        event.sequence = ++g_stack_write_sequence;
+        mprotect((void*)(ea & ~(uintptr_t)0xFFF), 0x1000,
+                 PROT_READ | PROT_WRITE);
+        g_stack_write_pending_event = event;
+        g_stack_write_pending = 1;
+        ctx->uc_mcontext.gregs[REG_EFL] |= 0x100;
+        return;
+    }
+
     if (info && ctx) {
         uint64_t fault = (uint64_t)(uintptr_t)info->si_addr;
         const LwkGuestRegion* region = lwk_address_space_lookup_guest(fault);
@@ -2323,7 +3615,6 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         }
     }
 
-    if (redirect_kuser_fault(info, ctx)) return;
     if (redirect_legacy_image_fault(info, ctx)) return;
     if (info && ctx && (uintptr_t)info->si_addr ==
                        (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP]) {
@@ -2346,7 +3637,43 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         fprintf(stderr, "[GUEST_API_UNMAPPED] guest_va=0x%lX\n",
                 (unsigned long)(uintptr_t)info->si_addr);
     }
-    if (emulate_guest_memory_fault(info, ctx)) return;
+    if (info && ctx) {
+        uintptr_t fault_rip = (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP];
+        uintptr_t fault_ea = (uintptr_t)info->si_addr;
+        guest_access_t fault_access = (ctx->uc_mcontext.gregs[REG_ERR] & 0x2)
+            ? GUEST_ACCESS_WRITE : GUEST_ACCESS_READ;
+        guest_ptr_result_t mapping = runtime_guest_to_host(
+            fault_ea, 0, fault_access);
+        uint8_t bytes[16] = {0};
+        memcpy(bytes, (const void*)fault_rip, sizeof(bytes));
+        fprintf(stderr,
+                "[GUEST_MEMORY_FAULT] rip=0x%016" PRIXPTR
+                " fault_ea=0x%016" PRIXPTR " bytes=",
+                fault_rip, fault_ea);
+        for (unsigned i = 0; i < sizeof(bytes); ++i)
+            fprintf(stderr, "%02X%s", bytes[i], i + 1 == sizeof(bytes) ? "" : " ");
+        fprintf(stderr, " access=%s region=%s host_ea=%p\n",
+                fault_access == GUEST_ACCESS_WRITE ? "WRITE" : "READ",
+                mapping.region_name ? mapping.region_name : "UNKNOWN",
+                mapping.host_ptr);
+        if (mapping.host_ptr) {
+            uint64_t value = 0;
+            memcpy(&value, mapping.host_ptr, sizeof(value));
+            fprintf(stderr, "[GUEST_MEMORY_VALUE] guest_ea=0x%016" PRIXPTR
+                            " host_ea=%p value=0x%016" PRIX64 "\n",
+                    fault_ea, mapping.host_ptr, value);
+        }
+        if (emulate_guest_memory_fault(info, ctx)) {
+            uintptr_t resume_rip = (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP];
+            fprintf(stderr,
+                    "[GUEST_MEMORY_RESUME] rip_before=0x%016" PRIXPTR
+                    " rip_after=0x%016" PRIXPTR " decoded_len=%" PRIuPTR
+                    " action=EMULATED\n",
+                    fault_rip, resume_rip, resume_rip - fault_rip);
+            return;
+        }
+        fprintf(stderr, "[GUEST_MEMORY_RESUME] action=NOT_EMULATED\n");
+    }
     if (lwk_address_mode_is_strict() && info && ctx &&
         (uintptr_t)info->si_addr != (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP] &&
         lwk_address_space_lookup_guest((uint64_t)(uintptr_t)info->si_addr)) {
@@ -2440,6 +3767,9 @@ static int install_signal_handlers(struct sigaction* old_segv,
     segv.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&segv.sa_mask);
     if (sigaction(SIGSEGV, &segv, old_segv) != 0) return -1;
+    /* Stack interventions can deliberately poison a pointer; classify the
+     * resulting bus fault through the same controlled crash path. */
+    sigaction(SIGBUS, &segv, NULL);
 
     struct sigaction trap;
     memset(&trap, 0, sizeof(trap));
@@ -2458,23 +3788,264 @@ static int install_signal_handlers(struct sigaction* old_segv,
 /* ------------------------------------------------------------------------- */
 
 static ucontext_t g_main_context;
-static ucontext_t g_driver_context;
-static void* g_driver_stack = NULL;
-static PDRIVER_INITIALIZE g_driver_entry = NULL;
-static PDRIVER_OBJECT g_driver_object = NULL;
-static PUNICODE_STRING g_registry_path = NULL;
 static NTSTATUS g_driver_status = STATUS_ACCESS_VIOLATION;
 
+static MEM_DECODE decode_memory_operand(uintptr_t rip,
+                                        const uint8_t* bytes,
+                                        PREFIX_INFO prefix,
+                                        size_t opcode_length,
+                                        size_t immediate_length,
+                                        const GPR_SNAPSHOT* regs);
+
+typedef struct {
+    uintptr_t rip;
+    uint64_t writer_value;
+    uint64_t observed_value;
+    uint64_t required_mask;
+} GAP_INTERVENTION;
+
+static const GAP_INTERVENTION g_gap_interventions[] = {
+    {UINT64_C(0x1431E3384), UINT64_C(0x18), UINT64_C(0x246), UINT64_MAX},
+    {UINT64_C(0x1431A1740), UINT64_C(0x142C8A000), UINT64_C(0x246), UINT64_MAX},
+    {UINT64_C(0x1430A8F56), UINT64_C(0x873FFE0F70), UINT64_C(0x206), UINT64_MAX},
+    {UINT64_C(0x142FB1F3F), UINT64_C(0x142CBE0C0), UINT64_C(0x246), UINT64_MAX},
+    {UINT64_C(0x1431E85E4), UINT64_C(0), UINT64_C(0x202), UINT64_MAX},
+    {UINT64_C(0x142D4D2B2), UINT64_C(0), UINT64_C(0x246), UINT64_MAX},
+    {UINT64_C(0x143227D7A), UINT64_C(0x873FFE0F70), UINT64_C(0x246), UINT64_MAX},
+    {UINT64_C(0x142CCED1A), UINT64_C(0xFFFFFFFFFFFFFFE7), UINT64_C(0x246), UINT64_MAX},
+    {UINT64_C(0x142FDE4CA), UINT64_C(1), UINT64_C(0x246), UINT64_MAX},
+    {UINT64_C(0x142CF3749), UINT64_C(0), UINT64_C(0x246), UINT64_MAX},
+    {UINT64_C(0x14319B244), UINT64_C(0x199530349B0), UINT64_C(0x246), UINT64_MAX},
+    {UINT64_C(0x142CD1F7C), UINT64_C(0xCAF1CD855F5E5E03), UINT64_C(0x202), UINT64_MAX},
+};
+
+static void intervene_gap_load(const GPR_SNAPSHOT* regs) {
+    const char* id_text = getenv("LWK_GAP_ID");
+    const char* mode = getenv("LWK_GAP_MODE");
+    if (!regs || !id_text || !mode || !*mode) return;
+    long id = strtol(id_text, NULL, 0);
+    if (id < 1 || (size_t)id > sizeof(g_gap_interventions) /
+                              sizeof(g_gap_interventions[0])) return;
+    const GAP_INTERVENTION* gap = &g_gap_interventions[id - 1];
+    if (regs->rip != g_image_base + (gap->rip - TARGET_PE_BASE)) return;
+
+    uint8_t bytes[BYTE_SNAPSHOT];
+    copy_instruction_bytes(regs->rip, bytes);
+    PREFIX_INFO prefix = parse_prefixes(bytes);
+    size_t opcode_length = bytes[prefix.length] == 0x0F ? 2 : 1;
+    MEM_DECODE mem = decode_memory_operand(regs->rip, bytes, prefix,
+                                           opcode_length, 0, regs);
+    if (!mem.valid || mem.ea == 0) return;
+
+    uint64_t value = gap->observed_value;
+    if (strcmp(mode, "A") == 0)
+        value = gap->writer_value;
+    else if (strcmp(mode, "MASK") == 0)
+        value ^= gap->required_mask;
+    else if (strcmp(mode, "FLAG") == 0) {
+        const char* bit_text = getenv("LWK_GAP_FLAG_BIT");
+        if (!bit_text || !*bit_text) return;
+        unsigned bit = (unsigned)strtoul(bit_text, NULL, 0);
+        if (bit >= 64) return;
+        value ^= UINT64_C(1) << bit;
+    }
+    else
+        return;
+    memcpy((void*)mem.ea, &value, sizeof(value));
+    fprintf(stderr, "[GAP_INTERVENTION] id=%ld mode=%s rip=0x%016" PRIXPTR
+                    " ea=0x%016" PRIXPTR " value=0x%016" PRIX64 "\n",
+            id, mode, regs->rip, mem.ea, value);
+}
+
+static void intervene_state_bit62(const GPR_SNAPSHOT* regs) {
+    const char* forced = getenv("LWK_FORCE_STATE_BIT62");
+    if (!regs || !forced || !*forced ||
+        g_prev_rip != g_image_base + UINT64_C(0x2D782C6)) return;
+    unsigned bit = (unsigned)strtoul(forced, NULL, 0);
+    if (bit > 1) return;
+    uintptr_t ea = (uintptr_t)(regs->gpr[2] + regs->gpr[0]);
+    uint64_t value = 0;
+    memcpy(&value, (const void*)ea, sizeof(value));
+    value = bit ? value | (UINT64_C(1) << 62)
+                : value & ~(UINT64_C(1) << 62);
+    memcpy((void*)ea, &value, sizeof(value));
+    fprintf(stderr, "[STATE_SINK_INTERVENTION] ea=0x%016" PRIXPTR
+                    " bit62=%u value=0x%016" PRIX64 "\n",
+            ea, bit, value);
+}
+
+static void intervene_reducer_inputs(const GPR_SNAPSHOT* regs) {
+    if (!regs || !getenv("LWK_FORCE_REDUCER_INPUTS") ||
+        regs->rip != g_image_base + UINT64_C(0x2F606B2)) return;
+    *(uint8_t*)(regs->gpr[4] + 0x08) = 1;
+    *(uint8_t*)(regs->gpr[4] + 0x28) = 1;
+    *(uint8_t*)(regs->gpr[4] + 0x30) = 1;
+    *(uint8_t*)(regs->gpr[4] + 0x48) = 1;
+    *(uint8_t*)(regs->gpr[4] + 0x170) = 1;
+    fprintf(stderr, "[REDUCER_INPUT_INTERVENTION] rsp08=1 rsp28=1 rsp30=1"
+                    " rsp48=1 rsp170=1\n");
+}
+
+static void apply_entry_register_mutation(void) {
+    static const struct {
+        const char* name;
+        int reg;
+    } registers[] = {
+        {"RAX", REG_RAX}, {"RBX", REG_RBX}, {"RCX", REG_RCX},
+        {"RDX", REG_RDX}, {"RSI", REG_RSI}, {"RDI", REG_RDI},
+        {"RBP", REG_RBP}, {"RSP", REG_RSP}, {"R8", REG_R8},
+        {"R9", REG_R9}, {"R10", REG_R10}, {"R11", REG_R11},
+        {"R12", REG_R12}, {"R13", REG_R13}, {"R14", REG_R14},
+        {"R15", REG_R15},
+    };
+    for (size_t i = 0; i < sizeof(registers) / sizeof(registers[0]); ++i) {
+        char env_name[32];
+        snprintf(env_name, sizeof(env_name), "LWK_MUT_ENTRY_%s", registers[i].name);
+        const char* value = getenv(env_name);
+        if (!value || !*value) continue;
+        uint64_t replacement = strtoull(value, NULL, 0);
+        g_driver_context.uc_mcontext.gregs[registers[i].reg] = (greg_t)replacement;
+        fprintf(stderr, "[ENTRY_MUTATION] reg=%s value=0x%016" PRIX64 "\n",
+                registers[i].name, replacement);
+    }
+}
+
+static void stack_write_trace_enable(void) {
+    if (!g_critical_ea) return;
+    uintptr_t page = g_critical_ea & ~(uintptr_t)0xFFF;
+    int result = mprotect((void*)page, 0x1000, PROT_READ);
+    fprintf(stderr, "[STACK_WRITE_ARM] ea=0x%016" PRIXPTR
+                    " page=0x%016" PRIXPTR " result=%d errno=%d\n",
+            g_critical_ea, page, result, result == 0 ? 0 : errno);
+    if (result == 0)
+        g_stack_write_trace_enabled = 1;
+}
+
+static void stack_write_trace_disable(void) {
+    if (g_stack_write_trace_enabled && g_critical_ea) {
+        uintptr_t page = g_critical_ea & ~(uintptr_t)0xFFF;
+        mprotect((void*)page, 0x1000, PROT_READ | PROT_WRITE);
+    }
+    g_stack_write_trace_enabled = 0;
+    g_stack_write_pending = 0;
+}
+
+static int stack_write_address(uintptr_t ea) {
+    if (!g_stack_write_trace_enabled) return 0;
+    uintptr_t page = g_critical_ea & ~(uintptr_t)0xFFF;
+    return ea >= page && ea < page + 0x1000;
+}
+
+static void stack_write_trace_print(const STACK_WRITE_EVENT* event) {
+    if (!event) return;
+    fprintf(stderr, "[STACK_WRITE] seq=%" PRIu64
+                    " rip=0x%016" PRIXPTR " ea=0x%016" PRIXPTR
+                    " rsp=0x%016" PRIXPTR " old=0x%016" PRIX64
+                    " new=0x%016" PRIX64 " width=%u kind=%s\n",
+            event->sequence, event->rip, event->ea, event->rsp,
+            event->old_value, event->new_value, event->width,
+            event->access_kind == 1 ? "STORE" : "RMW_OR_UNKNOWN");
+}
+
+static void stack_snapshot_capture(unsigned phase, const char* name) {
+    if (phase >= STACK_SNAPSHOT_COUNT || !g_stack_snapshot_base ||
+        !g_stack_snapshot_size || !name)
+        return;
+    if (!g_stack_snapshots[phase]) {
+        g_stack_snapshots[phase] = malloc(g_stack_snapshot_size);
+        if (!g_stack_snapshots[phase]) return;
+    }
+    memcpy(g_stack_snapshots[phase], (const void*)g_stack_snapshot_base,
+           g_stack_snapshot_size);
+    fprintf(stderr, "[STACK_SNAPSHOT] phase=%s base=0x%016" PRIXPTR
+                    " size=0x%zX\n",
+            name, g_stack_snapshot_base, g_stack_snapshot_size);
+}
+
+static int stack_snapshot_value(unsigned phase, uintptr_t ea, uint64_t* value) {
+    if (phase >= STACK_SNAPSHOT_COUNT || !value || !g_stack_snapshots[phase] ||
+        ea < g_stack_snapshot_base ||
+        ea > g_stack_snapshot_base + g_stack_snapshot_size - sizeof(uint64_t))
+        return 0;
+    memcpy(value, g_stack_snapshots[phase] + (ea - g_stack_snapshot_base),
+           sizeof(*value));
+    return 1;
+}
+
+static void stack_snapshot_print_critical(void) {
+    if (!g_critical_ea) return;
+    fprintf(stderr, "[STACK_CRITICAL] ea=0x%016" PRIXPTR, g_critical_ea);
+    for (unsigned phase = 0; phase < STACK_SNAPSHOT_COUNT; ++phase) {
+        uint64_t value;
+        if (stack_snapshot_value(phase, g_critical_ea, &value))
+            fprintf(stderr, " S%u=0x%016" PRIX64, phase, value);
+    }
+    fprintf(stderr, " live=0x%016" PRIX64 "\n",
+            *(const uint64_t*)g_critical_ea);
+}
+
+static void stack_snapshot_destroy(void) {
+    for (unsigned i = 0; i < STACK_SNAPSHOT_COUNT; ++i) {
+        free(g_stack_snapshots[i]);
+        g_stack_snapshots[i] = NULL;
+    }
+    for (unsigned i = 0; i < EARLY_SNAPSHOT_COUNT; ++i) {
+        free(g_early_snapshots[i]);
+        g_early_snapshots[i] = NULL;
+    }
+    g_stack_snapshot_base = 0;
+    g_stack_snapshot_size = 0;
+}
+
 static void driver_context_entry(void) {
+    /* The first entry instruction is the end of the causal window. */
+    uintptr_t actual_rsp = 0;
+    __asm__ volatile("mov %%rsp, %0" : "=r"(actual_rsp));
+    ucontext_t actual_context;
+    memset(&actual_context, 0, sizeof(actual_context));
+    actual_context.uc_mcontext.gregs[REG_RIP] =
+        (greg_t)(uintptr_t)__builtin_return_address(0);
+    actual_context.uc_mcontext.gregs[REG_RSP] = (greg_t)actual_rsp;
+    actual_context.uc_mcontext.gregs[REG_RBP] =
+        (greg_t)(uintptr_t)__builtin_frame_address(0);
+    print_stack_aliases("POST_RESTORE_ENTRY", actual_rsp, g_critical_ea);
+    fprintf(stderr, "[CONTEXT_EDGE] phase=B6 actual_rip=0x%016" PRIXPTR
+                    " actual_rsp=0x%016" PRIXPTR " critical=0x%016" PRIXPTR
+                    " value=0x%016" PRIX64 "\n",
+            (uintptr_t)__builtin_return_address(0), actual_rsp,
+            g_critical_ea, load_memory_value(g_critical_ea, sizeof(uint64_t)));
+    fprintf(stderr, "[STACK_FIRST_ENTRY] rip_return=0x%016" PRIXPTR
+                    " rsp=0x%016" PRIXPTR " rbp=0x%016" PRIXPTR
+                    " value=0x%016" PRIX64 "\n",
+            (uintptr_t)__builtin_return_address(0), actual_rsp,
+            (uintptr_t)__builtin_frame_address(0),
+            load_memory_value(g_saved_critical_ea, sizeof(uint64_t)));
+    stack_write_trace_disable();
+    stack_snapshot_capture(STACK_SNAPSHOT_S4, "S4");
+    stack_snapshot_capture(STACK_SNAPSHOT_S5, "S5");
+    print_stack_page_diff();
+    dump_restored_frame("POST_RESTORE", STACK_SNAPSHOT_S4, actual_rsp,
+                        &g_driver_context);
+    stack_snapshot_print_critical();
+    stack_snapshot_capture(STACK_SNAPSHOT_S6, "S6");
+    stack_snapshot_capture(STACK_SNAPSHOT_S7, "S7");
     g_driver_status = g_driver_entry(g_driver_object, g_registry_path);
+    stack_write_trace_disable();
 }
 
 static int call_driver_entry_on_clean_stack(PDRIVER_INITIALIZE entry,
                                             PDRIVER_OBJECT driver,
                                             PUNICODE_STRING registry_path) {
-    g_driver_stack = mmap(NULL, DRIVER_STACK_SIZE,
+    void* requested_stack = NULL;
+    int stack_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK;
+    const char* stack_base_env = getenv("LWK_STACK_BASE");
+    if (stack_base_env && *stack_base_env) {
+        requested_stack = (void*)(uintptr_t)strtoull(stack_base_env, NULL, 0);
+        stack_flags |= MAP_FIXED_NOREPLACE;
+    }
+    g_driver_stack = mmap(requested_stack, DRIVER_STACK_SIZE,
                           PROT_READ | PROT_WRITE,
-                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK,
+                          stack_flags,
                           -1, 0);
     if (g_driver_stack == MAP_FAILED) {
         g_driver_stack = NULL;
@@ -2486,23 +4057,82 @@ static int call_driver_entry_on_clean_stack(PDRIVER_INITIALIZE entry,
     mprotect((uint8_t*)g_driver_stack + DRIVER_STACK_SIZE - 0x1000,
              0x1000, PROT_NONE);
 
+    g_stack_snapshot_base = (uintptr_t)g_driver_stack + 0x1000;
+    g_stack_snapshot_size = DRIVER_STACK_SIZE - 0x2000;
+    /* Stable offset of the candidate qword in the clean-stack layout. */
+    g_critical_ea = g_stack_snapshot_base + UINT64_C(0x7EEF0);
+    early_snapshot_capture(EARLY_SNAPSHOT_A0, "A0");
+    stack_snapshot_capture(STACK_SNAPSHOT_S0, "S0");
+
+    const char* pattern_env = getenv("LWK_STACK_PATTERN");
+    unsigned pattern = 0;
+    if (pattern_env && *pattern_env) {
+        char* end = NULL;
+        unsigned long parsed = strtoul(pattern_env, &end, 16);
+        if (end != pattern_env && *end == '\0' && parsed <= 0xFF)
+            pattern = (unsigned)parsed;
+    }
+    if (pattern != 0)
+        memset((void*)g_stack_snapshot_base, (int)pattern, g_stack_snapshot_size);
+    early_snapshot_capture(EARLY_SNAPSHOT_A1, "A1");
+    stack_snapshot_capture(STACK_SNAPSHOT_S1, "S1");
+
     g_driver_entry = entry;
     g_driver_object = driver;
     g_registry_path = registry_path;
 
     if (getcontext(&g_driver_context) != 0) return -1;
+    early_snapshot_capture(EARLY_SNAPSHOT_A2, "A2");
     g_driver_context.uc_stack.ss_sp = (uint8_t*)g_driver_stack + 0x1000;
     g_driver_context.uc_stack.ss_size = DRIVER_STACK_SIZE - 0x2000;
     g_driver_context.uc_stack.ss_flags = 0;
     g_driver_context.uc_link = &g_main_context;
     sigemptyset(&g_driver_context.uc_sigmask);
+    early_snapshot_capture(EARLY_SNAPSHOT_A3, "A3");
+    stack_snapshot_capture(STACK_SNAPSHOT_S2, "S2");
+    g_context_before_make = g_driver_context;
+    g_context_before_make_valid = 1;
+    early_snapshot_capture(EARLY_SNAPSHOT_A4, "A4");
     makecontext(&g_driver_context, driver_context_entry, 0);
+    early_snapshot_capture(EARLY_SNAPSHOT_A5, "A5");
+    apply_entry_register_mutation();
+    /* The startup glue adjusts RSP before the observed load.  This is the
+     * effective clean-stack slot; capture_candidate() confirms the final EA. */
+    g_critical_ea = g_stack_snapshot_base + UINT64_C(0x7FDEF0);
+    g_saved_critical_ea = g_critical_ea;
+    print_context_registers("PRE_SWAP", &g_driver_context);
+    print_context_diff();
+    print_stack_aliases("PRE_SWAP", (uintptr_t)g_driver_context.uc_mcontext.gregs[REG_RSP],
+                        g_critical_ea);
+    dump_restored_frame("PRE_SWAP", STACK_SNAPSHOT_S3,
+                        (uintptr_t)g_driver_context.uc_mcontext.gregs[REG_RSP],
+                        &g_driver_context);
+    fprintf(stderr, "[STACK_WRITE_SLOT] base=0x%016" PRIXPTR
+                    " ea=0x%016" PRIXPTR " offset=0x%zX\n",
+            g_stack_snapshot_base, g_critical_ea,
+            (size_t)(g_critical_ea - g_stack_snapshot_base));
+    stack_snapshot_capture(STACK_SNAPSHOT_S3, "S3");
+    if (getenv("LWK_STACK_WRITE_TRACE"))
+        stack_write_trace_enable();
+    early_snapshot_capture(EARLY_SNAPSHOT_A6, "A6");
 
+    uintptr_t b0_rsp = 0;
+    __asm__ volatile("mov %%rsp, %0" : "=r"(b0_rsp));
+    fprintf(stderr, "[CONTEXT_EDGE] phase=B0 swapcontext=0x%016" PRIXPTR
+                    " rsp=0x%016" PRIXPTR " uc_rip=0x%016" PRIXPTR
+                    " uc_rsp=0x%016" PRIXPTR " critical=0x%016" PRIXPTR
+                    " value=0x%016" PRIX64 "\n",
+            (uintptr_t)&swapcontext, b0_rsp,
+            (uintptr_t)g_driver_context.uc_mcontext.gregs[REG_RIP],
+            (uintptr_t)g_driver_context.uc_mcontext.gregs[REG_RSP],
+            g_critical_ea, load_memory_value(g_critical_ea, sizeof(uint64_t)));
     return swapcontext(&g_main_context, &g_driver_context);
 }
 
 static void destroy_driver_stack(void) {
     if (!g_driver_stack) return;
+    stack_write_trace_disable();
+    stack_snapshot_destroy();
     munmap(g_driver_stack, DRIVER_STACK_SIZE);
     g_driver_stack = NULL;
 }
@@ -2545,6 +4175,13 @@ static void cleanup_runtime(struct sigaction* old_segv,
     cleanup_phase("breakpoint_disarm");
     restore_breakpoint(&g_start_bp);
     restore_breakpoint(&g_candidate_bp);
+    restore_breakpoint(&g_sgm1_bp);
+    for (unsigned i = 0; i < 4; ++i) {
+        restore_breakpoint(&g_host_swap_bp[i]);
+        if (g_host_swap_bp[i].address)
+            mprotect((void*)(g_host_swap_bp[i].address & ~(uintptr_t)0xFFF),
+                     0x1000, PROT_READ | PROT_EXEC);
+    }
 
     cleanup_phase("signal_handler_restore");
     sigaction(SIGTRAP, old_trap, NULL);
@@ -2553,8 +4190,21 @@ static void cleanup_runtime(struct sigaction* old_segv,
     cleanup_phase("runtime_cleanup");
     if (g_gs_page) {
         syscall(SYS_arch_prctl, ARCH_SET_GS, 0);
-        munmap(g_gs_page, 0x2000);
+        munmap(g_gs_page, g_gs_map_size);
         g_gs_page = NULL;
+        g_gs_map_size = 0;
+    }
+    if (g_gs_object28_page) {
+        munmap(g_gs_object28_page, 0x1000);
+        g_gs_object28_page = NULL;
+    }
+    if (g_gs_objectb_page) {
+        munmap(g_gs_objectb_page, 0x1000);
+        g_gs_objectb_page = NULL;
+    }
+    if (g_gs_prcb) {
+        munmap(g_gs_prcb, 0x1000);
+        g_gs_prcb = NULL;
     }
     destroy_driver_stack();
     runtime_unmap_kuser_shared_data();
@@ -2644,7 +4294,7 @@ static void print_register_provenance(const MEM_WRITE_EVENT* writer) {
     for (unsigned depth = 0; depth < 12; ++depth) {
         const REG_EVENT* event = find_previous_reg_event(reg, before, value);
         if (!event) {
-            fprintf(stderr, "  [%u] no earlier recorded write to %s with this value\n",
+        fprintf(stderr, "  [%u] no earlier recorded write to %s with this value\n",
                     depth, g_reg_names[reg]);
             break;
         }
@@ -2843,9 +4493,12 @@ static void print_import_pointer_uses(void) {
     for (int i = 0; i < g_identity_report.PointerIdentityCount; i++) {
         uint64_t key = g_identity_report.PointerIdentities[i].HostTarget;
         size_t slot = (size_t)((key >> 4) % IDENTITY_HASH_SIZE);
-        while (keys[slot] != 0) slot = (slot + 1) % IDENTITY_HASH_SIZE;
-        keys[slot] = key;
-        ids[slot] = i;
+        while (keys[slot] != 0 && keys[slot] != key)
+            slot = (slot + 1) % IDENTITY_HASH_SIZE;
+        if (keys[slot] == 0) {
+            keys[slot] = key;
+            ids[slot] = i;
+        }
     }
 #define IDENTITY_ID(value) ({ \
         int _id = -1; uint64_t _key = (value); \
@@ -3141,11 +4794,12 @@ static void print_report(NTSTATUS status, int crashed) {
                     "RAW step=%u rip=0x%016" PRIX64 " rsp=0x%016" PRIX64
                     " rax=0x%016" PRIX64 " rcx=0x%016" PRIX64
                     " rdx=0x%016" PRIX64 " r8=0x%016" PRIX64
-                    " r9=0x%016" PRIX64 " r15=0x%016" PRIX64
+                    " r9=0x%016" PRIX64 " r14=0x%016" PRIX64
+                    " r15=0x%016" PRIX64
                     " rflags=0x%016" PRIX64 "\n",
                     i + 1, (uint64_t)s->rip, s->gpr[4], s->gpr[0],
                     s->gpr[1], s->gpr[2], s->gpr[8], s->gpr[9],
-                    s->gpr[15], s->rflags);
+                    s->gpr[14], s->gpr[15], s->rflags);
         }
         fprintf(stderr, "raw_predicate_count=%u\n", g_raw_predicate_count);
         for (unsigned i = 0; i < g_raw_predicate_count; ++i) {
@@ -3290,10 +4944,47 @@ int main(void) {
     const char* trace_entry_offset_env = getenv("LWK_TRACE_ENTRY_OFFSET");
     const char* trace_raw_env = getenv("LWK_TRACE_RAW");
     const char* force_predicates_env = getenv("LWK_FORCE_ZERO_PREDICATES");
+    const char* force_one_predicates_env = getenv("LWK_FORCE_ONE_PREDICATES");
+    const char* mut_sgm_r8_env = getenv("LWK_MUT_SGM_R8");
+    const char* mut_sgm_rax_env = getenv("LWK_MUT_SGM_RAX");
+    const char* mut_sgm_occurrence_env = getenv("LWK_MUT_SGM_OCCURRENCE");
+    const char* mut_sgm1_r8_env = getenv("LWK_MUT_SGM1_R8");
+    const char* mut_sgm1_rax_env = getenv("LWK_MUT_SGM1_RAX");
+    const char* mut_sgm2_r8_env = getenv("LWK_MUT_SGM2_R8");
+    const char* mut_sgm2_rax_env = getenv("LWK_MUT_SGM2_RAX");
     const char* jump_log_path = getenv("LWK_JUMP_LOG");
     int trace_from_entry = trace_from_entry_env && trace_from_entry_env[0] != '\0';
     g_trace_raw = trace_raw_env && trace_raw_env[0] != '\0';
     g_force_zero_predicates = force_predicates_env && force_predicates_env[0] != '\0';
+    g_force_one_predicates = force_one_predicates_env && force_one_predicates_env[0] != '\0';
+    if (mut_sgm_r8_env && *mut_sgm_r8_env) {
+        g_mut_sgm_r8 = strtoull(mut_sgm_r8_env, NULL, 0);
+        g_mut_sgm_r8_enabled = 1;
+    }
+    if (mut_sgm_rax_env && *mut_sgm_rax_env) {
+        g_mut_sgm_rax = strtoull(mut_sgm_rax_env, NULL, 0);
+        g_mut_sgm_rax_enabled = 1;
+    }
+    if (mut_sgm_occurrence_env && *mut_sgm_occurrence_env) {
+        unsigned long occurrence = strtoul(mut_sgm_occurrence_env, NULL, 0);
+        if (occurrence != 0) g_mut_sgm_target_occurrence = (unsigned)occurrence;
+    }
+    if (mut_sgm1_r8_env && *mut_sgm1_r8_env) {
+        g_mut_sgm1_r8 = strtoull(mut_sgm1_r8_env, NULL, 0);
+        g_mut_sgm1_r8_enabled = 1;
+    }
+    if (mut_sgm1_rax_env && *mut_sgm1_rax_env) {
+        g_mut_sgm1_rax = strtoull(mut_sgm1_rax_env, NULL, 0);
+        g_mut_sgm1_rax_enabled = 1;
+    }
+    if (mut_sgm2_r8_env && *mut_sgm2_r8_env) {
+        g_mut_sgm2_r8 = strtoull(mut_sgm2_r8_env, NULL, 0);
+        g_mut_sgm2_r8_enabled = 1;
+    }
+    if (mut_sgm2_rax_env && *mut_sgm2_rax_env) {
+        g_mut_sgm2_rax = strtoull(mut_sgm2_rax_env, NULL, 0);
+        g_mut_sgm2_rax_enabled = 1;
+    }
     uint64_t trace_entry_offset = 0;
     if (trace_max_steps_env && trace_max_steps_env[0] != '\0')
         g_trace_max_steps = strtoull(trace_max_steps_env, NULL, 0);
@@ -3306,11 +4997,19 @@ int main(void) {
         else setvbuf(g_jump_log, NULL, _IOFBF, 1 << 20);
     }
     fprintf(stderr, "trace_from_entry=%d trace_entry_offset=%" PRIu64
-                    " trace_max_steps=%" PRIu64 " trace_raw=%d force_zero_predicates=%d\n",
+                    " trace_max_steps=%" PRIu64 " trace_raw=%d force_zero_predicates=%d force_one_predicates=%d\n",
             trace_from_entry, trace_entry_offset, g_trace_max_steps, g_trace_raw,
-            g_force_zero_predicates);
+            g_force_zero_predicates, g_force_one_predicates);
+    fprintf(stderr, "sgm_mutation_r8=%d sgm_mutation_rax=%d occurrence=%u "
+                    "sgm1_r8=%d sgm1_rax=%d sgm2_r8=%d sgm2_rax=%d\n",
+            g_mut_sgm_r8_enabled, g_mut_sgm_rax_enabled,
+            g_mut_sgm_target_occurrence, g_mut_sgm1_r8_enabled,
+            g_mut_sgm1_rax_enabled, g_mut_sgm2_r8_enabled,
+            g_mut_sgm2_rax_enabled);
     g_invert_zf_at_gate = getenv("LWK_INVERT_ZF_AT_CMOV") != NULL;
     fprintf(stderr, "invert_zf_at_cmov=%d\n", g_invert_zf_at_gate);
+    g_mut_route_r15_bit54 = getenv("LWK_MUT_ROUTE_R15_BIT54") != NULL;
+    fprintf(stderr, "mut_route_r15_bit54=%d\n", g_mut_route_r15_bit54);
 
     image = pe_load(TARGET_DRIVER_PATH);
     if (!image.base_address) {
@@ -3345,6 +5044,7 @@ int main(void) {
                     " preferred=0x%016" PRIX64 " delta=%" PRId64 "\n",
             image.guest_base, image.preferred_base,
             (int64_t)(image.guest_base - image.preferred_base));
+    rktrace_open(&image);
     print_import_seed_snapshot(&image);
 
     if (TRACE_START_RVA >= image.image_size ||
@@ -3388,18 +5088,7 @@ int main(void) {
                 "warning: KUSER shadow map failed (%d); canonical reads may crash\n",
                 kuser_result);
     } else {
-        int patched_kuser = 0;
-        if (lwk_address_mode() == LWK_ADDRESS_MODE_NATIVE) {
-            patched_kuser = runtime_patch_kuser_shared_data_references(
-                    (void*)g_host_image_base, image.image_size);
-        }
-        if (patched_kuser < 0) {
-            fprintf(stderr, "warning: KUSER reference patching failed\n");
-        } else if (patched_kuser == 0) {
-            fprintf(stderr,
-                    "warning: no absolute KUSER_SHARED_DATA references patched; "
-                    "computed/encoded references may fault\n");
-        }
+        apply_kuser_mutations();
     }
 
     PDRIVER_INITIALIZE entry = (PDRIVER_INITIALIZE)image.entry_point;
@@ -3408,11 +5097,33 @@ int main(void) {
         ? (uintptr_t)image.entry_point + (uintptr_t)trace_entry_offset
         : g_image_base + TRACE_START_RVA;
     install_breakpoint(&g_start_bp, g_trace_start_address);
+    if (g_mut_sgm1_r8_enabled || g_mut_sgm1_rax_enabled) {
+        install_breakpoint(&g_sgm1_bp,
+                           g_image_base + (SGM1_JMP_ABS - TARGET_PE_BASE));
+    }
     /* Keep the logical address available even when start and candidate share
      * one breakpoint; the single-step trace still sees later occurrences. */
     g_candidate_bp.address = g_image_base + CANDIDATE_READ_RVA;
     if (TRACE_START_RVA != CANDIDATE_READ_RVA)
         install_breakpoint(&g_candidate_bp, g_candidate_bp.address);
+    if (getenv("LWK_HOST_CONTEXT_TRACE")) {
+        static const uintptr_t offsets[4] = {0x00, 0xA9, 0xB0, 0xB7};
+        uintptr_t swap = (uintptr_t)&swapcontext;
+        fprintf(stderr, "[HOST_CONTEXT_BP_SETUP] swapcontext=0x%016" PRIXPTR "\n",
+                swap);
+        for (unsigned i = 0; i < 4; ++i) {
+            uintptr_t page = (swap + offsets[i]) & ~(uintptr_t)0xFFF;
+            if (mprotect((void*)page, 0x1000,
+                         PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+                fprintf(stderr, "[HOST_CONTEXT_BP_SETUP] mprotect failed page=0x%016" PRIXPTR
+                                " errno=%d\n", page, errno);
+                break;
+            }
+            install_breakpoint(&g_host_swap_bp[i], swap + offsets[i]);
+            fprintf(stderr, "[HOST_CONTEXT_BP_SETUP] name=%s address=0x%016" PRIXPTR "\n",
+                    g_host_swap_bp_names[i], g_host_swap_bp[i].address);
+        }
+    }
 
     /* On Linux the user-mode GS base is 0, so driver environment probes such
      * as "cmp qword ptr [gs:0x18], 0" fault at address 0x18.  Point GS at a
@@ -3421,22 +5132,100 @@ int main(void) {
      *   - [gs:0x30] = P (self)     -> NtTib.SelfPcr, used as a base pointer
      *   - [P+0x60]  = workspace W  -> driver computes P+0x60 + 0xEE0 and
      *                                 writes there (reference: AADE0A2000
-     *                                 self, AADE0A1000 workspace). */
-    g_gs_page = mmap(NULL, 0x2000, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+     *                                 self, AADE0A1000 workspace).
+     *
+     * GS_VARIANT=windows_minimal is deliberately opt-in. It uses only the
+     * public x64 KPCR fields needed to make Self/CurrentPrcb coherent; it
+     * does not preserve the private P+0x60 workspace contract. */
+    void* gs_hint = NULL;
+    int gs_map_flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    const char* gs_fixed_env = getenv("LWK_GS_FIXED_BASE");
+    if (gs_fixed_env && *gs_fixed_env) {
+        uintptr_t gs_fixed = (uintptr_t)strtoull(gs_fixed_env, NULL, 0);
+        if ((gs_fixed & 0xFFFu) == 0 && gs_fixed != 0) {
+            gs_hint = (void*)gs_fixed;
+            gs_map_flags |= MAP_FIXED_NOREPLACE;
+        } else {
+            fprintf(stderr,
+                    "warning: ignoring unaligned/zero LWK_GS_FIXED_BASE=%s\n",
+                    gs_fixed_env);
+        }
+    }
+    const char* gs_variant = getenv("GS_VARIANT");
+    int windows_minimal = !gs_variant || !*gs_variant ||
+                          strcmp(gs_variant, "windows_minimal") == 0;
+    if (!gs_variant || !*gs_variant) gs_variant = "windows_minimal";
+    g_gs_page = mmap(gs_hint, 0x2000, PROT_READ | PROT_WRITE,
+                     gs_map_flags, -1, 0);
     if (g_gs_page == MAP_FAILED) {
         fprintf(stderr, "warning: GS page mmap failed (%s)\n", strerror(errno));
         g_gs_page = NULL;
     } else {
-        memset(g_gs_page, 0, 0x2000);
-        uintptr_t kpcr = (uintptr_t)g_gs_page + 0x1000;
-        uintptr_t workspace = (uintptr_t)g_gs_page;
-        ((uint64_t*)kpcr)[0x30 / 8] = (uint64_t)kpcr;
-        ((uint64_t*)kpcr)[0x60 / 8] = (uint64_t)workspace;
+        g_gs_map_size = 0x2000;
+        memset(g_gs_page, 0, g_gs_map_size);
+        uintptr_t kpcr = windows_minimal
+            ? (uintptr_t)g_gs_page
+            : (uintptr_t)g_gs_page + 0x1000;
+        uintptr_t workspace = windows_minimal ? 0 : (uintptr_t)g_gs_page;
+        g_gs_kpcr = kpcr;
+        g_gs_workspace = workspace;
+        unsigned long major = 1;
+        unsigned long minor = 1;
+        unsigned long stall = 0;
+        const char* value = NULL;
+        value = getenv("LWK_GS_KPCR_MAJOR");
+        if (value && *value) major = strtoul(value, NULL, 0);
+        value = getenv("LWK_GS_KPCR_MINOR");
+        if (value && *value) minor = strtoul(value, NULL, 0);
+        value = getenv("LWK_GS_KPCR_STALL");
+        if (value && *value) stall = strtoul(value, NULL, 0);
+        fprintf(stderr, "[GS_VARIANT] %s P=0x%016" PRIXPTR
+                        " W=0x%016" PRIXPTR "\n",
+                gs_variant, kpcr, workspace);
+        if (gs_fixed_env && *gs_fixed_env)
+            fprintf(stderr, "[GS_MUTATION] page=%p P=0x%016" PRIXPTR
+                            " W=0x%016" PRIXPTR "\n",
+                    g_gs_page, kpcr, workspace);
+        if (windows_minimal) {
+            g_gs_prcb = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (g_gs_prcb == MAP_FAILED) {
+                fprintf(stderr, "warning: KPCR PRCB map failed (%s)\n",
+                        strerror(errno));
+                g_gs_prcb = NULL;
+            }
+            const char* guest_value = getenv("LWK_GS_GUEST_BASE");
+            if (guest_value && *guest_value)
+                g_gs_kpcr_guest = strtoull(guest_value, NULL, 0);
+            uint64_t prcb_guest = g_gs_kpcr_guest + 0x1000;
+            ((uint64_t*)kpcr)[0x18 / 8] = g_gs_kpcr_guest; /* Self */
+            ((uint64_t*)kpcr)[0x20 / 8] = prcb_guest;
+            ((uint64_t*)kpcr)[0x30 / 8] = g_gs_kpcr_guest; /* Used_Self */
+            ((uint16_t*)kpcr)[0x60 / 2] = (uint16_t)major;
+            ((uint16_t*)kpcr)[0x62 / 2] = (uint16_t)minor;
+            ((uint32_t*)kpcr)[0x64 / 4] = (uint32_t)stall;
+            fprintf(stderr, "[GS_KPCR_MINIMAL] P=0x%016" PRIXPTR
+                            " MajorVersion=%lu MinorVersion=%lu"
+                            " StallScaleFactor=%lu\n",
+                    kpcr, major, minor, stall);
+        } else {
+            ((uint64_t*)kpcr)[0x30 / 8] = (uint64_t)kpcr;
+            ((uint64_t*)kpcr)[0x60 / 8] = (uint64_t)workspace;
+        }
+        fprintf(stderr, "[GS_CONFIG] base=0x%016" PRIXPTR
+                        " backing=%p size=0x%zX variant=%s\n",
+                kpcr, g_gs_page, g_gs_map_size, gs_variant);
+        log_gs_backing_snapshot("INIT");
         if (syscall(SYS_arch_prctl, ARCH_SET_GS, kpcr) != 0) {
             fprintf(stderr, "warning: ARCH_SET_GS failed (%s)\n",
                     strerror(errno));
         }
+        apply_gs_mutation();
+        log_gs_backing_snapshot("POST_MUTATION");
+        register_gs_guest_alias();
+        register_gs_object28_alias();
+        register_gs_objectb_alias();
+        audit_guest_host_leaks();
     }
 
     if (sigsetjmp(g_crash_jump, 1) == 0) {
@@ -3524,6 +5313,8 @@ int main(void) {
     print_state_watch_report();
     print_state_snapshot_report();
     print_candidate_value_report();
+    stack_snapshot_print_critical();
+    early_snapshot_print_candidate(g_critical_ea);
     print_import_pointer_uses();
     print_iat_access_report();
     if (exit_code != 3)
@@ -3537,6 +5328,7 @@ cleanup:
         fclose(g_jump_log);
         g_jump_log = NULL;
     }
+    rktrace_close();
     teardown_guest_entry_arguments(&driver);
     cleanup_runtime(&old_segv, &old_trap);
     return exit_code;

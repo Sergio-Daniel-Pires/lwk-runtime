@@ -118,7 +118,8 @@ guest_ptr_result_t runtime_guest_to_host(
         return r;
     }
 
-    if (lwk_address_mode_is_hybrid() || lwk_address_mode_is_strict()) {
+    if (lwk_address_mode_is_hybrid() || lwk_address_mode_is_strict() ||
+        lwk_address_mode_is_windows_profile()) {
         const LwkGuestRegion* mapped =
             lwk_address_space_lookup_guest(guest_ptr);
         if (mapped) {

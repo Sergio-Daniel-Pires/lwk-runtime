@@ -24,6 +24,8 @@ static lwk_address_mode_t parse_mode(const char* value) {
         return LWK_ADDRESS_MODE_HYBRID;
     if (strcmp(value, "strict") == 0)
         return LWK_ADDRESS_MODE_STRICT;
+    if (strcmp(value, "windows-profile") == 0)
+        return LWK_ADDRESS_MODE_WINDOWS_PROFILE;
 
     /* Preserve the old opt-in import behavior without making it strict. */
     if (strcmp(value, "guest") == 0 || strcmp(value, "guest-lazy") == 0)
@@ -47,6 +49,7 @@ const char* lwk_address_mode_name(void) {
     switch (lwk_address_mode()) {
         case LWK_ADDRESS_MODE_HYBRID: return "hybrid";
         case LWK_ADDRESS_MODE_STRICT: return "strict";
+        case LWK_ADDRESS_MODE_WINDOWS_PROFILE: return "windows-profile";
         case LWK_ADDRESS_MODE_NATIVE:
         default: return "native";
     }
@@ -58,6 +61,10 @@ int lwk_address_mode_is_hybrid(void) {
 
 int lwk_address_mode_is_strict(void) {
     return lwk_address_mode() == LWK_ADDRESS_MODE_STRICT;
+}
+
+int lwk_address_mode_is_windows_profile(void) {
+    return lwk_address_mode() == LWK_ADDRESS_MODE_WINDOWS_PROFILE;
 }
 
 static int range_contains_u64(uint64_t base, size_t size,
@@ -130,6 +137,14 @@ int lwk_address_space_unregister(uint64_t guest_base) {
         return 0;
     }
     return -1;
+}
+
+size_t lwk_address_space_region_count(void) {
+    return g_region_count;
+}
+
+const LwkGuestRegion* lwk_address_space_region_at(size_t index) {
+    return index < g_region_count ? &g_regions[index] : NULL;
 }
 
 const LwkGuestRegion* lwk_address_space_lookup_guest(uint64_t guest_address) {
