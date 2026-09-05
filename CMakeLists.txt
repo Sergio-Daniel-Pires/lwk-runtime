@@ -180,6 +180,9 @@ target_link_libraries(test_trap_stubs runtime m)
 add_executable(test_sync_stubs tests/test_sync_stubs.c)
 target_link_libraries(test_sync_stubs runtime m)
 
+add_executable(test_thread_environment tests/test_thread_environment.c)
+target_link_libraries(test_thread_environment runtime m)
+
 add_executable(test_system_stubs tests/test_system_stubs.c)
 target_link_libraries(test_system_stubs runtime m)
 
@@ -210,7 +213,8 @@ target_link_libraries(test_pe_delay_imports_fallback_scan runtime m)
 add_executable(test_delay_import_diag tests/test_delay_import_diag.c)
 target_link_libraries(test_delay_import_diag runtime m)
 
-set(TARGET_DRIVER_PATH "${CMAKE_SOURCE_DIR}/data/drivers/target_driver.sys")
+set(TARGET_DRIVER_PATH "${CMAKE_SOURCE_DIR}/data/drivers/target_driver.sys"
+    CACHE FILEPATH "PE image used by target-driver integration tests")
 if(EXISTS "${TARGET_DRIVER_PATH}")
     add_executable(test_import_audit_target_driver tests/test_import_audit_target_driver.c)
 

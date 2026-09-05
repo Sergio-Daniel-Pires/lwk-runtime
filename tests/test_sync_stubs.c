@@ -7,8 +7,18 @@ int main(void) {
     log_set_level(LOG_LEVEL_WARN);
 
     runtime_reset_irql();
+    KIRQL guest_irql = 0xFF;
+    runtime_register_irql_guest_field(&guest_irql);
     if (runtime_get_current_irql() != PASSIVE_LEVEL) {
         printf("FAIL: reset did not set PASSIVE_LEVEL\n");
+        return 1;
+    }
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        printf("FAIL: KeGetCurrentIrql did not report PASSIVE_LEVEL after reset\n");
+        return 1;
+    }
+    if (guest_irql != PASSIVE_LEVEL) {
+        printf("FAIL: guest IRQL field was not initialized\n");
         return 1;
     }
 
@@ -20,6 +30,14 @@ int main(void) {
         }
         if (runtime_get_current_irql() != DISPATCH_LEVEL) {
             printf("FAIL: KfRaiseIrql did not change IRQL\n");
+            return 1;
+        }
+        if (KeGetCurrentIrql() != DISPATCH_LEVEL) {
+            printf("FAIL: KeGetCurrentIrql did not report raised IRQL\n");
+            return 1;
+        }
+        if (guest_irql != DISPATCH_LEVEL) {
+            printf("FAIL: guest IRQL field was not raised\n");
             return 1;
         }
     }
@@ -40,9 +58,18 @@ int main(void) {
             printf("FAIL: KeLowerIrql did not reduce IRQL\n");
             return 1;
         }
+        if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+            printf("FAIL: KeGetCurrentIrql did not report lowered IRQL\n");
+            return 1;
+        }
+        if (guest_irql != PASSIVE_LEVEL) {
+            printf("FAIL: guest IRQL field was not lowered\n");
+            return 1;
+        }
     }
 
     {
+        runtime_unregister_irql_guest_field();
         runtime_reset_irql();
         KSPIN_LOCK lock = 0xDEADBEEF;
         KeInitializeSpinLock(&lock);
@@ -64,6 +91,10 @@ int main(void) {
             printf("FAIL: KeAcquireSpinLockRaiseToDpc did not raise IRQL\n");
             return 1;
         }
+        if (KeGetCurrentIrql() != DISPATCH_LEVEL) {
+            printf("FAIL: KeGetCurrentIrql did not report spinlock IRQL\n");
+            return 1;
+        }
         if (lock != 1) {
             printf("FAIL: KeAcquireSpinLockRaiseToDpc did not mark lock\n");
             return 1;
@@ -80,6 +111,10 @@ int main(void) {
         }
         if (runtime_get_current_irql() != PASSIVE_LEVEL) {
             printf("FAIL: KeReleaseSpinLock did not restore IRQL\n");
+            return 1;
+        }
+        if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+            printf("FAIL: KeGetCurrentIrql did not report restored IRQL\n");
             return 1;
         }
     }

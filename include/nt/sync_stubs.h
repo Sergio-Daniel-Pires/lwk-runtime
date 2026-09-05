@@ -21,6 +21,7 @@ typedef uintptr_t KSPIN_LOCK;
 typedef KSPIN_LOCK* PKSPIN_LOCK;
 
 __attribute__((ms_abi)) void KeInitializeSpinLock(PKSPIN_LOCK SpinLock);
+__attribute__((ms_abi)) KIRQL KeGetCurrentIrql(void);
 __attribute__((ms_abi)) KIRQL KfRaiseIrql(KIRQL NewIrql);
 __attribute__((ms_abi)) void KeLowerIrql(KIRQL NewIrql);
 __attribute__((ms_abi)) KIRQL KeAcquireSpinLockRaiseToDpc(PKSPIN_LOCK SpinLock);
@@ -30,6 +31,9 @@ __attribute__((ms_abi)) void KeReleaseSpinLockFromDpcLevel(PKSPIN_LOCK SpinLock)
 __attribute__((ms_abi)) int KeAreAllApcsDisabled(void);
 
 KIRQL runtime_get_current_irql(void);
+void runtime_update_irql(KIRQL Irql);
+void runtime_register_irql_guest_field(KIRQL* field);
+void runtime_unregister_irql_guest_field(void);
 void runtime_set_current_irql(KIRQL Irql);
 void runtime_reset_irql(void);
 

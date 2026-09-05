@@ -37,6 +37,17 @@ const RUNTIME_TRAP_STATE* runtime_trap_get_state(void) {
     return &g_runtime_trap_state;
 }
 
+void runtime_probe_fault(uint64_t address, uint64_t length,
+                         uint64_t alignment, uint64_t reason) {
+    runtime_record_trap("PROBE_FAULT", address, length, alignment, reason, 0);
+}
+
+void runtime_pointer_translation_fault(uint64_t address, uint64_t length,
+                                       uint64_t access, uint64_t reason) {
+    runtime_record_trap("POINTER_TRANSLATION_FAILURE", address, length,
+                        access, reason, 0);
+}
+
 __attribute__((ms_abi))
 void KeBugCheckEx(
     ULONG BugCheckCode,
@@ -77,4 +88,3 @@ void runtime_unresolved_import_trap(void) {
     LOG_ERROR("Stack RIP at entry should point to the calling driver code.");
     _exit(42);
 }
-

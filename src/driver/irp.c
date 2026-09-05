@@ -9,6 +9,7 @@
 #include <sys/mman.h>
 #endif
 #include "nt/platform/platform.h"
+#include "nt/thread_environment.h"
 
 static void* alloc_low32(size_t size) {
     void* ptr = lwk_vm_map(NULL, size,
@@ -65,6 +66,7 @@ PIRP irp_create(void) {
     irp->CurrentLocation = 0;
     irp->Cancel = 0;
     irp->CancelIrql = 0;
+    irp->RequestorMode = (char)runtime_get_previous_mode();
 
     irp->RuntimeContext = NULL;
 

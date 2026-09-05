@@ -1,7 +1,13 @@
 #include "nt/guest_ptr.h"
+
+extern void lwk_test_guest_memory_milestone(uint64_t guest_address,
+                                             size_t size, int access,
+                                             const void* host_ptr)
+    __attribute__((weak));
 #include "runtime/address_space.h"
 #include "runtime/memory_region.h"
 #include "nt/pointer_provenance.h"
+#include "nt/trap_stubs.h"
 #include "driver/log.h"
 #include <string.h>
 #include <stdlib.h>
@@ -133,6 +139,8 @@ guest_ptr_result_t runtime_guest_to_host(
                     ? lwk_address_space_translate_write(guest_ptr, size)
                     : lwk_address_space_translate_read(guest_ptr, size));
             if (host) {
+                if (lwk_test_guest_memory_milestone)
+                    lwk_test_guest_memory_milestone(guest_ptr, size, access, host);
                 r.host_ptr = host;
                 r.available_bytes = mapped->size -
                     (size_t)(guest_ptr - mapped->guest_base);
@@ -246,6 +254,32 @@ guest_ptr_result_t runtime_guest_to_host(
         return r;
     }
     }
+}
+
+lwk_probe_result_t runtime_probe_guest_read(
+    uint64_t guest_address,
+    uint64_t length,
+    uint64_t alignment,
+    int previous_mode
+) {
+    if (length == 0) return LWK_PROBE_OK;
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0 ||
+        (guest_address & (alignment - 1)) != 0)
+        return LWK_PROBE_MISALIGNED;
+    if (guest_address > UINT64_MAX - (length - 1))
+        return LWK_PROBE_OVERFLOW;
+
+    uint64_t last = guest_address + length - 1;
+    if (previous_mode == 1 &&
+        (guest_address >= 0x800000000000ULL || last >= 0x800000000000ULL))
+        return LWK_PROBE_WRONG_ADDRESS_CLASS;
+
+    guest_ptr_result_t translated = runtime_guest_to_host(
+        guest_address, (size_t)length, GUEST_ACCESS_READ);
+    if (!translated.host_ptr || !translated.exact ||
+        translated.available_bytes < length)
+        return LWK_PROBE_UNMAPPED;
+    return LWK_PROBE_OK;
 }
 
 // === Region registration ===

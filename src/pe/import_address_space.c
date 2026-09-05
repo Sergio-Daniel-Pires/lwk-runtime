@@ -5,6 +5,7 @@
 #include <string.h>
 
 #define LWK_IMPORT_GUEST_BASE UINT64_C(0xFFFFF80010000000)
+#define LWK_IMPORT_DATA_GUEST_BASE UINT64_C(0xFFFFF80011000000)
 #define LWK_IMPORT_GUEST_STRIDE 0x100
 #define LWK_IMPORT_MAX_TARGETS 2048
 
@@ -14,6 +15,8 @@ typedef struct _LWK_IMPORT_TARGET {
     char dll_name[64];
     char symbol_name[128];
     lwk_code_map_kind_t kind;
+    int is_data;
+    size_t size;
 } LWK_IMPORT_TARGET;
 
 static LWK_IMPORT_TARGET g_targets[LWK_IMPORT_MAX_TARGETS];
@@ -30,7 +33,7 @@ uintptr_t lwk_import_resolve_address(
     const char* symbol_name
 ) {
     if (!reg || !reg->Address) return 0;
-    if (!lwk_import_guest_lazy_enabled() || reg->SymbolKind == IMPORT_SYMBOL_DATA)
+    if (!lwk_import_guest_lazy_enabled())
         return (uintptr_t)reg->Address;
 
     for (size_t i = 0; i < g_target_count; i++) {
@@ -44,22 +47,29 @@ uintptr_t lwk_import_resolve_address(
         return (uintptr_t)reg->Address;
 
     LWK_IMPORT_TARGET* target = &g_targets[g_target_count++];
-    target->guest_address = LWK_IMPORT_GUEST_BASE +
+    target->is_data = reg->SymbolKind == IMPORT_SYMBOL_DATA;
+    target->size = target->is_data ? sizeof(uint64_t) : 1;
+    target->guest_address = (target->is_data ? LWK_IMPORT_DATA_GUEST_BASE
+                                             : LWK_IMPORT_GUEST_BASE) +
                             (g_target_count * LWK_IMPORT_GUEST_STRIDE);
     target->host_target = reg->Address;
-    target->kind = LWK_CODE_MAP_STUB;
+    target->kind = target->is_data ? LWK_CODE_MAP_INVALID : LWK_CODE_MAP_STUB;
     snprintf(target->dll_name, sizeof(target->dll_name), "%s", dll_name ? dll_name : "");
     snprintf(target->symbol_name, sizeof(target->symbol_name), "%s", symbol_name ? symbol_name : "");
     if (lwk_address_space_register(
-            target->guest_address, target->host_target, 1,
-            LWK_REGION_PERM_EXEC, LWK_REGION_KERNEL_EXPORT, 0, NULL) != 0) {
+            target->guest_address, target->host_target, target->size,
+            target->is_data ? (LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE)
+                            : LWK_REGION_PERM_EXEC,
+            target->is_data ? LWK_REGION_OBJECT : LWK_REGION_KERNEL_EXPORT,
+            0, NULL) != 0) {
         /* A duplicate/overlapping map must not silently become a raw pointer. */
         g_target_count--;
         return 0;
     }
     (void)lwk_address_space_record_producer(
         target->guest_address, target->host_target, 1,
-        LWK_REGION_KERNEL_EXPORT, "import_guest_stub");
+            target->is_data ? LWK_REGION_OBJECT : LWK_REGION_KERNEL_EXPORT,
+            target->is_data ? "import_guest_data" : "import_guest_stub");
     return target->guest_address;
 }
 
@@ -67,6 +77,7 @@ void* lwk_import_host_target(uintptr_t guest_address) {
     if (!lwk_import_guest_lazy_enabled()) return NULL;
     for (size_t i = 0; i < g_target_count; i++) {
         if (g_targets[i].guest_address != guest_address) continue;
+        if (g_targets[i].is_data) return NULL;
         void* target = lwk_address_space_translate_exec(guest_address, 1);
         if (target) lwk_address_space_record_code_dispatch(1);
         return target;

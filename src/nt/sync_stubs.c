@@ -2,6 +2,22 @@
 #include "driver/log.h"
 
 static __thread unsigned char runtime_current_irql = PASSIVE_LEVEL;
+static __thread KIRQL* runtime_guest_irql_field;
+
+void runtime_update_irql(KIRQL Irql) {
+    runtime_current_irql = Irql;
+    if (runtime_guest_irql_field)
+        *runtime_guest_irql_field = Irql;
+}
+
+void runtime_register_irql_guest_field(KIRQL* field) {
+    runtime_guest_irql_field = field;
+    if (field) *field = runtime_current_irql;
+}
+
+void runtime_unregister_irql_guest_field(void) {
+    runtime_guest_irql_field = NULL;
+}
 
 __attribute__((ms_abi))
 void KeInitializeSpinLock(PKSPIN_LOCK SpinLock) {
@@ -18,7 +34,7 @@ KIRQL KfRaiseIrql(KIRQL NewIrql) {
         LOG_WARN("KfRaiseIrql: NewIrql(%u) < current(%u)", NewIrql, oldIrql);
     }
 
-    runtime_current_irql = NewIrql;
+    runtime_update_irql(NewIrql);
     return oldIrql;
 }
 
@@ -28,14 +44,14 @@ void KeLowerIrql(KIRQL NewIrql) {
         LOG_WARN("KeLowerIrql: NewIrql(%u) > current(%u)", NewIrql, runtime_current_irql);
     }
 
-    runtime_current_irql = NewIrql;
+    runtime_update_irql(NewIrql);
 }
 
 __attribute__((ms_abi))
 KIRQL KeAcquireSpinLockRaiseToDpc(PKSPIN_LOCK SpinLock) {
     KIRQL oldIrql = runtime_current_irql;
 
-    runtime_current_irql = DISPATCH_LEVEL;
+    runtime_update_irql(DISPATCH_LEVEL);
 
     if (SpinLock) {
         *SpinLock = 1;
@@ -50,7 +66,7 @@ void KeReleaseSpinLock(PKSPIN_LOCK SpinLock, KIRQL OldIrql) {
         *SpinLock = 0;
     }
 
-    runtime_current_irql = OldIrql;
+    runtime_update_irql(OldIrql);
 }
 
 __attribute__((ms_abi))
@@ -85,11 +101,11 @@ KIRQL runtime_get_current_irql(void) {
 }
 
 void runtime_set_current_irql(KIRQL Irql) {
-    runtime_current_irql = Irql;
+    runtime_update_irql(Irql);
 }
 
 void runtime_reset_irql(void) {
-    runtime_current_irql = PASSIVE_LEVEL;
+    runtime_update_irql(PASSIVE_LEVEL);
 }
 
 __attribute__((ms_abi))

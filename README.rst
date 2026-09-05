@@ -96,6 +96,57 @@ If the file exists, CMake enables the optional target-driver audit executable:
 
 If the file does not exist, that target is skipped.
 
+Pwndbg em Tmux
+--------------
+
+Para abrir um GDB com pwndbg em um layout 2x2 (70% para
+disassembly/stack e 30% para registradores/backtrace):
+
+::
+
+    ./tools/pwndbg-tmux.sh ./build/meu_programa
+
+As panes mostram disassembly, registradores, stack e backtrace. Para iniciar
+um programa com argumentos, use a sintaxe do GDB:
+
+::
+
+    ./tools/pwndbg-tmux.sh --args ./build/meu_programa argumento
+
+Para iniciar o programa automaticamente desde a primeira instrucao:
+
+::
+
+    ./tools/pwndbg-tmux.sh --starti ./build/meu_programa
+
+Para parar automaticamente na entrada real do driver, depois que o wrapper
+preencher ``g_driver_entry``:
+
+::
+
+    ./tools/pwndbg-tmux.sh --starti --driver-entry ./build/meu_programa
+
+O mesmo fluxo pode ser ativado manualmente dentro do GDB com o comando curto
+``drentry``.
+
+Dentro do tmux, ``Ctrl-b`` seguido de uma seta seleciona outra pane. Com a
+pane selecionada, digite comandos GDB normalmente. ``Ctrl-b`` seguido de
+``z`` maximiza a pane atual e ``Ctrl-b`` seguido de ``z`` novamente restaura
+o layout 2x2.
+
+Atalhos na pane de disassembly: ``Ctrl-b F7`` faz ``si``, ``Ctrl-b F8`` faz
+``ni``, ``Ctrl-b F9`` continua, ``Ctrl-b F10`` mostra instrucoes anteriores ao
+PC, ``Ctrl-b F11`` mostra instrucoes ao redor do PC e ``Ctrl-b F12`` cria um
+breakpoint no PC atual. Os comandos ``prevpc`` e ``aroundpc`` tambem podem ser
+digitados diretamente no GDB.
+
+O GDB da pane ``disasm`` e a unica instancia de depuracao. As outras panes
+recebem a saida do pwndbg, portanto ``si``, ``ni``, ``continue``, breakpoints e
+buscas atualizam todas elas para o mesmo processo.
+
+A sessao pode ser reaberta com ``tmux attach -t pwndbg`` e encerrada com
+``tmux kill-session -t pwndbg``.
+
 Build
 -----
 

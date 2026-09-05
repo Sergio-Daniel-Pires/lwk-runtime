@@ -81,6 +81,12 @@ Regras GENERALIZADAS aplicadas com --force:
      e depois mascarado por M, remove AND low8,M se K.low8 ja for subconjunto
      de M. Exemplo observado: bool * 0x35; AND CL,0x3F -> AND redundante.
 
+   M8 NEAR_NEG_COEFF_MBA (report-only)
+      Identifica IMULs adjacentes com coeficientes signed negativos consecutivos
+      (-K, -(K+1)) ou coeficientes complementares (+K, -K). A deteccao e
+      estrutural; nao reescreve o bloco sem prova de live-outs, FLAGS e
+      particoes booleanas complementares.
+
 Analises report-only novas:
   - SMALL_BYTE_DOMAIN: reconhece encoders de dominio pequeno como
       (2*x)&0x0E, (x<<2)&4, (5*x)&7, ((-x^2)<<2)&0x1C.
@@ -1069,6 +1075,56 @@ def _split_operands(ins:str):
     # addressing fields, so a plain comma split is sufficient for the patterns
     # intentionally recognized here.
     return mn,[x.strip().lower() for x in tail.split(",")]
+
+
+def _signed_imm64(value:int):
+    value &= MASK64
+    return value - (1 << 64) if value & (1 << 63) else value
+
+
+def discover_near_negative_coeff_mba(sk:StepsKnowledge):
+    """Report adjacent signed IMUL coefficient pairs without patching them."""
+    detections=[]
+    for rip in sorted(sk.ins_by_rip):
+        mn,ops=_split_operands(sk.one_ins(rip) or "")
+        if mn != "imul" or len(ops) != 3:
+            continue
+        if sk.rip_hits[rip] <= 0:
+            continue
+        nxt=sk.unique_successor(rip)
+        if nxt is None:
+            continue
+        nmn,nops=_split_operands(sk.one_ins(nxt) or "")
+        if nmn != "imul" or len(nops) != 3 or sk.rip_hits[nxt] <= 0:
+            continue
+        a=_parse_int_token(ops[2]); b=_parse_int_token(nops[2])
+        if a is None or b is None:
+            continue
+        a=_signed_imm64(a); b=_signed_imm64(b)
+        relation=None
+        if a < 0 and b < 0 and abs(abs(a)-abs(b)) == 1:
+            relation="NEGATIVE_ADJACENT"
+        elif a and b and a + b == 0:
+            relation="SIGNED_COMPLEMENT"
+        if relation is None:
+            continue
+        detections.append({
+            "kind":"NEAR_NEG_COEFF_MBA",
+            "relation":relation,
+            "start":rip,
+            "end":nxt,
+            "dst_src_a":f"{ops[0]},{ops[1]}",
+            "dst_src_b":f"{nops[0]},{nops[1]}",
+            "coefficient_a":a,
+            "coefficient_b":b,
+            "coefficient_a_hex":f"0x{a & MASK64:016X}",
+            "coefficient_b_hex":f"0x{b & MASK64:016X}",
+            "hits_a":sk.rip_hits[rip],
+            "hits_b":sk.rip_hits[nxt],
+            "applied":False,
+            "reason":"signed adjacent/complementary coefficients; boolean partition and live-out proof still required",
+        })
+    return detections
 
 
 
@@ -2536,7 +2592,7 @@ def main():
     original=src.read_bytes();pe=parse_pe(original);p=Patcher(original,pe)
     print(f"[PE] input       {src}\n[PE] output      {dst}\n[PE] image base  {fmt_addr(pe.image_base)}\n[PE] image size  0x{pe.size_of_image:X}\n[PE] sections    {len(pe.sections)}\n[PE] sha256      {sha256(original)}\n")
 
-    jk=None;sk=None;skip_map={};macro_stats=None;indirect_mba_stats=None;boolean_xor_stats=None;contradictory_stats=None;bool_scale_stats=None;small_domain_stats=None;packed_field_stats=None;t_index=None;t_skip=None
+    jk=None;sk=None;skip_map={};macro_stats=None;indirect_mba_stats=None;boolean_xor_stats=None;contradictory_stats=None;bool_scale_stats=None;near_coeff_stats=None;small_domain_stats=None;packed_field_stats=None;t_index=None;t_skip=None
     if args.force:
         if not jp.exists():raise PatchError(f"--force requires {jp}")
         if not sp.exists():raise PatchError(f"--force requires {sp}; v11 builds a one-pass trace index")
@@ -2567,6 +2623,9 @@ def main():
         boolean_xor_stats=apply_macro_boolean_xor_demorgan(p,sk,args.verify,args.verify_samples,verifier)
         contradictory_stats=apply_macro_contradictory_sign_zero(p,sk)
         bool_scale_stats=apply_macro_bool_scale_redundant_masks(p,sk)
+        near_coeff_det=discover_near_negative_coeff_mba(sk)
+        near_coeff_stats={"detections":len(near_coeff_det),"details":near_coeff_det,"applied":0,
+                          "policy":"report-only"}
         small_domain_det=discover_small_byte_domains(sk)
         small_domain_stats={"detections":len(small_domain_det),"details":[asdict(x) for x in small_domain_det]}
         packed_field_det=discover_packed_field_extracts(sk)
@@ -2577,12 +2636,16 @@ def main():
         macro_stats["boolean_xor_networks"]=boolean_xor_stats
         macro_stats["contradictory_sign_zero"]=contradictory_stats
         macro_stats["bool_scale_mask_identity"]=bool_scale_stats
+        macro_stats["near_negative_coeff_mba_report_only"]=near_coeff_stats
         macro_stats["small_byte_domains_report_only"]=small_domain_stats
         macro_stats["packed_field_extracts_report_only"]=packed_field_stats
         print(f"[MACRO] def/overwrite candidates={macro_stats['candidates']} applied={macro_stats['applied']} dead-test-zero={dead_tests}")
         print(f"[MACRO] indirect-target-MBA detections={indirect_mba_stats['detections']} applied={indirect_mba_stats['applied']} direct-edges={indirect_mba_stats['direct_edges']}")
         print(f"[MACRO] boolean-XOR detections={boolean_xor_stats['detections']} applied={boolean_xor_stats['applied']} contradictory-zero detections={contradictory_stats['detections']} applied={contradictory_stats['applied']}")
         print(f"[MACRO] bool-scale-mask detections={bool_scale_stats['detections']} applied={bool_scale_stats['applied']} small-byte-domains={small_domain_stats['detections']} packed-field-extracts={packed_field_stats['detections']}")
+        print(f"[MACRO] near-negative-coeff-MBA detections={near_coeff_stats['detections']} applied=0 (report-only)")
+        for d in near_coeff_det[:12]:
+            print(f"        {fmt_addr(d['start'])}: {d['coefficient_a']} / {d['coefficient_b']} ({d['relation']})")
         if boolean_xor_stats.get("applied_kinds"):
             print("[MACRO] boolean-XOR by kind: "+", ".join(f"{k}={v}" for k,v in sorted(boolean_xor_stats["applied_kinds"].items())))
         for d in indirect_mba_stats.get("details",[]):
@@ -2639,6 +2702,7 @@ def main():
         "boolean_xor_stats":boolean_xor_stats,
         "contradictory_sign_zero_stats":contradictory_stats,
         "bool_scale_mask_stats":bool_scale_stats,
+        "near_negative_coeff_mba_stats":near_coeff_stats,
         "small_byte_domain_stats":small_domain_stats,
         "packed_field_stats":packed_field_stats,
         "applied_count":len(p.applied),"skipped_count":len(p.skipped),

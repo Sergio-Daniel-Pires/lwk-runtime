@@ -3,6 +3,7 @@
 #include "pe/pe_delay_import.h"
 #include "pe/import_address_space.h"
 #include "runtime/address_space.h"
+#include "nt/guest_module_registry.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
@@ -75,6 +76,14 @@ int main(int argc, char** argv) {
             return 1;
         }
         printf("guest_code_map=ok\n");
+
+        lwk_guest_module_registry_reset();
+        if (lwk_guest_module_register("ntoskrnl.exe",
+                                      UINT64_C(0xFFFFF80010000000),
+                                      UINT64_C(0x00200000)) != 0) {
+            fprintf(stderr, "guest module registration failed\n");
+            return 1;
+        }
     }
 
     PE_IMPORT_AUDIT_REPORT delay;

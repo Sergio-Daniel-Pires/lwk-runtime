@@ -28,7 +28,6 @@ extern unsigned int lwk_stub_RtlCopyUnicodeString(void* dest, const void* src);
 extern unsigned int lwk_stub_RtlAppendUnicodeStringToString(void* dest, const void* src);
 extern unsigned int lwk_stub_RtlAnsiStringToUnicodeString(void* dest, const void* src, int allocate);
 #endif
-extern int KeGetCurrentIrql(void);
 extern int IoCreateDevice(void* DriverObject, unsigned long DeviceExtensionSize,
                           void* DeviceName, unsigned long DeviceType,
                           unsigned long DeviceCharacteristics,

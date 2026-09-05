@@ -27,6 +27,7 @@ typedef struct _PE_IMAGE {
  */
 PE_IMAGE pe_load(const char* file_path);
 PE_IMAGE pe_load_fixed(const char* file_path, uintptr_t target_base);
+PE_IMAGE pe_load_at_guest_base(const char* file_path, uint64_t guest_base);
 
 /**
  * @brief Aplica as realocações baseando-se no base_address real vs ImageBase do cabeçalho.

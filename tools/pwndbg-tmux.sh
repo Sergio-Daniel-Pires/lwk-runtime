@@ -2,98 +2,139 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-PWNDBG_DIR="${PWNDBG_DIR:-${ROOT_DIR}/pwndbg}"
-PWNDBG_GDBINIT="${PWNDBG_GDBINIT:-${PWNDBG_DIR}/gdbinit.py}"
-PWNDBG_VENV_PATH="${PWNDBG_VENV_PATH:-${PWNDBG_DIR}/.venv}"
+
+PWNDBG_BIN="${PWNDBG_BIN:-pwndbg}"
 SESSION="${PWNDBG_TMUX_SESSION:-pwndbg}"
-
-usage() {
-    cat <<EOF
-Usage: $(basename "$0") [--start] [--starti] [--driver-entry] [gdb-options-and-target]
-
-Examples:
-  $(basename "$0") ./build/my_program
-  $(basename "$0") --args ./build/my_program arg1 arg2
-  $(basename "$0") --starti ./build/my_program
-  $(basename "$0") --starti --driver-entry ./build/my_program
-
-Layout:
-  ┌──────────────────────────────┬──────────────┐
-  │ disassembly                  │ registers    │
-  │ previous + current + next    │              │
-  ├──────────────────────────────┼──────────────┤
-  │ stack                        │ backtrace    │
-  └──────────────────────────────┴──────────────┘
-
-Shortcuts:
-  Prefix + F6  -> finish
-  Prefix + F7  -> si
-  Prefix + F8  -> ni
-  Prefix + F9  -> continue
-  Prefix + F10 -> previous code
-  Prefix + F11 -> code around RIP
-  Prefix + F12 -> breakpoint at RIP
-
-Useful commands:
-  fault
-  telescope \$rsp
-  xinfo \$rax
-  p/x \$rax
-  p/x \$rsp+0x280
-
-Attach:
-  tmux attach -t ${SESSION}
-EOF
-}
-
-if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
-    usage
-    exit 0
-fi
 
 start_command=""
 driver_entry_break=0
+native_mode=0
+stop_faults=0
+replace_session=0
+attach_session=0
+provenance_mode=0
+show_bytes=0
+
 gdb_args=()
 
-for argument in "$@"; do
-    case "$argument" in
+usage() {
+    cat <<EOF
+Usage:
+  $(basename "$0") [options] [pwndbg/gdb-options-and-target]
+
+Execution:
+  --start
+  --starti
+  --driver-entry
+  --native
+  --faults
+
+Session:
+  --session NAME
+  --attach
+  --replace
+
+Display:
+  --provenance
+  --bytes
+
+Layout:
+                         80%                         20%
+        ┌────────────────────────────────────┬──────────────┐
+        │              DISASM                │  REGS+FLAGS  │
+        ├────────────────────────────────────┼──────────────┤
+        │ BACKTRACE / EXPRESSIONS            │    STACK     │
+        ├────────────────────────────────────┴──────────────┤
+        │               PWNDBG PROMPT                       │
+        └───────────────────────────────────────────────────┘
+
+Vertical:
+  debugger panes: ~91%
+  prompt:         ~9%
+
+Shortcuts:
+  Prefix + F6   finish
+  Prefix + F7   si
+  Prefix + F8   ni
+  Prefix + F9   continue
+  Prefix + F10  previous context
+  Prefix + F11  next context
+  Prefix + F12  redraw context
+EOF
+}
+
+while (($#)); do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
         --start)
-            start_command=start
+            start_command="start"
+            shift
             ;;
         --starti)
-            start_command=starti
+            start_command="starti"
+            shift
             ;;
         --driver-entry)
             driver_entry_break=1
+            shift
+            ;;
+        --native)
+            native_mode=1
+            shift
+            ;;
+        --faults)
+            stop_faults=1
+            shift
+            ;;
+        --attach)
+            attach_session=1
+            shift
+            ;;
+        --replace)
+            replace_session=1
+            shift
+            ;;
+        --provenance)
+            provenance_mode=1
+            shift
+            ;;
+        --bytes)
+            show_bytes=1
+            shift
+            ;;
+        --session)
+            if (($# < 2)); then
+                printf 'Erro: --session requer um nome.\n' >&2
+                exit 1
+            fi
+            SESSION="$2"
+            shift 2
+            ;;
+        --session=*)
+            SESSION="${1#*=}"
+            shift
             ;;
         *)
-            gdb_args+=("$argument")
+            gdb_args+=("$1")
+            shift
             ;;
     esac
 done
 
-for command in tmux gdb; do
+for command in tmux "$PWNDBG_BIN"; do
     if ! command -v "$command" >/dev/null 2>&1; then
         printf 'Erro: comando nao encontrado: %s\n' "$command" >&2
         exit 1
     fi
 done
 
-if [[ ! -f "$PWNDBG_GDBINIT" ]]; then
-    printf 'Erro: gdbinit do pwndbg nao encontrado: %s\n' "$PWNDBG_GDBINIT" >&2
-    exit 1
-fi
-
-if [[ ! -d "$PWNDBG_VENV_PATH" ]]; then
-    printf 'Erro: ambiente do pwndbg nao encontrado: %s\n' "$PWNDBG_VENV_PATH" >&2
-    printf 'Execute (cd "%s" && ./setup.sh) ou defina PWNDBG_VENV_PATH.\n' "$PWNDBG_DIR" >&2
-    exit 1
-fi
-
 target=""
 option_value=""
 
-for argument in "$@"; do
+for argument in "${gdb_args[@]}"; do
     if [[ -n "$option_value" ]]; then
         if [[ "$option_value" == "target" ]]; then
             target="$argument"
@@ -105,14 +146,11 @@ for argument in "$@"; do
     fi
 
     case "$argument" in
-        --args)
-            option_value=target
-            ;;
-        --)
-            option_value=target
+        --args|--)
+            option_value="target"
             ;;
         -ex|-iex|-x|-ix|-d|-directory|-cd|-tty|-l)
-            option_value=value
+            option_value="value"
             ;;
         -*)
             ;;
@@ -124,17 +162,52 @@ for argument in "$@"; do
 done
 
 if [[ -n "$target" ]] && ! (cd -- "$ROOT_DIR" && [[ -e "$target" ]]); then
-    printf 'Erro: alvo nao encontrado a partir de "%s": %s\n' "$ROOT_DIR" "$target" >&2
-    printf 'Nenhuma sessao tmux foi criada.\n' >&2
+    printf 'Erro: alvo nao encontrado a partir de "%s": %s\n' \
+        "$ROOT_DIR" "$target" >&2
     exit 1
 fi
 
 if tmux has-session -t "$SESSION" 2>/dev/null; then
-    printf 'A sessao tmux "%s" ja existe. Anexando.\n' "$SESSION"
-    exec tmux attach-session -t "$SESSION"
+    if ((replace_session)); then
+        tmux kill-session -t "$SESSION"
+    elif ((attach_session)); then
+        exec tmux attach-session -t "$SESSION"
+    else
+        printf 'Erro: sessao "%s" ja existe. Use --attach ou --replace.\n' \
+            "$SESSION" >&2
+        exit 1
+    fi
 fi
 
-DISASM_PANE="$(
+if ((native_mode)); then
+    address_mode="native"
+else
+    address_mode="${LWK_ADDRESS_MODE:-default}"
+fi
+
+if [[ -n "$target" ]]; then
+    target_name="$(basename -- "$target")"
+else
+    target_name="no-target"
+fi
+
+# ---------------------------------------------------------------------------
+# Layout
+#
+# Vertical:
+#   debugger area = 91%
+#   prompt        = 9%
+#
+# Inside debugger area:
+#   top row       = 78%
+#   bottom row    = 22%
+#
+# Horizontal:
+#   left          = 80%
+#   right         = 20%
+# ---------------------------------------------------------------------------
+
+PROMPT_PANE="$(
     tmux new-session \
         -P \
         -F '#{pane_id}' \
@@ -144,24 +217,27 @@ DISASM_PANE="$(
         "bash"
 )"
 
+DISASM_PANE="$(
+    tmux split-window \
+        -P \
+        -F '#{pane_id}' \
+        -b \
+        -v \
+        -p 91 \
+        -t "$PROMPT_PANE" \
+        -c "$ROOT_DIR" \
+        "exec cat"
+)"
+
 REGS_PANE="$(
     tmux split-window \
         -P \
         -F '#{pane_id}' \
         -h \
+        -p 20 \
         -t "$DISASM_PANE" \
         -c "$ROOT_DIR" \
-        "cat"
-)"
-
-STACK_PANE="$(
-    tmux split-window \
-        -P \
-        -F '#{pane_id}' \
-        -v \
-        -t "$DISASM_PANE" \
-        -c "$ROOT_DIR" \
-        "cat"
+        "exec cat"
 )"
 
 BACKTRACE_PANE="$(
@@ -169,110 +245,186 @@ BACKTRACE_PANE="$(
         -P \
         -F '#{pane_id}' \
         -v \
-        -t "$REGS_PANE" \
+        -p 22 \
+        -t "$DISASM_PANE" \
         -c "$ROOT_DIR" \
-        "cat"
+        "exec cat"
 )"
 
-tmux select-pane -t "$DISASM_PANE" -T disasm
-tmux select-pane -t "$REGS_PANE" -T regs
-tmux select-pane -t "$STACK_PANE" -T stack
-tmux select-pane -t "$BACKTRACE_PANE" -T backtrace
+STACK_PANE="$(
+    tmux split-window \
+        -P \
+        -F '#{pane_id}' \
+        -v \
+        -p 22 \
+        -t "$REGS_PANE" \
+        -c "$ROOT_DIR" \
+        "exec cat"
+)"
 
-window_width="$(tmux display-message -p -t "$SESSION:0" '#{window_width}')"
-left_width=$((window_width * 70 / 100))
+tmux select-pane \
+    -t "$DISASM_PANE" \
+    -T "disasm | LWK:${address_mode} | ${target_name}"
 
-tmux resize-pane -t "$DISASM_PANE" -x "$left_width"
-tmux resize-pane -t "$STACK_PANE" -x "$left_width"
+tmux select-pane \
+    -t "$REGS_PANE" \
+    -T "regs + flags"
 
-tmux set-option -t "$SESSION:0" pane-border-status top
-tmux set-option -t "$SESSION:0" pane-border-format ' #{pane_title} '
+tmux select-pane \
+    -t "$STACK_PANE" \
+    -T "stack"
 
-config_file="$(mktemp "${TMPDIR:-/tmp}/pwndbg-tmux.XXXXXX.gdb")"
+if ((provenance_mode)); then
+    tmux select-pane \
+        -t "$BACKTRACE_PANE" \
+        -T "expressions / provenance"
+else
+    tmux select-pane \
+        -t "$BACKTRACE_PANE" \
+        -T "backtrace"
+fi
 
-main_tty="$(tmux display-message -p -t "$DISASM_PANE" '#{pane_tty}')"
+tmux select-pane \
+    -t "$PROMPT_PANE" \
+    -T "pwndbg prompt"
+
+tmux set-option \
+    -t "$SESSION:0" \
+    pane-border-status top
+
+tmux set-option \
+    -t "$SESSION:0" \
+    pane-border-format ' #{pane_title} '
+
+tmux set-option \
+    -t "$SESSION" \
+    history-limit 100000
+
+# ---------------------------------------------------------------------------
+# TTYs
+# ---------------------------------------------------------------------------
+
+disasm_tty="$(tmux display-message -p -t "$DISASM_PANE" '#{pane_tty}')"
 regs_tty="$(tmux display-message -p -t "$REGS_PANE" '#{pane_tty}')"
 stack_tty="$(tmux display-message -p -t "$STACK_PANE" '#{pane_tty}')"
 backtrace_tty="$(tmux display-message -p -t "$BACKTRACE_PANE" '#{pane_tty}')"
 
+# ---------------------------------------------------------------------------
+# Geometry
+# ---------------------------------------------------------------------------
+
+disasm_width="$(tmux display-message -p -t "$DISASM_PANE" '#{pane_width}')"
+disasm_height="$(tmux display-message -p -t "$DISASM_PANE" '#{pane_height}')"
+
+regs_width="$(tmux display-message -p -t "$REGS_PANE" '#{pane_width}')"
+regs_height="$(tmux display-message -p -t "$REGS_PANE" '#{pane_height}')"
+
+stack_width="$(tmux display-message -p -t "$STACK_PANE" '#{pane_width}')"
+stack_height="$(tmux display-message -p -t "$STACK_PANE" '#{pane_height}')"
+
+backtrace_width="$(tmux display-message -p -t "$BACKTRACE_PANE" '#{pane_width}')"
+backtrace_height="$(tmux display-message -p -t "$BACKTRACE_PANE" '#{pane_height}')"
+
+disasm_context_width=$((disasm_width > 2 ? disasm_width - 1 : disasm_width))
+regs_context_width=$((regs_width > 2 ? regs_width - 1 : regs_width))
+stack_context_width=$((stack_width > 2 ? stack_width - 1 : stack_width))
+backtrace_context_width=$((backtrace_width > 2 ? backtrace_width - 1 : backtrace_width))
+
+disasm_context_height=$((disasm_height > 2 ? disasm_height - 1 : disasm_height))
+regs_context_height=$((regs_height > 2 ? regs_height - 1 : regs_height))
+stack_context_height=$((stack_height > 2 ? stack_height - 1 : stack_height))
+backtrace_context_height=$((backtrace_height > 2 ? backtrace_height - 1 : backtrace_height))
+
+# ---------------------------------------------------------------------------
+# Pwndbg config
+# ---------------------------------------------------------------------------
+
+config_file="$(
+    mktemp "${TMPDIR:-/tmp}/pwndbg-tmux.XXXXXX.gdb"
+)"
+
+trap 'rm -f "$config_file"' EXIT
+
 {
-    printf 'python\n'
-    printf 'import pwndbg.commands.context as ctx\n'
+    printf 'set pagination off\n'
+    printf 'set confirm off\n'
+    printf 'set disassembly-flavor intel\n'
+    printf 'set print pretty on\n'
 
-    printf 'ctx.outputs["regs"] = "%s"\n' "$regs_tty"
-    printf 'ctx.outputs["stack"] = "%s"\n' "$stack_tty"
-    printf 'ctx.outputs["backtrace"] = "%s"\n' "$backtrace_tty"
-
-    printf 'for section in ("regs", "stack", "backtrace"):\n'
-    printf '    ctx.output_settings[section] = {\n'
-    printf '        "clearing": True,\n'
-    printf '        "banner_top": True,\n'
-    printf '        "banner_bottom": True,\n'
-    printf '        "width": None,\n'
-    printf '    }\n'
-    printf 'end\n'
-
-    printf '\n'
-
-    #
-    # IMPORTANT:
-    # Do not clear the main GDB pane, otherwise SIGSEGV messages disappear.
-    #
     printf 'set context-clear-screen off\n'
-    printf 'set context-sections regs stack backtrace\n'
-    printf 'set context-stack-lines 12\n'
-    printf 'set context-backtrace-lines 12\n'
 
-    printf '\n'
+    printf 'set show-compact-regs on\n'
+    printf 'set show-flags on\n'
 
-    #
-    # Stop and visibly report important crash signals.
-    #
-    # Let the harness translate expected guest faults without requiring a
-    # manual continue. Set PWNDBG_STOP_SIGSEGV=1 to inspect each fault.
-    if [[ "${PWNDBG_STOP_SIGSEGV:-0}" == "1" ]]; then
+    printf 'set context-history-size 100\n'
+
+    # Actually control how much content Pwndbg generates.
+    printf 'set context-disasm-lines 26\n'
+    printf 'set context-stack-lines 8\n'
+    printf 'set context-backtrace-lines 6\n'
+
+    # Needed for continue issued from breakpoint command lists.
+    printf 'set gdb-workaround-stop-event disabled-deadlock\n'
+
+    if ((show_bytes)); then
+        printf 'set nearpc-num-opcode-bytes 8\n'
+    else
+        printf 'set nearpc-num-opcode-bytes 0\n'
+    fi
+
+    # -----------------------------------------------------------------------
+    # Dedicated outputs
+    # -----------------------------------------------------------------------
+
+    printf 'contextoutput disasm %s true both %d %d\n' \
+        "$disasm_tty" \
+        "$disasm_context_width" \
+        "$disasm_context_height"
+
+    printf 'contextoutput regs %s true both %d %d\n' \
+        "$regs_tty" \
+        "$regs_context_width" \
+        "$regs_context_height"
+
+    printf 'contextoutput stack %s true both %d %d\n' \
+        "$stack_tty" \
+        "$stack_context_width" \
+        "$stack_context_height"
+
+    if ((provenance_mode)); then
+        printf 'contextoutput expressions %s true both %d %d\n' \
+            "$backtrace_tty" \
+            "$backtrace_context_width" \
+            "$backtrace_context_height"
+
+        printf 'set context-sections disasm regs stack expressions\n'
+    else
+        printf 'contextoutput backtrace %s true both %d %d\n' \
+            "$backtrace_tty" \
+            "$backtrace_context_width" \
+            "$backtrace_context_height"
+
+        printf 'set context-sections disasm regs stack backtrace\n'
+    fi
+
+    # -----------------------------------------------------------------------
+    # Signals
+    # -----------------------------------------------------------------------
+
+    if ((stop_faults)); then
         printf 'handle SIGSEGV stop print pass\n'
+        printf 'handle SIGBUS  stop print pass\n'
+        printf 'handle SIGILL  stop print pass\n'
     else
         printf 'handle SIGSEGV nostop noprint pass\n'
+        printf 'handle SIGBUS  stop print pass\n'
+        printf 'handle SIGILL  stop print pass\n'
     fi
-    printf 'handle SIGBUS stop print pass\n'
-    printf 'handle SIGILL stop print pass\n'
 
-    printf '\n'
+    # -----------------------------------------------------------------------
+    # Fault helper
+    # -----------------------------------------------------------------------
 
-    #
-    # Main disassembly view.
-    #
-    printf 'define disasmview\n'
-    printf '    nearpc $pc-0x40 28\n'
-    printf 'end\n'
-
-    printf '\n'
-
-    printf 'define prevpc\n'
-    printf '    nearpc $pc-0x80 24\n'
-    printf 'end\n'
-
-    printf '\n'
-
-    printf 'define aroundpc\n'
-    printf '    nearpc $pc-0x40 28\n'
-    printf 'end\n'
-
-    printf '\n'
-
-    #
-    # Automatic redraw whenever execution stops.
-    #
-    printf 'define hook-stop\n'
-    printf '    disasmview\n'
-    printf 'end\n'
-
-    printf '\n'
-
-    #
-    # Crash helper.
-    #
     printf 'define fault\n'
     printf '    printf "\\n========== FAULT ==========\\n"\n'
     printf '    printf "RIP: "\n'
@@ -280,26 +432,27 @@ backtrace_tty="$(tmux display-message -p -t "$BACKTRACE_PANE" '#{pane_tty}')"
     printf '    x/i $pc\n'
     printf '    printf "\\nSIGINFO:\\n"\n'
     printf '    p $_siginfo\n'
-    printf '    printf "\\nRegisters:\\n"\n'
+    printf '    printf "\\nREGISTERS:\\n"\n'
     printf '    regs\n'
     printf '    printf "\\n===========================\\n"\n'
     printf 'end\n'
 
-    printf '\n'
+    # -----------------------------------------------------------------------
+    # DriverEntry helper
+    # -----------------------------------------------------------------------
 
-    #
-    # DriverEntry helper.
-    #
     printf 'define drentry\n'
     printf '    break driver_context_entry\n'
     printf '    commands\n'
     printf '        silent\n'
     printf '        tbreak *g_driver_entry\n'
-    printf '        continue\n'
+    printf '        pi gdb.execute("continue")\n'
     printf '    end\n'
     printf 'end\n'
 
-    printf '\n'
+    if ((native_mode)); then
+        printf 'set environment LWK_ADDRESS_MODE native\n'
+    fi
 
     if ((driver_entry_break)); then
         printf 'drentry\n'
@@ -309,61 +462,70 @@ backtrace_tty="$(tmux display-message -p -t "$BACKTRACE_PANE" '#{pane_tty}')"
 
 } > "$config_file"
 
-gdb_command='gdb -q'
+# ---------------------------------------------------------------------------
+# Build command
+# ---------------------------------------------------------------------------
 
-printf -v quoted ' %q' -ex "source ${PWNDBG_GDBINIT}"
-gdb_command+="$quoted"
+pwndbg_command=""
 
-printf -v quoted ' %q' -ex 'set pagination off'
-gdb_command+="$quoted"
+printf -v quoted '%q' "$PWNDBG_BIN"
+pwndbg_command+="$quoted"
 
-printf -v quoted ' %q' -ex 'set confirm off'
-gdb_command+="$quoted"
-
-printf -v quoted ' %q' -ex 'set disassembly-flavor intel'
-gdb_command+="$quoted"
+printf -v quoted ' %q' -q
+pwndbg_command+="$quoted"
 
 printf -v quoted ' %q' -x "$config_file"
-gdb_command+="$quoted"
+pwndbg_command+="$quoted"
 
 if ((${#gdb_args[@]})); then
     printf -v quoted ' %q' "${gdb_args[@]}"
-    gdb_command+="$quoted"
+    pwndbg_command+="$quoted"
 fi
 
 if [[ -n "$start_command" ]]; then
     printf -v quoted ' %q' -ex "$start_command"
-    gdb_command+="$quoted"
+    pwndbg_command+="$quoted"
 
     if ((driver_entry_break)); then
         printf -v quoted ' %q' -ex continue
-        gdb_command+="$quoted"
+        pwndbg_command+="$quoted"
     fi
 fi
 
-tmux send-keys -t "$DISASM_PANE" "$gdb_command" C-m
+# ---------------------------------------------------------------------------
+# Start debugger
+# ---------------------------------------------------------------------------
+
+tmux send-keys \
+    -t "$PROMPT_PANE" \
+    "$pwndbg_command" \
+    C-m
+
+# ---------------------------------------------------------------------------
+# Shortcuts
+# ---------------------------------------------------------------------------
 
 tmux bind-key -T prefix F6 \
-    send-keys -t "$DISASM_PANE" 'finish' C-m
+    send-keys -t "$PROMPT_PANE" 'finish' C-m
 
 tmux bind-key -T prefix F7 \
-    send-keys -t "$DISASM_PANE" 'si' C-m
+    send-keys -t "$PROMPT_PANE" 'si' C-m
 
 tmux bind-key -T prefix F8 \
-    send-keys -t "$DISASM_PANE" 'ni' C-m
+    send-keys -t "$PROMPT_PANE" 'ni' C-m
 
 tmux bind-key -T prefix F9 \
-    send-keys -t "$DISASM_PANE" 'continue' C-m
+    send-keys -t "$PROMPT_PANE" 'continue' C-m
 
 tmux bind-key -T prefix F10 \
-    send-keys -t "$DISASM_PANE" 'prevpc' C-m
+    send-keys -t "$PROMPT_PANE" 'contextprev' C-m
 
 tmux bind-key -T prefix F11 \
-    send-keys -t "$DISASM_PANE" 'aroundpc' C-m
+    send-keys -t "$PROMPT_PANE" 'contextnext' C-m
 
 tmux bind-key -T prefix F12 \
-    send-keys -t "$DISASM_PANE" 'break *$pc' C-m
+    send-keys -t "$PROMPT_PANE" 'context' C-m
 
-tmux select-pane -t "$DISASM_PANE"
+tmux select-pane -t "$PROMPT_PANE"
 
 exec tmux attach-session -t "$SESSION"

@@ -84,7 +84,9 @@ static void register_guest_image(const PE_IMAGE* image, const NT_HEADERS64* nt,
     }
 }
 
-PE_IMAGE pe_load(const char* file_path) {
+static PE_IMAGE pe_load_internal(const char* file_path,
+                                 int has_guest_base,
+                                 uint64_t requested_guest_base) {
     PE_IMAGE image = {0};
 #ifdef _WIN32
     wchar_t wpath[1024];
@@ -226,7 +228,9 @@ PE_IMAGE pe_load(const char* file_path) {
     image.preferred_base = preferred_base;
     image.guest_base = (lwk_address_mode_is_hybrid() || lwk_address_mode_is_strict())
         ? preferred_base : (uintptr_t)base;
-    if (lwk_address_mode_is_windows_profile()) {
+    if (has_guest_base) {
+        image.guest_base = requested_guest_base;
+    } else if (lwk_address_mode_is_windows_profile()) {
         const char* profile_base = getenv("LWK_WINDOWS_IMAGE_BASE");
         if (profile_base && *profile_base)
             image.guest_base = (uintptr_t)strtoull(profile_base, NULL, 0);
@@ -249,6 +253,14 @@ PE_IMAGE pe_load(const char* file_path) {
     LOG_INFO("PE load complete. Entry: %p fixed_base=%d", image.entry_point, image.fixed_base);
     fclose(file);
     return image;
+}
+
+PE_IMAGE pe_load(const char* file_path) {
+    return pe_load_internal(file_path, 0, 0);
+}
+
+PE_IMAGE pe_load_at_guest_base(const char* file_path, uint64_t guest_base) {
+    return pe_load_internal(file_path, 1, guest_base);
 }
 
 // Deprecated thin wrapper — kept for compatibility

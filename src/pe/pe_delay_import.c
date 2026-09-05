@@ -1,9 +1,11 @@
 #include "pe/pe_delay_import.h"
 #include "pe/import_address_space.h"
 #include "pe/pe_format.h"
+#include "runtime/address_space.h"
 #include "driver/log.h"
 #include <string.h>
 #include <ctype.h>
+#include <stdlib.h>
 
 static int is_printable_ascii_name(const char* s, size_t max_len) {
     if (!s) return 0;
@@ -28,12 +30,14 @@ static int validate_dll_name(const uint8_t* base, size_t image_sz, uint32_t rva)
 }
 
 static int try_lookup_any_dll(const char* symbol_name,
-                               const IMPORT_REGISTRY_ENTRY** out_reg) {
+                               const IMPORT_REGISTRY_ENTRY** out_reg,
+                               const char** out_dll) {
     static const char* search_dlls[] = {"ntoskrnl.exe", "cng.sys", "HAL.dll", NULL};
     for (int i = 0; search_dlls[i]; i++) {
         const IMPORT_REGISTRY_ENTRY* reg = import_registry_lookup(search_dlls[i], symbol_name);
         if (reg && reg->Address) {
             *out_reg = reg;
+            if (out_dll) *out_dll = search_dlls[i];
             return 1;
         }
     }
@@ -253,8 +257,16 @@ int pe_resolve_delay_imports_ex(PE_IMAGE* image, PE_IMPORT_AUDIT_REPORT* report)
 
     // === PASS 2: Fallback scan over the delay directory range ===
     int fallback_resolved = 0;
+    const char* fallback_policy = getenv("LWK_DELAY_IMPORT_FALLBACK_SCAN");
+    int fallback_enabled = !lwk_address_mode_is_strict() ||
+                            (fallback_policy && strcmp(fallback_policy, "1") == 0);
 
-    for (uint32_t scan_rva = range_start; scan_rva + 8 <= range_end; scan_rva += 8) {
+    if (!fallback_enabled) {
+        LOG_INFO("Delay import fallback pass disabled by strict guest policy");
+    }
+
+    for (uint32_t scan_rva = range_start;
+         fallback_enabled && scan_rva + 8 <= range_end; scan_rva += 8) {
         int si = slot_index_for_rva(scan_rva, range_start);
         if (si >= 0 && g_delay_slot_resolved[si]) continue;
 
@@ -274,10 +286,10 @@ int pe_resolve_delay_imports_ex(PE_IMAGE* image, PE_IMPORT_AUDIT_REPORT* report)
         IMAGE_IMPORT_BY_NAME* ibn = (IMAGE_IMPORT_BY_NAME*)(base + rva);
 
         const IMPORT_REGISTRY_ENTRY* reg = NULL;
-        const char* found_dll = "?";
+        const char* found_dll = NULL;
 
-        // Try all known DLLs
-        if (!try_lookup_any_dll(ibn->Name, &reg)) {
+        // Try known DLLs only when the fallback policy explicitly permits it.
+        if (!try_lookup_any_dll(ibn->Name, &reg, &found_dll)) {
             // Not found in any known DLL
             continue;
         }
@@ -295,17 +307,6 @@ int pe_resolve_delay_imports_ex(PE_IMAGE* image, PE_IMPORT_AUDIT_REPORT* report)
 
         fallback_resolved++;
         if (si >= 0) g_delay_slot_resolved[si] = 1;
-
-        // Find which DLL matched
-        static const char* search_dlls[] = {"ntoskrnl.exe", "cng.sys", "HAL.dll"};
-        for (int j = 0; j < 3; j++) {
-            const IMPORT_REGISTRY_ENTRY* probe =
-                import_registry_lookup(search_dlls[j], ibn->Name);
-            if (probe && probe->Address == reg->Address) {
-                found_dll = search_dlls[j];
-                break;
-            }
-        }
 
         LOG_INFO("=== DELAY_IMPORT_RESOLVE === dll=%s symbol=%s slot_rva=0x%lx raw_rva=0x%lx resolved_stub=%p resolution_mode=fallback",
                  found_dll, ibn->Name,

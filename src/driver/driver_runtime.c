@@ -11,6 +11,7 @@
 #include "nt/trace_ring.h"
 #include "nt/runtime_crt_isolated.h"
 #include "nt/platform/platform.h"
+#include "nt/thread_environment.h"
 #include <string.h>
 #include <stdlib.h>
 
@@ -305,6 +306,9 @@ NTSTATUS driver_runtime_device_io_control(
         return STATUS_INVALID_PARAMETER;
     }
 
+    KPROCESSOR_MODE previous_mode = runtime_get_previous_mode();
+    runtime_set_previous_mode(UserMode);
+
     LOG_INFO("IOCTL 0x%08X (method=%s, input=%lu, output=%lu)",
              IoControlCode,
              ioctl_method_to_string(IOCTL_METHOD(IoControlCode)),
@@ -321,6 +325,7 @@ NTSTATUS driver_runtime_device_io_control(
 
     if (!irp) {
         LOG_ERROR("irp_create_device_control failed");
+        runtime_set_previous_mode(previous_mode);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -342,6 +347,7 @@ NTSTATUS driver_runtime_device_io_control(
              dispatch_status, io_status, (unsigned long)information);
 
     irp_free(irp);
+    runtime_set_previous_mode(previous_mode);
 
     return io_status;
 }

@@ -1,13 +1,16 @@
 #define _GNU_SOURCE
 
 #include "pe/pe_loader.h"
+#include "pe/pe_format.h"
 #include "pe/import_audit.h"
 #include "pe/import_address_space.h"
+#include "nt/guest_module_registry.h"
 #include "driver/driver_runtime.h"
 #include "driver/dispatch.h"
 #include "driver/log.h"
 #include "runtime/memory_region.h"
 #include "nt/guest_ptr.h"
+#include "nt/sync_stubs.h"
 #include "nt/kuser_shared_data.h"
 #include "nt/trap_stubs.h"
 #include "nt/object_manager.h"
@@ -403,6 +406,43 @@ typedef struct _STATE_SNAPSHOT {
     uintptr_t state_base;
     uint8_t bytes[0x200];
 } STATE_SNAPSHOT;
+
+typedef struct _ENV_MILESTONES {
+    int gs18;
+    uint64_t gs18_value;
+    int gs18_gate;
+    int gs18_branch_seen;
+    int gs18_branch_taken;
+    int gs28;
+    uint64_t gs28_value;
+    int lockarray6;
+    uint64_t lockarray6_value;
+    uint64_t rtlpc_calls;
+    uint64_t rtlpc_pc;
+    uint64_t rtlpc_result;
+    int rtlpc_returned;
+    int nt_mz;
+    int nt_e_lfanew;
+    int nt_pe;
+    uint32_t nt_e_lfanew_value;
+    uint32_t nt_pe_value;
+    uint16_t nt_optional_magic;
+    int nt_state_write_1;
+    int nt_state_write_2;
+    uint64_t nt_state_value_1;
+    uint64_t nt_state_value_2;
+} ENV_MILESTONES;
+
+static ENV_MILESTONES g_env_milestones;
+
+void lwk_test_rtlpc_milestone(uint64_t pc, uint64_t result) {
+    g_env_milestones.rtlpc_calls++;
+    g_env_milestones.rtlpc_pc = pc;
+    if (result != 0) {
+        g_env_milestones.rtlpc_result = result;
+        g_env_milestones.rtlpc_returned = 1;
+    }
+}
 
 static MEM_WRITE_EVENT g_mem_writes[MEM_WRITE_RING_SIZE];
 static REG_EVENT g_reg_events[REG_EVENT_RING_SIZE];
@@ -831,8 +871,115 @@ static void* g_gs_page = NULL;
 static void* g_gs_prcb = NULL;
 static void* g_gs_object28_page = NULL;
 static void* g_gs_objectb_page = NULL;
+static void* g_gs_kernel_data_page = NULL;
+static void* g_nt_mock_backing = NULL;
 static uint64_t g_gs_kpcr_guest = UINT64_C(0xFFFFF80000000000);
+static uint64_t g_gs_prcb_offset = UINT64_C(0x180);
+static uint64_t g_gs_lock_queue_offset = UINT64_C(0x670);
+static uint64_t g_gs_lock_array_guest = 0;
+static uint64_t g_gs_nonpaged_lock_guest = 0;
 static size_t g_gs_map_size = 0;
+static const uint64_t g_nt_kernel_guest_base = UINT64_C(0xFFFFF80010000000);
+static const uint64_t g_nt_kernel_data_guest = UINT64_C(0xFFFFF80010100000);
+static uint64_t g_nt_image_logged_rvas[20];
+static unsigned g_nt_image_logged_count;
+
+static void record_nt_environment_access(uint64_t ea, unsigned width,
+                                         int is_read, int is_store,
+                                         uint64_t value) {
+    if (is_read && ea == g_nt_kernel_guest_base && width >= 2 &&
+        (value & UINT64_C(0xFFFF)) == UINT64_C(0x5A4D))
+        g_env_milestones.nt_mz = 1;
+    if (is_read && ea == g_nt_kernel_guest_base + 0x3C && width >= 4) {
+        g_env_milestones.nt_e_lfanew_value = (uint32_t)value;
+        if ((uint32_t)value == 0x80) g_env_milestones.nt_e_lfanew = 1;
+    }
+    if (is_read && ea == g_nt_kernel_guest_base + 0x80 && width >= 4) {
+        g_env_milestones.nt_pe_value = (uint32_t)value;
+        if ((uint32_t)value == UINT32_C(0x00004550))
+            g_env_milestones.nt_pe = 1;
+    }
+    if (is_read && ea == g_nt_kernel_guest_base + 0x98 && width >= 2)
+        g_env_milestones.nt_optional_magic = (uint16_t)value;
+    if (is_store && ea == g_nt_kernel_data_guest + 8 && width >= 4 &&
+        (uint32_t)value == UINT32_C(0xE0000135)) {
+        g_env_milestones.nt_state_write_1 = 1;
+        g_env_milestones.nt_state_value_1 = value;
+    }
+    if (is_store && ea == g_nt_kernel_data_guest + 0xC && width >= 4 &&
+        (uint32_t)value == UINT32_C(0x696E6930)) {
+        g_env_milestones.nt_state_write_2 = 1;
+        g_env_milestones.nt_state_value_2 = value;
+    }
+}
+
+void lwk_test_guest_memory_milestone(uint64_t guest_address, size_t size,
+                                     int access, const void* host_ptr) {
+    int is_store = access == GUEST_ACCESS_WRITE;
+    int is_read = !is_store;
+    if (guest_address >= g_nt_kernel_guest_base &&
+        guest_address < g_nt_kernel_guest_base + UINT64_C(0x00200000) &&
+        size <= sizeof(uint64_t)) {
+        uint64_t value = 0;
+        memcpy(&value, host_ptr, size);
+        record_nt_environment_access(guest_address, (unsigned)size,
+                                     is_read, is_store, value);
+    }
+}
+
+static int register_mock_nt_kernel(void) {
+    const char* enabled = getenv("LWK_MOCK_NTOSKRNL");
+    if (!enabled || !*enabled) return 0;
+    const size_t image_size = 0x200000;
+    g_nt_mock_backing = mmap(NULL, image_size, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (g_nt_mock_backing == MAP_FAILED) {
+        g_nt_mock_backing = NULL;
+        fprintf(stderr, "[NT_KERNEL_MOCK] backing map failed (%s)\n",
+                strerror(errno));
+        return -1;
+    }
+    memset(g_nt_mock_backing, 0, image_size);
+    DOS_HEADER* dos = (DOS_HEADER*)g_nt_mock_backing;
+    dos->e_magic = IMAGE_DOS_SIGNATURE;
+    dos->e_lfanew = 0x80;
+    NT_HEADERS64* nt = (NT_HEADERS64*)((uint8_t*)g_nt_mock_backing + 0x80);
+    nt->Signature = IMAGE_NT_SIGNATURE;
+    nt->FileHeader.Machine = 0x8664;
+    nt->FileHeader.SizeOfOptionalHeader = sizeof(OPTIONAL_HEADER64);
+    nt->OptionalHeader.Magic = 0x20B;
+    nt->OptionalHeader.ImageBase = UINT64_C(0xFFFFF80000000000);
+    nt->OptionalHeader.SectionAlignment = 0x1000;
+    nt->OptionalHeader.FileAlignment = 0x200;
+    nt->OptionalHeader.SizeOfImage = (uint32_t)image_size;
+    nt->OptionalHeader.SizeOfHeaders = 0x400;
+    nt->OptionalHeader.Subsystem = 1;
+    uint64_t generation = 0;
+    /* The import namespace occupies the first 0x80000 bytes after the
+     * synthetic base; leave those individual code-map entries authoritative. */
+    int header_rc = lwk_address_space_register(
+        g_nt_kernel_guest_base, g_nt_mock_backing, 0x100,
+        LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
+        LWK_REGION_IMAGE_DATA, 0, &generation);
+    int body_rc = lwk_address_space_register(
+        g_nt_kernel_guest_base + 0x80000,
+        (uint8_t*)g_nt_mock_backing + 0x80000, image_size - 0x80000,
+        LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
+        LWK_REGION_IMAGE_DATA, 0, &generation);
+    if (header_rc != 0 || body_rc != 0) {
+        munmap(g_nt_mock_backing, image_size);
+        g_nt_mock_backing = NULL;
+        fprintf(stderr, "[NT_KERNEL_MOCK] guest registration failed"
+                        " header=%d body=%d\n", header_rc, body_rc);
+        return -1;
+    }
+    (void)lwk_guest_module_register("ntoskrnl.exe", g_nt_kernel_guest_base,
+                                    image_size);
+    fprintf(stderr, "[NT_KERNEL_MOCK] guest=0x%016" PRIX64
+                    " host=%p SizeOfImage=0x%zX SizeOfHeaders=0x400\n",
+            g_nt_kernel_guest_base, g_nt_mock_backing, image_size);
+    return 1;
+}
 
 typedef struct _KUSER_STEP_POINT {
     uintptr_t offset;
@@ -956,7 +1103,7 @@ static void register_gs_guest_alias(void) {
                 value);
         return;
     }
-    guest_ptr_register_region(guest_base, 0x1000, (void*)g_gs_kpcr,
+    guest_ptr_register_region(guest_base, g_gs_map_size, (void*)g_gs_kpcr,
                               GUEST_REGION_MEMREGION, "GS_KPCR");
     fprintf(stderr, "[GS_GUEST_ALIAS] guest_base=0x%016" PRIX64
                     " host_base=0x%016" PRIXPTR " size=0x1000\n",
@@ -965,40 +1112,59 @@ static void register_gs_guest_alias(void) {
 
 static void register_gs_object28_alias(void) {
     const char* value = getenv("LWK_GS_OBJECT28_GUEST_BASE");
-    if (!value || !*value || !g_gs_kpcr) return;
-    uint64_t guest_base = strtoull(value, NULL, 0);
+    if (!g_gs_kpcr) return;
+    uint64_t guest_base = g_gs_kpcr_guest + g_gs_prcb_offset + g_gs_lock_queue_offset;
+    if (value && *value)
+        guest_base = strtoull(value, NULL, 0);
     if (!guest_base) {
         fprintf(stderr,
                 "warning: ignoring invalid LWK_GS_OBJECT28_GUEST_BASE=%s\n",
                 value);
         return;
     }
-    uint64_t guest_page = guest_base & ~UINT64_C(0xFFF);
-    size_t object_offset = (size_t)(guest_base - guest_page);
-    g_gs_object28_page = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE,
-                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (g_gs_object28_page == MAP_FAILED) {
-        fprintf(stderr, "warning: GS OBJECT_A backing map failed (%s)\n",
-                strerror(errno));
-        g_gs_object28_page = NULL;
+    size_t object_offset = (size_t)(guest_base - g_gs_kpcr_guest);
+    if (object_offset + 0x68 + sizeof(uint64_t) > g_gs_map_size) {
+        fprintf(stderr, "warning: LockArray view is outside KIPCR arena\n");
         return;
     }
-    memset(g_gs_object28_page, 0, 0x1000);
-    guest_ptr_register_region(guest_page, 0x1000, g_gs_object28_page,
-                              GUEST_REGION_MEMREGION, "GS_OBJECT28");
     value = getenv("LWK_GS_OBJECT28_FIELD68");
-    if (value && *value && object_offset + 0x68 + sizeof(uint64_t) <= 0x1000) {
-        uint64_t field = strtoull(value, NULL, 0);
-        memcpy((uint8_t*)g_gs_object28_page + object_offset + 0x68,
-               &field, sizeof(field));
-        fprintf(stderr, "[GS_OBJECT28_FIELD] offset=0x68 value=0x%016" PRIX64
-                        "\n", field);
+    uint64_t field = g_nt_kernel_data_guest;
+    if (value && *value)
+        field = strtoull(value, NULL, 0);
+    memcpy((uint8_t*)g_gs_kpcr + object_offset + 0x68, &field, sizeof(field));
+    g_gs_lock_array_guest = guest_base;
+    g_gs_nonpaged_lock_guest = field;
+    ((uint64_t*)g_gs_kpcr)[0x28 / 8] = guest_base;
+    fprintf(stderr, "[GS_KPCR_LOCK_ARRAY] offset=0x28 guest=0x%016" PRIX64
+                    " prcb_offset=0x%" PRIX64 " queue_offset=0x%" PRIX64
+                    " slot=6 lock=0x%016" PRIX64 "\n",
+            guest_base, g_gs_prcb_offset, g_gs_lock_queue_offset, field);
+}
+
+static void register_nt_kernel_data_alias(void) {
+    if (g_nt_mock_backing) {
+        g_gs_kernel_data_page = (uint8_t*)g_nt_mock_backing +
+                                (g_nt_kernel_data_guest - g_nt_kernel_guest_base);
+        fprintf(stderr, "[NT_KERNEL_DATA] guest=0x%016" PRIX64
+                        " host=%p size=0x1000 source=mock-image\n",
+                g_nt_kernel_data_guest, g_gs_kernel_data_page);
+        return;
     }
-    fprintf(stderr, "[GS_OBJECT28_ALIAS] object=0x%016" PRIX64
-                    " page=0x%016" PRIX64 " object_offset=0x%zX"
-                    " host_page=0x%016" PRIXPTR " size=0x1000\n",
-            guest_base, guest_page, object_offset,
-            (uintptr_t)g_gs_object28_page);
+    g_gs_kernel_data_page = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (g_gs_kernel_data_page == MAP_FAILED) {
+        fprintf(stderr, "warning: ntoskrnl data backing map failed (%s)\n",
+                strerror(errno));
+        g_gs_kernel_data_page = NULL;
+        return;
+    }
+    memset(g_gs_kernel_data_page, 0, 0x1000);
+    guest_ptr_register_region(g_nt_kernel_data_guest, 0x1000,
+                              g_gs_kernel_data_page,
+                              GUEST_REGION_MEMREGION, "NT_KERNEL_DATA");
+    fprintf(stderr, "[NT_KERNEL_DATA] guest=0x%016" PRIX64
+                    " host=%p size=0x1000\n",
+            g_nt_kernel_data_guest, g_gs_kernel_data_page);
 }
 
 static void register_gs_objectb_alias(void) {
@@ -1086,6 +1252,17 @@ static void exercise_target_guest_code_map(void) {
             "[TARGET_GUEST_CODE] guest_va=0x%016" PRIXPTR
             " host_target=%p invalid_target=%p\n",
             guest_target, host_target, invalid_target);
+    for (int i = 0; i < g_identity_report.PointerIdentityCount; ++i) {
+        const IMPORT_POINTER_IDENTITY* item = &g_identity_report.PointerIdentities[i];
+        if (strcmp(item->SymbolName, "RtlPcToFileHeader") != 0) continue;
+        void* target = lwk_import_host_target(item->VisibleValue);
+        fprintf(stderr,
+                "[TARGET_GUEST_CODE_B00] guest_va=0x%016" PRIXPTR
+                " binding_host=%p identity_host=0x%016" PRIXPTR
+                " kind=%d\n", item->VisibleValue, target, item->HostTarget,
+                (int)lwk_import_code_kind(item->VisibleValue));
+        break;
+    }
 }
 
 static void print_import_seed_snapshot(const PE_IMAGE* image) {
@@ -1387,7 +1564,13 @@ static void copy_instruction_bytes(uintptr_t rip, uint8_t out[BYTE_SNAPSHOT]) {
         memset(out, 0, BYTE_SNAPSHOT);
         return;
     }
-    const volatile uint8_t* p = (const volatile uint8_t*)rip;
+    /* Synthetic import VAs are executable identities, not host-readable
+     * addresses.  Keep the guest RIP in the trace, but decode bytes from its
+     * execute-map target when instrumentation needs to inspect the opcode. */
+    uintptr_t readable_rip = rip;
+    void* mapped = lwk_address_space_translate_exec(rip, 1);
+    if (mapped) readable_rip = (uintptr_t)mapped;
+    const volatile uint8_t* p = (const volatile uint8_t*)readable_rip;
     for (unsigned i = 0; i < BYTE_SNAPSHOT; ++i) out[i] = p[i];
 }
 
@@ -1774,6 +1957,15 @@ static void record_gs_access(const GPR_SNAPSHOT* regs) {
     event.width = (uint8_t)width;
     event.access = (uint8_t)((is_read ? 1 : 0) | (is_write ? 2 : 0));
 
+    if (is_read && event.gs_offset == 0x18 && width >= sizeof(uint64_t)) {
+        g_env_milestones.gs18 = 1;
+        g_env_milestones.gs18_value = value;
+    }
+    if (is_read && event.gs_offset == 0x28 && width >= sizeof(uint64_t)) {
+        g_env_milestones.gs28 = 1;
+        g_env_milestones.gs28_value = value;
+    }
+
     if (is_read && width >= sizeof(uintptr_t) && value != 0 &&
         g_gs_derived_root_count < sizeof(g_gs_derived_roots) /
                                   sizeof(g_gs_derived_roots[0]))
@@ -1836,6 +2028,13 @@ static void record_gs_derived_access(const GPR_SNAPSHOT* regs,
     event.width = (uint8_t)width;
     event.access = (uint8_t)((is_read ? 1 : 0) | (is_write ? 2 : 0));
     event.derived = 1;
+    uint64_t effective_guest = (uint64_t)root + (uint64_t)event.struct_offset;
+    if (is_read && width >= sizeof(uint64_t) &&
+        ((root == (uintptr_t)g_gs_lock_array_guest && event.struct_offset == 0x68) ||
+         effective_guest == g_gs_lock_array_guest + 0x68)) {
+        g_env_milestones.lockarray6 = 1;
+        g_env_milestones.lockarray6_value = value;
+    }
     if (is_read && width >= sizeof(uintptr_t) && value != 0 &&
         g_gs_derived_root_count < sizeof(g_gs_derived_roots) /
                                   sizeof(g_gs_derived_roots[0]))
@@ -2274,6 +2473,14 @@ static void record_control_transfer(uintptr_t from,
         else return;
     } else {
         return;
+    }
+
+    if (from == g_image_base + (uintptr_t)0x2D4D2BF &&
+        (event.kind == BRANCH_CONDITIONAL_TAKEN ||
+         event.kind == BRANCH_CONDITIONAL_NOT_TAKEN)) {
+        g_env_milestones.gs18_branch_seen = 1;
+        g_env_milestones.gs18_branch_taken =
+            event.kind == BRANCH_CONDITIONAL_TAKEN;
     }
 
     append_branch(event);
@@ -3057,7 +3264,22 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
                 " host_ea=%p source_reg=%s source_before=0x%016" PRIX64 "\n",
                 ++kuser_fault_count, (uint64_t)regs[REG_RIP],
                 is_store ? "WRITE" : "READ", width, ea, host,
-                g_reg_names[reg & 15], fault_reg_value(regs, reg));
+                 g_reg_names[reg & 15], fault_reg_value(regs, reg));
+    }
+    if ((translation.region == GUEST_REGION_IMAGE ||
+         translation.region == GUEST_REGION_MEMREGION) &&
+        ea >= g_nt_kernel_guest_base &&
+        ea < g_nt_kernel_guest_base + UINT64_C(0x00200000)) {
+        uint64_t rva = ea - g_nt_kernel_guest_base;
+        unsigned i;
+        for (i = 0; i < g_nt_image_logged_count &&
+                    g_nt_image_logged_rvas[i] != rva; ++i) {}
+        if (i == g_nt_image_logged_count && g_nt_image_logged_count < 20) {
+            g_nt_image_logged_rvas[g_nt_image_logged_count++] = rva;
+            fprintf(stderr, "[NT_IMAGE_ACCESS] rva=0x%06" PRIX64
+                            " size=%u access=%s value_host=%p\n",
+                    rva, width, is_store ? "WRITE" : "READ", host);
+        }
     }
 
     uint64_t value = 0;
@@ -3085,6 +3307,8 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
         memcpy(&value, host, width);
         fault_reg_store(regs, reg, value, width);
     }
+    record_nt_environment_access(ea, width, is_load || is_compare, is_store,
+                                 value);
     regs[REG_RIP] += off;
     return 1;
 }
@@ -3502,6 +3726,14 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         record_register_changes(g_prev_rip, &g_prev_regs, &current);
         record_control_transfer(g_prev_rip, current.rip, &g_prev_regs);
     }
+    if (g_trace_raw && g_prev_rip) {
+        record_gs_access(&g_prev_regs);
+        record_gs_derived_access(&g_prev_regs, &current);
+        record_control_transfer(g_prev_rip, current.rip, &g_prev_regs);
+    }
+    if (current.rip == g_image_base + (uintptr_t)0x2D4D2BF ||
+        g_prev_rip == g_image_base + (uintptr_t)0x2D4D2BF)
+        g_env_milestones.gs18_gate = 1;
 
     /* Capture the CMOV with the flags produced by the preceding instruction.
      * The optional mutation is applied only after that baseline bookkeeping,
@@ -3536,12 +3768,45 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
     }
 
     if (!trace_rip_is_plausible(current.rip)) {
+        uint8_t branch_bytes[BYTE_SNAPSHOT] = {0};
+        copy_instruction_bytes(g_prev_rip, branch_bytes);
+        const char* branch_kind = "OTHER";
+        uint64_t branch_target = current.rip;
+        const char* target_source = "unknown";
+        if (branch_bytes[0] == 0xFF && branch_bytes[1] == 0xE0) {
+            branch_kind = "INDIRECT_JMP_REG";
+            branch_target = g_prev_regs.gpr[0];
+            target_source = "RAX";
+        } else if (branch_bytes[0] == 0xFF && branch_bytes[1] == 0xD0) {
+            branch_kind = "INDIRECT_CALL_REG";
+            branch_target = g_prev_regs.gpr[0];
+            target_source = "RAX";
+        } else if (branch_bytes[0] == 0xC3) {
+            branch_kind = "RET";
+            target_source = "[RSP] (not captured)";
+        }
         fprintf(stderr, "[TRACE_RIP_ESCAPE] previous=0x%016" PRIXPTR
                         " current=0x%016" PRIXPTR
                         " rsp=0x%016" PRIX64 " rax=0x%016" PRIX64
                         " r9=0x%016" PRIX64 "\n",
                 g_prev_rip, current.rip, current.gpr[4], current.gpr[0],
                 current.gpr[9]);
+        fprintf(stderr, "[TRACE_RIP_ESCAPE_ANALYSIS] kind=%s target=0x%016" PRIX64
+                        " source=%s pre_rax=0x%016" PRIX64
+                        " pre_rbx=0x%016" PRIX64 " pre_rcx=0x%016" PRIX64
+                        " pre_rdx=0x%016" PRIX64 "\n",
+                branch_kind, branch_target, target_source,
+                g_prev_regs.gpr[0], g_prev_regs.gpr[3],
+                g_prev_regs.gpr[1], g_prev_regs.gpr[2]);
+        if (branch_target < UINT64_C(0x00200000)) {
+            fprintf(stderr, "[LOW_TARGET_LOOKS_LIKE_RVA] raw_target=0x%016" PRIX64
+                            " candidate_module=ntoskrnl.exe"
+                            " module_base=0x%016" PRIX64
+                            " size_of_image=0x00200000 candidate_rva=0x%06" PRIX64
+                            " candidate_va=0x%016" PRIX64 " autofix=false\n",
+                    branch_target, g_nt_kernel_guest_base, branch_target,
+                    g_nt_kernel_guest_base + branch_target);
+        }
     }
     g_prev_rip = current.rip;
     g_prev_regs = current;
@@ -3617,7 +3882,11 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
 
     if (redirect_legacy_image_fault(info, ctx)) return;
     if (info && ctx && (uintptr_t)info->si_addr ==
-                       (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP]) {
+                        (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP]) {
+        greg_t* regs = ctx->uc_mcontext.gregs;
+        uint64_t rsp = (uint64_t)regs[REG_RSP];
+        uint64_t stack_word = 0;
+        memcpy(&stack_word, (const void*)(uintptr_t)rsp, sizeof(stack_word));
         fprintf(stderr, "[GUEST_API_FAULT] guest_va=0x%lX\n",
                 (unsigned long)(uintptr_t)info->si_addr);
         void* host_target = lwk_import_host_target((uintptr_t)info->si_addr);
@@ -3629,9 +3898,26 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
             if (host_target) lwk_address_space_record_code_dispatch(1);
         }
         if (host_target) {
+            fprintf(stderr,
+                    "[GUEST_API_DISPATCH_REGS] guest_rip=0x%016" PRIXPTR
+                    " host_target=%p rax=0x%016" PRIX64
+                    " rcx=0x%016" PRIX64 " rdx=0x%016" PRIX64
+                    " r8=0x%016" PRIX64 " r9=0x%016" PRIX64
+                    " rsp=0x%016" PRIX64 " stack0=0x%016" PRIX64 "\n",
+                    (uintptr_t)info->si_addr, host_target,
+                    (uint64_t)regs[REG_RAX], (uint64_t)regs[REG_RCX],
+                    (uint64_t)regs[REG_RDX], (uint64_t)regs[REG_R8],
+                    (uint64_t)regs[REG_R9], rsp, stack_word);
             fprintf(stderr, "[GUEST_API_EXEC] kind=%s guest_va=0x%lX host_target=%p\n",
                     target_kind, (unsigned long)(uintptr_t)info->si_addr, host_target);
             ctx->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)host_target;
+            fprintf(stderr,
+                    "[GUEST_API_DISPATCH_AFTER] rip=0x%016" PRIX64
+                    " rax=0x%016" PRIX64 " rcx=0x%016" PRIX64
+                    " rdx=0x%016" PRIX64 " rsp=0x%016" PRIX64 "\n",
+                    (uint64_t)regs[REG_RIP], (uint64_t)regs[REG_RAX],
+                    (uint64_t)regs[REG_RCX], (uint64_t)regs[REG_RDX],
+                    (uint64_t)regs[REG_RSP]);
             return;
         }
         fprintf(stderr, "[GUEST_API_UNMAPPED] guest_va=0x%lX\n",
@@ -3656,6 +3942,18 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                 fault_access == GUEST_ACCESS_WRITE ? "WRITE" : "READ",
                 mapping.region_name ? mapping.region_name : "UNKNOWN",
                 mapping.host_ptr);
+        fprintf(stderr,
+                "[GUEST_MEMORY_FAULT_REGS] rax=0x%016" PRIX64
+                " rcx=0x%016" PRIX64 " rdx=0x%016" PRIX64
+                " r8=0x%016" PRIX64 " r9=0x%016" PRIX64
+                " rsp=0x%016" PRIX64 " err=0x%llX\n",
+                (uint64_t)ctx->uc_mcontext.gregs[REG_RAX],
+                (uint64_t)ctx->uc_mcontext.gregs[REG_RCX],
+                (uint64_t)ctx->uc_mcontext.gregs[REG_RDX],
+                (uint64_t)ctx->uc_mcontext.gregs[REG_R8],
+                (uint64_t)ctx->uc_mcontext.gregs[REG_R9],
+                (uint64_t)ctx->uc_mcontext.gregs[REG_RSP],
+                (unsigned long long)ctx->uc_mcontext.gregs[REG_ERR]);
         if (mapping.host_ptr) {
             uint64_t value = 0;
             memcpy(&value, mapping.host_ptr, sizeof(value));
@@ -4202,10 +4500,9 @@ static void cleanup_runtime(struct sigaction* old_segv,
         munmap(g_gs_objectb_page, 0x1000);
         g_gs_objectb_page = NULL;
     }
-    if (g_gs_prcb) {
-        munmap(g_gs_prcb, 0x1000);
-        g_gs_prcb = NULL;
-    }
+    /* g_gs_prcb is an embedded KIPCR view, not independently allocated. */
+    g_gs_prcb = NULL;
+    runtime_unregister_irql_guest_field();
     destroy_driver_stack();
     runtime_unmap_kuser_shared_data();
 
@@ -4918,12 +5215,71 @@ static void print_report(NTSTATUS status, int crashed) {
 /* Main                                                                      */
 /* ------------------------------------------------------------------------- */
 
+static int print_environment_milestones(void) {
+    int gs18_ok = g_env_milestones.gs18 &&
+                  g_env_milestones.gs18_branch_seen &&
+                  g_env_milestones.gs18_value == g_gs_kpcr_guest;
+    int gs28_ok = g_env_milestones.gs28 &&
+                  g_env_milestones.gs28_value == g_gs_lock_array_guest;
+    int lock_ok = g_env_milestones.lockarray6 &&
+                  g_env_milestones.lockarray6_value == g_gs_nonpaged_lock_guest;
+    int rtlpc_ok = g_env_milestones.rtlpc_calls > 0 &&
+                   g_env_milestones.rtlpc_returned &&
+                   g_env_milestones.rtlpc_pc == UINT64_C(0xFFFFF80010100008) &&
+                   g_env_milestones.rtlpc_result == UINT64_C(0xFFFFF80010000000);
+    int pe_ok = g_env_milestones.nt_mz && g_env_milestones.nt_e_lfanew &&
+                g_env_milestones.nt_pe && g_env_milestones.nt_optional_magic == 0x20B;
+    int state_ok = g_env_milestones.nt_state_write_1 &&
+                   g_env_milestones.nt_state_write_2;
+    int d449_ok = ((uint32_t)g_driver_status == EXPECTED_STATUS_LOW32);
+    int all = gs18_ok && gs28_ok && lock_ok && rtlpc_ok && pe_ok && state_ok;
+    fprintf(stderr, "[ENV_MILESTONE] GS18 reached=%s value=0x%016" PRIX64
+                    " expected=0x%016" PRIX64 " read=%s gate=%s"
+                    " branch=%s taken=%s\n",
+            gs18_ok ? "YES" : "NO", g_env_milestones.gs18_value,
+            (uint64_t)g_gs_kpcr_guest, g_env_milestones.gs18 ? "YES" : "NO",
+            g_env_milestones.gs18_gate ? "YES" : "NO",
+            g_env_milestones.gs18_branch_seen ? "YES" : "NO",
+            g_env_milestones.gs18_branch_taken ? "YES" : "NO");
+    fprintf(stderr, "[ENV_MILESTONE] GS28 reached=%s value=0x%016" PRIX64
+                    " expected=0x%016" PRIX64 "\n", gs28_ok ? "YES" : "NO",
+            g_env_milestones.gs28_value, g_gs_lock_array_guest);
+    fprintf(stderr, "[ENV_MILESTONE] LOCKARRAY6 reached=%s value=0x%016" PRIX64
+                    " expected=0x%016" PRIX64 "\n", lock_ok ? "YES" : "NO",
+            g_env_milestones.lockarray6_value, g_gs_nonpaged_lock_guest);
+    fprintf(stderr, "[ENV_MILESTONE] RTL_PC_TO_FILE_HEADER reached=%s calls=%" PRIu64
+                    " returned=%s PcValue=0x%016" PRIX64
+                    " result=0x%016" PRIX64 "\n",
+            rtlpc_ok ? "YES" : "NO", g_env_milestones.rtlpc_calls,
+            g_env_milestones.rtlpc_returned ? "YES" : "NO",
+            g_env_milestones.rtlpc_pc, g_env_milestones.rtlpc_result);
+    fprintf(stderr, "[ENV_MILESTONE] NT_PE reached=%s MZ=%s e_lfanew=%s"
+                    "(0x%08" PRIX32 ") PE=%s(0x%08" PRIX32 ") OptionalMagic=0x%04X\n",
+            pe_ok ? "YES" : "NO", g_env_milestones.nt_mz ? "YES" : "NO",
+            g_env_milestones.nt_e_lfanew ? "YES" : "NO",
+            g_env_milestones.nt_e_lfanew_value, g_env_milestones.nt_pe ? "YES" : "NO",
+            g_env_milestones.nt_pe_value, g_env_milestones.nt_optional_magic);
+    fprintf(stderr, "[ENV_MILESTONE] NT_STATE_WRITES reached=%s write1=%s"
+                    "(0x%016" PRIX64 ") write2=%s(0x%016" PRIX64 ")\n",
+            state_ok ? "YES" : "NO", g_env_milestones.nt_state_write_1 ? "YES" : "NO",
+            g_env_milestones.nt_state_value_1,
+            g_env_milestones.nt_state_write_2 ? "YES" : "NO",
+            g_env_milestones.nt_state_value_2);
+    fprintf(stderr, "[ENV_MILESTONE] D449 reached=%s value=0x%08X\n",
+            d449_ok ? "YES" : "NO", (uint32_t)g_driver_status);
+    fprintf(stderr, "environment_milestones=%s strict=YES\n",
+            all ? "PASS" : "FAIL");
+    return all ? 0 : 4;
+}
+
 int main(void) {
     int exit_code = 1;
     int crashed = 0;
     NTSTATUS status = STATUS_ACCESS_VIOLATION;
     PE_IMAGE image;
+    PE_IMAGE kernel_image;
     memset(&image, 0, sizeof(image));
+    memset(&kernel_image, 0, sizeof(kernel_image));
 
     struct sigaction old_segv;
     struct sigaction old_trap;
@@ -5034,6 +5390,70 @@ int main(void) {
     g_host_image_base = (uintptr_t)image.base_address;
     g_image_base = (uintptr_t)image.executable_base;
     g_image_end = g_image_base + image.image_size;
+    const char* nt_path = getenv("LWK_NTOSKRNL_PATH");
+    if (nt_path && *nt_path) {
+        kernel_image = pe_load_at_guest_base(nt_path, g_nt_kernel_guest_base);
+        if (!kernel_image.base_address) {
+            fprintf(stderr, "[NT_KERNEL_PE] failed path=%s\n", nt_path);
+        } else {
+            fprintf(stderr, "[NT_KERNEL_PE] source=%s guest=0x%016" PRIX64
+                            " host=%p SizeOfImage=0x%zX\n",
+                    nt_path, kernel_image.guest_base,
+                    kernel_image.host_backing, kernel_image.image_size);
+        }
+    } else {
+        fprintf(stderr, "[NT_KERNEL_PE] unavailable; set LWK_NTOSKRNL_PATH\n");
+    }
+    lwk_guest_module_registry_reset();
+    int mock_kernel = register_mock_nt_kernel();
+    if (!mock_kernel && !kernel_image.base_address)
+        (void)lwk_guest_module_register("ntoskrnl.exe",
+                                        g_nt_kernel_guest_base,
+                                        UINT64_C(0x00200000));
+    else if (kernel_image.base_address)
+        (void)lwk_guest_module_register("ntoskrnl.exe",
+                                        g_nt_kernel_guest_base,
+                                        kernel_image.image_size);
+    (void)lwk_guest_module_register("vgk.sys", image.guest_base,
+                                    image.image_size);
+    uint64_t arena_lookup = lwk_guest_module_find_base(
+        UINT64_C(0xFFFFF80000003008));
+    uint64_t data_lookup = lwk_guest_module_find_base(
+        g_nt_kernel_data_guest + 8);
+    fprintf(stderr, "[GUEST_MODULE_LOOKUP] kipcr_arena=0x%016" PRIX64
+                    " nt_data=0x%016" PRIX64 "\n",
+            arena_lookup, data_lookup);
+    if (arena_lookup != 0 || data_lookup != g_nt_kernel_guest_base) {
+        fprintf(stderr, "guest module provenance probe failed\n");
+        goto cleanup;
+    }
+    if (kernel_image.base_address || g_nt_mock_backing) {
+        guest_ptr_result_t probe;
+        const uint16_t* mz = (const uint16_t*)guest_ptr_read(
+            g_nt_kernel_guest_base, sizeof(uint16_t), &probe);
+        const uint32_t* e_lfanew = (const uint32_t*)guest_ptr_read(
+            g_nt_kernel_guest_base + 0x3C, sizeof(uint32_t), &probe);
+        uint32_t pe_sig = 0;
+        uint16_t optional_magic = 0;
+        if (e_lfanew) {
+            const uint32_t* sig = (const uint32_t*)guest_ptr_read(
+                g_nt_kernel_guest_base + *e_lfanew, sizeof(uint32_t), &probe);
+            const uint16_t* magic = (const uint16_t*)guest_ptr_read(
+                g_nt_kernel_guest_base + *e_lfanew + 24,
+                sizeof(uint16_t), &probe);
+            pe_sig = sig ? *sig : 0;
+            optional_magic = magic ? *magic : 0;
+        }
+        fprintf(stderr, "[NT_KERNEL_PE_PROBE] MZ=0x%04X e_lfanew=0x%X"
+                        " PE=0x%08X OptionalMagic=0x%X exact=%d\n",
+                mz ? *mz : 0, e_lfanew ? *e_lfanew : 0, pe_sig,
+                optional_magic, probe.exact);
+    }
+    fprintf(stderr, "[GUEST_MODULES] arena_module_base=none"
+                    " import_base=0x%016" PRIX64
+                    " vgk_base=0x%016" PRIX64 " vgk_size=0x%zX\n",
+            g_nt_kernel_guest_base,
+            image.guest_base, image.image_size);
     fprintf(stderr, "[IMAGE_BASES] guest_base=0x%016" PRIX64
                     " host_base=0x%016" PRIXPTR " divergent=%d\n",
             image.guest_base, g_host_image_base,
@@ -5155,13 +5575,13 @@ int main(void) {
     int windows_minimal = !gs_variant || !*gs_variant ||
                           strcmp(gs_variant, "windows_minimal") == 0;
     if (!gs_variant || !*gs_variant) gs_variant = "windows_minimal";
-    g_gs_page = mmap(gs_hint, 0x2000, PROT_READ | PROT_WRITE,
+    g_gs_page = mmap(gs_hint, 0x10000, PROT_READ | PROT_WRITE,
                      gs_map_flags, -1, 0);
     if (g_gs_page == MAP_FAILED) {
         fprintf(stderr, "warning: GS page mmap failed (%s)\n", strerror(errno));
         g_gs_page = NULL;
     } else {
-        g_gs_map_size = 0x2000;
+        g_gs_map_size = 0x10000;
         memset(g_gs_page, 0, g_gs_map_size);
         uintptr_t kpcr = windows_minimal
             ? (uintptr_t)g_gs_page
@@ -5187,17 +5607,23 @@ int main(void) {
                             " W=0x%016" PRIXPTR "\n",
                     g_gs_page, kpcr, workspace);
         if (windows_minimal) {
-            g_gs_prcb = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE,
-                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (g_gs_prcb == MAP_FAILED) {
-                fprintf(stderr, "warning: KPCR PRCB map failed (%s)\n",
-                        strerror(errno));
+            g_gs_prcb = (uint8_t*)kpcr + 0x180;
+            const char* prcb_offset_value = getenv("LWK_GS_PRCB_OFFSET");
+            if (prcb_offset_value && *prcb_offset_value)
+                g_gs_prcb_offset = strtoull(prcb_offset_value, NULL, 0);
+            const char* lock_queue_offset_value = getenv("LWK_GS_LOCK_QUEUE_OFFSET");
+            if (lock_queue_offset_value && *lock_queue_offset_value)
+                g_gs_lock_queue_offset = strtoull(lock_queue_offset_value, NULL, 0);
+            /* KIPCR owns the storage; PRCB and LockArray are views into it. */
+            g_gs_prcb = (uint8_t*)kpcr + g_gs_prcb_offset;
+            if (g_gs_prcb_offset + g_gs_lock_queue_offset + 7 * 0x10 + 0x10 > g_gs_map_size) {
+                fprintf(stderr, "warning: KPCR profile exceeds KIPCR arena\n");
                 g_gs_prcb = NULL;
             }
             const char* guest_value = getenv("LWK_GS_GUEST_BASE");
             if (guest_value && *guest_value)
                 g_gs_kpcr_guest = strtoull(guest_value, NULL, 0);
-            uint64_t prcb_guest = g_gs_kpcr_guest + 0x1000;
+            uint64_t prcb_guest = g_gs_kpcr_guest + g_gs_prcb_offset;
             ((uint64_t*)kpcr)[0x18 / 8] = g_gs_kpcr_guest; /* Self */
             ((uint64_t*)kpcr)[0x20 / 8] = prcb_guest;
             ((uint64_t*)kpcr)[0x30 / 8] = g_gs_kpcr_guest; /* Used_Self */
@@ -5215,6 +5641,8 @@ int main(void) {
         fprintf(stderr, "[GS_CONFIG] base=0x%016" PRIXPTR
                         " backing=%p size=0x%zX variant=%s\n",
                 kpcr, g_gs_page, g_gs_map_size, gs_variant);
+        /* Keep the guest-visible KPCR IRQL byte synchronized with TLS. */
+        runtime_register_irql_guest_field((KIRQL*)((uint8_t*)kpcr + 0x24));
         log_gs_backing_snapshot("INIT");
         if (syscall(SYS_arch_prctl, ARCH_SET_GS, kpcr) != 0) {
             fprintf(stderr, "warning: ARCH_SET_GS failed (%s)\n",
@@ -5223,6 +5651,7 @@ int main(void) {
         apply_gs_mutation();
         log_gs_backing_snapshot("POST_MUTATION");
         register_gs_guest_alias();
+        register_nt_kernel_data_alias();
         register_gs_object28_alias();
         register_gs_objectb_alias();
         audit_guest_host_leaks();
@@ -5317,7 +5746,9 @@ int main(void) {
     early_snapshot_print_candidate(g_critical_ea);
     print_import_pointer_uses();
     print_iat_access_report();
-    if (exit_code != 3)
+    int milestone_exit = print_environment_milestones();
+    if (milestone_exit != 0) exit_code = milestone_exit;
+    if (exit_code != 3 && exit_code != 4)
         exit_code = g_candidate.captured ? 0 : 2;
 
 cleanup:

@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -10,6 +11,14 @@
 #include "driver/mdl.h"
 #include "nt/runtime_event_trace.h"
 #include "driver/log.h"
+#include "nt/guest_module_registry.h"
+#include "nt/guest_ptr.h"
+#include "nt/sync_stubs.h"
+#include "nt/thread_environment.h"
+#include "nt/trap_stubs.h"
+
+extern void lwk_test_rtlpc_milestone(uint64_t pc, uint64_t result)
+    __attribute__((weak));
 
 // DbgPrint stub
 __attribute__((ms_abi))
@@ -65,8 +74,8 @@ void lwk_stub_RtlInitUnicodeString(PUNICODE_STRING dst, const uint16_t* src) {
 
 // IRQL stub
 __attribute__((ms_abi))
-int KeGetCurrentIrql() {
-    return 0;
+KIRQL KeGetCurrentIrql(void) {
+    return runtime_get_current_irql();
 }
 
 // Priority 1 stubs (must implement)
@@ -168,7 +177,8 @@ int IoDeleteSymbolicLink(void* SymbolicLinkName) {
     return 0; // STATUS_SUCCESS
 }
 
-// ProbeForRead stub (Priority 3 - safe to stub as no-op)
+// ProbeForRead validates the complete guest range. Exception delivery remains
+// a deterministic trap until the execution harness provides SEH unwinding.
 __attribute__((ms_abi))
 void lwk_stub_ProbeForRead(
     const void* Address,     // IN: Address to probe
@@ -177,7 +187,13 @@ void lwk_stub_ProbeForRead(
 ) {
     if (log_dev_enabled()) printf("[ProbeForRead] Probing address %p (length: %llu, alignment: %lu)\n", Address, (unsigned long long)Length, Alignment);
     fflush(stdout);
-    // No-op for compatibility layer
+    lwk_probe_result_t result = runtime_probe_guest_read(
+        (uint64_t)(uintptr_t)Address, Length, Alignment,
+        (int)runtime_get_previous_mode());
+    if (result != LWK_PROBE_OK) {
+        runtime_probe_fault((uint64_t)(uintptr_t)Address, Length,
+                            Alignment, (uint64_t)result);
+    }
 }
 
 // Priority 2 stubs (memory / MDL)
@@ -335,9 +351,47 @@ int __C_specific_handler(void* ExceptionRecord, void* EstablisherFrame,
 
 __attribute__((ms_abi))
 void* RtlPcToFileHeader(void* PcValue, void** BaseOfImage) {
-    (void)PcValue;
-    if (BaseOfImage) *BaseOfImage = NULL;
-    return NULL;
+    uintptr_t rsp = 0;
+    __asm__ volatile ("mov %%rsp, %0" : "=r"(rsp));
+    fprintf(stderr,
+            "[RTLPC_STUB_ENTRY] pc=%p base_out=%p rsp=0x%016" PRIXPTR
+            " return=%p\n", PcValue, BaseOfImage, rsp,
+            __builtin_return_address(0));
+    uint64_t pc = (uint64_t)(uintptr_t)PcValue;
+    uint64_t base = lwk_guest_module_find_base(pc);
+    if (lwk_test_rtlpc_milestone)
+        lwk_test_rtlpc_milestone(pc, 0);
+    if (BaseOfImage) {
+        uintptr_t out = (uintptr_t)BaseOfImage;
+        guest_ptr_result_t mapped = runtime_guest_to_host(
+            out, sizeof(base), GUEST_ACCESS_WRITE);
+        if (!mapped.host_ptr || !mapped.exact || mapped.available_bytes < sizeof(base)) {
+            /* The experimental harness uses the native host stack as the
+             * shared guest stack.  Accept that ABI output pointer when it is
+             * clearly a canonical user-space host address. */
+            if (out >= UINT64_C(0x0000700000000000) &&
+                out < UINT64_C(0x0000800000000000)) {
+                memcpy((void*)out, &base, sizeof(base));
+                fprintf(stderr, "[RTLPC_STUB_HOST_STACK_OUT] out=%p\n",
+                        (void*)out);
+            } else {
+            runtime_pointer_translation_fault(out, sizeof(base), GUEST_ACCESS_WRITE,
+                                              mapped.fail_reason ? 1 : 0);
+            fprintf(stderr, "[RTLPC_STUB_FAULT] invalid guest BaseOfImage=0x%016" PRIXPTR
+                            " reason=%s\n", out,
+                    mapped.fail_reason ? mapped.fail_reason : "bounds");
+            return NULL;
+            }
+        }
+        if (mapped.host_ptr)
+            memcpy(mapped.host_ptr, &base, sizeof(base));
+    }
+    fprintf(stderr, "[RTLPC_STUB_RESULT] pc=0x%016" PRIX64
+                    " module_base=0x%016" PRIX64 " out=%p\n",
+            pc, base, (void*)BaseOfImage);
+    if (lwk_test_rtlpc_milestone)
+        lwk_test_rtlpc_milestone(pc, base);
+    return (void*)(uintptr_t)base;
 }
 
 __attribute__((ms_abi))
@@ -357,7 +411,7 @@ void KeReleaseGuardedMutex(void* Mutex) {
 
 __attribute__((ms_abi))
 char ExGetPreviousMode(void) {
-    return 1;
+    return (char)runtime_get_previous_mode();
 }
 
 __attribute__((ms_abi))

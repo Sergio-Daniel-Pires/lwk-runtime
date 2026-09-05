@@ -29,6 +29,14 @@ typedef enum {
     GUEST_ACCESS_STRUCT,     // leitura de struct com campos
 } guest_access_t;
 
+typedef enum {
+    LWK_PROBE_OK = 0,
+    LWK_PROBE_MISALIGNED,
+    LWK_PROBE_OVERFLOW,
+    LWK_PROBE_UNMAPPED,
+    LWK_PROBE_WRONG_ADDRESS_CLASS,
+} lwk_probe_result_t;
+
 // === Constantes ===
 #define GUEST_STRING_MAX_BOUND 16384   // nunca buscar \0 além deste limite
 
@@ -49,6 +57,13 @@ guest_ptr_result_t runtime_guest_to_host(
     uint64_t        guest_ptr,
     size_t          requested_bytes,
     guest_access_t  access
+);
+
+lwk_probe_result_t runtime_probe_guest_read(
+    uint64_t guest_address,
+    uint64_t length,
+    uint64_t alignment,
+    int previous_mode
 );
 
 // === Helpers de conveniência ===
