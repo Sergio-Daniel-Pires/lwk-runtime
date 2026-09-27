@@ -1,6 +1,8 @@
 #include "runtime/address_space.h"
 
 #include <stdlib.h>
+#include <inttypes.h>
+#include <stdio.h>
 #include <string.h>
 
 #define LWK_MAX_GUEST_REGIONS 256
@@ -84,7 +86,9 @@ static int range_contains_host(const void* base, size_t size,
 
 static int ranges_overlap(uint64_t a_base, size_t a_size,
                           uint64_t b_base, size_t b_size) {
-    return a_base < b_base + b_size && b_base < a_base + a_size;
+    if (a_base <= b_base)
+        return b_base - a_base < (uint64_t)a_size;
+    return a_base - b_base < (uint64_t)b_size;
 }
 
 void lwk_address_space_reset(void) {
@@ -101,7 +105,8 @@ int lwk_address_space_register(uint64_t guest_base, void* host_base, size_t size
                                uint32_t permissions, LwkRegionClass region_class,
                                uint64_t owner_id, uint64_t* generation_out) {
     if (!guest_base || !host_base || !size ||
-        guest_base + size < guest_base || g_region_count >= LWK_MAX_GUEST_REGIONS)
+        (uint64_t)size > UINT64_MAX - guest_base ||
+        g_region_count >= LWK_MAX_GUEST_REGIONS)
         return -1;
     for (size_t i = 0; i < g_region_count; i++) {
         if (ranges_overlap(guest_base, size, g_regions[i].guest_base,
@@ -137,6 +142,38 @@ int lwk_address_space_unregister(uint64_t guest_base) {
         return 0;
     }
     return -1;
+}
+
+int lwk_address_space_check_invariants(const char* phase) {
+    const char* when = phase && *phase ? phase : "RUNTIME";
+    for (size_t i = 0; i < g_region_count; ++i) {
+        const LwkGuestRegion* region = &g_regions[i];
+        uint32_t probe_permission = region->permissions &
+            (LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE | LWK_REGION_PERM_EXEC);
+        if (probe_permission & LWK_REGION_PERM_READ)
+            probe_permission = LWK_REGION_PERM_READ;
+        else if (probe_permission & LWK_REGION_PERM_WRITE)
+            probe_permission = LWK_REGION_PERM_WRITE;
+        else if (probe_permission & LWK_REGION_PERM_EXEC)
+            probe_permission = LWK_REGION_PERM_EXEC;
+        if (!region->guest_base || !region->host_base || !region->size ||
+            (uint64_t)region->size > UINT64_MAX - region->guest_base ||
+            !probe_permission ||
+            (probe_permission == LWK_REGION_PERM_READ &&
+             !lwk_address_space_translate_read(region->guest_base, 1)) ||
+            (probe_permission == LWK_REGION_PERM_WRITE &&
+             !lwk_address_space_translate_write(region->guest_base, 1)) ||
+            (probe_permission == LWK_REGION_PERM_EXEC &&
+             !lwk_address_space_translate_exec(region->guest_base, 1))) {
+            fprintf(stderr, "[ADDRESS_SPACE_INVARIANT_FAILURE]"
+                            " resource=registered_region"
+                            " guest=0x%016" PRIX64 " kind=%d"
+                            " reason=backing_missing phase=%s\n",
+                    region->guest_base, (int)region->region_class, when);
+            return -1;
+        }
+    }
+    return 0;
 }
 
 size_t lwk_address_space_region_count(void) {

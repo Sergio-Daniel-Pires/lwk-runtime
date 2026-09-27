@@ -1,4 +1,5 @@
 #include "nt/guest_module_registry.h"
+#include "pe/pe_loader.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -6,17 +7,26 @@
 #define LWK_GUEST_MODULE_MAX 16
 
 typedef struct {
-    const char* name;
-    uint64_t base;
-    uint64_t size;
+    LWK_MODULE public_data;
 } LWK_GUEST_MODULE;
+
+typedef struct {
+    uint64_t guest_va;
+    void* host_target;
+    const char* module_name;
+    const char* symbol_name;
+} LWK_EXPORT_BINDING;
 
 static LWK_GUEST_MODULE g_modules[LWK_GUEST_MODULE_MAX];
 static size_t g_module_count;
+static LWK_EXPORT_BINDING g_bindings[128];
+static size_t g_binding_count;
 
 void lwk_guest_module_registry_reset(void) {
     memset(g_modules, 0, sizeof(g_modules));
     g_module_count = 0;
+    memset(g_bindings, 0, sizeof(g_bindings));
+    g_binding_count = 0;
 }
 
 int lwk_guest_module_register(const char* name, uint64_t guest_base,
@@ -24,15 +34,92 @@ int lwk_guest_module_register(const char* name, uint64_t guest_base,
     if (!name || !*name || !guest_size || guest_base > UINT64_MAX - guest_size ||
         g_module_count >= LWK_GUEST_MODULE_MAX)
         return -1;
-    g_modules[g_module_count++] = (LWK_GUEST_MODULE){name, guest_base, guest_size};
+    LWK_GUEST_MODULE* module = &g_modules[g_module_count++];
+    memset(module, 0, sizeof(*module));
+    strncpy(module->public_data.name, name, sizeof(module->public_data.name) - 1);
+    module->public_data.guest_base = guest_base;
+    module->public_data.guest_size = guest_size;
+    return 0;
+}
+
+int lwk_guest_module_register_image(const char* name, const PE_IMAGE* image) {
+    if (!image) return -1;
+    if (lwk_guest_module_register(name, image->guest_base, image->image_size) != 0)
+        return -1;
+    g_modules[g_module_count - 1].public_data.image = image;
+    g_modules[g_module_count - 1].public_data.entry_guest_va = image->guest_entry_point;
     return 0;
 }
 
 uint64_t lwk_guest_module_find_base(uint64_t guest_pc) {
     for (size_t i = 0; i < g_module_count; ++i) {
-        uint64_t end = g_modules[i].base + g_modules[i].size;
-        if (guest_pc >= g_modules[i].base && guest_pc < end)
-            return g_modules[i].base;
+        uint64_t end = g_modules[i].public_data.guest_base +
+                       g_modules[i].public_data.guest_size;
+        if (guest_pc >= g_modules[i].public_data.guest_base && guest_pc < end)
+            return g_modules[i].public_data.guest_base;
     }
     return 0;
+}
+
+int lwk_guest_module_find_export(const char* module_name, const char* symbol,
+                                 uint64_t* guest_va) {
+    for (size_t i = 0; i < g_module_count; ++i) {
+        PE_EXPORT_KIND kind;
+        if (!g_modules[i].public_data.image || strcmp(g_modules[i].public_data.name, module_name) != 0)
+            continue;
+        if (pe_find_export(g_modules[i].public_data.image, symbol, guest_va, &kind) != 0)
+            return -1;
+        return kind == PE_EXPORT_FORWARDER ? 1 : 0;
+    }
+    return -1;
+}
+
+size_t lwk_guest_module_count(void) {
+    return g_module_count;
+}
+
+int lwk_guest_module_get(size_t index, LWK_MODULE* out) {
+    if (!out || index >= g_module_count) return -1;
+    *out = g_modules[index].public_data;
+    return 0;
+}
+
+int lwk_guest_module_find(const char* name, LWK_MODULE* out) {
+    if (!name || !out) return -1;
+    for (size_t i = 0; i < g_module_count; ++i) {
+        if (strcmp(g_modules[i].public_data.name, name) == 0) {
+            *out = g_modules[i].public_data;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+int lwk_guest_module_set_driver_section(const char* name, uint64_t guest_va) {
+    if (!name || !*name || !guest_va) return -1;
+    for (size_t i = 0; i < g_module_count; ++i) {
+        if (strcmp(g_modules[i].public_data.name, name) == 0) {
+            g_modules[i].public_data.driver_section_guest_va = guest_va;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+int lwk_guest_module_bind_export(const char* module_name, const char* symbol,
+                                 void* host_target) {
+    uint64_t guest_va = 0;
+    int result = lwk_guest_module_find_export(module_name, symbol, &guest_va);
+    if (result != 0 || !guest_va || !host_target || g_binding_count >= 128)
+        return -1;
+    g_bindings[g_binding_count++] = (LWK_EXPORT_BINDING){
+        guest_va, host_target, module_name, symbol};
+    return 0;
+}
+
+void* lwk_guest_module_resolve_binding(uint64_t guest_va) {
+    for (size_t i = 0; i < g_binding_count; ++i)
+        if (g_bindings[i].guest_va == guest_va)
+            return g_bindings[i].host_target;
+    return NULL;
 }

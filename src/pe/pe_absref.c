@@ -272,9 +272,7 @@ void pe_scan_external_branches(PE_IMAGE* image, uintptr_t focus_offset) {
     int in_img = 0, before_img = 0, after_img = 0;
 
     #define MAX_EXTERNAL 200
-    uintptr_t ext_offsets[MAX_EXTERNAL];
     int64_t   ext_deltas[MAX_EXTERNAL];
-    char      ext_ops[MAX_EXTERNAL];
     int ext_count = 0;
 
     int64_t largest_neg = 0, largest_pos = 0;
@@ -290,16 +288,14 @@ void pe_scan_external_branches(PE_IMAGE* image, uintptr_t focus_offset) {
 
         if (b == 0xE8) total_e8++; else total_e9++;
 
-        if (toff >= 0 && (uint64_t)toff < (int64_t)sz) {
+        if (toff >= 0 && (uint64_t)toff < sz) {
             in_img++;
         } else {
             if (toff < 0) { before_img++; if (toff < largest_neg) largest_neg = toff; }
             else { after_img++; if (toff > largest_pos) largest_pos = toff; }
 
             if (ext_count < MAX_EXTERNAL) {
-                ext_offsets[ext_count] = i;
                 ext_deltas[ext_count] = toff;
-                ext_ops[ext_count] = (b == 0xE8) ? 'C' : 'J';
                 ext_count++;
             }
         }
@@ -320,8 +316,6 @@ void pe_scan_external_branches(PE_IMAGE* image, uintptr_t focus_offset) {
             if (d > best_dist) { best_dist = d; best = j; }
         }
         if (best < 0) break;
-        uint32_t rel32;
-        memcpy(&rel32, base + ext_offsets[best] + 1, 4);
         // LOG_ERROR("    image+0x%06lx  %s  rel32=%+d (0x%08x)  off=%+ld  %s",
         //          (unsigned long)ext_offsets[best],
         //          ext_ops[best] == 'C' ? "E8" : "E9",
@@ -346,21 +340,16 @@ void pe_scan_callers_of(PE_IMAGE* image, const uintptr_t* targets, int ntargets)
     for (size_t i = 0; i + 2 <= sz; i++) {
         uint8_t b = base[i];
         int insn_len = 0;
-        int32_t rel32 = 0;
-        const char* kind = "?";
 
-        if (b == 0xE8) { if (i+5>sz) continue; rel32 = *(int32_t*)(base+i+1); insn_len = 5; kind = "CALL"; }
-        else if (b == 0xE9) { if (i+5>sz) continue; rel32 = *(int32_t*)(base+i+1); insn_len = 5; kind = "JMP"; }
-        else if (b == 0xEB) { if (i+2>sz) continue; rel32 = (int8_t)base[i+1]; insn_len = 2; kind = "JMP8"; }
-        else if (0x70 <= b && b <= 0x7F) { if (i+2>sz) continue; rel32 = (int8_t)base[i+1]; insn_len = 2; kind = "Jcc8"; }
+        if (b == 0xE8) { if (i+5>sz) continue; insn_len = 5; }
+        else if (b == 0xE9) { if (i+5>sz) continue; insn_len = 5; }
+        else if (b == 0xEB) { if (i+2>sz) continue; insn_len = 2; }
+        else if (0x70 <= b && b <= 0x7F) { if (i+2>sz) continue; insn_len = 2; }
         else if (b == 0x0F && i+1 < sz) {
             uint8_t b2 = base[i+1];
-            if (0x80 <= b2 && b2 <= 0x8F) { if (i+6>sz) continue; rel32 = *(int32_t*)(base+i+2); insn_len = 6; kind = "Jcc32"; }
+            if (0x80 <= b2 && b2 <= 0x8F) { if (i+6>sz) continue; insn_len = 6; }
         }
         if (!insn_len) continue;
-
-        uintptr_t target_va = (uintptr_t)(base + i) + insn_len + (intptr_t)rel32;
-        uintptr_t target_off = target_va - (uintptr_t)base;
 
         // for (int t = 0; t < ntargets; t++) {
         //     if (target_off == targets[t]) {
@@ -383,4 +372,3 @@ void pe_scan_callers_of(PE_IMAGE* image, const uintptr_t* targets, int ntargets)
     }
     LOG_ERROR("  total callers found: %d", found);
 }
-

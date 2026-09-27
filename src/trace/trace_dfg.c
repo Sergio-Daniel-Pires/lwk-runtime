@@ -48,25 +48,6 @@ static DFG_VM_BLOCK_BUILDER g_vm_block;
 static uint64_t g_last_semantic_ids[64];
 static size_t   g_last_semantic_count = 0;
 
-static const char* dfg_kind_name(DFG_NODE_KIND k) {
-    switch (k) {
-        case DFG_NODE_STUB_CALL:    return "STUB_CALL";
-        case DFG_NODE_STUB_RETURN:  return "STUB_RETURN";
-        case DFG_NODE_FILE_READ:    return "FILE_READ";
-        case DFG_NODE_FILE_WRITE:   return "FILE_WRITE";
-        case DFG_NODE_KUSER_READ:   return "KUSER_READ";
-        case DFG_NODE_POOL_ALLOC:   return "POOL_ALLOC";
-        case DFG_NODE_POOL_FIELD:   return "POOL_FIELD";
-        case DFG_NODE_VM_BLOCK:     return "VM_BLOCK";
-        case DFG_NODE_BRANCH_GATE:  return "BRANCH_GATE";
-        case DFG_NODE_STATUS:       return "STATUS";
-        case DFG_NODE_LOG:          return "LOG";
-        case DFG_NODE_CLEANUP:      return "CLEANUP";
-        case DFG_NODE_REGISTER_WRITE: return "REG_WRITE";
-        default:                    return "UNKNOWN";
-    }
-}
-
 static void dfg_ensure_init(void) {
     if (!g_dfg_initialized) {
         memset(g_dfg_nodes, 0, sizeof(g_dfg_nodes));
@@ -346,11 +327,6 @@ void dfg_vm_block_on_step(uint64_t step, uint64_t off) {
         for (size_t si = 0; si < g_last_semantic_count; si++) {
             g_vm_block.semantic_input_ids[si] = g_last_semantic_ids[si];
         }
-
-        // Sub-region splits
-        const char* auto_label = "VM_BLOCK";
-        if (off == g_vm_start) auto_label = "VM_ENTRY";
-        else if (off == 0x31dd14) auto_label = "VM_FAIL_SINK_GATE";
 
         // We'll let the caller flush with proper labels
     } else if (!in_vm && g_vm_block.active) {

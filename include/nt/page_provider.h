@@ -1,0 +1,35 @@
+#ifndef LWK_PAGE_PROVIDER_H
+#define LWK_PAGE_PROVIDER_H
+
+#include "nt/ntdef.h"
+#include <stddef.h>
+#include <stdint.h>
+
+#define LWK_PAGE_SIZE 0x1000
+#define LWK_PAGE_PRESENT 1u
+#define LWK_PAGE_WRITE 2u
+#define LWK_PAGE_USER 4u
+#define LWK_PAGE_EXEC 8u
+
+typedef enum _LWK_PAGE_SOURCE {
+    LWK_PAGE_SNAPSHOT,
+    LWK_PAGE_MODELED,
+    LWK_PAGE_IMAGE,
+    LWK_PAGE_UNMAPPED
+} LWK_PAGE_SOURCE;
+
+typedef struct _LWK_PAGE_INFO {
+    uint64_t guest_page;
+    uint64_t physical_page;
+    uint32_t permissions;
+    LWK_PAGE_SOURCE source;
+    void* host_page;
+} LWK_PAGE_INFO;
+
+void lwk_page_provider_reset(void);
+int lwk_page_provider_register(const LWK_PAGE_INFO* page);
+int lwk_page_provider_lookup(uint64_t guest_va, LWK_PAGE_INFO* out);
+NTSTATUS lwk_page_provider_read(uint64_t guest_va, void* out, size_t length);
+NTSTATUS lwk_page_provider_write(uint64_t guest_va, const void* in, size_t length);
+
+#endif

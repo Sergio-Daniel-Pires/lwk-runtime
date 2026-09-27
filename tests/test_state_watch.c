@@ -6,7 +6,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 /* VEH que emula KUSER_SHARED_DATA (traduz FFFFF78000000000+off -> shadow) */
 static LONG WINAPI kuser_veh(EXCEPTION_POINTERS* ep) {

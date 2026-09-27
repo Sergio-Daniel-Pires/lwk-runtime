@@ -42,3 +42,7 @@ build-mingw/
 #
 *.htrace
 *.rktrace
+callstack/
+archive/
+AGENTS.md
+experiments/

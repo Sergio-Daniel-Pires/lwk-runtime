@@ -59,6 +59,8 @@ guest_ptr_result_t runtime_guest_to_host(
     guest_access_t  access
 );
 
+bool runtime_host_to_guest(const void* host, uint64_t* guest_out);
+
 lwk_probe_result_t runtime_probe_guest_read(
     uint64_t guest_address,
     uint64_t length,

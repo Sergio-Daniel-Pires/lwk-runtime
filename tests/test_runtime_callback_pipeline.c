@@ -14,9 +14,14 @@ int main(void) {
 
     const unsigned char component[] = "LWK";
 
+    union {
+        int (*function)(void);
+        void* object;
+    } callback = { .function = dummy_callback };
+
     unsigned ok = KeRegisterBugCheckReasonCallback(
         callback_record,
-        (void*)&dummy_callback,
+        callback.object,
         0,
         component
     );

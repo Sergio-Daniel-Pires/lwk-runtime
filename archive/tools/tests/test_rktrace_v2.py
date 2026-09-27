@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tools.rktrace_v2 import (BLOCK_HEADER, FILE_HEADER, RECORD_HEADER,
+from tools.rktrace import (BLOCK_HEADER, FILE_HEADER, RECORD_HEADER,
                               RKTraceV2Reader, RKTraceV2Writer)
 from tools.trace_common import GPRS, StepRecord
 

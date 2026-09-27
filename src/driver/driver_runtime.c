@@ -12,8 +12,55 @@
 #include "nt/runtime_crt_isolated.h"
 #include "nt/platform/platform.h"
 #include "nt/thread_environment.h"
+#include "nt/sync_stubs.h"
+#include "driver/driver_entry_env.h"
+#include "nt/utf16.h"
+#include "nt/guest_ptr.h"
+#include "nt/guest_module_registry.h"
+#include "runtime/execution_domain.h"
 #include <string.h>
 #include <stdlib.h>
+
+#ifndef _WIN32
+#include <signal.h>
+#include <ucontext.h>
+#endif
+
+#ifndef _WIN32
+static _Thread_local LWK_NATIVE_CONTEXT* g_native_context;
+static _Thread_local LWK_GUEST_RETURN_GATE* g_native_gate;
+static _Thread_local LWK_NATIVE_FRAME_STACK* g_native_frames;
+static _Thread_local LWK_NATIVE_FRAME* g_native_frame;
+static uint64_t g_next_execution_id = 1;
+
+static void native_return_gate_handler(int signal_number, siginfo_t* info,
+                                       void* opaque) {
+    (void)info;
+    if (signal_number != SIGILL || !opaque || !g_native_context ||
+        !g_native_gate || !g_native_gate->registered)
+        abort();
+    ucontext_t* context = (ucontext_t*)opaque;
+    greg_t* raw = context->uc_mcontext.gregs;
+    if ((uint64_t)raw[REG_RIP] != g_native_gate->guest_base ||
+        !g_native_context->valid ||
+        g_native_context->expected_return_gate != g_native_gate->guest_base)
+        abort();
+    if (!g_native_frames ||
+        lwk_native_frame_mark_gate(g_native_frames,
+                                   g_native_gate->guest_base,
+                                   (uint64_t)raw[REG_RSP]) != LWK_FRAME_OK)
+        abort();
+    g_native_context->return_status = (uint64_t)raw[REG_RAX];
+    raw[REG_RIP] = (greg_t)g_native_frame->continuation_address;
+    raw[REG_RSP] = (greg_t)g_native_context->host_rsp;
+    raw[REG_RDI] = (greg_t)(uintptr_t)g_native_context;
+}
+#endif
+
+#ifndef _WIN32
+extern void lwk_state_watch_set_image(uintptr_t base, uintptr_t end)
+    __attribute__((weak));
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -25,10 +72,8 @@ typedef struct {
     UNICODE_STRING* RegistryPath;
     int SkipDriverEntry;
     int NoLibcDuringDriverEntry;
-    uint64_t EntryR8;
-    uint64_t EntryR9;
-    uint64_t EntryRax;
-    uint64_t EntryR11;
+    LWK_DRIVER_ENTRY_CPU_CONTEXT Cpu;
+    LWK_KERNEL_EXECUTION_CONTEXT* ExecutionContext;
     NTSTATUS Result;
 } driverentry_thread_args_t;
 
@@ -42,24 +87,152 @@ static DWORD WINAPI driverentry_thread_start(LPVOID param) {
     if (a->NoLibcDuringDriverEntry)
         runtime_crt_set_libc_allowed(0);
 
+    if (a->ExecutionContext)
+        lwk_kernel_execution_context_activate(a->ExecutionContext);
+    else
+        lwk_bind_driver_entry_thread_profile(PASSIVE_LEVEL, 0, KernelMode,
+                                             0, 0, 0, 0, 0);
+    lwk_current_thread_context()->system_thread = 1;
+
     if (getenv("LWK_WINDOWS_ENTRY_PROFILE")) {
         LOG_INFO("[WINDOWS_ENTRY_PROFILE] RCX=%p RDX=%p R8=0x%016llX "
                  "R9=0x%016llX RAX=0x%016llX R10=%p R11=0x%016llX",
                  (void*)a->DriverObject, (void*)a->RegistryPath,
-                 (unsigned long long)a->EntryR8,
-                 (unsigned long long)a->EntryR9,
-                 (unsigned long long)a->EntryRax,
+                  (unsigned long long)a->Cpu.gpr[8],
+                  (unsigned long long)a->Cpu.gpr[9],
+                  (unsigned long long)a->Cpu.gpr[0],
                  (void*)a->Entry,
-                 (unsigned long long)a->EntryR11);
+                  (unsigned long long)a->Cpu.gpr[11]);
     }
 
-    a->Result = lwk_driver_entry_call(a->Entry, a->DriverObject, a->RegistryPath,
-                                      a->EntryR8, a->EntryR9, a->EntryRax, a->EntryR11);
+    a->Result = lwk_driver_entry_call_context(a->Entry, a->DriverObject,
+                                              a->RegistryPath, &a->Cpu);
 
     if (a->NoLibcDuringDriverEntry)
         runtime_crt_set_libc_allowed(1);
 
+    runtime_reset_thread_environment();
+
     return (DWORD)(uint32_t)a->Result;
+}
+#endif
+
+#ifndef _WIN32
+static NTSTATUS native_driver_entry_call(DRIVER_RUNTIME* runtime,
+                                          PDRIVER_INITIALIZE entry,
+                                          PDRIVER_OBJECT driver,
+                                          PUNICODE_STRING registry,
+                                          const LWK_DRIVER_ENTRY_CPU_CONTEXT* cpu) {
+    if (!runtime || !entry || !driver || !registry || !cpu) return STATUS_INVALID_PARAMETER;
+    if ((uintptr_t)runtime->Image.entry_point != runtime->Image.guest_entry_point) {
+        LOG_ERROR("native DriverEntry requires identity-mapped executable code");
+        return STATUS_NOT_IMPLEMENTED;
+    }
+
+    uint64_t stack_base = UINT64_C(0x600000000000);
+    const char* requested = getenv("LWK_STACK_BASE");
+    if (requested && *requested) stack_base = strtoull(requested, NULL, 0);
+    uint64_t execution_id = g_next_execution_id++;
+    if (!execution_id) execution_id = g_next_execution_id++;
+    if (lwk_guest_stack_create_owned(&runtime->NativeGuestStack, execution_id,
+                                     stack_base, 1u << 20) != 0)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    if (lwk_guest_return_gate_create(&runtime->NativeReturnGate,
+                                     UINT64_C(0x670000000000)) != 0) {
+        lwk_guest_stack_destroy(&runtime->NativeGuestStack);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    uint64_t initial_rsp = 0;
+    if (lwk_guest_stack_prepare_initial(&runtime->NativeGuestStack,
+                                        runtime->NativeReturnGate.guest_base,
+                                        &initial_rsp) != 0) {
+        lwk_guest_return_gate_destroy(&runtime->NativeReturnGate);
+        lwk_guest_stack_destroy(&runtime->NativeGuestStack);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (lwk_host_signal_stack_install(&runtime->NativeSignalStack) != 0) {
+        lwk_guest_return_gate_destroy(&runtime->NativeReturnGate);
+        lwk_guest_stack_destroy(&runtime->NativeGuestStack);
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    struct sigaction action;
+    struct sigaction old_action;
+    memset(&action, 0, sizeof(action));
+    sigemptyset(&action.sa_mask);
+    action.sa_sigaction = native_return_gate_handler;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    if (sigaction(SIGILL, &action, &old_action) != 0) {
+        lwk_host_signal_stack_uninstall(&runtime->NativeSignalStack);
+        lwk_guest_return_gate_destroy(&runtime->NativeReturnGate);
+        lwk_guest_stack_destroy(&runtime->NativeGuestStack);
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    memset(&runtime->NativeContext, 0, sizeof(runtime->NativeContext));
+    runtime->NativeContext.expected_return_gate =
+        runtime->NativeReturnGate.guest_base;
+    runtime->NativeContext.guest_rsp = initial_rsp;
+    runtime->NativeContext.guest_rcx = (uint64_t)(uintptr_t)driver;
+    runtime->NativeContext.guest_rdx = (uint64_t)(uintptr_t)registry;
+    runtime->NativeContext.guest_rax = cpu->gpr[0];
+    runtime->NativeContext.guest_r8 = cpu->gpr[8];
+    runtime->NativeContext.guest_r9 = cpu->gpr[9];
+    runtime->NativeContext.guest_r11 = cpu->gpr[11];
+    runtime->NativeContext.owner_id = runtime->NativeGuestStack.owner_id;
+    runtime->NativeContext.generation = runtime->NativeGuestStack.generation;
+    lwk_native_frame_stack_init(&runtime->NativeFrames,
+                                runtime->NativeGuestStack.owner_id);
+    if (lwk_native_frame_push(
+            &runtime->NativeFrames, runtime->NativeGuestStack.generation,
+            LWK_RESUME_EXTERNAL_HOST, LWK_CONT_DRIVER_RETURN,
+            (uintptr_t)lwk_driver_return_continuation, initial_rsp, 0,
+            runtime->NativeReturnGate.guest_base, &g_native_frame) != LWK_FRAME_OK) {
+        lwk_host_signal_stack_uninstall(&runtime->NativeSignalStack);
+        lwk_guest_return_gate_destroy(&runtime->NativeReturnGate);
+        lwk_guest_stack_destroy(&runtime->NativeGuestStack);
+        return STATUS_UNSUCCESSFUL;
+    }
+    g_native_context = &runtime->NativeContext;
+    g_native_gate = &runtime->NativeReturnGate;
+    g_native_frames = &runtime->NativeFrames;
+    runtime->NativeEntryActive = 1;
+    lwk_execution_transition(
+        LWK_DOMAIN_BOOTSTRAP, LWK_DOMAIN_GUEST_NATIVE,
+        runtime->NativeContext.expected_return_gate, 0, 0, initial_rsp,
+        runtime->NativeContext.owner_id, runtime->NativeContext.generation,
+        LWK_TRANSITION_DRIVER_ENTRY);
+    (void)lwk_observe_guest_rsp(
+        LWK_DOMAIN_GUEST_NATIVE, (uint64_t)(uintptr_t)entry, 0, initial_rsp,
+        runtime->NativeContext.owner_id, runtime->NativeContext.generation,
+        "DriverEntry");
+    lwk_enter_guest_native(&runtime->NativeContext,
+                           (LWK_NATIVE_ENTRY)(uintptr_t)entry,
+                           initial_rsp, 0, 0);
+    g_native_frame->saved_host_rsp = runtime->NativeContext.host_rsp;
+    if (lwk_native_frame_begin_resume(
+            &runtime->NativeFrames, runtime->NativeContext.owner_id,
+            runtime->NativeContext.generation, LWK_RESUME_EXTERNAL_HOST,
+            LWK_CONT_DRIVER_RETURN, (uintptr_t)lwk_driver_return_continuation,
+            runtime->NativeContext.host_rsp) != LWK_FRAME_OK ||
+        lwk_native_frame_pop(&runtime->NativeFrames, g_native_frame) != LWK_FRAME_OK)
+        abort();
+    lwk_execution_transition(
+        LWK_DOMAIN_GUEST_NATIVE, LWK_DOMAIN_HOST_RESUME,
+        runtime->NativeContext.expected_return_gate, 0, initial_rsp, 0,
+        runtime->NativeContext.owner_id, runtime->NativeContext.generation,
+        LWK_TRANSITION_RETURN_GATE);
+    runtime->NativeEntryActive = 0;
+    g_native_context = NULL;
+    g_native_gate = NULL;
+    g_native_frames = NULL;
+    g_native_frame = NULL;
+    sigaction(SIGILL, &old_action, NULL);
+    lwk_host_signal_stack_uninstall(&runtime->NativeSignalStack);
+    NTSTATUS result = (NTSTATUS)(uint32_t)runtime->NativeContext.return_status;
+    lwk_guest_return_gate_destroy(&runtime->NativeReturnGate);
+    lwk_guest_stack_destroy(&runtime->NativeGuestStack);
+    return result;
 }
 #endif
 
@@ -69,6 +242,25 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
     }
 
     memset(Runtime, 0, sizeof(*Runtime));
+    lwk_kernel_profile_reset();
+    const char* load_mode = getenv("LWK_LOAD_MODE");
+    if (load_mode && strcmp(load_mode, "ntloaddriver") == 0) {
+        lwk_kernel_profile_set_load_context(LWK_LOAD_MODE_NTLOADDRIVER,
+                                            LWK_ORACLE_NTLOADDRIVER,
+                                            "ntloaddriver");
+    } else if (load_mode && strcmp(load_mode, "boot") == 0) {
+        lwk_kernel_profile_set_load_context(LWK_LOAD_MODE_BOOT,
+                                            LWK_ORACLE_BOOT, "boot");
+    } else if (load_mode && strcmp(load_mode, "replay") == 0) {
+        lwk_kernel_profile_set_load_context(LWK_LOAD_MODE_REPLAY,
+                                            LWK_ORACLE_MODELED, "replay");
+    } else {
+        lwk_kernel_profile_set_load_context(LWK_LOAD_MODE_ANALYSIS,
+                                            LWK_ORACLE_MODELED, "analysis");
+    }
+    lwk_kernel_profile_get(&Runtime->KernelProfile);
+    lwk_driver_entry_stack_context_init(&Runtime->EntryStackContext);
+    Runtime->EntryCpuContext.rflags_valid = 0;
 
     LOG_DEBUG("Loading driver: %s", DriverPath);
 
@@ -78,13 +270,29 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
         return STATUS_UNSUCCESSFUL;
     }
 
+    if (Runtime->Image.guest_entry_point < Runtime->Image.guest_base ||
+        lwk_kernel_profile_set_image_contract(
+            Runtime->Image.guest_entry_point - Runtime->Image.guest_base,
+            Runtime->Image.image_size) != 0) {
+        LOG_ERROR("invalid guest image entry contract");
+        return STATUS_UNSUCCESSFUL;
+    }
+    lwk_kernel_profile_set_entry_tf(
+        0, Runtime->KernelProfile.load_mode == LWK_LOAD_MODE_NTLOADDRIVER
+               ? LWK_ORACLE_NTLOADDRIVER : LWK_ORACLE_MODELED);
+    lwk_kernel_profile_set_driver_flags(
+        0x2, Runtime->KernelProfile.load_mode == LWK_LOAD_MODE_NTLOADDRIVER
+                 ? LWK_ORACLE_NTLOADDRIVER : LWK_ORACLE_MODELED);
+    lwk_kernel_profile_get(&Runtime->KernelProfile);
+
     LOG_DEBUG("Image loaded at %p, entry %p, size %zu",
               Runtime->Image.base_address,
               Runtime->Image.entry_point,
               Runtime->Image.image_size);
 
-    lwk_state_watch_set_image((uintptr_t)Runtime->Image.base_address,
-                              (uintptr_t)Runtime->Image.base_address + Runtime->Image.image_size);
+    if (lwk_state_watch_set_image)
+        lwk_state_watch_set_image((uintptr_t)Runtime->Image.base_address,
+                                  (uintptr_t)Runtime->Image.base_address + Runtime->Image.image_size);
 
     if (pe_apply_relocations(&Runtime->Image) != 0) {
         LOG_ERROR("pe_apply_relocations failed");
@@ -107,28 +315,86 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
     }
     if (log_dev_enabled()) import_audit_print(&delay_report);
 
+    const char* module_name = strrchr(DriverPath, '/');
+    if (!module_name) module_name = strrchr(DriverPath, '\\');
+    module_name = module_name ? module_name + 1 : DriverPath;
+    if (lwk_guest_module_register_image(module_name, &Runtime->Image) != 0) {
+        LOG_ERROR("failed to register guest module: %s", module_name);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    const char* execution_context = getenv("LWK_KERNEL_EXECUTION_CONTEXT");
+    if (execution_context && atoi(execution_context) != 0) {
+        lwk_kernel_profile_get(&Runtime->KernelProfile);
+        if (lwk_kernel_execution_context_build(&Runtime->KernelProfile,
+                                                &Runtime->KernelExecutionContext) != 0 ||
+            !NT_SUCCESS(lwk_kernel_execution_context_materialize(
+                &Runtime->KernelExecutionContext)) ||
+            !NT_SUCCESS(lwk_kernel_execution_context_activate(
+                &Runtime->KernelExecutionContext))) {
+            LOG_ERROR("failed to activate coherent kernel execution context");
+            return STATUS_UNSUCCESSFUL;
+        }
+    }
+
     if (!report.SafeToCallDriverEntry) {
         LOG_ERROR("Refusing to call DriverEntry: %d unresolved, %d blockers, %d safety traps",
                   report.Unresolved, report.Blockers, report.SafetyTraps);
         return STATUS_NOT_IMPLEMENTED;
     }
 
-    dispatch_initialize(&Runtime->DriverObject);
+    int kernel_objects = 0;
+    const char* kernel_objects_env = getenv("LWK_DRIVER_ENTRY_KERNEL_OBJECTS");
+    if (kernel_objects_env && atoi(kernel_objects_env) != 0) kernel_objects = 1;
 
-    Runtime->DriverObject.DriverStart = Runtime->Image.base_address;
-    Runtime->DriverObject.DriverSize = (ULONG)Runtime->Image.image_size;
+    dispatch_initialize_loader_profile(&Runtime->DriverObject, &Runtime->Image);
+    Runtime->DriverObjectHost = &Runtime->DriverObject;
+    Runtime->DriverObjectGuest = (uint64_t)(uintptr_t)&Runtime->DriverObject;
 
-    static wchar_t registry_path_buf[] =
-        L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\CompatRuntime";
-
+    WCHAR registry_path_buf[128];
+    const char registry_path_ascii[] =
+        "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\CompatRuntime";
+    lwk_utf16_from_ascii(registry_path_buf, sizeof(registry_path_buf) / sizeof(registry_path_buf[0]),
+                         registry_path_ascii);
     UNICODE_STRING registry_path = {
-        .Length = sizeof(registry_path_buf) - sizeof(wchar_t),
-        .MaximumLength = sizeof(registry_path_buf),
+        .Length = (USHORT)(lwk_utf16_len(registry_path_buf) * sizeof(WCHAR)),
+        .MaximumLength = (USHORT)(lwk_utf16_len(registry_path_buf) * sizeof(WCHAR)),
         .Buffer = registry_path_buf
     };
 
-    PDRIVER_INITIALIZE driver_entry =
-        (PDRIVER_INITIALIZE)Runtime->Image.entry_point;
+    PDRIVER_OBJECT entry_driver = &Runtime->DriverObject;
+    PUNICODE_STRING entry_registry = &registry_path;
+    if (kernel_objects) {
+        if (lwk_guest_kernel_alloc(sizeof(DRIVER_OBJECT), 0x10,
+                                   "DriverEntry.DriverObject",
+                                   &Runtime->DriverObjectObject) != 0 ||
+            lwk_driver_entry_build_registry_path(&Runtime->RegistryPathObject) != 0) {
+            lwk_driver_entry_free_object(&Runtime->DriverObjectObject);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        LWK_MODULE guest_module;
+        if (lwk_driver_entry_build_guest_objects(module_name,
+                                                  &Runtime->DriverEntryObjects) != 0 ||
+            lwk_guest_module_find(module_name, &guest_module) != 0) {
+            lwk_driver_entry_free_object(&Runtime->DriverObjectObject);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        Runtime->DriverObjectHost = (PDRIVER_OBJECT)Runtime->DriverObjectObject.host_ptr;
+        Runtime->DriverObjectGuest = Runtime->DriverObjectObject.guest_va;
+        dispatch_initialize_guest_loader_profile(Runtime->DriverObjectHost,
+                                                 &Runtime->Image, &guest_module,
+                                                 &Runtime->DriverEntryObjects);
+        Runtime->RegistryPathGuest = Runtime->RegistryPathObject.guest_descriptor;
+        entry_driver = (PDRIVER_OBJECT)(uintptr_t)Runtime->DriverObjectGuest;
+        entry_registry = (PUNICODE_STRING)(uintptr_t)Runtime->RegistryPathGuest;
+    }
+
+    PDRIVER_INITIALIZE driver_entry = NULL;
+    /* The PE loader stores the entry point as an object pointer because the
+     * image structure also represents data-only images. Copy the
+     * implementation-defined pointer representation without an invalid C
+     * function/object pointer cast. */
+    memcpy(&driver_entry, &Runtime->Image.entry_point, sizeof(driver_entry));
 
     // Must be initialized before executing any driver code: vgk reads KUSER_SHARED_DATA early.
     int kuser_rc = lwk_kuser_shared_data_init();
@@ -148,25 +414,12 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
     int watch_enabled = 0;
     int no_libc_during_driverentry = 0;
     int skip_driverentry = 0;
-    uint64_t entry_r8 = (uintptr_t)&Runtime->DriverObject;
-    uint64_t entry_r9 = 0;
-    uint64_t entry_rax = 0;
-    uint64_t entry_r11 = 0;
     {
         const char* no_libc = getenv("LWK_NO_LIBC_DURING_DRIVERENTRY");
         no_libc_during_driverentry = (no_libc && no_libc[0] && atoi(no_libc));
 
         const char* skip = getenv("LWK_SKIP_DRIVERENTRY");
         skip_driverentry = (skip && skip[0] && atoi(skip));
-
-        const char* e8 = getenv("LWK_ENTRY_R8");
-        const char* e9 = getenv("LWK_ENTRY_R9");
-        const char* eax = getenv("LWK_ENTRY_RAX");
-        const char* e11 = getenv("LWK_ENTRY_R11");
-        if (e8 && e8[0]) entry_r8 = strtoull(e8, NULL, 0);
-        if (e9 && e9[0]) entry_r9 = strtoull(e9, NULL, 0);
-        if (eax && eax[0]) entry_rax = strtoull(eax, NULL, 0);
-        if (e11 && e11[0]) entry_r11 = strtoull(e11, NULL, 0);
 
         const char* ws = getenv("LWK_WATCH_STATUS");
         if (ws && ws[0]) {
@@ -224,14 +477,13 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
     (void)watch_enabled;
     driverentry_thread_args_t args = {
         .Entry = driver_entry,
-        .DriverObject = &Runtime->DriverObject,
-        .RegistryPath = &registry_path,
+        .DriverObject = entry_driver,
+        .RegistryPath = entry_registry,
         .SkipDriverEntry = skip_driverentry,
         .NoLibcDuringDriverEntry = no_libc_during_driverentry,
-        .EntryR8 = entry_r8,
-        .EntryR9 = entry_r9,
-        .EntryRax = entry_rax,
-        .EntryR11 = entry_r11,
+        .Cpu = Runtime->EntryCpuContext,
+        .ExecutionContext = (execution_context && atoi(execution_context) != 0)
+            ? &Runtime->KernelExecutionContext : NULL,
         .Result = 0,
     };
 
@@ -257,7 +509,22 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
     lwk_windows_status_watch_set_bypass_slot_d8(0);
     result = args.Result;
 #else
-    NTSTATUS result = driver_entry(&Runtime->DriverObject, &registry_path);
+    if (execution_context && atoi(execution_context) != 0)
+        lwk_kernel_execution_context_activate(&Runtime->KernelExecutionContext);
+    else
+        lwk_bind_driver_entry_thread_profile(PASSIVE_LEVEL, 0, KernelMode,
+                                             0, 0, 0, 0, 0);
+    lwk_current_thread_context()->system_thread = 1;
+    const char* native_entry = getenv("LWK_NATIVE_ENTRY");
+    int use_native_entry = native_entry && atoi(native_entry) != 0;
+    NTSTATUS result;
+    if (use_native_entry) {
+        result = native_driver_entry_call(Runtime, driver_entry, entry_driver,
+                                           entry_registry, &Runtime->EntryCpuContext);
+    } else {
+        result = driver_entry(entry_driver, entry_registry);
+    }
+    runtime_reset_thread_environment();
 #endif
 
     if (!NT_SUCCESS(result)) {
@@ -273,22 +540,31 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
         return result;
     }
 
-    if (!Runtime->DriverObject.DeviceObject) {
+    PDRIVER_OBJECT driver_host = Runtime->DriverObjectHost;
+    if (!driver_host || !driver_host->DeviceObject) {
         LOG_ERROR("Driver did not create a DeviceObject");
         return STATUS_UNSUCCESSFUL;
     }
 
-    if (!Runtime->DriverObject.MajorFunction[IRP_MJ_DEVICE_CONTROL]) {
+    if (!driver_host->MajorFunction[IRP_MJ_DEVICE_CONTROL]) {
         LOG_ERROR("Driver did not register IRP_MJ_DEVICE_CONTROL handler");
         return STATUS_UNSUCCESSFUL;
     }
 
-    Runtime->DeviceObject = Runtime->DriverObject.DeviceObject;
+    Runtime->DeviceObject = driver_host->DeviceObject;
+    if (kernel_objects && Runtime->DeviceObject) {
+        Runtime->DeviceObjectGuest = (uint64_t)(uintptr_t)Runtime->DeviceObject;
+        guest_ptr_result_t device_translation = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)Runtime->DeviceObject,
+            sizeof(DEVICE_OBJECT), GUEST_ACCESS_STRUCT);
+        if (device_translation.host_ptr)
+            Runtime->DeviceObject = (PDEVICE_OBJECT)device_translation.host_ptr;
+    }
     Runtime->Loaded = 1;
 
     LOG_DEBUG("Driver loaded: DeviceObject=%p, DEVICE_CONTROL handler=%p",
-             Runtime->DeviceObject,
-             Runtime->DriverObject.MajorFunction[IRP_MJ_DEVICE_CONTROL]);
+              Runtime->DeviceObject,
+              driver_host->MajorFunction[IRP_MJ_DEVICE_CONTROL]);
 
     return STATUS_SUCCESS;
 }
@@ -329,9 +605,14 @@ NTSTATUS driver_runtime_device_io_control(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    PDRIVER_OBJECT driver_host = Runtime->DriverObjectHost
+        ? Runtime->DriverObjectHost : &Runtime->DriverObject;
+    PDEVICE_OBJECT dispatch_device = Runtime->DeviceObjectGuest
+        ? (PDEVICE_OBJECT)(uintptr_t)Runtime->DeviceObjectGuest
+        : Runtime->DeviceObject;
     NTSTATUS dispatch_status = dispatch_irp(
-        &Runtime->DriverObject,
-        Runtime->DeviceObject,
+        driver_host,
+        dispatch_device,
         IRP_MJ_DEVICE_CONTROL,
         irp
     );
@@ -359,12 +640,17 @@ void driver_runtime_unload(DRIVER_RUNTIME* Runtime) {
 
     LOG_INFO("Unloading driver %p", Runtime->Image.base_address);
 
-    if (Runtime->DriverObject.DriverUnload) {
-        Runtime->DriverObject.DriverUnload(&Runtime->DriverObject);
+    PDRIVER_OBJECT driver_host = Runtime->DriverObjectHost
+        ? Runtime->DriverObjectHost : &Runtime->DriverObject;
+    if (driver_host->DriverUnload) {
+        driver_host->DriverUnload(Runtime->DriverObjectGuest
+                                  ? (PDRIVER_OBJECT)(uintptr_t)Runtime->DriverObjectGuest
+                                  : driver_host);
     }
 
     Runtime->Loaded = 0;
     Runtime->DeviceObject = NULL;
+    lwk_driver_entry_free_guest_objects(&Runtime->DriverEntryObjects);
 }
 
 void driver_runtime_print_info(DRIVER_RUNTIME* Runtime) {
@@ -381,7 +667,8 @@ void driver_runtime_print_info(DRIVER_RUNTIME* Runtime) {
     LOG_INFO("  DeviceObject: %p", Runtime->DeviceObject);
 
     if (Runtime->Loaded) {
-        dispatch_print_table(&Runtime->DriverObject);
+        dispatch_print_table(Runtime->DriverObjectHost
+                             ? Runtime->DriverObjectHost : &Runtime->DriverObject);
         device_print_all();
     }
 }

@@ -1,4 +1,3 @@
-#define _GNU_SOURCE
 #include "pe/pe_loader.h"
 #include "pe/pe_format.h"
 #include "pe/import_audit.h"

@@ -19,6 +19,7 @@
 #define IMAGE_SCN_MEM_EXECUTE 0x20000000u
 #define IMAGE_SCN_MEM_READ    0x40000000u
 #define IMAGE_SCN_MEM_WRITE   0x80000000u
+#define IMAGE_LOAD_CONFIG_SECURITY_COOKIE_OFFSET 0x58u
 
 static int map_pe_sections(FILE* file, void* base) {
     DOS_HEADER* mdos = (DOS_HEADER*)base;
@@ -42,10 +43,54 @@ static int map_pe_sections(FILE* file, void* base) {
     return 0;
 }
 
-static void patch_security_cookie(void* base) {
-    uint64_t* cookie = (uint64_t*)((uint8_t*)base + 0x3000);
-    if (*cookie == 0 || *cookie == 0x2b992ddfa232)
-        *cookie = 0x123456789ABCDEF0;
+static void patch_security_cookie(void* base, const NT_HEADERS64* nt,
+                                  const SECTION_HEADER* sections) {
+    const IMAGE_DATA_DIRECTORY* directory =
+        &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG];
+    if (!directory->VirtualAddress ||
+        directory->Size < IMAGE_LOAD_CONFIG_SECURITY_COOKIE_OFFSET + sizeof(uint64_t) ||
+        directory->VirtualAddress > nt->OptionalHeader.SizeOfImage ||
+        directory->Size > nt->OptionalHeader.SizeOfImage - directory->VirtualAddress) {
+        LOG_DEBUG("PE has no usable Load Config SecurityCookie directory");
+        return;
+    }
+
+    const uint8_t* load_config = (const uint8_t*)base + directory->VirtualAddress;
+    uint64_t cookie_va = 0;
+    memcpy(&cookie_va, load_config + IMAGE_LOAD_CONFIG_SECURITY_COOKIE_OFFSET,
+           sizeof(cookie_va));
+    uint64_t image_base = nt->OptionalHeader.ImageBase;
+    if (cookie_va < image_base ||
+        cookie_va - image_base >= nt->OptionalHeader.SizeOfImage ||
+        cookie_va - image_base > UINT32_MAX) {
+        LOG_WARN("PE Load Config SecurityCookie VA is outside the image: 0x%llX",
+                 (unsigned long long)cookie_va);
+        return;
+    }
+
+    uint32_t cookie_rva = (uint32_t)(cookie_va - image_base);
+    const SECTION_HEADER* cookie_section = NULL;
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        const SECTION_HEADER* section = &sections[i];
+        size_t section_size = section->VirtualSize;
+        if (section_size < section->SizeOfRawData)
+            section_size = section->SizeOfRawData;
+        if (cookie_rva >= section->VirtualAddress &&
+            (size_t)(cookie_rva - section->VirtualAddress) + sizeof(uint64_t) <= section_size) {
+            cookie_section = section;
+            break;
+        }
+    }
+    if (!cookie_section ||
+        !(cookie_section->Characteristics & IMAGE_SCN_MEM_WRITE)) {
+        LOG_WARN("PE SecurityCookie RVA 0x%X is not in writable image data",
+                 cookie_rva);
+        return;
+    }
+
+    uint64_t* cookie = (uint64_t*)((uint8_t*)base + cookie_rva);
+    LOG_INFO("[SECURITY_COOKIE] rva=0x%X value=0x%016llX section=%.8s",
+             cookie_rva, (unsigned long long)*cookie, cookie_section->Name);
 }
 
 static uint32_t section_permissions(uint32_t characteristics) {
@@ -71,12 +116,20 @@ static void register_guest_image(const PE_IMAGE* image, const NT_HEADERS64* nt,
         if (size < sections[i].SizeOfRawData) size = sections[i].SizeOfRawData;
         if (!size) continue;
         LwkRegionClass kind =
-            (sections[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)
+            (image->executable && (sections[i].Characteristics & IMAGE_SCN_MEM_EXECUTE))
                 ? LWK_REGION_IMAGE_CODE : LWK_REGION_IMAGE_DATA;
+        uint32_t permissions = section_permissions(sections[i].Characteristics);
+        if (!image->executable) {
+            permissions &= ~LWK_REGION_PERM_EXEC;
+            /* Guest-backed NT data is a modeled writable kernel state surface;
+             * keep code non-executable but allow state writes through it. */
+            permissions |= LWK_REGION_PERM_WRITE;
+        }
+        if (!permissions) permissions = LWK_REGION_PERM_READ;
         if (lwk_address_space_register(
                 image->guest_base + sections[i].VirtualAddress,
                 (uint8_t*)image->host_backing + sections[i].VirtualAddress,
-                size, section_permissions(sections[i].Characteristics), kind,
+                size, permissions, kind,
                 0, &generation) != 0) {
             LOG_WARN("guest IMAGE region overlap at RVA 0x%X",
                      sections[i].VirtualAddress);
@@ -150,13 +203,15 @@ static PE_IMAGE pe_load_internal(const char* file_path,
     }
 #endif
 
-    if (!executable_alias && !force_divergent_base) {
+    /* A guest-backed image must never claim its preferred host VA: that VA
+     * may already be occupied by another loaded image. */
+    if (!has_guest_base && !executable_alias && !force_divergent_base) {
         base = lwk_vm_map((void*)(uintptr_t)preferred_base, img_size,
                           LWK_VM_PROT_RWX,
                           LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_FIXED_NOREPLACE);
     }
 
-    if (!executable_alias && !base && !force_divergent_base) {
+    if (!has_guest_base && !executable_alias && !base && !force_divergent_base) {
         base = lwk_vm_map((void*)(uintptr_t)preferred_base, img_size,
                           LWK_VM_PROT_RWX,
                           LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_FIXED);
@@ -236,8 +291,11 @@ static PE_IMAGE pe_load_internal(const char* file_path,
             image.guest_base = (uintptr_t)strtoull(profile_base, NULL, 0);
     }
     image.image_size = img_size;
+    image.executable = has_guest_base ? 0 : 1;
     image.entry_point = (uint8_t*)image.executable_base +
-                        mnt->OptionalHeader.AddressOfEntryPoint;
+                         mnt->OptionalHeader.AddressOfEntryPoint;
+    image.guest_entry_point = image.guest_base +
+                              mnt->OptionalHeader.AddressOfEntryPoint;
 
     SECTION_HEADER* loaded_sections = (SECTION_HEADER*)
         ((uint8_t*)mnt + sizeof(uint32_t) + sizeof(FILE_HEADER) +
@@ -248,7 +306,9 @@ static PE_IMAGE pe_load_internal(const char* file_path,
     g_bp_image_base = (uintptr_t)image.executable_base;
     g_bp_image_end  = (uintptr_t)image.executable_base + img_size;
 
-    patch_security_cookie(base);
+    /* Kernel image backing must remain byte-faithful to the supplied PE. */
+    if (!has_guest_base)
+        patch_security_cookie(base, mnt, loaded_sections);
 
     LOG_INFO("PE load complete. Entry: %p fixed_base=%d", image.entry_point, image.fixed_base);
     fclose(file);
@@ -265,8 +325,7 @@ PE_IMAGE pe_load_at_guest_base(const char* file_path, uint64_t guest_base) {
 
 // Deprecated thin wrapper — kept for compatibility
 PE_IMAGE pe_load_fixed(const char* file_path, uintptr_t target_base) {
-    (void)target_base; // pe_load now tries preferred base automatically
-    return pe_load(file_path);
+    return pe_load_at_guest_base(file_path, target_base);
 }
 
 int pe_map_sections(PE_IMAGE* image, const void* buffer) {

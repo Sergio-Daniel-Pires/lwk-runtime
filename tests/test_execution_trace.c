@@ -3,6 +3,7 @@
 int main(void) { return 0; }
 #else
 #include "pe/pe_loader.h"
+#include "nt/utf16.h"
 #include "pe/pe_format.h"
 #include "driver/log.h"
 #include <stdio.h>
@@ -98,7 +99,8 @@ int main() {
         
         // Call DriverEntry
         typedef int (*DriverEntry_t)(void* DriverObject, void* RegistryPath);
-        DriverEntry_t driver_entry = (DriverEntry_t)img.entry_point;
+        DriverEntry_t driver_entry;
+        memcpy(&driver_entry, &img.entry_point, sizeof(driver_entry));
         
         // Minimal minimal modeled structures
         typedef struct {
@@ -109,13 +111,15 @@ int main() {
         typedef struct {
             unsigned short Length;
             unsigned short MaximumLength;
-            wchar_t* Buffer;
+            uint16_t* Buffer;
         } RUNTIME_UNICODE_STRING;
         
-        static wchar_t registry_path[] = L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\TestDriver";
+        static uint16_t registry_path[128];
+        lwk_utf16_from_ascii(registry_path, 128,
+                             "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\TestDriver");
         RUNTIME_UNICODE_STRING runtime_registry_path = {
-            .Length = sizeof(registry_path) - sizeof(wchar_t),
-            .MaximumLength = sizeof(registry_path),
+            .Length = (unsigned short)(lwk_utf16_len(registry_path) * sizeof(uint16_t)),
+            .MaximumLength = (unsigned short)(lwk_utf16_len(registry_path) * sizeof(uint16_t)),
             .Buffer = registry_path
         };
         

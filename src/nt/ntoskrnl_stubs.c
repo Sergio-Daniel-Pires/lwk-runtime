@@ -10,12 +10,14 @@
 #include "driver/irp.h"
 #include "driver/mdl.h"
 #include "nt/runtime_event_trace.h"
+#include "nt/runtime_trace.h"
 #include "driver/log.h"
 #include "nt/guest_module_registry.h"
 #include "nt/guest_ptr.h"
 #include "nt/sync_stubs.h"
 #include "nt/thread_environment.h"
 #include "nt/trap_stubs.h"
+#include "driver/driver_entry_env.h"
 
 extern void lwk_test_rtlpc_milestone(uint64_t pc, uint64_t result)
     __attribute__((weak));
@@ -85,22 +87,40 @@ KIRQL KeGetCurrentIrql(void) {
 __attribute__((ms_abi))
 int IoCreateDevice(
     void* DriverObject,      // IN: Driver object
-    unsigned long DeviceExtensionSize, // IN: Size of device extension
+    ULONG DeviceExtensionSize, // IN: Size of device extension
     void* DeviceName,        // IN: Optional device name
-    unsigned long DeviceType, // IN: Device type
-    unsigned long DeviceCharacteristics, // IN: Device characteristics
+    ULONG DeviceType, // IN: Device type
+    ULONG DeviceCharacteristics, // IN: Device characteristics
     int Exclusive,           // IN: Exclusive device
     void** DeviceObject      // OUT: Created device object
 ) {
-    if (log_dev_enabled()) printf("[IoCreateDevice] Creating device object (Type: 0x%lx, Char: 0x%lx)\n",
+    (void)DeviceName;
+    (void)Exclusive;
+    if (log_dev_enabled()) printf("[IoCreateDevice] Creating device object (Type: 0x%X, Char: 0x%X)\n",
            DeviceType, DeviceCharacteristics);
     runtime_trace_event("IoCreateDevice",
         (uintptr_t)DriverObject, DeviceType, DeviceCharacteristics,
         (uintptr_t)DeviceObject, 0, 0, NULL);
 
-    // Create the device object using our device management system
-    PDEVICE_OBJECT device = device_create((PDRIVER_OBJECT)DriverObject, DeviceExtensionSize);
-    if (!device) {
+    PDRIVER_OBJECT driver_host = (PDRIVER_OBJECT)DriverObject;
+    guest_ptr_result_t driver_translation = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)DriverObject, sizeof(DRIVER_OBJECT),
+        GUEST_ACCESS_STRUCT);
+    if (driver_translation.host_ptr)
+        driver_host = (PDRIVER_OBJECT)driver_translation.host_ptr;
+
+    // Stubs operate on host backing, never on the guest identity.
+    PDEVICE_OBJECT device = NULL;
+    uint64_t guest_device = 0;
+    int guest_driver = driver_translation.host_ptr &&
+                       (uint64_t)(uintptr_t)DriverObject !=
+                       (uint64_t)(uintptr_t)driver_host;
+    NTSTATUS create_status = guest_driver
+        ? device_create_guest(driver_host, (uint64_t)(uintptr_t)DriverObject,
+                              DeviceExtensionSize, &device, &guest_device)
+        : (device = device_create(driver_host, DeviceExtensionSize),
+           device ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES);
+    if (!device || !NT_SUCCESS(create_status)) {
         runtime_trace_event("IoCreateDevice", 0,0,0,0, 0, STATUS_INSUFFICIENT_RESOURCES, "FAIL: no memory");
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -108,21 +128,38 @@ int IoCreateDevice(
     // Set device type and characteristics
     device->Flags = 0;
     device->Characteristics = DeviceCharacteristics;
+    if (guest_device) {
+        guest_ptr_result_t guest_device_translation = runtime_guest_to_host(
+            guest_device, sizeof(DEVICE_OBJECT), GUEST_ACCESS_WRITE);
+        void* guest_extension = NULL;
+        if (guest_device_translation.host_ptr)
+            guest_extension = ((PDEVICE_OBJECT)guest_device_translation.host_ptr)->DeviceExtension;
+        if (guest_device_translation.host_ptr)
+            memcpy(guest_device_translation.host_ptr, device, sizeof(DEVICE_OBJECT));
+        if (guest_device_translation.host_ptr) {
+            PDEVICE_OBJECT guest_view = (PDEVICE_OBJECT)guest_device_translation.host_ptr;
+            guest_view->DriverObject = DriverObject;
+            guest_view->DeviceExtension = guest_extension;
+        }
+    }
 
     // Attach device to driver
-    NTSTATUS status = device_attach_to_driver((PDRIVER_OBJECT)DriverObject, device);
+    NTSTATUS status = device_attach_to_driver(driver_host, device);
     if (!NT_SUCCESS(status)) {
         device_destroy(device);
         return status;
     }
+    if (guest_driver) driver_host->DeviceObject = (PDEVICE_OBJECT)(uintptr_t)guest_device;
 
     // Set output parameter
     if (DeviceObject) {
-        *DeviceObject = device;
+        *DeviceObject = (guest_device != 0) ? (void*)(uintptr_t)guest_device
+            : (runtime_host_to_guest(device, &guest_device)
+            ? (void*)(uintptr_t)guest_device : device);
     }
 
     if (log_dev_enabled()) printf("[IoCreateDevice] Device created at %p (Extension: %p)\n",
-           device, device->DeviceExtension);
+           (void*)device, device->DeviceExtension);
 
     return STATUS_SUCCESS;
 }
@@ -134,6 +171,8 @@ int IoCreateSymbolicLink(
     void* SymbolicLinkName,  // IN: Symbolic link name
     void* DeviceName         // IN: Device name
 ) {
+    (void)SymbolicLinkName;
+    (void)DeviceName;
     if (log_dev_enabled()) printf("[IoCreateSymbolicLink] Creating modeled symbolic link\n");
     return 0; // STATUS_SUCCESS
 }
@@ -163,7 +202,17 @@ int IoDeleteDevice(void* DeviceObject) {
 
     // Use device management system to properly destroy the device
     if (DeviceObject) {
-        device_destroy((PDEVICE_OBJECT)DeviceObject);
+        guest_ptr_result_t translation = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)DeviceObject, sizeof(DEVICE_OBJECT),
+            GUEST_ACCESS_STRUCT);
+        PDEVICE_OBJECT host_device = translation.host_ptr
+            ? (PDEVICE_OBJECT)translation.host_ptr : (PDEVICE_OBJECT)DeviceObject;
+        uint64_t guest_device = (uint64_t)(uintptr_t)DeviceObject;
+        if (runtime_guest_to_host(guest_device, sizeof(DEVICE_OBJECT),
+                                  GUEST_ACCESS_STRUCT).host_ptr)
+            device_destroy_guest(host_device, guest_device);
+        else
+            device_destroy(host_device);
     }
 
     return 0; // STATUS_SUCCESS
@@ -173,6 +222,7 @@ int IoDeleteDevice(void* DeviceObject) {
 // Returns STATUS_SUCCESS (0)
 __attribute__((ms_abi))
 int IoDeleteSymbolicLink(void* SymbolicLinkName) {
+    (void)SymbolicLinkName;
     if (log_dev_enabled()) printf("[IoDeleteSymbolicLink] Deleting modeled symbolic link\n");
     return 0; // STATUS_SUCCESS
 }
@@ -207,6 +257,9 @@ void* IoAllocateMdl(
     int ChargeQuota,         // IN: Charge quota flag
     void* Irp                // IN: Optional IRP
 ) {
+    (void)SecondaryBuffer;
+    (void)ChargeQuota;
+    (void)Irp;
     void* mdl = malloc(RUNTIME_MDL_SIZE);
     if (!mdl) return NULL;
 
@@ -255,6 +308,12 @@ void* MmMapLockedPagesSpecifyCache(
     unsigned long BugCheckOnFailure, // IN: Bug check on failure
     unsigned long Priority   // IN: Priority
 ) {
+    (void)AccessMode;
+    (void)MemoryType;
+    (void)CacheType;
+    (void)RequestedAddress;
+    (void)BugCheckOnFailure;
+    (void)Priority;
     if (Mdl) {
         void* va = mdl_runtime_get_mapped_system_va(Mdl);
         ULONG byte_count = mdl_runtime_get_byte_count(Mdl);
@@ -349,13 +408,14 @@ int __C_specific_handler(void* ExceptionRecord, void* EstablisherFrame,
 }
 #endif
 
-__attribute__((ms_abi))
+__attribute__((ms_abi, force_align_arg_pointer))
 void* RtlPcToFileHeader(void* PcValue, void** BaseOfImage) {
+    runtime_trace_stub_call("RtlPcToFileHeader");
     uintptr_t rsp = 0;
     __asm__ volatile ("mov %%rsp, %0" : "=r"(rsp));
     fprintf(stderr,
             "[RTLPC_STUB_ENTRY] pc=%p base_out=%p rsp=0x%016" PRIXPTR
-            " return=%p\n", PcValue, BaseOfImage, rsp,
+            " return=%p\n", PcValue, (void*)BaseOfImage, rsp,
             __builtin_return_address(0));
     uint64_t pc = (uint64_t)(uintptr_t)PcValue;
     uint64_t base = lwk_guest_module_find_base(pc);

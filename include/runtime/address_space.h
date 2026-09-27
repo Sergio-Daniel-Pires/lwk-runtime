@@ -24,6 +24,7 @@ typedef enum {
     LWK_REGION_OBJECT,
     LWK_REGION_STACK,
     LWK_REGION_BUFFER,
+    LWK_REGION_RETURN_GATE,
     LWK_REGION_UNKNOWN,
 } LwkRegionClass;
 
@@ -96,6 +97,7 @@ int lwk_address_space_register(uint64_t guest_base, void* host_base, size_t size
                                uint32_t permissions, LwkRegionClass region_class,
                                uint64_t owner_id, uint64_t* generation_out);
 int lwk_address_space_unregister(uint64_t guest_base);
+int lwk_address_space_check_invariants(const char* phase);
 size_t lwk_address_space_region_count(void);
 const LwkGuestRegion* lwk_address_space_region_at(size_t index);
 const LwkGuestRegion* lwk_address_space_lookup_guest(uint64_t guest_address);

@@ -124,10 +124,9 @@ guest_ptr_result_t runtime_guest_to_host(
         return r;
     }
 
-    if (lwk_address_mode_is_hybrid() || lwk_address_mode_is_strict() ||
-        lwk_address_mode_is_windows_profile()) {
-        const LwkGuestRegion* mapped =
-            lwk_address_space_lookup_guest(guest_ptr);
+    const LwkGuestRegion* mapped = lwk_address_space_lookup_guest(guest_ptr);
+    if (mapped && (lwk_address_mode_is_hybrid() || lwk_address_mode_is_strict() ||
+        lwk_address_mode_is_windows_profile() || mapped->region_class == LWK_REGION_OBJECT)) {
         if (mapped) {
             uint32_t permission =
                 (access == GUEST_ACCESS_WRITE) ? LWK_REGION_PERM_WRITE
@@ -254,6 +253,17 @@ guest_ptr_result_t runtime_guest_to_host(
         return r;
     }
     }
+}
+
+bool runtime_host_to_guest(const void* host, uint64_t* guest_out) {
+    const LwkGuestRegion* region;
+    uintptr_t address;
+    if (!host || !guest_out) return false;
+    region = lwk_address_space_lookup_host(host);
+    if (!region) return false;
+    address = (uintptr_t)host;
+    *guest_out = region->guest_base + (address - (uintptr_t)region->host_base);
+    return true;
 }
 
 lwk_probe_result_t runtime_probe_guest_read(

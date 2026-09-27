@@ -1,4 +1,3 @@
-#define _GNU_SOURCE
 #include "pe/pe_delay_import.h"
 #include "pe/pe_format.h"
 #include "pe/import_registry.h"
@@ -43,15 +42,8 @@ static uint32_t write_import_by_name(uint32_t rva, const char* name) {
     return rva + 2 + (uint32_t)name_len + 1;
 }
 
-static uint32_t write_zero_terminated(uint32_t rva) {
-    uint64_t* slot = (uint64_t*)(g_test_buffer + rva);
-    *slot = 0;
-    return rva + 8;
-}
-
 static void setup_delay_directory(uint32_t* out_dir_rva, uint32_t* out_dir_size) {
     uint32_t rva = 0x200;
-    uint32_t base = rva;
 
     // DLL name string
     uint32_t dll_name_rva = rva;

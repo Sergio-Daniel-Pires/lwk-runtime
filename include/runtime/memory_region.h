@@ -18,6 +18,7 @@ typedef enum {
     MEM_POOL,
     MEM_IMAGE,
     MEM_HOST,
+    MEM_KERNEL_OBJECT,
     MEM_UNKNOWN
 } lwk_mem_kind_t;
 

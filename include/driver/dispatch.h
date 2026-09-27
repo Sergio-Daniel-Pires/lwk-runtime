@@ -2,6 +2,9 @@
 #define DISPATCH_H
 
 #include "nt/ntdef.h"
+#include "nt/guest_module_registry.h"
+#include "driver/driver_entry_env.h"
+#include "pe/pe_loader.h"
 
 /**
  * @brief Initialize a driver object's dispatch table
@@ -9,6 +12,13 @@
  * @param DriverObject The driver object to initialize
  */
 void dispatch_initialize(PDRIVER_OBJECT DriverObject);
+void dispatch_initialize_table(PDRIVER_OBJECT DriverObject);
+void dispatch_initialize_loader_profile(PDRIVER_OBJECT DriverObject,
+                                         const PE_IMAGE* Image);
+void dispatch_initialize_guest_loader_profile(PDRIVER_OBJECT DriverObject,
+                                               const PE_IMAGE* Image,
+                                               const LWK_MODULE* Module,
+                                               const LWK_DRIVER_ENTRY_OBJECTS* Objects);
 
 /**
  * @brief Register a dispatch handler for a specific major function

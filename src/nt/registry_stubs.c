@@ -1,6 +1,8 @@
 #include "nt/registry_stubs.h"
 #include "driver/log.h"
 #include "nt/runtime_trace.h"
+#include "nt/guest_ptr.h"
+#include "nt/utf16.h"
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,10 +14,10 @@
 #endif
 
 typedef struct _LWK_OBJECT_ATTRIBUTES {
-    unsigned long Length;
+    ULONG Length;
     void* RootDirectory;
     PUNICODE_STRING ObjectName;
-    unsigned long Attributes;
+    ULONG Attributes;
     void* SecurityDescriptor;
     void* SecurityQualityOfService;
 } LWK_OBJECT_ATTRIBUTES;
@@ -28,51 +30,61 @@ typedef struct _LWK_REGISTRY_HANDLE_ENTRY {
 } LWK_REGISTRY_HANDLE_ENTRY;
 
 typedef struct _KEY_VALUE_PARTIAL_INFORMATION_LOCAL {
-    unsigned long TitleIndex;
-    unsigned long Type;
-    unsigned long DataLength;
+    ULONG TitleIndex;
+    ULONG Type;
+    ULONG DataLength;
     unsigned char Data[1];
 } KEY_VALUE_PARTIAL_INFORMATION_LOCAL;
 
 typedef struct _KEY_VALUE_FULL_INFORMATION_LOCAL {
-    unsigned long TitleIndex;
-    unsigned long Type;
-    unsigned long DataOffset;
-    unsigned long DataLength;
-    unsigned long NameLength;
-    wchar_t Name[1];
+    ULONG TitleIndex;
+    ULONG Type;
+    ULONG DataOffset;
+    ULONG DataLength;
+    ULONG NameLength;
+    WCHAR Name[1];
 } KEY_VALUE_FULL_INFORMATION_LOCAL;
 
 static LWK_REGISTRY_HANDLE_ENTRY g_registry_handles[32];
+#ifdef _WIN32
 static uint64_t g_next_registry_handle = 0x7000;
+#endif
 
-static size_t registry_wcslen(const wchar_t* s) {
+#ifdef _WIN32
+static size_t registry_host_wcslen(const wchar_t* s) {
     size_t n = 0;
     if (!s) return 0;
     while (s[n]) ++n;
     return n;
 }
+#endif
 
-static int registry_path_has_prefix(const uint16_t* s, const wchar_t* prefix) {
-    size_t i = 0;
-    if (!s || !prefix) return 0;
-    for (; prefix[i] != 0; ++i) {
-        if (s[i] == 0 || s[i] != (uint16_t)prefix[i]) return 0;
-    }
-    return 1;
+#ifdef _WIN32
+static int registry_path_has_prefix(const uint16_t* s, size_t chars,
+                                    const char* prefix) {
+    return lwk_utf16_has_ascii_prefix(s, chars, prefix);
 }
+#endif
 
+#ifdef _WIN32
 static int registry_dup_unicode_string(PUNICODE_STRING src, wchar_t* out, size_t out_cch) {
     if (!src || !src->Buffer || !out || out_cch == 0) return 0;
 
-    size_t chars = src->Length / sizeof(wchar_t);
+    uint64_t guest_buffer = (uint64_t)(uintptr_t)src->Buffer;
+    const WCHAR* utf16 = src->Buffer;
+    guest_ptr_result_t translated = runtime_guest_to_host(
+        guest_buffer, src->Length, GUEST_ACCESS_WSTRING);
+    if (translated.host_ptr) utf16 = (const WCHAR*)translated.host_ptr;
+    size_t chars = src->Length / sizeof(WCHAR);
     if (chars + 1 > out_cch) return 0;
 
-    memcpy(out, src->Buffer, chars * sizeof(wchar_t));
-    out[chars] = L'\0';
+    for (size_t i = 0; i < chars; ++i) out[i] = (wchar_t)utf16[i];
+    out[chars] = (wchar_t)0;
     return 1;
 }
+#endif
 
+#ifdef _WIN32
 static void registry_wide_to_ascii(char* dst, size_t dst_sz, const wchar_t* src) {
     if (!dst || dst_sz == 0) return;
     size_t i = 0;
@@ -86,6 +98,7 @@ static void registry_wide_to_ascii(char* dst, size_t dst_sz, const wchar_t* src)
     }
     dst[i] = '\0';
 }
+#endif
 
 static LWK_REGISTRY_HANDLE_ENTRY* registry_find_entry(uint64_t handle) {
     for (size_t i = 0; i < sizeof(g_registry_handles) / sizeof(g_registry_handles[0]); ++i) {
@@ -96,6 +109,7 @@ static LWK_REGISTRY_HANDLE_ENTRY* registry_find_entry(uint64_t handle) {
     return NULL;
 }
 
+#ifdef _WIN32
 static uint64_t registry_store_handle(void* native_handle, const char* debug_path) {
     for (size_t i = 0; i < sizeof(g_registry_handles) / sizeof(g_registry_handles[0]); ++i) {
         if (!g_registry_handles[i].InUse) {
@@ -113,14 +127,15 @@ static uint64_t registry_store_handle(void* native_handle, const char* debug_pat
     }
     return 0;
 }
+#endif
 
+#ifdef _WIN32
 static NTSTATUS registry_query_native(void* native_handle,
                                       const wchar_t* value_name,
                                       unsigned long info_class,
                                       void* info,
                                       unsigned long length,
                                       unsigned long* result_length) {
-#ifdef _WIN32
     DWORD type = 0;
     DWORD data_len = 0;
     LONG rc = RegQueryValueExW((HKEY)native_handle, value_name, NULL, &type, NULL, &data_len);
@@ -141,7 +156,7 @@ static NTSTATUS registry_query_native(void* native_handle,
 
     NTSTATUS status = STATUS_INVALID_INFO_CLASS;
     if (info_class == 1 || info_class == 4) {
-        size_t name_chars = value_name ? registry_wcslen(value_name) : 0;
+        size_t name_chars = value_name ? registry_host_wcslen(value_name) : 0;
         size_t name_bytes = name_chars * sizeof(wchar_t);
         size_t header = offsetof(KEY_VALUE_FULL_INFORMATION_LOCAL, Name);
         size_t data_offset = (header + name_bytes + sizeof(unsigned long) - 1) & ~(sizeof(unsigned long) - 1);
@@ -181,11 +196,8 @@ static NTSTATUS registry_query_native(void* native_handle,
 
     free(data);
     return status;
-#else
-    (void)native_handle; (void)value_name; (void)info_class; (void)info; (void)length; (void)result_length;
-    return STATUS_NOT_IMPLEMENTED;
-#endif
 }
+#endif
 
 NTSTATUS lwk_registry_handle_close(void* Handle) {
     LWK_REGISTRY_HANDLE_ENTRY* entry = registry_find_entry((uint64_t)(uintptr_t)Handle);
@@ -201,28 +213,45 @@ NTSTATUS lwk_registry_handle_close(void* Handle) {
 }
 
 __attribute__((ms_abi))
-NTSTATUS ZwOpenKey(void** KeyHandle, unsigned long DesiredAccess, void* ObjectAttributes) {
+NTSTATUS ZwOpenKey(void** KeyHandle, ULONG DesiredAccess, void* ObjectAttributes) {
     runtime_trace_stub_call("ZwOpenKey");
 
     if (!KeyHandle || !ObjectAttributes) return STATUS_INVALID_PARAMETER;
 
 #ifdef _WIN32
-    LWK_OBJECT_ATTRIBUTES* oa = (LWK_OBJECT_ATTRIBUTES*)ObjectAttributes;
+    void** key_handle_host = KeyHandle;
+    guest_ptr_result_t key_out = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)KeyHandle, sizeof(*KeyHandle), GUEST_ACCESS_WRITE);
+    if (key_out.host_ptr) key_handle_host = (void**)key_out.host_ptr;
+    LWK_OBJECT_ATTRIBUTES* oa_host = (LWK_OBJECT_ATTRIBUTES*)ObjectAttributes;
+    guest_ptr_result_t oa_translation = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)ObjectAttributes, sizeof(*oa_host), GUEST_ACCESS_READ);
+    if (oa_translation.host_ptr) oa_host = (LWK_OBJECT_ATTRIBUTES*)oa_translation.host_ptr;
+#endif
+
+#ifdef _WIN32
+    LWK_OBJECT_ATTRIBUTES* oa = oa_host;
     if (!oa->ObjectName || !oa->ObjectName->Buffer) return STATUS_INVALID_PARAMETER;
 
+    PUNICODE_STRING object_name = oa->ObjectName;
+    guest_ptr_result_t name_translation = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)oa->ObjectName, sizeof(*object_name), GUEST_ACCESS_READ);
+    if (name_translation.host_ptr) object_name = (PUNICODE_STRING)name_translation.host_ptr;
+
     wchar_t path[512];
-    if (!registry_dup_unicode_string(oa->ObjectName, path, sizeof(path) / sizeof(path[0]))) {
+    if (!registry_dup_unicode_string(object_name, path, sizeof(path) / sizeof(path[0]))) {
         return STATUS_INVALID_PARAMETER;
     }
 
     HKEY root = HKEY_LOCAL_MACHINE;
     const wchar_t* subkey = path;
 
-    if (registry_path_has_prefix((const uint16_t*)path, L"\\Registry\\Machine\\")) {
-        subkey = path + registry_wcslen(L"\\Registry\\Machine\\");
+    size_t path_chars = registry_host_wcslen(path);
+    if (registry_path_has_prefix((const uint16_t*)path, path_chars, "\\Registry\\Machine\\")) {
+        subkey = path + strlen("\\Registry\\Machine\\");
         root = HKEY_LOCAL_MACHINE;
-    } else if (registry_path_has_prefix((const uint16_t*)path, L"\\Registry\\User\\")) {
-        subkey = path + registry_wcslen(L"\\Registry\\User\\");
+    } else if (registry_path_has_prefix((const uint16_t*)path, path_chars, "\\Registry\\User\\")) {
+        subkey = path + strlen("\\Registry\\User\\");
         root = HKEY_USERS;
     } else if (oa->RootDirectory) {
         LWK_REGISTRY_HANDLE_ENTRY* root_entry = registry_find_entry((uint64_t)(uintptr_t)oa->RootDirectory);
@@ -260,7 +289,7 @@ NTSTATUS ZwOpenKey(void** KeyHandle, unsigned long DesiredAccess, void* ObjectAt
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    *KeyHandle = (void*)(uintptr_t)handle;
+    *key_handle_host = (void*)(uintptr_t)handle;
     LOG_DEBUG("[ZwOpenKey] path='%ls' handle=0x%llx", path, (unsigned long long)handle);
     return STATUS_SUCCESS;
 #else
@@ -272,10 +301,10 @@ NTSTATUS ZwOpenKey(void** KeyHandle, unsigned long DesiredAccess, void* ObjectAt
 __attribute__((ms_abi))
 NTSTATUS ZwQueryValueKey(void* KeyHandle,
                          void* ValueName,
-                         unsigned long KeyValueInformationClass,
+                         ULONG KeyValueInformationClass,
                          void* KeyValueInformation,
-                         unsigned long Length,
-                         unsigned long* ResultLength) {
+                         ULONG Length,
+                         ULONG* ResultLength) {
     runtime_trace_stub_call("ZwQueryValueKey");
 
     if (!KeyHandle) return STATUS_INVALID_HANDLE;
@@ -288,6 +317,9 @@ NTSTATUS ZwQueryValueKey(void* KeyHandle,
     const wchar_t* value_name_ptr = NULL;
     if (ValueName) {
         PUNICODE_STRING us = (PUNICODE_STRING)ValueName;
+        guest_ptr_result_t us_translation = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)ValueName, sizeof(*us), GUEST_ACCESS_READ);
+        if (us_translation.host_ptr) us = (PUNICODE_STRING)us_translation.host_ptr;
         if (us->Length == 0) {
             value_name_ptr = NULL;
         } else if (!registry_dup_unicode_string(us, value_name, sizeof(value_name) / sizeof(value_name[0]))) {
@@ -297,12 +329,21 @@ NTSTATUS ZwQueryValueKey(void* KeyHandle,
         }
     }
 
+    void* info_host = KeyValueInformation;
+    guest_ptr_result_t info_translation = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)KeyValueInformation, Length, GUEST_ACCESS_WRITE);
+    if (info_translation.host_ptr) info_host = info_translation.host_ptr;
+    ULONG* result_length_host = ResultLength;
+    guest_ptr_result_t result_translation = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)ResultLength, sizeof(*ResultLength), GUEST_ACCESS_WRITE);
+    if (result_translation.host_ptr) result_length_host = (ULONG*)result_translation.host_ptr;
+
     NTSTATUS status = registry_query_native(entry->NativeHandle,
-                                            value_name_ptr,
-                                            KeyValueInformationClass,
-                                            KeyValueInformation,
-                                            Length,
-                                            ResultLength);
+                                             value_name_ptr,
+                                             KeyValueInformationClass,
+                                             info_host,
+                                             Length,
+                                             result_length_host);
     if (status == STATUS_SUCCESS) {
         LOG_DEBUG("[ZwQueryValueKey] handle=0x%llx value='%ls' class=%lu",
                   (unsigned long long)(uintptr_t)KeyHandle,

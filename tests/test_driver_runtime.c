@@ -13,7 +13,7 @@
 /**
  * @brief Test CREATE handler
  */
-NTSTATUS test_create_handler(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+NTSTATUS __attribute__((ms_abi)) test_create_handler(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     LOG_INFO("[TEST] CREATE handler called for device %p", DeviceObject);
     
     // Complete the IRP with success
@@ -24,7 +24,7 @@ NTSTATUS test_create_handler(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 /**
  * @brief Test CLOSE handler
  */
-NTSTATUS test_close_handler(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+NTSTATUS __attribute__((ms_abi)) test_close_handler(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     LOG_INFO("[TEST] CLOSE handler called for device %p", DeviceObject);
     
     // Complete the IRP with success
@@ -35,7 +35,7 @@ NTSTATUS test_close_handler(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 /**
  * @brief Test DEVICE_CONTROL handler
  */
-NTSTATUS test_device_control_handler(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+NTSTATUS __attribute__((ms_abi)) test_device_control_handler(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     LOG_INFO("[TEST] DEVICE_CONTROL handler called for device %p", DeviceObject);
     
     // Get IOCTL information
@@ -71,7 +71,7 @@ NTSTATUS test_device_control_handler(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 /**
  * @brief Test driver unload handler
  */
-void test_unload_handler(PDRIVER_OBJECT DriverObject) {
+void __attribute__((ms_abi)) test_unload_handler(PDRIVER_OBJECT DriverObject) {
     LOG_INFO("[TEST] UNLOAD handler called for driver %p", DriverObject);
 }
 

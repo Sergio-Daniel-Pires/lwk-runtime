@@ -1,5 +1,7 @@
 #include "nt/ntdef.h"
 #include "driver/log.h"
+#include "driver/driver_entry_env.h"
+#include "runtime/address_space.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -8,6 +10,14 @@
 // ============================================
 
 static PDEVICE_OBJECT device_list_head = NULL;
+typedef struct _GUEST_DEVICE_META {
+    PDEVICE_OBJECT host_device;
+    LWK_GUEST_OBJECT guest_device;
+    LWK_GUEST_OBJECT guest_extension;
+    struct _GUEST_DEVICE_META* next;
+} GUEST_DEVICE_META;
+static GUEST_DEVICE_META* guest_devices;
+NTSTATUS device_destroy(PDEVICE_OBJECT DeviceObject);
 
 // ============================================
 // Device Creation and Management
@@ -54,6 +64,79 @@ PDEVICE_OBJECT device_create(PDRIVER_OBJECT DriverObject, ULONG DeviceExtensionS
     
     LOG_DEBUG("Device object created at %p", device);
     return device;
+}
+
+NTSTATUS device_create_guest(PDRIVER_OBJECT DriverObjectHost,
+                             uint64_t DriverObjectGuest,
+                             ULONG DeviceExtensionSize,
+                             PDEVICE_OBJECT* HostDevice,
+                             uint64_t* GuestDevice) {
+    PDEVICE_OBJECT host = device_create(DriverObjectHost, DeviceExtensionSize);
+    LWK_GUEST_OBJECT guest = {0};
+    if (!host) return STATUS_INSUFFICIENT_RESOURCES;
+    if (lwk_guest_kernel_alloc(sizeof(*host), 0x10,
+                               "IoCreateDevice.DeviceObject", &guest) != 0) {
+        device_destroy(host);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    memcpy(guest.host_ptr, host, sizeof(*host));
+    PDEVICE_OBJECT guest_device = (PDEVICE_OBJECT)guest.host_ptr;
+    guest_device->DriverObject = (PDRIVER_OBJECT)(uintptr_t)DriverObjectGuest;
+    guest_device->NextDevice = NULL;
+    guest_device->DeviceExtension = NULL;
+    if (DeviceExtensionSize) {
+        LWK_GUEST_OBJECT extension = {0};
+        if (lwk_guest_kernel_alloc(DeviceExtensionSize, 0x10,
+                                   "IoCreateDevice.DeviceExtension", &extension) != 0) {
+            device_destroy(host);
+            lwk_driver_entry_free_object(&guest);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        memcpy(extension.host_ptr, host->DeviceExtension, DeviceExtensionSize);
+        guest_device->DeviceExtension = (void*)(uintptr_t)extension.guest_va;
+        GUEST_DEVICE_META* meta = calloc(1, sizeof(*meta));
+        if (!meta) {
+            lwk_driver_entry_free_object(&extension);
+            device_destroy(host);
+            lwk_driver_entry_free_object(&guest);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        meta->host_device = host;
+        meta->guest_device = guest;
+        meta->guest_extension = extension;
+        meta->next = guest_devices;
+        guest_devices = meta;
+    } else {
+        GUEST_DEVICE_META* meta = calloc(1, sizeof(*meta));
+        if (!meta) {
+            device_destroy(host);
+            lwk_driver_entry_free_object(&guest);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        meta->host_device = host;
+        meta->guest_device = guest;
+        meta->next = guest_devices;
+        guest_devices = meta;
+    }
+    if (HostDevice) *HostDevice = host;
+    if (GuestDevice) *GuestDevice = guest.guest_va;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS device_destroy_guest(PDEVICE_OBJECT HostDevice, uint64_t GuestDevice) {
+    GUEST_DEVICE_META** link = &guest_devices;
+    while (*link) {
+        GUEST_DEVICE_META* meta = *link;
+        if (meta->host_device == HostDevice && meta->guest_device.guest_va == GuestDevice) {
+            *link = meta->next;
+            lwk_driver_entry_free_object(&meta->guest_extension);
+            lwk_driver_entry_free_object(&meta->guest_device);
+            free(meta);
+            return device_destroy(HostDevice);
+        }
+        link = &meta->next;
+    }
+    return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
 /**

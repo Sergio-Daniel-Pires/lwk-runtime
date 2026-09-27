@@ -15,16 +15,17 @@ int main(void) {
     ExFreePoolWithTag(NULL, 0);
 
     /* Allocate from kernel pool and free */
-    void* p = ExAllocatePoolWithTag(0, 64, 'PooT');
+    const uint32_t pool_tag = UINT32_C(0x506F6F54);
+    void* p = ExAllocatePoolWithTag(0, 64, pool_tag);
     if (!p) { printf("FAIL: ExAllocatePoolWithTag\n"); return 1; }
     if (!lwk_address_space_lookup_guest((uint64_t)(uintptr_t)p)) {
         printf("FAIL: pool allocation not registered\n"); return 1;
     }
-    ExFreePoolWithTag(p, 'PooT');
+    ExFreePoolWithTag(p, pool_tag);
     if (lwk_address_space_lookup_guest((uint64_t)(uintptr_t)p)) {
         printf("FAIL: freed pool allocation still registered\n"); return 1;
     }
-    ExFreePoolWithTag(NULL, 'PooT');
+    ExFreePoolWithTag(NULL, pool_tag);
 
     /* Allocate and free multiple */
     void* a = ExAllocatePoolWithTag(0, 32, 0xAAAAAAAA);

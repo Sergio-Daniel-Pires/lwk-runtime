@@ -1,0 +1,100 @@
+#include "driver/driver_entry_env.h"
+#include "nt/utf16.h"
+#include "runtime/address_space.h"
+#include "nt/guest_ptr.h"
+#include "nt/guest_module_registry.h"
+#include <stdlib.h>
+#include <string.h>
+
+#define LWK_GUEST_KERNEL_OBJECT_BASE UINT64_C(0xFFFF900000000000)
+
+static uint64_t g_next_object = LWK_GUEST_KERNEL_OBJECT_BASE;
+
+int lwk_guest_kernel_alloc(size_t size, size_t alignment, const char* name,
+                           LWK_GUEST_OBJECT* out) {
+    if (!size || !out || !alignment || (alignment & (alignment - 1))) return -1;
+    uint64_t guest = (g_next_object + alignment - 1) & ~(uint64_t)(alignment - 1);
+    uint64_t end = guest + size;
+    if (end < guest) return -1;
+    void* host = calloc(1, size);
+    if (!host) return -1;
+    if (lwk_address_space_register(guest, host, size,
+            LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
+            LWK_REGION_OBJECT, 0, NULL) != 0) {
+        free(host);
+        return -1;
+    }
+    lwk_address_space_record_producer(guest, host, size, LWK_REGION_OBJECT,
+                                      name ? name : "kernel_object");
+    out->guest_va = guest;
+    out->host_ptr = host;
+    out->size = size;
+    g_next_object = (end + 0xF) & ~UINT64_C(0xF);
+    return 0;
+}
+
+void lwk_driver_entry_free_object(LWK_GUEST_OBJECT* object) {
+    if (!object || !object->host_ptr) return;
+    lwk_address_space_unregister(object->guest_va);
+    free(object->host_ptr);
+    memset(object, 0, sizeof(*object));
+}
+
+int lwk_driver_entry_build_registry_path(LWK_GUEST_UNICODE_STRING* out) {
+    static const char path[] =
+        "\\REGISTRY\\MACHINE\\SYSTEM\\ControlSet001\\Services\\vgk";
+    size_t chars = strlen(path);
+    if (!out || chars != 51) return -1;
+    memset(out, 0, sizeof(*out));
+    if (lwk_guest_kernel_alloc(sizeof(UNICODE_STRING), 0x10,
+                               "DriverEntry.RegistryPath", &out->descriptor) != 0)
+        return -1;
+    if (lwk_guest_kernel_alloc((chars + 1) * sizeof(WCHAR), 2,
+                               "DriverEntry.RegistryPath.Buffer", &out->buffer) != 0) {
+        lwk_driver_entry_free_object(&out->descriptor);
+        return -1;
+    }
+    out->host_descriptor = (UNICODE_STRING*)out->descriptor.host_ptr;
+    out->host_buffer = (WCHAR*)out->buffer.host_ptr;
+    lwk_utf16_from_ascii(out->host_buffer, chars + 1, path);
+    out->host_descriptor->Length = (USHORT)(chars * sizeof(WCHAR));
+    out->host_descriptor->MaximumLength = (USHORT)(chars * sizeof(WCHAR));
+    out->host_descriptor->Buffer = (WCHAR*)(uintptr_t)out->buffer.guest_va;
+    out->guest_descriptor = out->descriptor.guest_va;
+    out->guest_buffer = out->buffer.guest_va;
+    return 0;
+}
+
+int lwk_driver_entry_build_guest_objects(const char* module_name,
+                                         LWK_DRIVER_ENTRY_OBJECTS* out) {
+    LWK_MODULE module;
+    if (!module_name || !out || lwk_guest_module_find(module_name, &module) != 0)
+        return -1;
+    memset(out, 0, sizeof(*out));
+    if (lwk_guest_kernel_alloc(0x100, 0x10, "DriverEntry.DriverSection",
+                               &out->driver_section) != 0 ||
+        lwk_guest_kernel_alloc(0x40, 0x10, "DriverEntry.DriverExtension",
+                               &out->driver_extension) != 0 ||
+        lwk_guest_kernel_alloc(1, 1, "DriverEntry.DefaultDispatch",
+                               &out->default_dispatch) != 0) {
+        lwk_driver_entry_free_guest_objects(out);
+        return -1;
+    }
+    if (lwk_guest_module_set_driver_section(module_name,
+                                            out->driver_section.guest_va) != 0) {
+        lwk_driver_entry_free_guest_objects(out);
+        return -1;
+    }
+    return 0;
+}
+
+void lwk_driver_entry_free_guest_objects(LWK_DRIVER_ENTRY_OBJECTS* objects) {
+    if (!objects) return;
+    lwk_driver_entry_free_object(&objects->default_dispatch);
+    lwk_driver_entry_free_object(&objects->driver_extension);
+    lwk_driver_entry_free_object(&objects->driver_section);
+}
+
+void lwk_driver_entry_stack_context_init(LWK_DRIVER_ENTRY_STACK_CONTEXT* out) {
+    if (out) memset(out, 0, sizeof(*out));
+}

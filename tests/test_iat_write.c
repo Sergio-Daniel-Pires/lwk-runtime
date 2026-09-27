@@ -3,6 +3,7 @@
 #include "driver/log.h"
 #include <stdio.h>
 #include <stdint.h>
+#include <unistd.h>
 #include <string.h>
 #include <signal.h>
 
@@ -47,7 +48,7 @@ int main() {
     // IAT is at RVA 0x2000 (from debug output)
     uint64_t* iat = (uint64_t*)(base + 0x2000);
     
-    printf("IAT address: %p\n", iat);
+    printf("IAT address: %p\n", (void*)iat);
     printf("First IAT entry before: 0x%lx\n", iat[0]);
     fflush(stdout);
     

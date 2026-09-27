@@ -1,4 +1,5 @@
 #include "pe/import_address_space.h"
+#include "nt/guest_module_registry.h"
 #include "runtime/address_space.h"
 #include <stdlib.h>
 #include <stdio.h>
@@ -22,6 +23,17 @@ typedef struct _LWK_IMPORT_TARGET {
 static LWK_IMPORT_TARGET g_targets[LWK_IMPORT_MAX_TARGETS];
 static size_t g_target_count;
 
+static uint64_t import_guest_base(int is_data) {
+    const char* override = getenv("LWK_IMPORT_GUEST_BASE");
+    uint64_t base = override && *override
+        ? strtoull(override, NULL, 0)
+        : LWK_IMPORT_GUEST_BASE;
+    if (is_data)
+        base += override && *override
+            ? UINT64_C(0x10000000) : UINT64_C(0x01000000);
+    return base;
+}
+
 int lwk_import_guest_lazy_enabled(void) {
     return lwk_address_mode_is_hybrid() || lwk_address_mode_is_strict() ||
            lwk_address_mode_is_windows_profile();
@@ -36,6 +48,14 @@ uintptr_t lwk_import_resolve_address(
     if (!lwk_import_guest_lazy_enabled())
         return (uintptr_t)reg->Address;
 
+    /* In image mode, use the PE's real export RVA as the guest identity and
+     * keep the host implementation only in the execution binding table. */
+    uint64_t exported_guest = 0;
+    if (lwk_guest_module_find_export(dll_name, symbol_name, &exported_guest) == 0) {
+        if (lwk_guest_module_bind_export(dll_name, symbol_name, reg->Address) == 0)
+            return (uintptr_t)exported_guest;
+    }
+
     for (size_t i = 0; i < g_target_count; i++) {
         if (g_targets[i].host_target == reg->Address &&
             strcmp(g_targets[i].dll_name, dll_name ? dll_name : "") == 0 &&
@@ -49,8 +69,7 @@ uintptr_t lwk_import_resolve_address(
     LWK_IMPORT_TARGET* target = &g_targets[g_target_count++];
     target->is_data = reg->SymbolKind == IMPORT_SYMBOL_DATA;
     target->size = target->is_data ? sizeof(uint64_t) : 1;
-    target->guest_address = (target->is_data ? LWK_IMPORT_DATA_GUEST_BASE
-                                             : LWK_IMPORT_GUEST_BASE) +
+    target->guest_address = import_guest_base(target->is_data) +
                             (g_target_count * LWK_IMPORT_GUEST_STRIDE);
     target->host_target = reg->Address;
     target->kind = target->is_data ? LWK_CODE_MAP_INVALID : LWK_CODE_MAP_STUB;
@@ -75,6 +94,11 @@ uintptr_t lwk_import_resolve_address(
 
 void* lwk_import_host_target(uintptr_t guest_address) {
     if (!lwk_import_guest_lazy_enabled()) return NULL;
+    void* bound = lwk_guest_module_resolve_binding(guest_address);
+    if (bound) {
+        lwk_address_space_record_code_dispatch(1);
+        return bound;
+    }
     for (size_t i = 0; i < g_target_count; i++) {
         if (g_targets[i].guest_address != guest_address) continue;
         if (g_targets[i].is_data) return NULL;
@@ -82,8 +106,9 @@ void* lwk_import_host_target(uintptr_t guest_address) {
         if (target) lwk_address_space_record_code_dispatch(1);
         return target;
     }
-    if (guest_address >= LWK_IMPORT_GUEST_BASE &&
-        guest_address < LWK_IMPORT_GUEST_BASE + LWK_IMPORT_MAX_TARGETS * LWK_IMPORT_GUEST_STRIDE)
+    uint64_t code_base = import_guest_base(0);
+    if (guest_address >= code_base &&
+        guest_address < code_base + LWK_IMPORT_MAX_TARGETS * LWK_IMPORT_GUEST_STRIDE)
         lwk_address_space_record_code_dispatch(0);
     return NULL;
 }

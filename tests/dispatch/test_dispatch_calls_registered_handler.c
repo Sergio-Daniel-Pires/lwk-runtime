@@ -4,6 +4,7 @@
 #include "driver/log.h"
 
 static NTSTATUS __attribute__((ms_abi)) runtime_handler(PDEVICE_OBJECT dev, PIRP irp) {
+    (void)dev;
     irp->IoStatus.Status = STATUS_SUCCESS;
     irp->IoStatus.Information = 123;
     return STATUS_SUCCESS;

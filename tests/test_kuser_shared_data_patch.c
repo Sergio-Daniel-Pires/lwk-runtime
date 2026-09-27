@@ -1,4 +1,3 @@
-#define _GNU_SOURCE
 
 #include "nt/kuser_shared_data.h"
 #include "driver/log.h"

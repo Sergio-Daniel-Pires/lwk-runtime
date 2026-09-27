@@ -1,4 +1,3 @@
-#define _GNU_SOURCE
 #include "pe/pe_delay_import.h"
 #include "pe/pe_format.h"
 #include "pe/import_registry.h"

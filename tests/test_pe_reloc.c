@@ -74,7 +74,7 @@ int main() {
 
     assert(target_addr != NULL);
 
-    printf("[OK] Found DIR64 relocation entry at %p\n", target_addr);
+    printf("[OK] Found DIR64 relocation entry at %p\n", (void*)target_addr);
 
     uint64_t before = *target_addr;
 

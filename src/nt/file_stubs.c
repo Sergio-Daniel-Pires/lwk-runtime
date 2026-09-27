@@ -56,11 +56,6 @@ typedef struct {
 static FS_FILE g_fs_files[FS_MAX_FILES];
 static int g_fs_file_count = 0;
 static FS_HANDLE* g_fs_handles[256];
-static uint64_t g_fs_next_handle = 0x1000;
-static char g_fs_last_write_path[FS_PATH_MAX];
-static uint8_t g_fs_last_write_data[4096];
-static size_t g_fs_last_write_size = 0;
-
 static FS_FILE* fs_find_file(const char* path) {
     for (int i = 0; i < g_fs_file_count; i++)
         if (g_fs_files[i].exists && strcmp(g_fs_files[i].path, path) == 0)
@@ -87,21 +82,6 @@ static FS_FILE* fs_open_or_create(const char* path, int* created) {
     return f;
 }
 
-static uint64_t fs_alloc_handle(FS_FILE* file, const char* path) {
-    uint64_t hid = g_fs_next_handle++;
-    for (int i = 0; i < 256; i++) {
-        if (!g_fs_handles[i]) {
-            g_fs_handles[i] = calloc(1, sizeof(FS_HANDLE));
-            g_fs_handles[i]->handle_id = hid;
-            g_fs_handles[i]->file = file;
-            g_fs_handles[i]->offset = 0;
-            strncpy(g_fs_handles[i]->path, path, FS_PATH_MAX - 1);
-            return hid;
-        }
-    }
-    return 0;
-}
-
 static FS_HANDLE* fs_lookup_handle(uint64_t hid) {
     for (int i = 0; i < 256; i++)
         if (g_fs_handles[i] && g_fs_handles[i]->handle_id == hid)
@@ -124,16 +104,6 @@ static uint64_t fs_register_handle(uint64_t hid, FS_FILE* file, const char* path
 }
 
 static void fs_close_handle(uint64_t hid) {
-    for (int i = 0; i < 256; i++) {
-        if (g_fs_handles[i] && g_fs_handles[i]->handle_id == hid) {
-            free(g_fs_handles[i]);
-            g_fs_handles[i] = NULL;
-            return;
-        }
-    }
-}
-
-static void fs_free_handle(uint64_t hid) {
     for (int i = 0; i < 256; i++) {
         if (g_fs_handles[i] && g_fs_handles[i]->handle_id == hid) {
             free(g_fs_handles[i]);
@@ -548,8 +518,6 @@ NTSTATUS IoCreateFileEx(
         uint8_t* oa = guest_ptr_read(oa_guest, 0x18, &oa_r);
         if (!oa) goto skip_objattr;
 
-        uint32_t oa_len = *(uint32_t*)(oa + 0);
-        uintptr_t root_dir = *(uintptr_t*)(oa + 8);
         void* object_name = *(void**)(oa + 0x10);
 
         if (object_name) {
@@ -645,7 +613,8 @@ NTSTATUS IoCreateFileEx(
 
     if (g_dfg_enabled) {
         char dlbl[128];
-        snprintf(dlbl, sizeof(dlbl), "IoCreateFileEx '%s'", path);
+        snprintf(dlbl, sizeof(dlbl), "IoCreateFileEx '%.*s'",
+                 (int)(sizeof(dlbl) - sizeof("IoCreateFileEx ''")), path);
 
         char dd[256];
         snprintf(dd, sizeof(dd),
@@ -701,6 +670,9 @@ NTSTATUS ZwOpenFile(
     unsigned long ShareAccess,
     unsigned long OpenOptions)
 {
+    (void)DesiredAccess;
+    (void)ShareAccess;
+    (void)OpenOptions;
     runtime_trace_stub_call("ZwOpenFile");
     TRACE_STUB_ENTER(STUB_ZWOPENFILE, (uint64_t)(uintptr_t)FileHandle, 0);
     char path[256] = "?";

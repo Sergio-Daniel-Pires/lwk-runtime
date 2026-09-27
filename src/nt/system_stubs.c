@@ -4,6 +4,7 @@
 #include "nt/object_manager.h"
 #include "nt/data_exports.h"
 #include "nt/trace_ring.h"
+#include "nt/process_registry.h"
 #include "trace/trace_dfg.h"
 #include "driver/log.h"
 
@@ -202,45 +203,36 @@ NTSTATUS ZwQuerySystemInformation(
               SystemInformation, (unsigned long)SystemInformationLength, (void*)ReturnLength);
 
     ULONG RequiredLength = 0;
-    int known_class = 0;
 
     switch (SystemInformationClass) {
         case SystemBasicInformation:
             RequiredLength = sizeof(SYSTEM_BASIC_INFORMATION_LWK);
-            known_class = 1;
             break;
         case SystemProcessorInformation:
             RequiredLength = sizeof(SYSTEM_PROCESSOR_INFORMATION_LWK);
-            known_class = 1;
             break;
         case SystemTimeOfDayInformation:
             RequiredLength = sizeof(SYSTEM_TIME_OF_DAY_INFORMATION_LWK);
-            known_class = 1;
             break;
         case SystemModuleInformation: {
             // Standard 2-call flow: ntoskrnl.exe + HAL.dll
             int num_modules = 3;
             RequiredLength = sizeof(uint32_t) + num_modules * sizeof(RTL_PROCESS_MODULE_INFORMATION_LWK);
-            known_class = 1;
             break;
         }
         case SystemProcessInformation: {
             // Return minimal: just process count
             RequiredLength = 8;
-            known_class = 1;
             break;
         }
         case SystemCodeIntegrityInformation:
             RequiredLength = sizeof(SYSTEM_CODEINTEGRITY_INFORMATION_LWK);
-            known_class = 1;
             break;
         case SystemSecureBootPolicyInformation:
             RequiredLength = sizeof(SYSTEM_SECUREBOOT_POLICY_INFORMATION_LWK);
-            known_class = 1;
             break;
         case SystemVsmProtectionInformation:
             RequiredLength = sizeof(SYSTEM_VSM_PROTECTION_INFORMATION_LWK);
-            known_class = 1;
             break;
         default:
             LOG_WARN("[ZwQuerySystemInformation] unknown class: %lu", (unsigned long)SystemInformationClass);
@@ -336,6 +328,7 @@ NTSTATUS PsCreateSystemThread(
     void (*StartRoutine)(void*),
     void* StartContext
 ) {
+    uintptr_t caller_rip = (uintptr_t)__builtin_return_address(0);
     (void)ObjectAttributes;
     runtime_trace_stub_call("PsCreateSystemThread");
 
@@ -352,6 +345,16 @@ NTSTATUS PsCreateSystemThread(
     thread->StartContext = StartContext;
     thread->DesiredAccess = DesiredAccess;
     thread->ProcessHandle = ProcessHandle;
+
+    LWK_THREAD_RECORD thread_record = {
+        .pid = ProcessHandle ? (uint64_t)(uintptr_t)ProcessHandle : 4,
+        .start_routine = StartRoutine,
+        .start_context = StartContext
+    };
+    if (lwk_process_registry_add_thread(&thread_record) != 0) {
+        free(thread);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
 
     uint64_t handle_value = 0;
     if (!lwk_object_table_create_handle(thread, LWK_OBJECT_TYPE_THREAD, &handle_value)) {
@@ -370,6 +373,11 @@ NTSTATUS PsCreateSystemThread(
         (uintptr_t)StartContext, (uintptr_t)ProcessHandle,
         (uintptr_t)handle_value, STATUS_SUCCESS,
         "created; routine not scheduled");
+    LOG_INFO("[PS_CREATE_SYSTEM_THREAD] caller_rip=0x%016lx start_routine=0x%016lx "
+             "context=0x%016lx handle=0x%016lx status=0x%08x scheduled=NO",
+             (unsigned long)caller_rip, (unsigned long)(uintptr_t)StartRoutine,
+             (unsigned long)(uintptr_t)StartContext, (unsigned long)handle_value,
+             (unsigned)STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 
@@ -494,23 +502,39 @@ NTSTATUS IoQueryFileInformation(void* FileObject, unsigned long FileInformationC
 
 __attribute__((ms_abi))
 void* IoAllocateWorkItem(void* DeviceObject) {
+    uintptr_t caller_rip = (uintptr_t)__builtin_return_address(0);
     (void)DeviceObject;
     static char fake_work_item[256] = {0};
+    LOG_INFO("[WORK_ITEM_ALLOCATE] caller_rip=0x%016lx device=0x%016lx "
+             "work_item=0x%016lx",
+             (unsigned long)caller_rip, (unsigned long)(uintptr_t)DeviceObject,
+             (unsigned long)(uintptr_t)fake_work_item);
     return fake_work_item;
 }
 
 __attribute__((ms_abi))
 void IoInitializeWorkItem(void* DeviceObject, void* IoWorkItem) {
+    uintptr_t caller_rip = (uintptr_t)__builtin_return_address(0);
     (void)DeviceObject;
     (void)IoWorkItem;
+    LOG_INFO("[WORK_ITEM_INITIALIZE] caller_rip=0x%016lx device=0x%016lx "
+             "work_item=0x%016lx",
+             (unsigned long)caller_rip, (unsigned long)(uintptr_t)DeviceObject,
+             (unsigned long)(uintptr_t)IoWorkItem);
 }
 
 __attribute__((ms_abi))
 void IoQueueWorkItem(void* IoWorkItem, void* WorkerRoutine, unsigned long QueueType, void* Context) {
+    uintptr_t caller_rip = (uintptr_t)__builtin_return_address(0);
     (void)IoWorkItem;
     (void)WorkerRoutine;
     (void)QueueType;
     (void)Context;
+    LOG_INFO("[WORK_ITEM_QUEUE] caller_rip=0x%016lx worker_routine=0x%016lx "
+             "context=0x%016lx work_item=0x%016lx queue_type=%lu queued=NO",
+             (unsigned long)caller_rip, (unsigned long)(uintptr_t)WorkerRoutine,
+             (unsigned long)(uintptr_t)Context, (unsigned long)(uintptr_t)IoWorkItem,
+             QueueType);
 }
 
 __attribute__((ms_abi))

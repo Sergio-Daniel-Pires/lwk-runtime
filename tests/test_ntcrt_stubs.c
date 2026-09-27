@@ -10,10 +10,6 @@ static void check(int cond, const char* msg) {
     if (!cond) { printf("FAIL: %s\n", msg); failures++; }
 }
 
-static void check_z(size_t a, size_t b, const char* msg) {
-    if (a != b) { printf("FAIL: %s (got %zu, expected %zu)\n", msg, a, b); failures++; }
-}
-
 static void check_str(const char* a, const char* b, const char* msg) {
     if (strcmp(a, b) != 0) {
         printf("FAIL: %s (got \"%s\", expected \"%s\")\n", msg, a, b);
@@ -29,19 +25,23 @@ static int call_vsprintf_s(char* dst, size_t dst_size, const char* fmt, ...) {
     return ret;
 }
 
-static int call_vswprintf_s(uint16_t* dst, size_t dst_count, const uint16_t* fmt, ...) {
-    va_list args;
-    va_start(args, fmt);
+static int __attribute__((ms_abi)) call_vswprintf_s(uint16_t* dst,
+                                                     size_t dst_count,
+                                                     const uint16_t* fmt, ...) {
+    ms_va_list args;
+    __builtin_ms_va_start(args, fmt);
     int ret = vswprintf_s(dst, dst_count, fmt, args);
-    va_end(args);
+    __builtin_ms_va_end(args);
     return ret;
 }
 
-static int call_vsnwprintf(uint16_t* dst, size_t count, const uint16_t* fmt, ...) {
-    va_list args;
-    va_start(args, fmt);
+static int __attribute__((ms_abi)) call_vsnwprintf(uint16_t* dst,
+                                                   size_t count,
+                                                   const uint16_t* fmt, ...) {
+    ms_va_list args;
+    __builtin_ms_va_start(args, fmt);
     int ret = _vsnwprintf(dst, count, fmt, args);
-    va_end(args);
+    __builtin_ms_va_end(args);
     return ret;
 }
 

@@ -1,4 +1,3 @@
-#define _GNU_SOURCE
 
 #include "nt/kuser_shared_data.h"
 #include "nt/system_stubs.h"
@@ -151,12 +150,12 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
     // 0x020: TimeZoneBias (KSYSTEM_TIME)
     WRITE_KSYSTEM_TIME(page, 0x020, 0);
 
-    // 0x030: NtSystemRoot[260] (wchar) — preenche com o caminho real do sistema
+    // 0x030: NtSystemRoot[260] (guest UTF-16)
     {
         const char* sysroot = g_kuser_env.system_root;
         for (int i = 0; sysroot[i] && i < 259; i++)
-            ((wchar_t*)(page + 0x030))[i] = (wchar_t)(unsigned char)sysroot[i];
-        ((wchar_t*)(page + 0x030))[strlen(sysroot)] = L'\0';
+            ((uint16_t*)(page + 0x030))[i] = (uint16_t)(unsigned char)sysroot[i];
+        ((uint16_t*)(page + 0x030))[strlen(sysroot)] = 0;
     }
 
     // 0x260: NtBuildNumber (Win10 22H2 = 19045)

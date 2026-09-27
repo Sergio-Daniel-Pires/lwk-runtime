@@ -13,6 +13,7 @@
 #include <stdarg.h>
 
 #ifdef _WIN32
+typedef struct _LWK_DRIVER_ENTRY_CPU_CONTEXT LWK_DRIVER_ENTRY_CPU_CONTEXT;
 /* Minimal forward-declares for the platform abstraction.
    Do NOT include <windows.h> here — PE types conflict with ntdef.h */
 #define WIN32_LEAN_AND_MEAN
@@ -257,8 +258,10 @@ void lwk_state_watch_set_image(uintptr_t base, uintptr_t end);
    On Windows x64, sets rcx/rdx (args) + r8/r9/rax/r11 before the call,
    mirroring what the kernel's IopLoadDriver leaves in registers.
    Returns the NTSTATUS from the entry (32-bit in eax/rax). */
-uint64_t lwk_driver_entry_call(void* entry, void* arg1, void* arg2,
-                               uint64_t r8, uint64_t r9, uint64_t rax, uint64_t r11);
+ uint64_t lwk_driver_entry_call(void* entry, void* arg1, void* arg2,
+                                uint64_t r8, uint64_t r9, uint64_t rax, uint64_t r11);
+uint64_t lwk_driver_entry_call_context(void* entry, void* arg1, void* arg2,
+                                       const LWK_DRIVER_ENTRY_CPU_CONTEXT* context);
 #endif
 
 #ifdef __cplusplus

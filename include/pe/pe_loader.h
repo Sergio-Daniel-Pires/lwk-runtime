@@ -15,9 +15,17 @@ typedef struct _PE_IMAGE {
     void* guard_after;
     size_t guard_size;
     void* entry_point;
+    uint64_t guest_entry_point;
     int fixed_base;
     int executable_alias;
+    int executable;
 } PE_IMAGE;
+
+typedef enum {
+    PE_EXPORT_NAMED = 0,
+    PE_EXPORT_ORDINAL,
+    PE_EXPORT_FORWARDER,
+} PE_EXPORT_KIND;
 
 /**
  * @brief Carrega o arquivo PE (.sys) e mapeia seções em memória virtual.
@@ -33,6 +41,10 @@ PE_IMAGE pe_load_at_guest_base(const char* file_path, uint64_t guest_base);
  * @brief Aplica as realocações baseando-se no base_address real vs ImageBase do cabeçalho.
  */
 int pe_apply_relocations(PE_IMAGE* image);
+int pe_find_export(const PE_IMAGE* image, const char* name,
+                   uint64_t* guest_va, PE_EXPORT_KIND* kind);
+int pe_find_export_ordinal(const PE_IMAGE* image, uint16_t ordinal,
+                           uint64_t* guest_va, PE_EXPORT_KIND* kind);
 
 /**
  * @brief Resolve a IAT (Import Address Table).

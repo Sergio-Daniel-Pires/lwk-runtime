@@ -18,6 +18,9 @@
 // ============================================
 typedef void* PVOID;
 #ifndef _WIN32
+typedef uint16_t WCHAR;
+typedef WCHAR* PWSTR;
+typedef const WCHAR* PCWSTR;
 typedef uint32_t ULONG;
 typedef uint16_t USHORT;
 typedef uint8_t  UCHAR;
@@ -26,8 +29,13 @@ typedef int32_t  NTSTATUS;
 typedef struct _UNICODE_STRING {
     USHORT Length;
     USHORT MaximumLength;
-    uint16_t* Buffer;
+    WCHAR* Buffer;
 } UNICODE_STRING, *PUNICODE_STRING;
+#endif
+#ifdef _WIN32
+_Static_assert(sizeof(WCHAR) == 2, "Windows WCHAR must be 16-bit");
+#else
+_Static_assert(sizeof(WCHAR) == 2, "guest WCHAR must be 16-bit");
 #endif
 typedef uint64_t UINT64;
 typedef uint64_t SIZE_T;
@@ -37,21 +45,22 @@ typedef uint64_t SIZE_T;
 // ============================================
 // Common NTSTATUS Codes
 // ============================================
-#define STATUS_SUCCESS                  0x00000000L
-#define STATUS_NOT_IMPLEMENTED          0xC0000002L
-#define STATUS_INVALID_PARAMETER        0xC000000DL
-#define STATUS_INSUFFICIENT_RESOURCES   0xC000009AL
-#define STATUS_OBJECT_NAME_NOT_FOUND    0xC0000034L
-#define STATUS_INVALID_DEVICE_REQUEST    0xC0000010L
-#define STATUS_BUFFER_TOO_SMALL          0xC0000023L
-#define STATUS_ACCESS_VIOLATION          0xC0000005L
-#define STATUS_ACCESS_DENIED            0xC0000022L
-#define STATUS_INFO_LENGTH_MISMATCH     0xC0000004L
-#define STATUS_INVALID_INFO_CLASS       0xC0000003L
-#define STATUS_UNSUCCESSFUL              0xC0000001L
-#define STATUS_INVALID_HANDLE            0xC0000008L
-#define STATUS_NOT_SUPPORTED            0xC00000BBL
-#define STATUS_OBJECT_TYPE_MISMATCH      0xC0000024L
+#define NTSTATUS_VALUE(v) ((NTSTATUS)(int32_t)(UINT32_C(v)))
+#define STATUS_SUCCESS                  NTSTATUS_VALUE(0x00000000)
+#define STATUS_NOT_IMPLEMENTED          NTSTATUS_VALUE(0xC0000002)
+#define STATUS_INVALID_PARAMETER        NTSTATUS_VALUE(0xC000000D)
+#define STATUS_INSUFFICIENT_RESOURCES   NTSTATUS_VALUE(0xC000009A)
+#define STATUS_OBJECT_NAME_NOT_FOUND    NTSTATUS_VALUE(0xC0000034)
+#define STATUS_INVALID_DEVICE_REQUEST   NTSTATUS_VALUE(0xC0000010)
+#define STATUS_BUFFER_TOO_SMALL          NTSTATUS_VALUE(0xC0000023)
+#define STATUS_ACCESS_VIOLATION          NTSTATUS_VALUE(0xC0000005)
+#define STATUS_ACCESS_DENIED             NTSTATUS_VALUE(0xC0000022)
+#define STATUS_INFO_LENGTH_MISMATCH      NTSTATUS_VALUE(0xC0000004)
+#define STATUS_INVALID_INFO_CLASS        NTSTATUS_VALUE(0xC0000003)
+#define STATUS_UNSUCCESSFUL              NTSTATUS_VALUE(0xC0000001)
+#define STATUS_INVALID_HANDLE            NTSTATUS_VALUE(0xC0000008)
+#define STATUS_NOT_SUPPORTED             NTSTATUS_VALUE(0xC00000BB)
+#define STATUS_OBJECT_TYPE_MISMATCH      NTSTATUS_VALUE(0xC0000024)
 
 // ============================================
 // NT Strings (UTF-16)
@@ -131,15 +140,15 @@ _Static_assert(offsetof(IO_STACK_LOCATION, DeviceObject) == 0x20, "DeviceObject 
 // Device Object Structure
 // ============================================
 struct _DEVICE_OBJECT {
-    short Type;
-    unsigned short Size;
-    long ReferenceCount;
+    int16_t Type;
+    uint16_t Size;
+    LONG ReferenceCount;
     struct _DRIVER_OBJECT* DriverObject;
     struct _DEVICE_OBJECT* NextDevice;
     struct _DEVICE_OBJECT* AttachedDevice;
     void* DeviceExtension;
-    unsigned long Flags;
-    unsigned long Characteristics;
+    ULONG Flags;
+    ULONG Characteristics;
 };
 
 typedef struct _DEVICE_OBJECT DEVICE_OBJECT, *PDEVICE_OBJECT;
@@ -205,10 +214,10 @@ typedef NTSTATUS (__attribute__((ms_abi)) *PDRIVER_DISPATCH)(PDEVICE_OBJECT Devi
 // Driver Object Structure
 // ============================================
 struct _DRIVER_OBJECT {
-    short Type;
-    unsigned short Size;
+    int16_t Type;
+    uint16_t Size;
     PDEVICE_OBJECT DeviceObject;
-    unsigned long Flags;
+    ULONG Flags;
     PVOID DriverStart;
     ULONG DriverSize;
     PVOID DriverSection;
@@ -226,5 +235,18 @@ typedef struct _DRIVER_OBJECT DRIVER_OBJECT, *PDRIVER_OBJECT;
 typedef NTSTATUS (__attribute__((ms_abi)) *PDRIVER_INITIALIZE)(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath);
 typedef void (__attribute__((ms_abi)) *PDRIVER_STARTIO)(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 typedef void (__attribute__((ms_abi)) *PDRIVER_UNLOAD)(PDRIVER_OBJECT DriverObject);
+
+_Static_assert(sizeof(UNICODE_STRING) == 0x10, "UNICODE_STRING size mismatch");
+_Static_assert(offsetof(UNICODE_STRING, Buffer) == 0x08, "UNICODE_STRING Buffer offset mismatch");
+_Static_assert(sizeof(DRIVER_OBJECT) == 0x150, "DRIVER_OBJECT size mismatch");
+_Static_assert(offsetof(DRIVER_OBJECT, DeviceObject) == 0x08, "DRIVER_OBJECT DeviceObject offset mismatch");
+_Static_assert(offsetof(DRIVER_OBJECT, Flags) == 0x10, "DRIVER_OBJECT Flags offset mismatch");
+_Static_assert(offsetof(DRIVER_OBJECT, DriverStart) == 0x18, "DRIVER_OBJECT DriverStart offset mismatch");
+_Static_assert(offsetof(DRIVER_OBJECT, DriverSize) == 0x20, "DRIVER_OBJECT DriverSize offset mismatch");
+_Static_assert(offsetof(DRIVER_OBJECT, DriverSection) == 0x28, "DRIVER_OBJECT DriverSection offset mismatch");
+_Static_assert(offsetof(DRIVER_OBJECT, DriverExtension) == 0x30, "DRIVER_OBJECT DriverExtension offset mismatch");
+_Static_assert(offsetof(DRIVER_OBJECT, DriverName) == 0x38, "DRIVER_OBJECT DriverName offset mismatch");
+_Static_assert(offsetof(DRIVER_OBJECT, DriverUnload) == 0x68, "DRIVER_OBJECT DriverUnload offset mismatch");
+_Static_assert(offsetof(DRIVER_OBJECT, MajorFunction) == 0x70, "DRIVER_OBJECT MajorFunction offset mismatch");
 
 #endif

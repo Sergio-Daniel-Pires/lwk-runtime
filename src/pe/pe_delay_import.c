@@ -45,8 +45,7 @@ static int try_lookup_any_dll(const char* symbol_name,
 }
 
 static void update_audit(PE_IMPORT_AUDIT_REPORT* report,
-                         const IMPORT_REGISTRY_ENTRY* reg,
-                         const char* dll_name, const char* symbol_name) {
+                         const IMPORT_REGISTRY_ENTRY* reg) {
     if (!report) return;
     report->TotalImports++;
     if (!reg) {
@@ -212,7 +211,6 @@ int pe_resolve_delay_imports_ex(PE_IMAGE* image, PE_IMPORT_AUDIT_REPORT* report)
                     continue;
                 }
 
-                uint64_t iat_before = *iat;
                 uintptr_t slot_rva = (uintptr_t)iat - (uintptr_t)base;
 
                 const IMPORT_REGISTRY_ENTRY* reg =
@@ -241,7 +239,7 @@ int pe_resolve_delay_imports_ex(PE_IMAGE* image, PE_IMPORT_AUDIT_REPORT* report)
                          thunk_idx,
                          delay_mode_str(mode));
 
-                update_audit(report, reg, dll_name, ibn->Name);
+                update_audit(report, reg);
             }
 
             lookup++;
@@ -297,7 +295,6 @@ int pe_resolve_delay_imports_ex(PE_IMAGE* image, PE_IMPORT_AUDIT_REPORT* report)
         if (!reg->Address) continue;
 
         // Found! Patch it
-        uint64_t slot_before = *slot;
         *slot = (uint64_t)lwk_import_resolve_address(
             reg, found_dll, ibn->Name);
         import_audit_record_pointer_identity(
@@ -314,7 +311,7 @@ int pe_resolve_delay_imports_ex(PE_IMAGE* image, PE_IMPORT_AUDIT_REPORT* report)
                  (unsigned long)rva,
                  (void*)*slot);
 
-        update_audit(report, reg, found_dll, ibn->Name);
+        update_audit(report, reg);
     }
 
     if (report) report->SafeToCallDriverEntry = 1;

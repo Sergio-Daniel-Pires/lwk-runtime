@@ -32,22 +32,6 @@ static const char* classify_arg(uintptr_t v) {
 // Returns 1 if the pointer looks like a Windows VA that is NOT a valid host pointer.
 // Safe host pointers: IMAGE_PTR range (0x140000000+), HOST_PTR range, STACK_PTR range.
 // Unsafe: USER_PTR (0x10000 - 0x7FFFFFFFFFFF), KERNEL_OR_ENC, GARBAGE, SMALL_INT.
-static int is_foreign_ptr(uintptr_t p) {
-    const char* cls = classify_arg(p);
-    // These are safe: they exist in the host process address space
-    if (p >= 0x700000000000ULL && p < 0x708000000000ULL) return 0;  // POOL_PTR (mapped)
-    if (p >= 0x140000000ULL && p < 0x170000000ULL) return 0;  // IMAGE_PTR
-    if (p >= 0x560000000000ULL && p < 0x570000000000ULL) return 0;  // HOST_PTR (approx)
-    if (p >= 0x7F0000000000ULL && p < 0x800000000000ULL) return 0;  // STACK_PTR
-    if (p == 0) return 1;
-    if (p < 0x10000) return 1;
-    // Kernel pool addresses (0xFFFF8000xxxxxxxx) are not host pointers
-    if (p >= 0xFFFF800000000000ULL && p < 0xFFFFFF0000000000ULL) return 1;
-    // Reject anything that looks like a truncated Windows user address
-    if (p < 0x800000000000ULL && p > 0x10000) return 1;
-    return 0;  // default: allow
-}
-
 // Translate a guest pointer to host pointer (kernel pool -> host backing)
 // Primary: use the centralized guest_ptr layer. Fallback: pool_kernel_translate.
 extern void* pool_kernel_translate(void* addr);
@@ -165,32 +149,6 @@ static int w16_put_int(WCHAR16* out, size_t cap, size_t* pos,
 
 // ---- Existing utf16 helpers ----
 
-static size_t utf16_strnlen(const uint16_t* s, size_t max) {
-    size_t n = 0;
-    while (n < max && s[n]) n++;
-    return n;
-}
-
-static int utf16_to_ascii_lossy(const uint16_t* src, char* dst, size_t dst_size) {
-    if (!src || !dst || dst_size == 0) return -1;
-    size_t i;
-    for (i = 0; i + 1 < dst_size && src[i]; i++) {
-        dst[i] = (src[i] <= 0x7F) ? (char)src[i] : '?';
-    }
-    dst[i] = '\0';
-    return 0;
-}
-
-static int ascii_to_utf16(const char* src, uint16_t* dst, size_t dst_count) {
-    if (!src || !dst || dst_count == 0) return -1;
-    size_t i;
-    for (i = 0; i + 1 < dst_count && src[i]; i++) {
-        dst[i] = (uint16_t)(unsigned char)src[i];
-    }
-    dst[i] = 0;
-    return 0;
-}
-
 __attribute__((ms_abi))
 size_t runtime_strnlen(const char* s, size_t maxlen) {
     if (!s) return 0;
@@ -304,7 +262,9 @@ static int char_put_int(char* out, size_t cap, size_t* pos, long long v, int w, 
 
 static int char_vformat_minimal(char* b, size_t sz, const char* f, ms_va_list a) {
     size_t p = 0;
-    if (!b || !sz) return -1; b[0] = 0; if (!f) return -1;
+    if (!b || !sz) return -1;
+    b[0] = 0;
+    if (!f) return -1;
     while (*f && p + 1 < sz) {
         if (*f != '%') { if (char_putc(b, sz, &p, *f++) != 0) return -1; continue; }
         f++;
@@ -471,14 +431,15 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
             }
             case 's': {
                 const WCHAR16* s = __builtin_va_arg(args, const WCHAR16*);
+                const WCHAR16* null_text = (const WCHAR16*)(uintptr_t)L"(null)";
                 g_s_track_count++;  // track which %s this is
-                if (!s) s = (const WCHAR16*)L"(null)";
+                if (!s) s = null_text;
 
                 // Capture 3rd %s value (the E000006C/E000006B/E0000050 value field)
                 if (g_s_track_count == 3 && getenv("LWK_DUMP_SWPRINTF")) {
                     // Patch-probe: write value to buffer before format reads it
                     const char* patch = getenv("LWK_PATCH_E000006C");
-                    if (patch && s && s != L"(null)") {
+                    if (patch && s && s != null_text) {
                         guest_ptr_result_t gr = runtime_guest_to_host((uintptr_t)s, 32, GUEST_ACCESS_WRITE);
                         if (gr.host_ptr && gr.exact) {
                             uint16_t* wp = (uint16_t*)gr.host_ptr;
@@ -492,7 +453,7 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
                     else while (pv && hi > 0) { hb[hi] = "0123456789abcdef"[pv & 0xF]; pv >>= 4; hi--; }
                     write(STDERR_FILENO, hb + hi + 1, 16 - hi - 1);
                     // Read first chars from the value buffer
-                    if (s && s != L"(null)") {
+                    if (s && s != null_text) {
                         guest_ptr_result_t gr = runtime_guest_to_host((uintptr_t)s, 128, GUEST_ACCESS_WSTRING);
                         if (gr.host_ptr) {
                             write(STDERR_FILENO, " val=", 5);

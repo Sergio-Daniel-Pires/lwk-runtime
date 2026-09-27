@@ -1,5 +1,11 @@
 cmake_minimum_required(VERSION 3.10)
-project(compat-runtime C)
+project(compat-runtime C ASM)
+
+enable_testing()
+
+find_package(CURL REQUIRED)
+find_package(ZLIB REQUIRED)
+find_package(OpenSSL REQUIRED)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -41,6 +47,7 @@ add_library(runtime
     ${DRIVER_SRC}
     ${TRACE_SRC}
     ${RUNTIME_SRC}
+    src/runtime/native_stack.S
 )
 
 if(WIN32)
@@ -48,8 +55,9 @@ if(WIN32)
 endif()
 
 if(NOT WIN32)
-    target_link_libraries(runtime dl)
+    target_link_libraries(runtime PUBLIC dl)
 endif()
+target_link_libraries(runtime PUBLIC CURL::libcurl ZLIB::ZLIB OpenSSL::Crypto)
 
 # ========================
 # Main executable
@@ -66,6 +74,9 @@ target_link_libraries(run_driver runtime m)
 add_executable(test_pe_loader tests/test_pe_loader.c)
 target_link_libraries(test_pe_loader runtime m)
 
+add_executable(test_nt_image_fetch tests/test_nt_image_fetch.c)
+target_link_libraries(test_nt_image_fetch runtime m)
+
 add_executable(test_pe_reloc tests/test_pe_reloc.c)
 target_link_libraries(test_pe_reloc runtime m)
 
@@ -80,6 +91,19 @@ target_link_libraries(test_iat_write runtime m)
 
 add_executable(test_execution_trace tests/test_execution_trace.c)
 target_link_libraries(test_execution_trace runtime m)
+
+add_executable(test_amd64_unwind tests/test_amd64_unwind.c)
+target_link_libraries(test_amd64_unwind runtime m)
+add_test(NAME amd64_unwind COMMAND test_amd64_unwind)
+
+if(NOT WIN32)
+    add_executable(test_rktrace_tf tests/test_rktrace_tf.c)
+    add_executable(test_guest_db_roundtrip tests/test_guest_db_roundtrip.c)
+    add_executable(test_perf_hwbp_stepout tests/test_perf_hwbp_stepout.c)
+endif()
+
+add_executable(test_debug_flags tests/test_debug_flags.c)
+target_link_libraries(test_debug_flags runtime m)
 
 add_executable(test_driver_runtime tests/test_driver_runtime.c)
 target_link_libraries(test_driver_runtime runtime m)
@@ -156,11 +180,29 @@ target_link_libraries(test_import_audit_categories runtime m)
 add_executable(test_import_pointer_identity tests/test_import_pointer_identity.c)
 target_link_libraries(test_import_pointer_identity runtime m)
 
+add_executable(test_guest_export_binding tests/test_guest_export_binding.c)
+target_link_libraries(test_guest_export_binding runtime m)
+
 add_executable(test_address_space_mode tests/test_address_space_mode.c)
 target_link_libraries(test_address_space_mode runtime m)
 
 add_executable(test_address_space_registry tests/test_address_space_registry.c)
 target_link_libraries(test_address_space_registry runtime m)
+
+add_executable(test_guest_resources tests/test_guest_resources.c)
+target_link_libraries(test_guest_resources runtime m)
+add_test(NAME guest_resources COMMAND test_guest_resources)
+
+add_executable(test_native_guest_stack tests/test_native_guest_stack.c)
+target_link_libraries(test_native_guest_stack runtime m)
+add_test(NAME native_guest_stack COMMAND test_native_guest_stack)
+add_executable(test_native_frames tests/test_native_frames.c)
+target_link_libraries(test_native_frames runtime m)
+add_test(NAME native_frames COMMAND test_native_frames)
+add_executable(test_native_nested tests/test_native_nested.c)
+target_link_libraries(test_native_nested runtime m)
+add_test(NAME native_nested COMMAND test_native_nested)
+add_test(NAME address_space_registry COMMAND test_address_space_registry)
 
 add_executable(test_ntcrt_stubs tests/test_ntcrt_stubs.c)
 target_link_libraries(test_ntcrt_stubs runtime m)
@@ -183,11 +225,27 @@ target_link_libraries(test_sync_stubs runtime m)
 add_executable(test_thread_environment tests/test_thread_environment.c)
 target_link_libraries(test_thread_environment runtime m)
 
+add_executable(test_windows_driver_entry_contract
+    tests/test_windows_driver_entry_contract.c)
+target_link_libraries(test_windows_driver_entry_contract runtime m)
+
 add_executable(test_system_stubs tests/test_system_stubs.c)
 target_link_libraries(test_system_stubs runtime m)
 
 add_executable(test_kernel_environment tests/test_kernel_environment.c)
 target_link_libraries(test_kernel_environment runtime m)
+
+add_executable(test_kernel_profile tests/test_kernel_profile.c)
+target_link_libraries(test_kernel_profile runtime m)
+
+add_executable(test_kernel_execution_context tests/test_kernel_execution_context.c)
+target_link_libraries(test_kernel_execution_context runtime m)
+
+add_executable(test_environment_foundations tests/test_environment_foundations.c)
+target_link_libraries(test_environment_foundations runtime m)
+
+add_executable(test_process_registry tests/test_process_registry.c)
+target_link_libraries(test_process_registry runtime m)
 
 add_executable(test_cng_verify_modes tests/test_cng_verify_modes.c)
 target_link_libraries(test_cng_verify_modes runtime m)
@@ -241,11 +299,11 @@ if(EXISTS "${TARGET_DRIVER_PATH}")
         target_link_options(test_target_driver_entry_experimental PRIVATE -rdynamic)
     endif()
 
-    add_executable(test_state_watch
-        tests/test_state_watch.c
-    )
-    target_link_libraries(test_state_watch runtime)
     if(WIN32)
+        add_executable(test_state_watch
+            tests/test_state_watch.c
+        )
+        target_link_libraries(test_state_watch runtime)
         target_link_libraries(test_state_watch user32)
     endif()
 else()

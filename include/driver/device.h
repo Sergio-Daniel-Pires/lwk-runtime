@@ -11,6 +11,11 @@
  * @return PDEVICE_OBJECT Newly created device object, or NULL on failure
  */
 PDEVICE_OBJECT device_create(PDRIVER_OBJECT DriverObject, ULONG DeviceExtensionSize);
+NTSTATUS device_create_guest(PDRIVER_OBJECT DriverObjectHost,
+                             uint64_t DriverObjectGuest,
+                             ULONG DeviceExtensionSize,
+                             PDEVICE_OBJECT* HostDevice,
+                             uint64_t* GuestDevice);
 
 /**
  * @brief Attach a device to a driver's device chain
@@ -45,6 +50,7 @@ PDEVICE_OBJECT device_find(int (*predicate)(PDEVICE_OBJECT device, void* context
  * @return NTSTATUS STATUS_SUCCESS or error code
  */
 NTSTATUS device_destroy(PDEVICE_OBJECT DeviceObject);
+NTSTATUS device_destroy_guest(PDEVICE_OBJECT HostDevice, uint64_t GuestDevice);
 
 /**
  * @brief Get the device extension from a device object

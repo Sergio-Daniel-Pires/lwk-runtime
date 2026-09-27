@@ -1,9 +1,15 @@
+#include "driver/dispatch.h"
 #include "nt/ntdef.h"
+#include "pe/pe_loader.h"
 #include "nt/ioctl_decode.h"
 #include "nt/ntstatus_decode.h"
+#include "nt/guest_ptr.h"
 #include "driver/log.h"
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
 
-void dispatch_initialize(PDRIVER_OBJECT DriverObject) {
+void dispatch_initialize_table(PDRIVER_OBJECT DriverObject) {
     if (!DriverObject) {
         LOG_ERROR("Cannot initialize NULL driver object");
         return;
@@ -15,11 +21,44 @@ void dispatch_initialize(PDRIVER_OBJECT DriverObject) {
         DriverObject->MajorFunction[i] = NULL;
     }
 
+}
+
+void dispatch_initialize_loader_profile(PDRIVER_OBJECT DriverObject,
+                                         const PE_IMAGE* Image) {
+    if (!DriverObject) return;
+    memset(DriverObject, 0, sizeof(*DriverObject));
     DriverObject->Type = 4;
-    DriverObject->Size = (unsigned short)sizeof(DRIVER_OBJECT);
-    DriverObject->DeviceObject = NULL;
-    DriverObject->Flags = 0;
-    DriverObject->DriverUnload = NULL;
+    DriverObject->Size = 0x150;
+    DriverObject->Flags = 0x2;
+    if (Image) {
+        DriverObject->DriverStart = (PVOID)(uintptr_t)Image->guest_base;
+        DriverObject->DriverSize = (ULONG)Image->image_size;
+    }
+    dispatch_initialize_table(DriverObject);
+}
+
+void dispatch_initialize_guest_loader_profile(PDRIVER_OBJECT DriverObject,
+                                               const PE_IMAGE* Image,
+                                               const LWK_MODULE* Module,
+                                               const LWK_DRIVER_ENTRY_OBJECTS* Objects) {
+    if (!DriverObject || !Module || !Objects) return;
+    dispatch_initialize_loader_profile(DriverObject, Image);
+    DriverObject->DriverSection = (PVOID)(uintptr_t)Module->driver_section_guest_va;
+    DriverObject->DriverExtension = (PVOID)(uintptr_t)Objects->driver_extension.guest_va;
+    for (int i = 0; i < IRP_MJ_MAXIMUM_FUNCTION; ++i)
+        DriverObject->MajorFunction[i] =
+            (PDRIVER_DISPATCH)(uintptr_t)Objects->default_dispatch.guest_va;
+}
+
+void dispatch_initialize(PDRIVER_OBJECT DriverObject) {
+    if (!DriverObject) {
+        LOG_ERROR("Cannot initialize NULL driver object");
+        return;
+    }
+    memset(DriverObject, 0, sizeof(*DriverObject));
+    DriverObject->Type = 4;
+    DriverObject->Size = (USHORT)sizeof(DRIVER_OBJECT);
+    dispatch_initialize_table(DriverObject);
 }
 
 NTSTATUS dispatch_register(PDRIVER_OBJECT DriverObject,
@@ -78,6 +117,15 @@ NTSTATUS dispatch_irp(PDRIVER_OBJECT DriverObject,
         }
 
         return STATUS_NOT_IMPLEMENTED;
+    }
+
+    guest_ptr_result_t modeled = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)handler, 1, GUEST_ACCESS_READ);
+    if (modeled.host_ptr && (uint64_t)(uintptr_t)handler >=
+        UINT64_C(0xFFFF900000000000)) {
+        Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+        Irp->IoStatus.Information = 0;
+        return STATUS_INVALID_DEVICE_REQUEST;
     }
 
     LOG_INFO("Invoking driver dispatch: MajorFunction=%d Handler=%p", MajorFunction, handler);

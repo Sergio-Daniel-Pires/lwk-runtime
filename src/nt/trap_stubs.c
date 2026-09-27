@@ -2,6 +2,7 @@
 #include "nt/ntdef.h"
 #include "driver/log.h"
 #include <string.h>
+#include <unistd.h>
 
 static RUNTIME_TRAP_STATE g_runtime_trap_state;
 

@@ -87,6 +87,7 @@ static inline void abi_save_nonvolatile(abi_nonvolatile_t* ctx) {
 // Verify nonvolatile registers match saved state
 // Returns false if any register was clobbered
 static inline bool abi_verify_nonvolatile(const abi_nonvolatile_t* before, const char* stub) {
+    (void)stub;
     abi_nonvolatile_t after;
     abi_save_nonvolatile(&after);
     int ok = (after.rbx == before->rbx && after.rbp == before->rbp &&

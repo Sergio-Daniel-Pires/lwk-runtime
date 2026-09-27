@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <setjmp.h>
+#include "driver/driver_entry_env.h"
 
 /* ================================================================
  * Memory (stub — not functional yet)
@@ -561,6 +562,43 @@ uint64_t lwk_driver_entry_call(void* entry, void* arg1, void* arg2,
     typedef uint64_t(__stdcall *fn_t)(void);
     fn_t fn = (fn_t)exec;
     uint64_t result = fn();
+    VirtualFree(exec, 0, MEM_RELEASE);
+    return result;
+}
+
+uint64_t lwk_driver_entry_call_context(void* entry, void* arg1, void* arg2,
+                                       const LWK_DRIVER_ENTRY_CPU_CONTEXT* context) {
+    uint8_t stub[96];
+    size_t o = 0;
+    uint64_t values[4] = {0};
+    uint32_t masks[4] = {1u << 6, 1u << 7, 1u << 0, 1u << 9};
+    if (!context) return (uint64_t)-1;
+    values[0] = context->gpr[8];
+    values[1] = context->gpr[9];
+    values[2] = context->gpr[0];
+    values[3] = context->gpr[11];
+    for (size_t i = 0; i < 4; ++i) {
+        if (!(context->valid_gpr_mask & masks[i])) continue;
+        stub[o++] = (i == 2) ? 0x48 : 0x49;
+        stub[o++] = (uint8_t)(0xB8 + (i == 2 ? 0 : (i == 0 ? 0 : i == 1 ? 1 : 3)));
+        memcpy(stub + o, &values[i], 8); o += 8;
+    }
+    stub[o++] = 0x48; stub[o++] = 0xB9;
+    memcpy(stub + o, &arg1, 8); o += 8;
+    stub[o++] = 0x48; stub[o++] = 0xBA;
+    memcpy(stub + o, &arg2, 8); o += 8;
+    stub[o++] = 0x49; stub[o++] = 0xBA;
+    memcpy(stub + o, &entry, 8); o += 8;
+    stub[o++] = 0x48; stub[o++] = 0x83; stub[o++] = 0xEC; stub[o++] = 0x20;
+    stub[o++] = 0x41; stub[o++] = 0xFF; stub[o++] = 0xD2;
+    stub[o++] = 0x48; stub[o++] = 0x83; stub[o++] = 0xC4; stub[o++] = 0x20;
+    stub[o++] = 0xC3;
+    void* exec = VirtualAlloc(NULL, o, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!exec) return (uint64_t)-1;
+    memcpy(exec, stub, o);
+    FlushInstructionCache(GetCurrentProcess(), exec, o);
+    typedef uint64_t(__stdcall *fn_t)(void);
+    uint64_t result = ((fn_t)exec)();
     VirtualFree(exec, 0, MEM_RELEASE);
     return result;
 }

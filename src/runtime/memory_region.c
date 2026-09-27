@@ -47,13 +47,14 @@ void lwk_mem_region_remove(uint64_t guest_base) {
 
 void* lwk_mem_translate(uint64_t guest_addr, size_t len, int access, uint64_t* out_guest_remaining, size_t* out_host_remaining) {
     if (!g_inited) lwk_mem_region_init();
+    (void)len;
     
     for (int i = 0; i < g_region_count; i++) {
         lwk_memory_region_t* r = &g_regions[i];
         uint64_t end = r->guest_base + r->size;
         
         if (guest_addr >= r->guest_base && guest_addr < end) {
-            if ((access & r->perms) != access) return NULL;
+            if ((r->perms & (uint32_t)access) != (uint32_t)access) return NULL;
             
             uint64_t offset = guest_addr - r->guest_base;
             uint64_t avail = r->size - offset;
