@@ -1,0 +1,3 @@
+[submodule "lwk-tools"]
+	path = lwk-tools
+	url = git@github.com:Sergio-Daniel-Pires/lwk-tools.git
