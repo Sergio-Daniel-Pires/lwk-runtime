@@ -15,6 +15,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef _WIN32
+#include <direct.h>
+#define LWK_MKDIR(path, mode) _mkdir(path)
+#else
+#define LWK_MKDIR(path, mode) mkdir(path, mode)
+#endif
+
 #define WINBINDEX_URL "https://winbindex.m417z.com/data/by_filename_compressed/ntoskrnl.exe.json.gz"
 #define SYMSRV_ROOT "https://msdl.microsoft.com/download/symbols/ntoskrnl.exe/"
 #define MAX_METADATA (64u * 1024u * 1024u)
@@ -168,8 +175,8 @@ static int mkdirs(const char* path) {
     char tmp[PATH_MAX]; size_t n = strlen(path);
     if (n >= sizeof(tmp)) return -1;
     memcpy(tmp, path, n + 1);
-    for (char* p = tmp + 1; *p; ++p) if (*p == '/') { *p = 0; mkdir(tmp, 0755); *p = '/'; }
-    return mkdir(tmp, 0755) == 0 || errno == EEXIST ? 0 : -1;
+    for (char* p = tmp + 1; *p; ++p) if (*p == '/') { *p = 0; LWK_MKDIR(tmp, 0755); *p = '/'; }
+    return LWK_MKDIR(tmp, 0755) == 0 || errno == EEXIST ? 0 : -1;
 }
 
 static int path_with_suffix(char* out, size_t out_size, const char* base,

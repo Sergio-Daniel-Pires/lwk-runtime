@@ -17,6 +17,14 @@ static int fail(const char* message) {
     return 1;
 }
 
+static int set_environment(const char* name, const char* value) {
+#ifdef _WIN32
+    return _putenv_s(name, value);
+#else
+    return setenv(name, value, 1);
+#endif
+}
+
 int main(void) {
     const uint64_t requested = UINT64_C(0x600000001000);
     const size_t size = 0x4000;
@@ -24,7 +32,8 @@ int main(void) {
     uint8_t backing[32] = {0};
     LWK_GUEST_STACK stack = {0};
 
-    setenv("LWK_ADDRESS_MODE", "hybrid", 1);
+    if (set_environment("LWK_ADDRESS_MODE", "hybrid") != 0)
+        return fail("environment setup failed");
     lwk_address_space_reset();
     if (lwk_guest_stack_create(&stack, requested, size) != 0)
         return fail("stack create failed");

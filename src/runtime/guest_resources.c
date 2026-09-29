@@ -6,7 +6,9 @@
 #include <stdio.h>
 #include <string.h>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -38,6 +40,7 @@ static int checked_align_up_size(size_t value, size_t alignment, size_t* out) {
     return 0;
 }
 
+#ifndef _WIN32
 static int checked_align_up_u64(uint64_t value, uint64_t alignment,
                                 uint64_t* out) {
     if (!out || !alignment || value > UINT64_MAX - (alignment - 1)) return -1;
@@ -49,6 +52,7 @@ static void stack_map_failure(uint64_t requested, int error_number) {
     fprintf(stderr, "[GUEST_STACK_MAP_FAILED] requested=0x%016" PRIX64
                     " errno=%s\n", requested, strerror(error_number));
 }
+#endif
 
 int lwk_guest_stack_create_owned(LWK_GUEST_STACK* stack, uint64_t owner_id,
                                  uint64_t requested_guest_base,
@@ -56,8 +60,56 @@ int lwk_guest_stack_create_owned(LWK_GUEST_STACK* stack, uint64_t owner_id,
     if (!stack || stack->registered || !usable_size) return -1;
     memset(stack, 0, sizeof(*stack));
 #ifdef _WIN32
-    (void)requested_guest_base;
-    return -1;
+    const size_t page = page_size();
+    size_t aligned_usable = 0;
+    if (checked_align_up_size(usable_size, page, &aligned_usable) != 0 ||
+        requested_guest_base < page ||
+        (requested_guest_base & (page - 1)) != 0)
+        return -1;
+    if (page > SIZE_MAX - page || aligned_usable > SIZE_MAX - (2 * page))
+        return -1;
+    const size_t mapping_size = aligned_usable + 2 * page;
+    uint64_t reservation_base = requested_guest_base - page;
+    void* mapping = VirtualAlloc((void*)(uintptr_t)reservation_base,
+                                 mapping_size, MEM_RESERVE | MEM_COMMIT,
+                                 PAGE_NOACCESS);
+    if (!mapping || (uint64_t)(uintptr_t)mapping != reservation_base) {
+        if (mapping) VirtualFree(mapping, 0, MEM_RELEASE);
+        return -1;
+    }
+    uint8_t* usable = (uint8_t*)mapping + page;
+    DWORD old_protect = 0;
+    if (!VirtualProtect(usable, aligned_usable, PAGE_READWRITE, &old_protect)) {
+        VirtualFree(mapping, 0, MEM_RELEASE);
+        return -1;
+    }
+    uint64_t reservation_end = 0, guest_end = 0;
+    if (checked_add_u64(reservation_base, mapping_size, &reservation_end) != 0 ||
+        checked_add_u64(requested_guest_base, aligned_usable, &guest_end) != 0 ||
+        lwk_address_space_register(requested_guest_base, usable, aligned_usable,
+                                   LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
+                                   LWK_REGION_STACK, owner_id, &stack->generation) != 0 ||
+        lwk_address_space_record_producer(requested_guest_base, usable,
+                                          aligned_usable, LWK_REGION_STACK,
+                                          "guest-stack") != 0) {
+        lwk_address_space_unregister(requested_guest_base);
+        VirtualFree(mapping, 0, MEM_RELEASE);
+        memset(stack, 0, sizeof(*stack));
+        return -1;
+    }
+    stack->mapping = mapping;
+    stack->mapping_size = mapping_size;
+    stack->reservation_base = reservation_base;
+    stack->reservation_end = reservation_end;
+    stack->host_base = usable;
+    stack->guest_base = requested_guest_base;
+    stack->guest_end = guest_end;
+    stack->size = aligned_usable;
+    stack->guard_low_size = page;
+    stack->guard_high_size = page;
+    stack->owner_id = owner_id;
+    stack->registered = 1;
+    return 0;
 #else
     const size_t page = page_size();
     size_t aligned_usable = 0;
@@ -228,15 +280,17 @@ int lwk_guest_stack_prepare_initial(LWK_GUEST_STACK* stack,
 
 int lwk_guest_stack_destroy(LWK_GUEST_STACK* stack) {
     if (!stack) return -1;
-#ifndef _WIN32
     if (stack->registered) {
         if (lwk_address_space_unregister(stack->guest_base) != 0) return -1;
         stack->registered = 0;
     }
     if (stack->mapping && stack->mapping_size) {
+#ifdef _WIN32
+        if (!VirtualFree(stack->mapping, 0, MEM_RELEASE)) return -1;
+#else
         if (munmap(stack->mapping, stack->mapping_size) != 0) return -1;
-    }
 #endif
+    }
     memset(stack, 0, sizeof(*stack));
     return 0;
 }
@@ -246,8 +300,35 @@ int lwk_guest_return_gate_create(LWK_GUEST_RETURN_GATE* gate,
     if (!gate || gate->registered || !requested_guest_va) return -1;
     memset(gate, 0, sizeof(*gate));
 #ifdef _WIN32
-    (void)requested_guest_va;
-    return -1;
+    const size_t page = page_size();
+    if ((requested_guest_va & (page - 1)) != 0) return -1;
+    void* mapping = VirtualAlloc((void*)(uintptr_t)requested_guest_va, page,
+                                 MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!mapping || (uint64_t)(uintptr_t)mapping != requested_guest_va) {
+        if (mapping) VirtualFree(mapping, 0, MEM_RELEASE);
+        return -1;
+    }
+    for (size_t offset = 0; offset + 1 < page; offset += 16) {
+        ((uint8_t*)mapping)[offset] = 0x0F;
+        ((uint8_t*)mapping)[offset + 1] = 0x0B;
+    }
+    DWORD old_protect = 0;
+    if (!VirtualProtect(mapping, page, PAGE_EXECUTE_READ, &old_protect)) {
+        VirtualFree(mapping, 0, MEM_RELEASE);
+        return -1;
+    }
+    uint64_t generation = 0;
+    if (lwk_address_space_register(requested_guest_va, mapping, page,
+                                   LWK_REGION_PERM_READ | LWK_REGION_PERM_EXEC,
+                                   LWK_REGION_RETURN_GATE, 0, &generation) != 0) {
+        VirtualFree(mapping, 0, MEM_RELEASE);
+        return -1;
+    }
+    gate->mapping = mapping;
+    gate->guest_base = requested_guest_va;
+    gate->generation = generation;
+    gate->registered = 1;
+    return 0;
 #else
     const size_t page = page_size();
     uint64_t aligned = 0;
@@ -299,15 +380,17 @@ int lwk_guest_return_gate_create(LWK_GUEST_RETURN_GATE* gate,
 
 int lwk_guest_return_gate_destroy(LWK_GUEST_RETURN_GATE* gate) {
     if (!gate) return -1;
-#ifndef _WIN32
     if (gate->registered) {
         if (lwk_address_space_unregister(gate->guest_base) != 0) return -1;
         gate->registered = 0;
     }
     if (gate->mapping) {
+#ifdef _WIN32
+        if (!VirtualFree(gate->mapping, 0, MEM_RELEASE)) return -1;
+#else
         if (munmap(gate->mapping, page_size()) != 0) return -1;
-    }
 #endif
+    }
     memset(gate, 0, sizeof(*gate));
     return 0;
 }

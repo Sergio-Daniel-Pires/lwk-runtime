@@ -1,7 +1,6 @@
 #if defined(__x86_64__)
     .text
     .globl lwk_enter_guest_native
-    .type lwk_enter_guest_native, @function
 lwk_enter_guest_native:
     /* SysV: RDI=context, RSI=entry, RDX=guest_rsp, RCX/R8=guest args. */
     movq %rsp, 0(%rdi)
@@ -39,7 +38,6 @@ lwk_enter_guest_native:
     jmp *%rsi
 
     .globl lwk_resume_guest_native
-    .type lwk_resume_guest_native, @function
 lwk_resume_guest_native:
     /* RDI=context, RSP is changed to the saved host call frame. */
     movq 8(%rdi), %rbx
@@ -66,27 +64,22 @@ lwk_resume_guest_native:
     /* Immutable continuation entry points. Each has a distinct address so a
      * frame cannot substitute one continuation kind for another. */
     .globl lwk_driver_return_continuation
-    .type lwk_driver_return_continuation, @function
 lwk_driver_return_continuation:
     jmp lwk_resume_guest_native
 
     .globl lwk_stub_return_continuation
-    .type lwk_stub_return_continuation, @function
 lwk_stub_return_continuation:
     jmp lwk_resume_guest_native
 
     .globl lwk_callback_return_continuation
-    .type lwk_callback_return_continuation, @function
 lwk_callback_return_continuation:
     jmp lwk_resume_guest_native
 
     .globl lwk_exception_return_continuation
-    .type lwk_exception_return_continuation, @function
 lwk_exception_return_continuation:
     jmp lwk_resume_guest_native
 
     .globl lwk_call_on_runtime_stack
-    .type lwk_call_on_runtime_stack, @function
 lwk_call_on_runtime_stack:
     /* SysV: RDI=context, RSI=runtime stack, RDX=function, RCX=argument. */
     movq %rsp, 0(%rdi)
@@ -152,7 +145,6 @@ lwk_p0_observed_child_rsp:
 
     .text
     .globl lwk_p0_guest_entry
-    .type lwk_p0_guest_entry, @function
 lwk_p0_guest_entry:
     movq %rsp, %r15
     leaq 0x40(%rsp), %rax

@@ -11,6 +11,14 @@
 
 static int host_export_marker;
 
+static int set_environment(const char* name, const char* value) {
+#ifdef _WIN32
+    return _putenv_s(name, value);
+#else
+    return setenv(name, value, 1);
+#endif
+}
+
 int main(void) {
     const size_t image_size = 0x4000;
     const uint64_t guest_base = UINT64_C(0xFFFFF80030000000);
@@ -62,7 +70,7 @@ int main(void) {
                                        &host_export_marker) == 0);
     assert(lwk_guest_module_resolve_binding(export_guest) == &host_export_marker);
 
-    setenv("LWK_ADDRESS_MODE", "hybrid", 1);
+    assert(set_environment("LWK_ADDRESS_MODE", "hybrid") == 0);
     assert(lwk_import_host_target((uintptr_t)export_guest) == &host_export_marker);
     assert(lwk_import_host_target((uintptr_t)(export_guest + 1)) == NULL);
 

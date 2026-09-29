@@ -9,7 +9,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/mman.h>
 #endif
 
@@ -110,9 +112,15 @@ int main(void) {
         sizeof(FILE_HEADER) + nt->FileHeader.SizeOfOptionalHeader);
     section->VirtualAddress = 0x200; section->VirtualSize = 0x200;
     section->Characteristics = 0x20000000u;
+#ifdef _WIN32
+    void* executable_page = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT,
+                                          PAGE_EXECUTE_READWRITE);
+    assert(executable_page != NULL);
+#else
     void* executable_page = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC,
                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     assert(executable_page != MAP_FAILED);
+#endif
     memcpy(executable_page, page, sizeof(page));
     image.base_address = executable_page; image.host_backing = executable_page;
     image.executable_base = executable_page; image.executable = 1;
@@ -163,6 +171,8 @@ int main(void) {
     assert(dispatch_result == LWK_EXCEPTION_DISPATCH_CONTINUE_EXECUTION);
 #ifndef _WIN32
     munmap(executable_page, 0x1000);
+#else
+    assert(VirtualFree(executable_page, 0, MEM_RELEASE) != 0);
 #endif
     puts("test_amd64_unwind: passed"); return 0;
 }
