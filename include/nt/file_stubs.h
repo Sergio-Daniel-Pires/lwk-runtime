@@ -8,46 +8,46 @@ extern int g_call_count_ZwOpenDirectoryObject;
 extern int g_call_count_ZwQueryDirectoryObject;
 
 __attribute__((ms_abi)) NTSTATUS ZwClose(void* Handle);
-__attribute__((ms_abi)) NTSTATUS ZwOpenFile(void** FileHandle, unsigned long DesiredAccess, void* ObjectAttributes, void* IoStatusBlock, unsigned long ShareAccess, unsigned long OpenOptions);
-__attribute__((ms_abi)) NTSTATUS ZwQueryInformationFile(void* FileHandle, void* IoStatusBlock, void* FileInformation, unsigned long Length, unsigned long FileInformationClass);
-__attribute__((ms_abi)) NTSTATUS ZwFlushBuffersFile(void* Handle);
+__attribute__((ms_abi)) NTSTATUS ZwOpenFile(void** FileHandle, ULONG DesiredAccess, void* ObjectAttributes, void* IoStatusBlock, ULONG ShareAccess, ULONG OpenOptions);
+__attribute__((ms_abi)) NTSTATUS ZwQueryInformationFile(void* FileHandle, void* IoStatusBlock, void* FileInformation, ULONG Length, ULONG FileInformationClass);
+__attribute__((ms_abi)) NTSTATUS ZwFlushBuffersFile(void* Handle, PIO_STATUS_BLOCK IoStatusBlock);
 __attribute__((ms_abi)) NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
                                              void* ApcContext, void* IoStatusBlock,
-                                             void* Buffer, unsigned long Length,
+                                             void* Buffer, ULONG Length,
                                              void* ByteOffset, void* Key);
 __attribute__((ms_abi)) NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
                                               void* ApcContext, void* IoStatusBlock,
-                                              void* Buffer, unsigned long Length,
+                                              void* Buffer, ULONG Length,
                                               void* ByteOffset, void* Key);
 __attribute__((ms_abi)) NTSTATUS IoCreateFileEx(
     void** FileHandle,
-    unsigned long DesiredAccess,
+    ULONG DesiredAccess,
     void* ObjectAttributes,
     void* IoStatusBlock,
     void* AllocationSize,
-    unsigned long FileAttributes,
-    unsigned long ShareAccess,
-    unsigned long Disposition,
-    unsigned long CreateOptions,
+    ULONG FileAttributes,
+    ULONG ShareAccess,
+    ULONG Disposition,
+    ULONG CreateOptions,
     void* EaBuffer,
-    unsigned long EaLength,
-    unsigned long CreateFileType,
+    ULONG EaLength,
+    ULONG CreateFileType,
     void* ExtraCreateParameters,
-    unsigned long Options,
+    ULONG Options,
     void* DriverContext);
 
 __attribute__((ms_abi)) NTSTATUS ZwOpenDirectoryObject(
     void** DirectoryHandle,
-    unsigned long DesiredAccess,
+    ULONG DesiredAccess,
     void* ObjectAttributes);
 
 __attribute__((ms_abi)) NTSTATUS ZwQueryDirectoryObject(
     void* DirectoryHandle,
     void* Buffer,
-    unsigned long Length,
+    ULONG Length,
     int ReturnSingleEntry,
     int RestartScan,
-    unsigned long* Context,
-    unsigned long* ReturnLength);
+    ULONG* Context,
+    ULONG* ReturnLength);
 
 #endif

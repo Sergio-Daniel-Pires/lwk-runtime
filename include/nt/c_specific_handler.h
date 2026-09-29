@@ -18,7 +18,13 @@ typedef struct _LWK_WIN64_CONTEXT {
     uint16_t seg_cs, seg_ds, seg_es, seg_fs, seg_gs, seg_ss;
     uint32_t eflags;
     uint64_t dr[6];
-    uint64_t r[16];
+    union {
+        struct {
+            uint64_t rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi;
+            uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+        } named;
+        uint64_t r[16];
+    } registers;
     uint64_t rip;
     uint8_t float_save[512];
     uint8_t vector[26][16];

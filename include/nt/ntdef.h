@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include "nt/abi_x64.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -77,7 +78,8 @@ typedef uint64_t SIZE_T;
 #define IRP_MJ_INTERNAL_DEVICE_CONTROL  0x0F
 #define IRP_MJ_SHUTDOWN                 0x10
 #define IRP_MJ_CLEANUP                  0x12
-#define IRP_MJ_MAXIMUM_FUNCTION         28
+#define IRP_MJ_MAXIMUM_FUNCTION         0x1B
+#define IRP_MJ_FUNCTION_COUNT           (IRP_MJ_MAXIMUM_FUNCTION + 1)
 
 // ============================================
 // IOCTL helpers
@@ -125,40 +127,73 @@ typedef struct _IO_STACK_LOCATION {
     ULONG IoControlCode;                 // +0x18
     uint8_t _pad1C[4];                   // +0x1C
 
-    PDEVICE_OBJECT DeviceObject;         // +0x20
-    PVOID FileObject;                    // +0x28
-    PVOID CompletionRoutine;             // +0x30
-    PVOID Context;                       // +0x38
+    PVOID Type3InputBuffer;              // +0x20
+    PDEVICE_OBJECT DeviceObject;         // +0x28
+    PVOID FileObject;                    // +0x30
+    PVOID CompletionRoutine;             // +0x38
+    PVOID Context;                       // +0x40
 } IO_STACK_LOCATION, *PIO_STACK_LOCATION;
 
 _Static_assert(offsetof(IO_STACK_LOCATION, OutputBufferLength) == 0x08, "OutputBufferLength offset mismatch");
 _Static_assert(offsetof(IO_STACK_LOCATION, InputBufferLength) == 0x10, "InputBufferLength offset mismatch");
 _Static_assert(offsetof(IO_STACK_LOCATION, IoControlCode) == 0x18, "IoControlCode offset mismatch");
-_Static_assert(offsetof(IO_STACK_LOCATION, DeviceObject) == 0x20, "DeviceObject offset mismatch");
+_Static_assert(offsetof(IO_STACK_LOCATION, Type3InputBuffer) == 0x20, "Type3InputBuffer offset mismatch");
+_Static_assert(offsetof(IO_STACK_LOCATION, DeviceObject) == 0x28, "DeviceObject offset mismatch");
+_Static_assert(offsetof(IO_STACK_LOCATION, FileObject) == 0x30, "FileObject offset mismatch");
+_Static_assert(offsetof(IO_STACK_LOCATION, CompletionRoutine) == 0x38, "CompletionRoutine offset mismatch");
+_Static_assert(offsetof(IO_STACK_LOCATION, Context) == 0x40, "Context offset mismatch");
+_Static_assert(sizeof(IO_STACK_LOCATION) == 0x48, "IO_STACK_LOCATION size mismatch");
 
 // ============================================
 // Device Object Structure
 // ============================================
 struct _DEVICE_OBJECT {
-    int16_t Type;
-    uint16_t Size;
+    USHORT Type;
+    USHORT Size;
     LONG ReferenceCount;
     struct _DRIVER_OBJECT* DriverObject;
     struct _DEVICE_OBJECT* NextDevice;
     struct _DEVICE_OBJECT* AttachedDevice;
-    void* DeviceExtension;
+    PVOID CurrentIrp;
+    PVOID Timer;
     ULONG Flags;
     ULONG Characteristics;
+    PVOID Vpb;
+    PVOID DeviceExtension;
+    ULONG DeviceType;
+    UCHAR StackSize;
+    UCHAR _pad4D[3];
+    ULONG QueueState;
+    ULONG AlignmentRequirement;
+    PVOID DeviceQueue;
+    PVOID Dpc;
+    ULONG ActiveThreadCount;
+    ULONG _pad88;
+    PVOID SecurityDescriptor;
+    PVOID DeviceLock;
+    USHORT SectorSize;
+    UCHAR Spare1;
+    UCHAR _pad113;
+    PVOID DeviceObjectExtension;
+    PVOID Reserved;
 };
 
 typedef struct _DEVICE_OBJECT DEVICE_OBJECT, *PDEVICE_OBJECT;
+
+_Static_assert(offsetof(DEVICE_OBJECT, Flags) == 0x30, "DEVICE_OBJECT Flags offset mismatch");
+_Static_assert(offsetof(DEVICE_OBJECT, Vpb) == 0x38, "DEVICE_OBJECT Vpb offset mismatch");
+_Static_assert(offsetof(DEVICE_OBJECT, DeviceExtension) == 0x40, "DEVICE_OBJECT DeviceExtension offset mismatch");
+_Static_assert(offsetof(DEVICE_OBJECT, DeviceType) == 0x48, "DEVICE_OBJECT DeviceType offset mismatch");
+_Static_assert(offsetof(DEVICE_OBJECT, StackSize) == 0x4C, "DEVICE_OBJECT StackSize offset mismatch");
+_Static_assert(offsetof(DEVICE_OBJECT, DeviceQueue) == 0x58, "DEVICE_OBJECT DeviceQueue offset mismatch");
 
 // ============================================
 // IRP Overlay and Tail
 // ============================================
 typedef struct _IRP_OVERLAY {
-    uint8_t _pad[64];                    // skip KDEVICE_QUEUE_ENTRY + DriverContext[4]
+    uint8_t _pad[64];                    // KDEVICE_QUEUE_ENTRY + DriverContext[4]
     PIO_STACK_LOCATION CurrentStackLocation;
+    PVOID OriginalFileObject;
 } IRP_OVERLAY;
 
 typedef union _IRP_TAIL {
@@ -193,7 +228,6 @@ struct _IRP {
     void* CancelRoutine;                 // +0x68
     void* UserBuffer;                    // +0x70
     IRP_TAIL Tail;                       // +0x78
-    void* RuntimeContext;                 // runtime-only metadata pointer
 };
 
 typedef struct _IRP IRP, *PIRP;
@@ -204,6 +238,8 @@ _Static_assert(offsetof(struct _IRP, UserBuffer) == 0x70, "IRP UserBuffer offset
 _Static_assert(offsetof(struct _IRP, StackCount) == 0x42, "IRP StackCount offset mismatch");
 _Static_assert(offsetof(struct _IRP, CurrentLocation) == 0x43, "IRP CurrentLocation offset mismatch");
 _Static_assert(offsetof(struct _IRP, Tail.Overlay.CurrentStackLocation) == 0xB8, "IRP CurrentStackLocation offset mismatch");
+_Static_assert(offsetof(struct _IRP, Tail.Overlay.OriginalFileObject) == 0xC0, "IRP OriginalFileObject offset mismatch");
+_Static_assert(sizeof(struct _IRP) == 0xC8, "IRP size mismatch");
 
 // ============================================
 // Driver Dispatch Function Type
@@ -228,7 +264,7 @@ struct _DRIVER_OBJECT {
     NTSTATUS (__attribute__((ms_abi)) *DriverInit)(struct _DRIVER_OBJECT* DriverObject, PUNICODE_STRING RegistryPath);
     void (__attribute__((ms_abi)) *DriverStartIo)(PDEVICE_OBJECT DeviceObject, PIRP Irp);
     void (__attribute__((ms_abi)) *DriverUnload)(struct _DRIVER_OBJECT* DriverObject);
-    PDRIVER_DISPATCH MajorFunction[IRP_MJ_MAXIMUM_FUNCTION];
+    PDRIVER_DISPATCH MajorFunction[IRP_MJ_FUNCTION_COUNT];
 };
 
 typedef struct _DRIVER_OBJECT DRIVER_OBJECT, *PDRIVER_OBJECT;

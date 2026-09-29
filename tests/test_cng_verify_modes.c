@@ -15,7 +15,7 @@ int main(void) {
     lwk_cng_set_verify_mode(LWK_CNG_VERIFY_VALID, STATUS_SUCCESS);
     status = BCryptVerifySignature((void*)1, NULL, hash, sizeof(hash),
                                    signature, sizeof(signature), 0);
-    if (status != (NTSTATUS)STATUS_SUCCESS) failures++;
+    if (status != (NTSTATUS)STATUS_NOT_SUPPORTED) failures++;
 
     lwk_cng_set_verify_mode(LWK_CNG_VERIFY_INVALID, STATUS_UNSUCCESSFUL);
     status = BCryptVerifySignature((void*)1, NULL, hash, sizeof(hash),

@@ -840,7 +840,7 @@ int RtlPrefixUnicodeString(const void* String1, const void* String2, int CaseInS
 
 
 __attribute__((ms_abi))
-NTSTATUS RtlMultiByteToUnicodeN(void* UnicodeString, unsigned long MaxBytesInUnicodeString, unsigned long* BytesInUnicodeString, const char* MultiByteString, unsigned long BytesInMultiByteString) {
+NTSTATUS RtlMultiByteToUnicodeN(void* UnicodeString, ULONG MaxBytesInUnicodeString, ULONG* BytesInUnicodeString, const char* MultiByteString, ULONG BytesInMultiByteString) {
     (void)UnicodeString;
     (void)MaxBytesInUnicodeString;
     (void)MultiByteString;

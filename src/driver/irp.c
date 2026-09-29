@@ -42,7 +42,49 @@ typedef struct _IOCTL_INFO {
 
     size_t LowInputAllocSize;
     size_t LowOutputAllocSize;
+    int completed;
+    int contract_violation;
 } IOCTL_INFO;
+
+typedef struct _IRP_PRIVATE_STATE {
+    PIRP irp;
+    IOCTL_INFO* info;
+    struct _IRP_PRIVATE_STATE* next;
+} IRP_PRIVATE_STATE;
+
+static IRP_PRIVATE_STATE* g_irp_private_states;
+
+static IOCTL_INFO* irp_private_lookup(PIRP irp) {
+    for (IRP_PRIVATE_STATE* state = g_irp_private_states; state; state = state->next) {
+        if (state->irp == irp) return state->info;
+    }
+    return NULL;
+}
+
+static int irp_private_insert(PIRP irp, IOCTL_INFO* info) {
+    IRP_PRIVATE_STATE* state = (IRP_PRIVATE_STATE*)malloc(sizeof(*state));
+    if (!state) return 0;
+    state->irp = irp;
+    state->info = info;
+    state->next = g_irp_private_states;
+    g_irp_private_states = state;
+    return 1;
+}
+
+static IOCTL_INFO* irp_private_remove(PIRP irp) {
+    IRP_PRIVATE_STATE** link = &g_irp_private_states;
+    while (*link) {
+        if ((*link)->irp == irp) {
+            IRP_PRIVATE_STATE* state = *link;
+            IOCTL_INFO* info = state->info;
+            *link = state->next;
+            free(state);
+            return info;
+        }
+        link = &(*link)->next;
+    }
+    return NULL;
+}
 
 void irp_free(PIRP Irp);
 
@@ -67,8 +109,6 @@ PIRP irp_create(void) {
     irp->Cancel = 0;
     irp->CancelIrql = 0;
     irp->RequestorMode = (char)runtime_get_previous_mode();
-
-    irp->RuntimeContext = NULL;
 
     PIO_STACK_LOCATION stack = (PIO_STACK_LOCATION)((char*)irp + sizeof(IRP));
     irp->Tail.Overlay.CurrentStackLocation = stack;
@@ -100,15 +140,8 @@ PIRP irp_create_device_control(ULONG IoControlCode,
     LOG_DEBUG("  method      = %s (%lu)", ioctl_method_to_string(method), (unsigned long)method);
     LOG_DEBUG("  access      = %s (%lu)", ioctl_access_to_string(IOCTL_ACCESS(IoControlCode)), (unsigned long)IOCTL_ACCESS(IoControlCode));
 
-    /*
-     * Debug/safety allocation.
-     *
-     * Some sample drivers dump/read buffers byte-by-byte. Keep this large
-     * enough to avoid page-boundary crashes while we are still improving
-     * exact Windows memory semantics.
-     */
-    size_t input_alloc_size = 1024 * 1024;
-    size_t output_alloc_size = 1024 * 1024;
+    size_t input_alloc_size = InputBufferLength;
+    size_t output_alloc_size = OutputBufferLength;
 
     IOCTL_INFO* ioctl_info = (IOCTL_INFO*)alloc_low32(sizeof(IOCTL_INFO));
     if (!ioctl_info) {
@@ -125,29 +158,31 @@ PIRP irp_create_device_control(ULONG IoControlCode,
          * The input is copied into AssociatedIrp.SystemBuffer; the driver may
          * overwrite the same buffer with output before completing the IRP.
          */
-        size_t system_alloc_size = input_alloc_size;
+        size_t system_alloc_size = input_alloc_size > output_alloc_size
+            ? input_alloc_size : output_alloc_size;
 
-        if (output_alloc_size > system_alloc_size) {
-            system_alloc_size = output_alloc_size;
-        }
-
-        input_low = alloc_low32(system_alloc_size);
-        if (!input_low) {
+        input_low = system_alloc_size ? alloc_low32(system_alloc_size) : NULL;
+        if (system_alloc_size && !input_low) {
             free_low32(ioctl_info, sizeof(IOCTL_INFO));
             irp_free(irp);
             LOG_ERROR("Failed to allocate low32 METHOD_BUFFERED system buffer");
             return NULL;
         }
 
-        memset(input_low, 0, system_alloc_size);
+        if (input_low) memset(input_low, 0, system_alloc_size);
 
-        if (InputBuffer && InputBufferLength > 0) {
+        if (input_low && InputBuffer && InputBufferLength > 0) {
             memcpy(input_low, InputBuffer, InputBufferLength);
         }
 
         output_low = input_low;
         input_alloc_size = system_alloc_size;
         output_alloc_size = system_alloc_size;
+    } else if (method == METHOD_NEITHER) {
+        input_low = InputBuffer;
+        output_low = OutputBuffer;
+        input_alloc_size = 0;
+        output_alloc_size = 0;
     } else {
         /*
          * Temporary fallback for non-buffered methods.
@@ -203,10 +238,17 @@ PIRP irp_create_device_control(ULONG IoControlCode,
     ioctl_info->LowInputAllocSize = input_alloc_size;
     ioctl_info->LowOutputAllocSize = output_alloc_size;
 
-    irp->RuntimeContext = ioctl_info;
+    if (!irp_private_insert(irp, ioctl_info)) {
+        free_low32(input_low, input_alloc_size);
+        if (output_low && output_low != input_low)
+            free_low32(output_low, output_alloc_size);
+        free_low32(ioctl_info, sizeof(IOCTL_INFO));
+        free(irp);
+        return NULL;
+    }
 
     // Runtime-modeled MDL for METHOD_IN_DIRECT
-    void* runtime_mdl = alloc_low32(RUNTIME_MDL_SIZE);
+    void* runtime_mdl = method == METHOD_NEITHER ? NULL : alloc_low32(RUNTIME_MDL_SIZE);
     if (runtime_mdl) {
         mdl_runtime_init(runtime_mdl, output_low, OutputBufferLength);
         LOG_DEBUG("runtime MDL:");
@@ -215,7 +257,9 @@ PIRP irp_create_device_control(ULONG IoControlCode,
         LOG_DEBUG("  byte_count = %lu (logical)", (unsigned long)OutputBufferLength);
         LOG_DEBUG("  alloc_size = %zu (internal)", output_alloc_size);
     }
-    irp->MdlAddress = runtime_mdl;
+    irp->MdlAddress = method == METHOD_BUFFERED ? NULL : runtime_mdl;
+    if (method == METHOD_BUFFERED && runtime_mdl)
+        free_low32(runtime_mdl, RUNTIME_MDL_SIZE);
 
     irp->AssociatedIrp.SystemBuffer = input_low;
 
@@ -233,6 +277,7 @@ PIRP irp_create_device_control(ULONG IoControlCode,
     stack->OutputBufferLength = OutputBufferLength;
     stack->InputBufferLength = InputBufferLength;
     stack->IoControlCode = IoControlCode;
+    stack->Type3InputBuffer = method == METHOD_NEITHER ? InputBuffer : NULL;
 
     LOG_DEBUG("IOCTL method=%lu", method);
     LOG_DEBUG("Device control IRP created at %p (IOCTL info at %p)", irp, ioctl_info);
@@ -245,7 +290,7 @@ NTSTATUS irp_get_device_control_info(PIRP Irp,
                                      ULONG* InputBufferLength,
                                      void** OutputBuffer,
                                      ULONG* OutputBufferLength) {
-    IOCTL_INFO* ioctl_info = (IOCTL_INFO*)Irp->RuntimeContext;
+    IOCTL_INFO* ioctl_info = Irp ? irp_private_lookup(Irp) : NULL;
     if (!Irp || !ioctl_info) {
         LOG_ERROR("Invalid IRP or no IOCTL info");
         return STATUS_INVALID_PARAMETER;
@@ -272,8 +317,26 @@ void irp_complete(PIRP Irp, NTSTATUS Status, ULONG Information) {
               ntstatus_to_string(Status),
               Information);
 
+    IOCTL_INFO* info = irp_private_lookup(Irp);
+    if (info && info->completed) {
+        LOG_ERROR("IRP %p completed more than once", Irp);
+        return;
+    }
     Irp->IoStatus.Status = Status;
     Irp->IoStatus.Information = Information;
+    if (info) {
+        info->completed = 1;
+        if ((uint64_t)Information > info->OutputBufferLength) {
+            info->contract_violation = 1;
+            LOG_ERROR("IRP completion Information=%u exceeds OutputBufferLength=%u",
+                      Information, info->OutputBufferLength);
+        } else if (info->OriginalOutputBuffer && Information > 0) {
+            void* source = info->Method == METHOD_BUFFERED
+                ? info->LowInputBuffer : info->LowOutputBuffer;
+            if (source)
+                memcpy(info->OriginalOutputBuffer, source, Information);
+        }
+    }
 }
 
 void irp_free(PIRP Irp) {
@@ -281,27 +344,15 @@ void irp_free(PIRP Irp) {
 
     LOG_DEBUG("Freeing IRP %p", Irp);
 
-    IOCTL_INFO* info = (IOCTL_INFO*)Irp->RuntimeContext;
+    IOCTL_INFO* info = irp_private_remove(Irp);
 
     if (info) {
-        // Copy output back to caller's buffer
-        if (info->OriginalOutputBuffer && info->OutputBufferLength > 0) {
-            if (info->Method == METHOD_BUFFERED && info->LowInputBuffer) {
-                memcpy(info->OriginalOutputBuffer,
-                       info->LowInputBuffer,
-                       info->OutputBufferLength);
-            } else if (info->LowOutputBuffer) {
-                memcpy(info->OriginalOutputBuffer,
-                       info->LowOutputBuffer,
-                       info->OutputBufferLength);
-            }
-        }
-
-        if (info->LowInputBuffer) {
+        if (info->LowInputBuffer && info->LowInputAllocSize) {
             free_low32(info->LowInputBuffer, info->LowInputAllocSize);
         }
 
-        if (info->LowOutputBuffer && info->LowOutputBuffer != info->LowInputBuffer) {
+        if (info->LowOutputBuffer && info->LowOutputAllocSize &&
+            info->LowOutputBuffer != info->LowInputBuffer) {
             free_low32(info->LowOutputBuffer, info->LowOutputAllocSize);
         }
 
@@ -328,7 +379,7 @@ void irp_print(PIRP Irp) {
     LOG_INFO("  Cancel: %d, CancelIrql: %d", Irp->Cancel, Irp->CancelIrql);
     LOG_INFO("  UserBuffer: %p, MdlAddress: %p", Irp->UserBuffer, Irp->MdlAddress);
 
-    IOCTL_INFO* info = (IOCTL_INFO*)Irp->RuntimeContext;
+    IOCTL_INFO* info = irp_private_lookup(Irp);
     if (info) {
         LOG_INFO("  IOCTL Info:");
         LOG_INFO("    Code: 0x%08X", info->IoControlCode);

@@ -302,14 +302,12 @@ __attribute__((ms_abi))
 void* MmMapLockedPagesSpecifyCache(
     void* Mdl,               // IN: MDL
     int AccessMode,          // IN: Access mode
-    void* MemoryType,        // IN: Memory type
     int CacheType,           // IN: Cache type
     void* RequestedAddress,  // IN: Requested address
-    unsigned long BugCheckOnFailure, // IN: Bug check on failure
-    unsigned long Priority   // IN: Priority
+    ULONG BugCheckOnFailure, // IN: Bug check on failure
+    ULONG Priority           // IN: Priority
 ) {
     (void)AccessMode;
-    (void)MemoryType;
     (void)CacheType;
     (void)RequestedAddress;
     (void)BugCheckOnFailure;

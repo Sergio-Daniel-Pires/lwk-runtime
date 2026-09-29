@@ -25,10 +25,9 @@ int main() {
     size_t response_len = strlen(response) + 1;
     memcpy(irp->AssociatedIrp.SystemBuffer, response, response_len);
 
-    irp->IoStatus.Status = STATUS_SUCCESS;
-    irp->IoStatus.Information = response_len;
+    irp_complete(irp, STATUS_SUCCESS, (ULONG)response_len);
 
-    // irp_free must copy output back to caller's buffer
+    // Completion performs the bounded copy-back; free only releases resources.
     irp_free(irp);
 
     int failures = 0;

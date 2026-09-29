@@ -21,7 +21,7 @@
 #define IMAGE_SCN_MEM_WRITE   0x80000000u
 #define IMAGE_LOAD_CONFIG_SECURITY_COOKIE_OFFSET 0x58u
 
-static int map_pe_sections(FILE* file, void* base) {
+static int map_pe_sections(FILE* file, void* base, long file_size) {
     DOS_HEADER* mdos = (DOS_HEADER*)base;
     NT_HEADERS64* mnt = (NT_HEADERS64*)((uint8_t*)base + mdos->e_lfanew);
     SECTION_HEADER* secs = (SECTION_HEADER*)((uint8_t*)mnt + sizeof(uint32_t) +
@@ -29,6 +29,14 @@ static int map_pe_sections(FILE* file, void* base) {
 
     for (int i = 0; i < mnt->FileHeader.NumberOfSections; i++) {
         SECTION_HEADER* s = &secs[i];
+        size_t mapped_size = s->VirtualSize > s->SizeOfRawData ? s->VirtualSize : s->SizeOfRawData;
+        if (s->VirtualAddress >= mnt->OptionalHeader.SizeOfImage ||
+            mapped_size > mnt->OptionalHeader.SizeOfImage - s->VirtualAddress ||
+            (s->SizeOfRawData > 0 &&
+                (uint64_t)s->PointerToRawData + s->SizeOfRawData > (uint64_t)file_size)) {
+            LOG_ERROR("PE section %d exceeds file/image bounds", i);
+            return -1;
+        }
         if (s->SizeOfRawData > 0) {
             uint8_t* dest = (uint8_t*)base + s->VirtualAddress;
             fseek(file, s->PointerToRawData, SEEK_SET);
@@ -151,11 +159,19 @@ static PE_IMAGE pe_load_internal(const char* file_path,
 #endif
     if (!file) { LOG_ERROR("Failed to open file: %s", file_path); return image; }
 
+    if (fseek(file, 0, SEEK_END) != 0) { fclose(file); return image; }
+    long file_size = ftell(file);
+    if (file_size < 0) { fclose(file); return image; }
+    rewind(file);
+
     DOS_HEADER dos;
     if (fread(&dos, sizeof(dos), 1, file) != 1 || dos.e_magic != IMAGE_DOS_SIGNATURE) {
         LOG_ERROR("Invalid DOS signature"); fclose(file); return image;
     }
 
+    if (dos.e_lfanew < (long)sizeof(dos) || dos.e_lfanew > file_size - (long)sizeof(NT_HEADERS64)) {
+        LOG_ERROR("Invalid PE e_lfanew bounds"); fclose(file); return image;
+    }
     fseek(file, dos.e_lfanew, SEEK_SET);
     NT_HEADERS64 nt;
     if (fread(&nt, sizeof(nt), 1, file) != 1 || nt.Signature != IMAGE_NT_SIGNATURE) {
@@ -209,12 +225,6 @@ static PE_IMAGE pe_load_internal(const char* file_path,
         base = lwk_vm_map((void*)(uintptr_t)preferred_base, img_size,
                           LWK_VM_PROT_RWX,
                           LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_FIXED_NOREPLACE);
-    }
-
-    if (!has_guest_base && !executable_alias && !base && !force_divergent_base) {
-        base = lwk_vm_map((void*)(uintptr_t)preferred_base, img_size,
-                          LWK_VM_PROT_RWX,
-                          LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_FIXED);
     }
 
     if (executable_alias) {
@@ -272,7 +282,7 @@ static PE_IMAGE pe_load_internal(const char* file_path,
         LOG_ERROR("Failed to read headers"); fclose(file); return image;
     }
 
-    if (map_pe_sections(file, base) != 0) { fclose(file); return image; }
+    if (map_pe_sections(file, base, file_size) != 0) { fclose(file); return image; }
 
     DOS_HEADER* mdos = (DOS_HEADER*)base;
     NT_HEADERS64* mnt = (NT_HEADERS64*)((uint8_t*)base + mdos->e_lfanew);

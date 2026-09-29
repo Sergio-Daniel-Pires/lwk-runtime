@@ -109,13 +109,13 @@ void runtime_reset_irql(void) {
 }
 
 __attribute__((ms_abi))
-void KeInitializeMutex(void* Mutex, unsigned long Level) {
+void KeInitializeMutex(void* Mutex, ULONG Level) {
     (void)Mutex;
     (void)Level;
 }
 
 __attribute__((ms_abi))
-unsigned long KeReleaseMutex(void* Mutex, int Wait) {
+ULONG KeReleaseMutex(void* Mutex, int Wait) {
     (void)Mutex;
     (void)Wait;
     return 0;

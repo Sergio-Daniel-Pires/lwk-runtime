@@ -9,7 +9,11 @@
 // Global Device Registry (Simple Linked List)
 // ============================================
 
-static PDEVICE_OBJECT device_list_head = NULL;
+typedef struct _DEVICE_REGISTRY_ENTRY {
+    PDEVICE_OBJECT device;
+    struct _DEVICE_REGISTRY_ENTRY* next;
+} DEVICE_REGISTRY_ENTRY;
+static DEVICE_REGISTRY_ENTRY* device_registry;
 typedef struct _GUEST_DEVICE_META {
     PDEVICE_OBJECT host_device;
     LWK_GUEST_OBJECT guest_device;
@@ -51,6 +55,9 @@ PDEVICE_OBJECT device_create(PDRIVER_OBJECT DriverObject, ULONG DeviceExtensionS
     device->Size = (unsigned short)sizeof(DEVICE_OBJECT);
     device->ReferenceCount = 1;
     device->DriverObject = DriverObject;
+    device->DeviceType = 0;
+    device->StackSize = 1;
+    device->Flags = 0x80;                 // DO_DEVICE_INITIALIZING
     
     // Set device extension pointer if extension was requested
     if (DeviceExtensionSize > 0) {
@@ -58,9 +65,14 @@ PDEVICE_OBJECT device_create(PDRIVER_OBJECT DriverObject, ULONG DeviceExtensionS
         LOG_DEBUG("Device extension allocated at %p", device->DeviceExtension);
     }
     
-    // Add to global device list
-    device->NextDevice = device_list_head;
-    device_list_head = device;
+    DEVICE_REGISTRY_ENTRY* entry = calloc(1, sizeof(*entry));
+    if (!entry) {
+        free(device);
+        return NULL;
+    }
+    entry->device = device;
+    entry->next = device_registry;
+    device_registry = entry;
     
     LOG_DEBUG("Device object created at %p", device);
     return device;
@@ -183,13 +195,8 @@ PDEVICE_OBJECT device_find_by_driver(PDRIVER_OBJECT DriverObject) {
  * @return PDEVICE_OBJECT Found device, or NULL if not found
  */
 PDEVICE_OBJECT device_find(int (*predicate)(PDEVICE_OBJECT device, void* context), void* context) {
-    PDEVICE_OBJECT current = device_list_head;
-    
-    while (current) {
-        if (predicate(current, context)) {
-            return current;
-        }
-        current = current->NextDevice;
+    for (DEVICE_REGISTRY_ENTRY* entry = device_registry; entry; entry = entry->next) {
+        if (predicate(entry->device, context)) return entry->device;
     }
     
     return NULL;
@@ -209,16 +216,18 @@ NTSTATUS device_destroy(PDEVICE_OBJECT DeviceObject) {
     LOG_DEBUG("Destroying device object %p", DeviceObject);
     
     // Remove from global device list
-    if (device_list_head == DeviceObject) {
-        device_list_head = DeviceObject->NextDevice;
-    } else {
-        PDEVICE_OBJECT prev = device_list_head;
-        while (prev && prev->NextDevice != DeviceObject) {
-            prev = prev->NextDevice;
-        }
-        if (prev) {
-            prev->NextDevice = DeviceObject->NextDevice;
-        }
+    DEVICE_REGISTRY_ENTRY** link = &device_registry;
+    while (*link && (*link)->device != DeviceObject) link = &(*link)->next;
+    if (!*link) return STATUS_OBJECT_NAME_NOT_FOUND;
+    DEVICE_REGISTRY_ENTRY* entry = *link;
+    *link = entry->next;
+    free(entry);
+    if (DeviceObject->DriverObject && DeviceObject->DriverObject->DeviceObject == DeviceObject) {
+        DeviceObject->DriverObject->DeviceObject = DeviceObject->NextDevice;
+    } else if (DeviceObject->DriverObject) {
+        PDEVICE_OBJECT current = DeviceObject->DriverObject->DeviceObject;
+        while (current && current->NextDevice != DeviceObject) current = current->NextDevice;
+        if (current) current->NextDevice = DeviceObject->NextDevice;
     }
     
     // Free the device object
@@ -247,14 +256,15 @@ void* device_get_extension(PDEVICE_OBJECT DeviceObject) {
 void device_print_all(void) {
     LOG_INFO("=== Registered Devices ===");
     
-    PDEVICE_OBJECT current = device_list_head;
+    DEVICE_REGISTRY_ENTRY* entry = device_registry;
     int count = 0;
     
-    while (current) {
+    while (entry) {
+        PDEVICE_OBJECT current = entry->device;
         LOG_INFO("Device %d: %p (Driver: %p, Next: %p, Extension: %p)",
                 count++, current, current->DriverObject, 
                 current->NextDevice, current->DeviceExtension);
-        current = current->NextDevice;
+        entry = entry->next;
     }
     
     if (count == 0) {

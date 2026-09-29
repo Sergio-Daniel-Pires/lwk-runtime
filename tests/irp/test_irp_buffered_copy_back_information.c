@@ -26,8 +26,7 @@ int main() {
     memset(irp->AssociatedIrp.SystemBuffer, 0, sizeof(output));
     memcpy(irp->AssociatedIrp.SystemBuffer, response, N);
 
-    irp->IoStatus.Status = STATUS_SUCCESS;
-    irp->IoStatus.Information = N;
+    irp_complete(irp, STATUS_SUCCESS, (ULONG)N);
 
     irp_free(irp);
 

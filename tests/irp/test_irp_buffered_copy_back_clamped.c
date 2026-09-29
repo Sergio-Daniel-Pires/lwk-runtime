@@ -24,17 +24,19 @@ int main() {
     size_t response_len = strlen(response) + 1;
 
     // Driver claims it wrote more than the buffer
+    irp->IoStatus.Status = STATUS_SUCCESS;
     irp->IoStatus.Information = sizeof(output) + 100;
     memset(irp->AssociatedIrp.SystemBuffer, 0, sizeof(output));
     memcpy(irp->AssociatedIrp.SystemBuffer, response, response_len);
 
+    irp_complete(irp, STATUS_SUCCESS, (ULONG)irp->IoStatus.Information);
     irp_free(irp);
 
     int failures = 0;
 
-    // Copy should be clamped to OutputBufferLength (sizeof(output) = 64)
-    if (memcmp(output, response, response_len) != 0) {
-        LOG_ERROR("FAIL: first %zu bytes do not match", response_len);
+    // An oversized Information value is a contract violation, not a clamp.
+    if (output[0] != 0) {
+        LOG_ERROR("FAIL: oversized completion copied output");
         failures++;
     }
 

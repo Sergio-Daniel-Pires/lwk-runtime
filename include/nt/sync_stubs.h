@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "nt/ntdef.h"
 
 #ifndef PASSIVE_LEVEL
 #define PASSIVE_LEVEL  0
@@ -37,8 +38,8 @@ void runtime_unregister_irql_guest_field(void);
 void runtime_set_current_irql(KIRQL Irql);
 void runtime_reset_irql(void);
 
-__attribute__((ms_abi)) void KeInitializeMutex(void* Mutex, unsigned long Level);
-__attribute__((ms_abi)) unsigned long KeReleaseMutex(void* Mutex, int Wait);
+__attribute__((ms_abi)) void KeInitializeMutex(void* Mutex, ULONG Level);
+__attribute__((ms_abi)) ULONG KeReleaseMutex(void* Mutex, int Wait);
 __attribute__((ms_abi)) void KeInitializeMutant(void* Mutant, int InitialOwner);
 
 __attribute__((ms_abi)) void KeInitializeApc(void* Apc, void* Thread,

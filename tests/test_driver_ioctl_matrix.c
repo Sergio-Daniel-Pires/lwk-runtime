@@ -5,9 +5,10 @@
 #include "nt/ntstatus_decode.h"
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <signal.h>
 
-#define DRIVER_PATH "data/drivers/sioctl.sys"
+#define DRIVER_PATH_DEFAULT "data/drivers/sioctl.sys"
 
 typedef struct _IOCTL_MATRIX_CASE {
     ULONG IoctlCode;
@@ -28,11 +29,16 @@ int main(void) {
     signal(SIGSEGV, SIG_DFL);
     log_set_level(LOG_LEVEL_INFO);
 
-    LOG_INFO("=== IOCTL Matrix: sioctl.sys ===\n");
+    const char* driver_path = getenv("LWK_SCENARIO_DRIVER_PATH");
+    if (!driver_path || !*driver_path) driver_path = DRIVER_PATH_DEFAULT;
+    int regression = getenv("LWK_SCENARIO_REGRESSION") && atoi(getenv("LWK_SCENARIO_REGRESSION"));
+    LOG_INFO("=== IOCTL Matrix: path=%s mode=%s fixture=%s ===\n",
+             driver_path, regression ? "regression" : "exploratory",
+             getenv("LWK_SCENARIO_MANIFEST") ? getenv("LWK_SCENARIO_MANIFEST") : "none");
 
     DRIVER_RUNTIME runtime = {0};
 
-    NTSTATUS load_status = driver_runtime_load(&runtime, DRIVER_PATH);
+    NTSTATUS load_status = driver_runtime_load(&runtime, driver_path);
     if (!NT_SUCCESS(load_status)) {
         LOG_ERROR("driver_runtime_load failed: 0x%08X", load_status);
         return 1;
@@ -73,6 +79,10 @@ int main(void) {
         LOG_INFO("  status: 0x%08X (%s)", status, ntstatus_to_string(status));
         LOG_INFO("  bytes_returned: %lu", (unsigned long)bytes_returned);
 
+        if (bytes_returned > sizeof(output_data)) {
+            LOG_ERROR("  FAIL: bytes_returned exceeds output buffer");
+            failure_count++;
+        }
         if (test_case->ExpectSuccess) {
             if (status != STATUS_SUCCESS) {
                 LOG_ERROR("  FAIL: expected STATUS_SUCCESS, got 0x%08X", status);
@@ -85,16 +95,9 @@ int main(void) {
                 LOG_INFO("  result: PASS");
             }
 
-            if (test_case->IoctlCode == 0x9C402401) {
-                if (bytes_returned > sizeof(output_data)) {
-                    LOG_WARN("  WARN: bytes_returned=%lu exceeds output buffer (%zu)",
-                             (unsigned long)bytes_returned,
-                             sizeof(output_data));
-                    failure_count++;
-                }
-            }
         } else {
-            LOG_INFO("  result: accepted exploratory failure");
+            LOG_INFO("  result: %s", regression ? "FAIL" : "INCONCLUSIVE");
+            if (regression) failure_count++;
         }
     }
 

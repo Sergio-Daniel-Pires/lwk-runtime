@@ -13,7 +13,8 @@ int main(void) {
     s = ZwClose((void*)0xDEAD);
     if (s != (NTSTATUS)STATUS_SUCCESS) { printf("FAIL: ZwClose(0xDEAD) expected SUCCESS got 0x%08X\n", s); return 1; }
 
-    s = ZwFlushBuffersFile((void*)1);
+    IO_STATUS_BLOCK iosb = { 0 };
+    s = ZwFlushBuffersFile((void*)1, &iosb);
     if (s != (NTSTATUS)STATUS_SUCCESS) { printf("FAIL: ZwFlushBuffersFile expected SUCCESS got 0x%08X\n", s); return 1; }
 
     s = ZwReadFile(NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL);

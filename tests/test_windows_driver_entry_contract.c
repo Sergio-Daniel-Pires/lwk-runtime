@@ -38,7 +38,7 @@ int main(void) {
                                  GUEST_ACCESS_READ).host_ptr != NULL);
     assert(runtime_guest_to_host((uint64_t)(uintptr_t)object.DriverExtension, 1,
                                  GUEST_ACCESS_READ).host_ptr != NULL);
-    for (int i = 0; i < IRP_MJ_MAXIMUM_FUNCTION; ++i) {
+    for (int i = 0; i < IRP_MJ_FUNCTION_COUNT; ++i) {
         assert(object.MajorFunction[i] == object.MajorFunction[0]);
         assert(runtime_guest_to_host((uint64_t)(uintptr_t)object.MajorFunction[i], 1,
                                      GUEST_ACCESS_READ).host_ptr != NULL);

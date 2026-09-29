@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <openssl/evp.h>
 
 int g_lwk_cng_assume_valid_signature = 0;
 LWK_CNG_VERIFY_MODE g_lwk_cng_verify_mode = LWK_CNG_VERIFY_UNSUPPORTED;
@@ -36,7 +37,7 @@ typedef struct _LWK_CNG_HASH {
     uint32_t Magic;
     LWK_CNG_ALG_ID AlgId;
     ULONG HashLength;
-    uint64_t State;
+    EVP_MD_CTX* Context;
     uint64_t TotalBytes;
 } LWK_CNG_HASH;
 
@@ -92,15 +93,14 @@ static NTSTATUS write_ulong_property(
     return STATUS_SUCCESS;
 }
 
-static void fake_hash_mix(LWK_CNG_HASH* h, const unsigned char* data, ULONG len) {
-    uint64_t x = h->State;
-    for (ULONG i = 0; i < len; i++) {
-        x ^= (uint64_t)data[i];
-        x *= 1099511628211ULL;
-        x ^= x >> 32;
+static const EVP_MD* cng_evp_md(LWK_CNG_ALG_ID id) {
+    switch (id) {
+        case LWK_CNG_ALG_SHA1: return EVP_sha1();
+        case LWK_CNG_ALG_SHA256: return EVP_sha256();
+        case LWK_CNG_ALG_SHA384: return EVP_sha384();
+        case LWK_CNG_ALG_SHA512: return EVP_sha512();
+        default: return NULL;
     }
-    h->State = x;
-    h->TotalBytes += len;
 }
 
 __attribute__((ms_abi))
@@ -231,9 +231,11 @@ NTSTATUS BCryptCreateHash(
         (uintptr_t)hAlgorithm, (uintptr_t)phHash,
         (uintptr_t)pbHashObject, (uintptr_t)cbHashObject, 0, 0, NULL);
 
-    (void)pbSecret; (void)cbSecret; (void)dwFlags; (void)pbHashObject; (void)cbHashObject;
+    (void)pbHashObject; (void)cbHashObject;
+    (void)dwFlags;
 
     if (!hAlgorithm || !phHash) return STATUS_INVALID_PARAMETER;
+    if (cbSecret != 0 || pbSecret != NULL) return STATUS_NOT_SUPPORTED;
 
     LWK_CNG_ALG* alg = (LWK_CNG_ALG*)hAlgorithm;
     if (alg->Magic != LWK_CNG_ALG_MAGIC) return STATUS_INVALID_PARAMETER;
@@ -244,7 +246,12 @@ NTSTATUS BCryptCreateHash(
     hash->Magic = LWK_CNG_HASH_MAGIC;
     hash->AlgId = alg->AlgId;
     hash->HashLength = alg->HashLength;
-    hash->State = 1469598103934665603ULL ^ (uint64_t)alg->AlgId;
+    hash->Context = EVP_MD_CTX_new();
+    if (!hash->Context || EVP_DigestInit_ex(hash->Context, cng_evp_md(alg->AlgId), NULL) != 1) {
+        EVP_MD_CTX_free(hash->Context);
+        free(hash);
+        return STATUS_NOT_SUPPORTED;
+    }
     hash->TotalBytes = 0;
 
     *phHash = hash;
@@ -284,7 +291,9 @@ NTSTATUS BCryptHashData(
     if (log_dev_enabled()) fprintf(stderr, "[BCryptHashData] hHash=%p input=%p len=%lu hex=%s\n",
             hHash, pbInput, (unsigned long)cbInput, hex_preview);
 
-    fake_hash_mix(hash, pbInput, cbInput);
+    if (EVP_DigestUpdate(hash->Context, pbInput, cbInput) != 1)
+        return STATUS_UNSUCCESSFUL;
+    hash->TotalBytes += cbInput;
     return STATUS_SUCCESS;
 }
 
@@ -321,9 +330,10 @@ NTSTATUS BCryptFinishHash(
         return STATUS_BUFFER_TOO_SMALL;
     }
 
-    // Fill with deterministic pattern: 0xA5 ^ i
-    for (ULONG i = 0; i < hash->HashLength; i++)
-        pbOutput[i] = (unsigned char)(0xA5 ^ (unsigned char)i);
+    unsigned int digest_len = 0;
+    if (EVP_DigestFinal_ex(hash->Context, pbOutput, &digest_len) != 1 ||
+        digest_len != hash->HashLength)
+        return STATUS_UNSUCCESSFUL;
 
     char hex_out[129]; int ho2 = 0;
     for (ULONG i = 0; i < hash->HashLength && i < 64; i++)
@@ -348,6 +358,7 @@ NTSTATUS BCryptDestroyHash(
     if (hash->Magic != LWK_CNG_HASH_MAGIC) return STATUS_INVALID_PARAMETER;
 
     hash->Magic = 0;
+    EVP_MD_CTX_free(hash->Context);
     free(hash);
     return STATUS_SUCCESS;
 }
@@ -382,14 +393,18 @@ NTSTATUS BCryptImportKeyPair(
     (void)hImportKey;
     (void)dwFlags;
 
-    if (!phKey) return STATUS_INVALID_PARAMETER;
+    if (!phKey || !hAlgorithm || !pbInput || cbInput == 0 || !pszBlobType)
+        return STATUS_INVALID_PARAMETER;
+    LWK_CNG_ALG* alg = (LWK_CNG_ALG*)hAlgorithm;
+    if (alg->Magic != LWK_CNG_ALG_MAGIC)
+        return STATUS_INVALID_PARAMETER;
 
     LWK_CNG_KEY* key = calloc(1, sizeof(*key));
     if (!key) return STATUS_INSUFFICIENT_RESOURCES;
 
     key->Magic = LWK_CNG_KEY_MAGIC;
-    key->alg_present = (hAlgorithm != NULL);
-    key->key_imported = (pbInput != NULL && cbInput > 0);
+    key->alg_present = 1;
+    key->key_imported = 1;
     key->blob_size = cbInput;
 
     char blob_type_ascii[64] = "?";
@@ -431,13 +446,13 @@ NTSTATUS BCryptVerifySignature(
     (void)dwFlags;
 
     cng_init_verify_mode_from_environment();
+    if (g_lwk_cng_assume_valid_signature)
+        return STATUS_NOT_SUPPORTED;
+    if (!hKey || !pbHash || !pbSignature || cbHash == 0 || cbSignature == 0)
+        return STATUS_INVALID_PARAMETER;
 
-    if (g_lwk_cng_assume_valid_signature || g_lwk_cng_verify_mode == LWK_CNG_VERIFY_VALID) {
-        LOG_WARN("[CNG_FAKE_VERIFY_SUCCESS] hKey=%p hash_len=%lu sig_len=%lu",
-                 hKey, (unsigned long)cbHash, (unsigned long)cbSignature);
-        return STATUS_SUCCESS;
-    }
-
+    if (g_lwk_cng_verify_mode == LWK_CNG_VERIFY_VALID)
+        return STATUS_NOT_SUPPORTED;
     if (g_lwk_cng_verify_mode == LWK_CNG_VERIFY_INVALID)
         return STATUS_UNSUCCESSFUL;
 

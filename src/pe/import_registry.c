@@ -56,10 +56,9 @@ extern void* IoAllocateMdl(void* VirtualAddress, unsigned long Length,
 extern void IoFreeMdl(void* Mdl);
 extern int MmProbeAndLockPages(void* Mdl, int AccessMode, int Operation);
 extern void MmUnlockPages(void* Mdl);
-extern void* MmMapLockedPagesSpecifyCache(void* Mdl, int AccessMode, void* MemoryType,
+extern void* MmMapLockedPagesSpecifyCache(void* Mdl, int AccessMode,
                                            int CacheType, void* RequestedAddress,
-                                           unsigned long BugCheckOnFailure,
-                                            unsigned long Priority);
+                                           ULONG BugCheckOnFailure, ULONG Priority);
 
 extern void* RtlPcToFileHeader(void* PcValue, void** BaseOfImage);
 extern void KeInitializeGuardedMutex(void* Mutex);

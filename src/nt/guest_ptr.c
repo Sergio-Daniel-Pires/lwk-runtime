@@ -63,12 +63,17 @@ static const char* region_kind_name(guest_region_kind_t k) {
 // Returns the actual string length (up to bound), or bound if no terminator found.
 static size_t validate_string_terminator(const void* host, size_t bound, int is_wide) {
     if (!host || bound == 0) return bound;
+    if (is_wide) {
+        size_t units = bound / sizeof(uint16_t);
+        const uint16_t* wide = (const uint16_t*)host;
+        for (size_t i = 0; i < units; ++i)
+            if (wide[i] == 0) return i * sizeof(uint16_t);
+        return bound;
+    }
     const uint8_t* p = (const uint8_t*)host;
     for (size_t i = 0; i < bound; i++) {
         if (p[i] == 0) {
-            if (!is_wide) return i; // narrow: single \0
-            // wide: need \0\0 at even offset
-            if (i + 1 < bound && p[i+1] == 0) return i;
+            return i;
         }
     }
     return bound; // no terminator found within bound
@@ -161,6 +166,10 @@ guest_ptr_result_t runtime_guest_to_host(
 
     switch (kind) {
     case GUEST_REGION_STACK:
+        if (lwk_address_mode_is_strict()) {
+            r.fail_reason = "STRICT requires an explicitly registered stack region";
+            return r;
+        }
         // Pass-through as identity. Stack is shared between guest and host.
         r.host_ptr = (void*)(uintptr_t)guest_ptr;
         r.available_bytes = 4096; // best-effort: assume at least 1 page
@@ -169,6 +178,10 @@ guest_ptr_result_t runtime_guest_to_host(
         return r;
 
     case GUEST_REGION_POOL: {
+        if (lwk_address_mode_is_strict()) {
+            r.fail_reason = "STRICT requires an explicitly registered pool region";
+            return r;
+        }
         // If the pool is mmap'd at its guest VA, it's an identity mapping
         extern int kernel_pool_is_mapped(void);
         if (kernel_pool_is_mapped()) {
@@ -193,6 +206,10 @@ guest_ptr_result_t runtime_guest_to_host(
     case GUEST_REGION_KUSER:
     case GUEST_REGION_MEMREGION:
     case GUEST_REGION_IMAGE: {
+        if (lwk_address_mode_is_strict()) {
+            r.fail_reason = "STRICT requires an explicitly registered memory region";
+            return r;
+        }
         size_t cap = requested_bytes > 0 ? requested_bytes : 64; // default 64 bytes
         if (access == GUEST_ACCESS_STRING || access == GUEST_ACCESS_WSTRING) {
             cap = requested_bytes; // use the bound
@@ -374,22 +391,12 @@ void guest_ptr_detect_host_backing_leak(uint64_t value, const char* context) {
 
 // === Raw pointer fallback gate ===
 int guest_ptr_allow_raw_fallback(void) {
-    static int checked = 0;
-    static int allowed = 1; // native compatibility default
-    if (!checked) {
-        if (lwk_address_mode_is_strict()) {
-            allowed = 0;
-            checked = 1;
-            return allowed;
-        }
-        // Opt-out: set LWK_NO_RAW_FALLBACK=1 to disable raw fallback
-        const char* env = getenv("LWK_NO_RAW_FALLBACK");
-        if (env && atoi(env)) allowed = 0;
-        const char* allow = getenv("LWK_ALLOW_RAW_FALLBACK");
-        if (allow && atoi(allow)) allowed = 1;
-        checked = 1;
-    }
-    return allowed;
+    if (lwk_address_mode_is_strict()) return 0;
+    const char* env = getenv("LWK_NO_RAW_FALLBACK");
+    const char* allow = getenv("LWK_ALLOW_RAW_FALLBACK");
+    if (env && atoi(env)) return 0;
+    if (allow && atoi(allow)) return 1;
+    return 1; // native compatibility default
 }
 
 // === Diagnostics ===

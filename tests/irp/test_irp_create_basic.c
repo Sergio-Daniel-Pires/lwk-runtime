@@ -21,7 +21,7 @@ int main() {
     if (!irp->Tail.Overlay.CurrentStackLocation) { LOG_ERROR("FAIL: CurrentStackLocation is NULL"); failures++; }
     if (irp->AssociatedIrp.SystemBuffer != NULL) { LOG_ERROR("FAIL: SystemBuffer is not NULL"); failures++; }
     if (irp->UserBuffer != NULL) { LOG_ERROR("FAIL: UserBuffer is not NULL"); failures++; }
-    if (irp->RuntimeContext != NULL) { LOG_ERROR("FAIL: RuntimeContext is not NULL"); failures++; }
+    if (sizeof(*irp) != 0xC8) { LOG_ERROR("FAIL: IRP wire size is not 0xC8"); failures++; }
 
     irp_free(irp);
 

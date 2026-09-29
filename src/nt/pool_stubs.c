@@ -34,20 +34,43 @@ static int   g_pool_inited   = 0;
 #define POOL_MAX_ALLOCS 512
 static struct {
     uint64_t guest;
-    size_t   size;
+    size_t   requested_size;
+    size_t   rounded_size;
     uint64_t tag;
+    int      pool_type;
     int      alive;
 } g_pool_allocs[POOL_MAX_ALLOCS];
 static int g_pool_alloc_count = 0;
 
-static void pool_track_alloc(uint64_t guest, size_t size, uint64_t tag) {
-    if (g_pool_alloc_count < POOL_MAX_ALLOCS) {
-        g_pool_allocs[g_pool_alloc_count].guest = guest;
-        g_pool_allocs[g_pool_alloc_count].size  = size;
-        g_pool_allocs[g_pool_alloc_count].tag   = tag;
-        g_pool_allocs[g_pool_alloc_count].alive = 1;
-        g_pool_alloc_count++;
+static int pool_metadata_available(void) {
+    if (g_pool_alloc_count < POOL_MAX_ALLOCS) return 1;
+    for (int i = 0; i < g_pool_alloc_count; ++i)
+        if (!g_pool_allocs[i].alive) return 1;
+    return 0;
+}
+
+static int pool_track_alloc(uint64_t guest, size_t requested, size_t rounded,
+                            uint64_t tag, int pool_type) {
+    int slot = -1;
+    for (int i = 0; i < g_pool_alloc_count; ++i) {
+        if (!g_pool_allocs[i].alive) { slot = i; break; }
     }
+    if (slot < 0 && g_pool_alloc_count < POOL_MAX_ALLOCS)
+        slot = g_pool_alloc_count++;
+    if (slot < 0) return 0;
+    g_pool_allocs[slot].guest = guest;
+    g_pool_allocs[slot].requested_size = requested;
+    g_pool_allocs[slot].rounded_size = rounded;
+    g_pool_allocs[slot].tag = tag;
+    g_pool_allocs[slot].pool_type = pool_type;
+    g_pool_allocs[slot].alive = 1;
+    return 1;
+}
+
+static const typeof(g_pool_allocs[0])* pool_metadata(uint64_t guest) {
+    for (int i = 0; i < g_pool_alloc_count; ++i)
+        if (g_pool_allocs[i].guest == guest) return &g_pool_allocs[i];
+    return NULL;
 }
 
 static void pool_track_free(uint64_t guest) {
@@ -105,18 +128,20 @@ static void kernel_pool_init(void) {
     }
 }
 
-static void* kernel_pool_alloc(size_t size) {
+static void* kernel_pool_alloc(size_t size, size_t* rounded_out, uint64_t* previous_next) {
     if (!g_pool_inited) kernel_pool_init();
     if (!g_pool_inited) return NULL;
 
-    size = (size + 15) & ~15ULL; // align to 16
+    if (size > SIZE_MAX - 15) return NULL;
+    size_t rounded = (size + 15) & ~15ULL;
     uint64_t ret = g_pool_next;
-    g_pool_next += size;
-
-    if (g_pool_next - KERNEL_POOL_BASE > KERNEL_POOL_SIZE) {
+    uint64_t offset = ret - KERNEL_POOL_BASE;
+    if (offset > KERNEL_POOL_SIZE || rounded > KERNEL_POOL_SIZE - offset) {
         LOG_ERROR("[KERNEL_POOL] OOM");
         return NULL;
     }
+    if (previous_next) *previous_next = g_pool_next;
+    g_pool_next += rounded;
 
     // Zero-initialize the allocated region
     void* ptr;
@@ -126,7 +151,8 @@ static void* kernel_pool_alloc(size_t size) {
         uintptr_t offset = ret - KERNEL_POOL_BASE;
         ptr = (void*)((uintptr_t)g_pool_ptr + offset);
     }
-    memset(ptr, 0, size);
+    memset(ptr, 0, rounded);
+    if (rounded_out) *rounded_out = rounded;
 
     return (void*)(uintptr_t)ret;
 }
@@ -174,7 +200,7 @@ uint64_t g_failsink_pool_tag = 0;
 void* g_failsink_pool_caller = NULL;
 
 __attribute__((ms_abi))
-void* ExAllocatePoolWithTag(int PoolType, size_t NumberOfBytes, unsigned long Tag) {
+void* ExAllocatePoolWithTag(int PoolType, SIZE_T NumberOfBytes, ULONG Tag) {
     (void)PoolType;
     TRACE_STUB_ENTER(STUB_EXALLOC, (uint64_t)NumberOfBytes, (uint64_t)Tag);
 
@@ -196,13 +222,17 @@ void* ExAllocatePoolWithTag(int PoolType, size_t NumberOfBytes, unsigned long Ta
     }
 
     // Default: allocate from kernel pool (mapped or fallback)
-    void* kaddr = kernel_pool_alloc(NumberOfBytes);
+    if (!pool_metadata_available()) {
+        LOG_ERROR("[KERNEL_POOL] allocation metadata exhausted");
+        TRACE_STUB_EXIT(STUB_EXALLOC, 0);
+        return NULL;
+    }
+    size_t rounded_size = 0;
+    uint64_t previous_next = 0;
+    void* kaddr = kernel_pool_alloc(NumberOfBytes, &rounded_size, &previous_next);
     if (!kaddr) { TRACE_STUB_EXIT(STUB_EXALLOC, 0); return NULL; }
 
     uint64_t guest = (uint64_t)(uintptr_t)kaddr;
-
-    // Track metadata
-    pool_track_alloc(guest, NumberOfBytes, (uint64_t)Tag);
 
     // Log: guest=VA, host=actual pointer (same if mapped, backing if fallback)
     void* host = kernel_pool_translate(kaddr);
@@ -210,8 +240,17 @@ void* ExAllocatePoolWithTag(int PoolType, size_t NumberOfBytes, unsigned long Ta
             guest, host, NumberOfBytes,
             LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
             LWK_REGION_POOL, (uint64_t)Tag, NULL) != 0) {
+        g_pool_next = previous_next;
         LOG_ERROR("[KERNEL_POOL] guest region registration failed guest=0x%lx size=%zu",
                   (unsigned long)guest, NumberOfBytes);
+        TRACE_STUB_EXIT(STUB_EXALLOC, 0);
+        return NULL;
+    }
+    if (!pool_track_alloc(guest, NumberOfBytes, rounded_size, (uint64_t)Tag, PoolType)) {
+        (void)lwk_address_space_unregister(guest);
+        g_pool_next = previous_next;
+        LOG_ERROR("[KERNEL_POOL] allocation metadata exhausted after registration");
+        TRACE_STUB_EXIT(STUB_EXALLOC, 0);
         return NULL;
     }
     (void)lwk_address_space_record_producer(
@@ -234,36 +273,9 @@ void* ExAllocatePoolWithTag(int PoolType, size_t NumberOfBytes, unsigned long Ta
         dfg_track_semantic_node(n);
     }
 
-    static int pool_bp_done = 0;
-    if (!pool_bp_done) {
-        void* ret = __builtin_return_address(0);
-        uintptr_t addr = (uintptr_t)ret;
-        if (!g_bp_installed && ret && g_bp_image_base && addr >= g_bp_image_base && addr < g_bp_image_end) {
-            g_bp_return_addr = addr;
-            g_bp_original_byte = *(uint8_t*)addr;
-            *(uint8_t*)addr = 0xCC;
-            g_bp_installed = 1;
-            LOG_INFO("[BP] POOL_ALLOC BP at image+0x%lx (orig=0x%02x size=%zu tag=0x%lx)",
-                     (unsigned long)(addr - g_bp_image_base), g_bp_original_byte,
-                     NumberOfBytes, (unsigned long)Tag);
-        }
-        pool_bp_done = 1;
-    }
-
     LOG_INFO("[KERNEL_POOL] tag=0x%lx bytes=%zu guest=0x%lx host=%p mapped=%d",
              (unsigned long)Tag, NumberOfBytes,
              (unsigned long)guest, host, g_pool_mapped);
-
-    // Track FAILSINK pool
-    if (Tag == 0x656E6F4E && NumberOfBytes == 104 && !g_failsink_pool_ptr) {
-        g_failsink_pool_ptr = kaddr;
-        g_failsink_pool_size = NumberOfBytes;
-        g_failsink_pool_tag = Tag;
-            g_failsink_pool_caller = __builtin_return_address(0);
-        if (getenv("LWK_DIAG"))
-            fprintf(stderr, "[FAILSINK_POOL_TRACK] ptr=%p size=%zu tag=0x%lx caller=%p\n",
-                    kaddr, (size_t)NumberOfBytes, (unsigned long)Tag, g_failsink_pool_caller);
-    }
 
     TRACE_STUB_EXIT(STUB_EXALLOC, (uint64_t)(uintptr_t)kaddr);
     return kaddr;
@@ -275,12 +287,18 @@ void* ExAllocatePool(int PoolType, size_t NumberOfBytes) {
 }
 
 __attribute__((ms_abi))
-void ExFreePoolWithTag(void* P, unsigned long Tag) {
+void ExFreePoolWithTag(void* P, ULONG Tag) {
     (void)Tag;
     if (!P) return;
     ASSERT_ARG_GUEST(P, "ExFreePoolWithTag", "P");
     TRACE_STUB_ENTER(STUB_EXFREE, (uint64_t)(uintptr_t)P, (uint64_t)Tag);
 
+    const typeof(g_pool_allocs[0])* allocation = pool_metadata((uint64_t)(uintptr_t)P);
+    if (!allocation || !allocation->alive) {
+        LOG_ERROR("[POOL_FREE_INVALID] guest=0x%lx", (unsigned long)(uintptr_t)P);
+        TRACE_STUB_EXIT(STUB_EXFREE, 0);
+        return;
+    }
     // Double-free detection
     if (lwk_pool_is_freed(P)) {
         ptr_die((uintptr_t)P, PTR_CLASS_POOL, "ExFreePoolWithTag[DOUBLE_FREE]",
@@ -297,9 +315,8 @@ void ExFreePoolWithTag(void* P, unsigned long Tag) {
 
     // Translate guest -> host (identity if mapped, backing offset if fallback)
     void* host = kernel_pool_translate(P);
-    if (host) {
-        memset(host, 0, 64);
-    }
+    if (host && getenv("LWK_POOL_POISON"))
+        memset(host, 0xDD, allocation->rounded_size);
     (void)lwk_address_space_unregister(gp);
     TRACE_STUB_EXIT(STUB_EXFREE, 0);
 }
@@ -309,11 +326,15 @@ void ExFreePool(void* P) {
     if (!P) return;
 
     uint64_t gp = (uint64_t)(uintptr_t)P;
+    const typeof(g_pool_allocs[0])* allocation = pool_metadata(gp);
+    if (!allocation || !allocation->alive) {
+        LOG_ERROR("[POOL_FREE_INVALID] guest=0x%lx", (unsigned long)gp);
+        return;
+    }
     pool_track_free(gp);
 
     void* host = kernel_pool_translate(P);
-    if (host) {
-        memset(host, 0, 64);
-    }
+    if (host && getenv("LWK_POOL_POISON"))
+        memset(host, 0xDD, allocation->rounded_size);
     (void)lwk_address_space_unregister(gp);
 }

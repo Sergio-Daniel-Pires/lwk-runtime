@@ -1,4 +1,6 @@
 #include "nt/system_stubs.h"
+#include "nt/guest_module_registry.h"
+#include "runtime/scheduler.h"
 #include "nt/runtime_trace.h"
 #include "nt/runtime_event_trace.h"
 #include "nt/object_manager.h"
@@ -24,6 +26,12 @@ extern int g_dfg_enabled;
 #define NS100_PER_SEC        10000000ULL
 
 static int g_zqsi_call_count = 0;
+static int64_t g_boot_time;
+
+static ULONG profile_build_number(void) {
+    const char* value = getenv("LWK_BUILD_NUMBER");
+    return value && *value ? (ULONG)strtoul(value, NULL, 0) : LWK_NT_BUILD_NUMBER;
+}
 
 unsigned char KdDebuggerEnabled = 0;
 unsigned char KdDebuggerNotPresent = 1;
@@ -74,6 +82,20 @@ typedef struct _LWK_SYSTEM_THREAD_OBJECT {
     int Started;
 } LWK_SYSTEM_THREAD_OBJECT;
 
+typedef struct _LWK_WORK_ITEM {
+    void* DeviceObject;
+    void* WorkerRoutine;
+    void* Context;
+    ULONG QueueType;
+} LWK_WORK_ITEM;
+
+static void run_work_item(void* opaque) {
+    LWK_WORK_ITEM* work = (LWK_WORK_ITEM*)opaque;
+    if (!work || !work->WorkerRoutine) return;
+    typedef void (*WORKER)(void*, void*);
+    ((WORKER)work->WorkerRoutine)(work->DeviceObject, work->Context);
+}
+
 #define LWK_SYSTEM_THREAD_MAGIC 0x54485244u
 
 void lwk_system_environment_reset(void) {
@@ -96,6 +118,8 @@ void lwk_system_environment_reset(void) {
 
 void lwk_system_environment_get(LWK_SYSTEM_ENVIRONMENT* out) {
     system_environment_init_from_env();
+    LOG_DEBUG("[OS_PROFILE] build=%u processors=%u page_size=%u",
+              profile_build_number(), LWK_PROCESSOR_COUNT, LWK_PAGE_SIZE);
     if (out) *out = g_system_environment;
 }
 
@@ -143,8 +167,9 @@ static void fill_system_time_of_day_information(SYSTEM_TIME_OF_DAY_INFORMATION_L
     int64_t nt_now = ((int64_t)ts.tv_sec + (int64_t)EPOCH_OFFSET_SECONDS) * (int64_t)NS100_PER_SEC
                    + ts.tv_nsec / 100;
 
+    if (!g_boot_time) g_boot_time = nt_now;
     info->CurrentTime.QuadPart = nt_now;
-    info->BootTime.QuadPart = nt_now - (60LL * NS100_PER_SEC);
+    info->BootTime.QuadPart = g_boot_time;
     info->TimeZoneBias.QuadPart = 0;
     info->TimeZoneId = 0;
     info->BootTimeBias = 0;
@@ -187,7 +212,8 @@ NTSTATUS ZwQuerySystemInformation(
         case SystemBasicInformation:      class_name = "SystemBasicInformation(0)"; break;
         case SystemProcessorInformation:   class_name = "SystemProcessorInformation(1)"; break;
         case SystemTimeOfDayInformation:   class_name = "SystemTimeOfDayInformation(3)"; break;
-        case SystemModuleInformation:      class_name = "SystemModuleInformation(77)"; break;
+        case SystemModuleInformation:      class_name = "SystemModuleInformation(11)"; break;
+        case SystemModuleInformationEx:    class_name = "SystemModuleInformationEx(77)"; break;
         case SystemProcessInformation:     class_name = "SystemProcessInformation(5)"; break;
         case SystemCodeIntegrityInformation: class_name = "SystemCodeIntegrityInformation(0x67)"; break;
         case SystemSecureBootPolicyInformation: class_name = "SystemSecureBootPolicyInformation(0xB7)"; break;
@@ -215,11 +241,15 @@ NTSTATUS ZwQuerySystemInformation(
             RequiredLength = sizeof(SYSTEM_TIME_OF_DAY_INFORMATION_LWK);
             break;
         case SystemModuleInformation: {
-            // Standard 2-call flow: ntoskrnl.exe + HAL.dll
-            int num_modules = 3;
-            RequiredLength = sizeof(uint32_t) + num_modules * sizeof(RTL_PROCESS_MODULE_INFORMATION_LWK);
+            size_t num_modules = lwk_guest_module_count();
+            if (num_modules > UINT32_MAX) return STATUS_INSUFFICIENT_RESOURCES;
+            RequiredLength = sizeof(uint32_t) + (ULONG)num_modules * sizeof(RTL_PROCESS_MODULE_INFORMATION_LWK);
             break;
         }
+        case SystemModuleInformationEx:
+            /* The extended class has a different contract and is not modeled. */
+            if (ReturnLength) *ReturnLength = 0;
+            return STATUS_NOT_SUPPORTED;
         case SystemProcessInformation: {
             // Return minimal: just process count
             RequiredLength = 8;
@@ -267,34 +297,21 @@ NTSTATUS ZwQuerySystemInformation(
         case SystemModuleInformation: {
             memset(SystemInformation, 0, RequiredLength);
             uint32_t* num_ptr = (uint32_t*)SystemInformation;
-            *num_ptr = 3;
+            *num_ptr = (uint32_t)lwk_guest_module_count();
             RTL_PROCESS_MODULE_INFORMATION_LWK* mod = (RTL_PROCESS_MODULE_INFORMATION_LWK*)(num_ptr + 1);
-
-            // Module 0: ntoskrnl.exe
-            mod[0].ImageBase = (void*)0xFFFFF80000000000ULL;
-            mod[0].ImageSize = 0x00A00000;
-            mod[0].LoadOrderIndex = 0;
-            mod[0].Flags = 0;
-            strcpy((char*)mod[0].FullPathName, "\\SystemRoot\\system32\\ntoskrnl.exe");
-            mod[0].OffsetToFileName = 24;
-
-            // Module 1: HAL.dll
-            mod[1].ImageBase = (void*)0xFFFFF80000A00000ULL;
-            mod[1].ImageSize = 0x00080000;
-            mod[1].LoadOrderIndex = 1;
-            mod[1].Flags = 0;
-            strcpy((char*)mod[1].FullPathName, "\\SystemRoot\\system32\\HAL.dll");
-            mod[1].OffsetToFileName = 24;
-
-            // Module 2: vgk.sys itself
-            mod[2].ImageBase = (void*)0xFFFFF80000C00000ULL;
-            mod[2].ImageSize = 0x00200000;
-            mod[2].LoadOrderIndex = 2;
-            mod[2].Flags = 0;
-            strcpy((char*)mod[2].FullPathName, "\\SystemRoot\\system32\\drivers\\vgk.sys");
-            mod[2].OffsetToFileName = 34;
-
-            LOG_ERROR("  dumped: modules=%d kernel_base=0xFFFFF80000000000", *num_ptr);
+            for (uint32_t i = 0; i < *num_ptr; ++i) {
+                LWK_MODULE module;
+                if (lwk_guest_module_get(i, &module) != 0) continue;
+                mod[i].ImageBase = (void*)(uintptr_t)module.guest_base;
+                mod[i].MappedBase = mod[i].ImageBase;
+                mod[i].ImageSize = (uint32_t)module.guest_size;
+                snprintf((char*)mod[i].FullPathName, sizeof(mod[i].FullPathName),
+                         "\\SystemRoot\\system32\\%s", module.name);
+                const char* slash = strrchr((char*)mod[i].FullPathName, '\\');
+                mod[i].OffsetToFileName = slash ? (uint16_t)(slash + 1 - (char*)mod[i].FullPathName) : 0;
+                mod[i].LoadOrderIndex = (uint16_t)i;
+            }
+            LOG_ERROR("  dumped: modules=%u", *num_ptr);
             break;
         }
         case SystemProcessInformation: {
@@ -346,6 +363,13 @@ NTSTATUS PsCreateSystemThread(
     thread->DesiredAccess = DesiredAccess;
     thread->ProcessHandle = ProcessHandle;
 
+    NTSTATUS schedule_status = lwk_scheduler_enqueue(
+        (LWK_SCHEDULER_ROUTINE)StartRoutine, StartContext);
+    if (!NT_SUCCESS(schedule_status)) {
+        free(thread);
+        return schedule_status;
+    }
+
     LWK_THREAD_RECORD thread_record = {
         .pid = ProcessHandle ? (uint64_t)(uintptr_t)ProcessHandle : 4,
         .start_routine = StartRoutine,
@@ -383,6 +407,7 @@ NTSTATUS PsCreateSystemThread(
 
 __attribute__((ms_abi))
 void PsTerminateSystemThread(NTSTATUS ExitStatus) {
+    lwk_scheduler_terminate_current(ExitStatus);
     runtime_trace_event("PsTerminateSystemThread", 0, 0, 0, 0, 0,
                         (uint32_t)ExitStatus, NULL);
 }
@@ -443,7 +468,7 @@ __attribute__((ms_abi))
 unsigned KeRegisterBugCheckReasonCallback(
     void* CallbackRecord,
     void* CallbackRoutine,
-    unsigned long Reason,
+    ULONG Reason,
     const unsigned char* Component
 ) {
     runtime_trace_stub_call("KeRegisterBugCheckReasonCallback");
@@ -491,7 +516,7 @@ void* IoGetCurrentProcess(void) {
 }
 
 __attribute__((ms_abi))
-NTSTATUS IoQueryFileInformation(void* FileObject, unsigned long FileInformationClass, void* FileInformation, unsigned long Length, unsigned long* ReturnedLength) {
+NTSTATUS IoQueryFileInformation(void* FileObject, ULONG FileInformationClass, void* FileInformation, ULONG Length, ULONG* ReturnedLength) {
     (void)FileObject;
     (void)FileInformationClass;
     (void)FileInformation;
@@ -504,19 +529,20 @@ __attribute__((ms_abi))
 void* IoAllocateWorkItem(void* DeviceObject) {
     uintptr_t caller_rip = (uintptr_t)__builtin_return_address(0);
     (void)DeviceObject;
-    static char fake_work_item[256] = {0};
+    LWK_WORK_ITEM* work_item = calloc(1, sizeof(*work_item));
+    if (!work_item) return NULL;
+    work_item->DeviceObject = DeviceObject;
     LOG_INFO("[WORK_ITEM_ALLOCATE] caller_rip=0x%016lx device=0x%016lx "
              "work_item=0x%016lx",
              (unsigned long)caller_rip, (unsigned long)(uintptr_t)DeviceObject,
-             (unsigned long)(uintptr_t)fake_work_item);
-    return fake_work_item;
+             (unsigned long)(uintptr_t)work_item);
+    return work_item;
 }
 
 __attribute__((ms_abi))
 void IoInitializeWorkItem(void* DeviceObject, void* IoWorkItem) {
     uintptr_t caller_rip = (uintptr_t)__builtin_return_address(0);
-    (void)DeviceObject;
-    (void)IoWorkItem;
+    if (IoWorkItem) ((LWK_WORK_ITEM*)IoWorkItem)->DeviceObject = DeviceObject;
     LOG_INFO("[WORK_ITEM_INITIALIZE] caller_rip=0x%016lx device=0x%016lx "
              "work_item=0x%016lx",
              (unsigned long)caller_rip, (unsigned long)(uintptr_t)DeviceObject,
@@ -524,21 +550,23 @@ void IoInitializeWorkItem(void* DeviceObject, void* IoWorkItem) {
 }
 
 __attribute__((ms_abi))
-void IoQueueWorkItem(void* IoWorkItem, void* WorkerRoutine, unsigned long QueueType, void* Context) {
+void IoQueueWorkItem(void* IoWorkItem, void* WorkerRoutine, ULONG QueueType, void* Context) {
     uintptr_t caller_rip = (uintptr_t)__builtin_return_address(0);
-    (void)IoWorkItem;
-    (void)WorkerRoutine;
-    (void)QueueType;
-    (void)Context;
+    if (!IoWorkItem || !WorkerRoutine) return;
+    LWK_WORK_ITEM* work = (LWK_WORK_ITEM*)IoWorkItem;
+    work->WorkerRoutine = WorkerRoutine;
+    work->Context = Context;
+    work->QueueType = QueueType;
+    (void)lwk_scheduler_enqueue(run_work_item, work);
     LOG_INFO("[WORK_ITEM_QUEUE] caller_rip=0x%016lx worker_routine=0x%016lx "
              "context=0x%016lx work_item=0x%016lx queue_type=%lu queued=NO",
              (unsigned long)caller_rip, (unsigned long)(uintptr_t)WorkerRoutine,
              (unsigned long)(uintptr_t)Context, (unsigned long)(uintptr_t)IoWorkItem,
-             QueueType);
+              QueueType);
 }
 
 __attribute__((ms_abi))
-unsigned long KeIpiGenericCall(void* BroadcastFunction, unsigned long Context) {
+ULONG KeIpiGenericCall(void* BroadcastFunction, ULONG Context) {
     (void)BroadcastFunction;
     (void)Context;
     return 0;

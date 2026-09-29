@@ -23,6 +23,11 @@ int g_call_count_ZwQueryDirectoryObject = 0;
 static uintptr_t g_vgk_log_handle = 0;
 static uintptr_t g_vgk_bootstatus_handle = 0;
 
+static int scenario_fixture_enabled(void) {
+    const char* value = getenv("LWK_SCENARIO_VGK_FIXTURE");
+    return value && atoi(value) != 0;
+}
+
 static void dump_buffer_to_tmp(const char* path, const void* data, size_t size) {
     if (!data || size == 0) return;
 
@@ -177,7 +182,7 @@ NTSTATUS ZwClose(void* Handle) {
 
     // PERSISTENCE BRIDGE: save log file content to /tmp on close
     FS_HANDLE* fh = fs_lookup_handle((uintptr_t)Handle);
-    if (fh && fh->file && fh->file->size > 0 && (uintptr_t)Handle == g_vgk_log_handle) {
+    if (scenario_fixture_enabled() && fh && fh->file && fh->file->size > 0 && (uintptr_t)Handle == g_vgk_log_handle) {
         dump_buffer_to_tmp("/tmp/vgk_runtime_log_persist.bin", fh->file->data, fh->file->size);
     }
     fs_close_handle((uintptr_t)Handle);
@@ -186,11 +191,15 @@ NTSTATUS ZwClose(void* Handle) {
 }
 
 __attribute__((ms_abi))
-NTSTATUS ZwFlushBuffersFile(void* Handle) {
+NTSTATUS ZwFlushBuffersFile(void* Handle, PIO_STATUS_BLOCK IoStatusBlock) {
     runtime_trace_stub_call("ZwFlushBuffersFile");
     runtime_trace_event("ZwFlush", (uintptr_t)Handle, 0, 0, 0, 0, 0, NULL);
     TRACE_STUB_ENTER(STUB_ZWCLOSE, (uint64_t)(uintptr_t)Handle, 0);
     (void)Handle;
+    if (IoStatusBlock) {
+        IoStatusBlock->Status = STATUS_SUCCESS;
+        IoStatusBlock->Information = 0;
+    }
     TRACE_STUB_EXIT(STUB_ZWCLOSE, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
@@ -198,7 +207,7 @@ NTSTATUS ZwFlushBuffersFile(void* Handle) {
 __attribute__((ms_abi))
 NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
                     void* ApcContext, void* IoStatusBlock,
-                    void* Buffer, unsigned long Length,
+                    void* Buffer, ULONG Length,
                     void* ByteOffset, void* Key) {
     if (g_import_backend != IMPORT_BACKEND_EMULATED) {
         return native_nt_ZwReadFile(Handle, Event, ApcRoutine,
@@ -240,7 +249,7 @@ NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
     FS_HANDLE* fh = fs_lookup_handle((uintptr_t)Handle);
     // PERSISTENCE BRIDGE: if reading vgkbootstatus.dat (0x1008), echo content
     // from the log file (0x1004) to simulate previous-boot state
-    if ((uintptr_t)Handle == 0x1008) {
+    if (scenario_fixture_enabled() && (uintptr_t)Handle == 0x1008) {
         FS_HANDLE* log_fh = fs_lookup_handle(0x1004);
         if (log_fh && log_fh->file && log_fh->file->size > 0) {
             fh = log_fh;
@@ -276,7 +285,7 @@ NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
     }
 
     // Dump bootstatus read data for analysis
-    if ((uintptr_t)Handle == 0x1008 && getenv("LWK_DUMP_SWPRINTF") && host_buf) {
+    if (scenario_fixture_enabled() && (uintptr_t)Handle == 0x1008 && getenv("LWK_DUMP_SWPRINTF") && host_buf) {
         write(STDERR_FILENO, "[BS_READ] actual=", 17);
         unsigned long t = actual; char tb[16]; int ti = 0;
         do { tb[ti++] = '0' + (t % 10); t /= 10; } while (t);
@@ -315,7 +324,7 @@ NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
             LOG_ERROR("[DUMP_READ] saved /tmp/vgkbootstatus_read.bin actual=%lu", actual);
     }
 
-    if (fh && fh->file && (uintptr_t)Handle == g_vgk_bootstatus_handle) {
+    if (scenario_fixture_enabled() && fh && fh->file && (uintptr_t)Handle == g_vgk_bootstatus_handle) {
         dump_buffer_to_tmp("/tmp/vgkbootstatus_file.bin", fh->file->data, fh->file->size);
         if (getenv("LWK_DUMP") || getenv("LWK_DIAG"))
             fprintf(stderr, "[DUMP_READ] saved /tmp/vgkbootstatus_file.bin size=%zu\n", fh->file->size);
@@ -328,7 +337,7 @@ NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
 __attribute__((ms_abi))
 NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
                      void* ApcContext, void* IoStatusBlock,
-                     void* Buffer, unsigned long Length,
+                     void* Buffer, ULONG Length,
                      void* ByteOffset, void* Key) {
     if (g_import_backend != IMPORT_BACKEND_EMULATED) {
         return native_nt_ZwWriteFile(Handle, Event, ApcRoutine,
@@ -390,7 +399,7 @@ NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
         fs_write_data(fh->file, host_buf, actual_len);
 
         // Dump data written to log file (bootstatus tracing)
-        if ((uintptr_t)Handle == g_vgk_log_handle && getenv("LWK_DUMP_SWPRINTF")) {
+        if (scenario_fixture_enabled() && (uintptr_t)Handle == g_vgk_log_handle && getenv("LWK_DUMP_SWPRINTF")) {
             // Save payload buffer for write tracking in single-step window
             extern void trace_ring_set_payload_track(uint64_t guest_ea, size_t len);
             trace_ring_set_payload_track((uint64_t)(uintptr_t)Buffer, actual_len);
@@ -428,10 +437,10 @@ NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
             fh && fh->file ? fh->file->size : 0UL,
             (void*)fh);
 
-    if (fh && fh->file && (uintptr_t)Handle == g_vgk_log_handle) {
+    if (scenario_fixture_enabled() && fh && fh->file && (uintptr_t)Handle == g_vgk_log_handle) {
         dump_buffer_to_tmp("/tmp/vgk_runtime_log_persist.bin", fh->file->data, fh->file->size);
     }
-    if (fh && fh->file && (uintptr_t)Handle == g_vgk_log_handle) {
+    if (scenario_fixture_enabled() && fh && fh->file && (uintptr_t)Handle == g_vgk_log_handle) {
         dump_buffer_to_tmp(
             "/tmp/vgk_runtime_log.bin",
             fh->file->data,
@@ -442,7 +451,7 @@ NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
                       fh->file->size);
     }
 
-    if (fh && fh->file && (uintptr_t)Handle == g_vgk_bootstatus_handle) {
+    if (scenario_fixture_enabled() && fh && fh->file && (uintptr_t)Handle == g_vgk_bootstatus_handle) {
         dump_buffer_to_tmp(
             "/tmp/vgkbootstatus.bin",
             fh->file->data,
@@ -466,19 +475,19 @@ NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
 __attribute__((ms_abi))
 NTSTATUS IoCreateFileEx(
     void** FileHandle,
-    unsigned long DesiredAccess,
+    ULONG DesiredAccess,
     void* ObjectAttributes,
     void* IoStatusBlock,
     void* AllocationSize,
-    unsigned long FileAttributes,
-    unsigned long ShareAccess,
-    unsigned long Disposition,
-    unsigned long CreateOptions,
+    ULONG FileAttributes,
+    ULONG ShareAccess,
+    ULONG Disposition,
+    ULONG CreateOptions,
     void* EaBuffer,
-    unsigned long EaLength,
-    unsigned long CreateFileType,
+    ULONG EaLength,
+    ULONG CreateFileType,
     void* ExtraCreateParameters,
-    unsigned long Options,
+    ULONG Options,
     void* DriverContext)
 {
     runtime_trace_stub_call("IoCreateFileEx");
@@ -581,7 +590,7 @@ NTSTATUS IoCreateFileEx(
     LOG_DEBUG("[FS] open path='%s' handle=0x%lx created=%d",
             path, handle_val, created);
 
-    if (path[0] && strstr(path, "Logs") && strstr(path, "vgk_")) {
+    if (scenario_fixture_enabled() && path[0] && strstr(path, "Logs") && strstr(path, "vgk_")) {
         g_vgk_log_handle = handle_val;
         // PERSISTENCE BRIDGE: preload from previous run
         {
@@ -604,7 +613,7 @@ NTSTATUS IoCreateFileEx(
                       (unsigned long)g_vgk_log_handle, path);
     }
 
-    if (path[0] && strstr(path, "vgkbootstatus.dat")) {
+    if (scenario_fixture_enabled() && path[0] && strstr(path, "vgkbootstatus.dat")) {
         g_vgk_bootstatus_handle = handle_val;
         if (getenv("LWK_DUMP") || getenv("LWK_DIAG"))
             LOG_ERROR("[DUMP_ARM] bootstatus handle=0x%lx path='%s'",
@@ -664,11 +673,11 @@ NTSTATUS IoCreateFileEx(
 __attribute__((ms_abi))
 NTSTATUS ZwOpenFile(
     void** FileHandle,
-    unsigned long DesiredAccess,
+    ULONG DesiredAccess,
     void* ObjectAttributes,
     void* IoStatusBlock,
-    unsigned long ShareAccess,
-    unsigned long OpenOptions)
+    ULONG ShareAccess,
+    ULONG OpenOptions)
 {
     (void)DesiredAccess;
     (void)ShareAccess;
@@ -711,7 +720,7 @@ NTSTATUS ZwOpenFile(
 __attribute__((ms_abi))
 NTSTATUS ZwQueryInformationFile(
     void* FileHandle, void* IoStatusBlock, void* FileInformation,
-    unsigned long Length, unsigned long FileInformationClass)
+    ULONG Length, ULONG FileInformationClass)
 {
     TRACE_STUB_ENTER(STUB_ZWQUERYINFO, (uint64_t)(uintptr_t)FileHandle, (uint64_t)FileInformationClass);
 
@@ -774,7 +783,7 @@ static uint64_t g_next_dir_handle = 0x1010;
 __attribute__((ms_abi))
 NTSTATUS ZwOpenDirectoryObject(
     void** DirectoryHandle,
-    unsigned long DesiredAccess,
+    ULONG DesiredAccess,
     void* ObjectAttributes)
 {
     runtime_trace_stub_call("ZwOpenDirectoryObject");
@@ -814,11 +823,11 @@ __attribute__((ms_abi))
 NTSTATUS ZwQueryDirectoryObject(
     void* DirectoryHandle,
     void* Buffer,
-    unsigned long Length,
+    ULONG Length,
     int ReturnSingleEntry,
     int RestartScan,
-    unsigned long* Context,
-    unsigned long* ReturnLength)
+    ULONG* Context,
+    ULONG* ReturnLength)
 {
     runtime_trace_stub_call("ZwQueryDirectoryObject");
     g_call_count_ZwQueryDirectoryObject++;

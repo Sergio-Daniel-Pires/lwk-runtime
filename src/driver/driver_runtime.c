@@ -541,16 +541,9 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
     }
 
     PDRIVER_OBJECT driver_host = Runtime->DriverObjectHost;
-    if (!driver_host || !driver_host->DeviceObject) {
-        LOG_ERROR("Driver did not create a DeviceObject");
-        return STATUS_UNSUCCESSFUL;
-    }
+    if (!driver_host) return STATUS_UNSUCCESSFUL;
 
-    if (!driver_host->MajorFunction[IRP_MJ_DEVICE_CONTROL]) {
-        LOG_ERROR("Driver did not register IRP_MJ_DEVICE_CONTROL handler");
-        return STATUS_UNSUCCESSFUL;
-    }
-
+    /* Loading is independent from opening a device or issuing an IOCTL. */
     Runtime->DeviceObject = driver_host->DeviceObject;
     if (kernel_objects && Runtime->DeviceObject) {
         Runtime->DeviceObjectGuest = (uint64_t)(uintptr_t)Runtime->DeviceObject;

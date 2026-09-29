@@ -116,10 +116,14 @@ static void wire_from_cpu(const LWK_AMD64_CONTEXT* c, LWK_WIN64_CONTEXT* w) {
     w->eflags = (uint32_t)c->rflags;
     w->dr[0] = c->dr0; w->dr[1] = c->dr1; w->dr[2] = c->dr2; w->dr[3] = c->dr3;
     w->dr[5] = c->dr6; w->dr[4] = c->dr7;
-    w->r[0] = c->rax; w->r[1] = c->rbx; w->r[2] = c->rcx; w->r[3] = c->rdx;
-    w->r[4] = c->r8; w->r[5] = c->r9; w->r[6] = c->r10; w->r[7] = c->r11;
-    w->r[8] = c->r12; w->r[9] = c->r13; w->r[10] = c->r14; w->r[11] = c->r15;
-    w->r[12] = c->rdi; w->r[13] = c->rsi; w->r[14] = c->rbp; w->r[15] = c->rsp;
+    w->registers.named.rax = c->rax; w->registers.named.rcx = c->rcx;
+    w->registers.named.rdx = c->rdx; w->registers.named.rbx = c->rbx;
+    w->registers.named.rsp = c->rsp; w->registers.named.rbp = c->rbp;
+    w->registers.named.rsi = c->rsi; w->registers.named.rdi = c->rdi;
+    w->registers.named.r8 = c->r8; w->registers.named.r9 = c->r9;
+    w->registers.named.r10 = c->r10; w->registers.named.r11 = c->r11;
+    w->registers.named.r12 = c->r12; w->registers.named.r13 = c->r13;
+    w->registers.named.r14 = c->r14; w->registers.named.r15 = c->r15;
     w->rip = c->rip;
     memcpy(w->vector, c->xmm, sizeof(c->xmm));
 }
@@ -128,10 +132,14 @@ static void cpu_from_wire(const LWK_WIN64_CONTEXT* w, LWK_AMD64_CONTEXT* c) {
     c->rflags = (uint32_t)w->eflags;
     c->dr0 = w->dr[0]; c->dr1 = w->dr[1]; c->dr2 = w->dr[2]; c->dr3 = w->dr[3];
     c->dr6 = w->dr[5]; c->dr7 = w->dr[4];
-    c->rax = w->r[0]; c->rbx = w->r[1]; c->rcx = w->r[2]; c->rdx = w->r[3];
-    c->r8 = w->r[4]; c->r9 = w->r[5]; c->r10 = w->r[6]; c->r11 = w->r[7];
-    c->r12 = w->r[8]; c->r13 = w->r[9]; c->r14 = w->r[10]; c->r15 = w->r[11];
-    c->rdi = w->r[12]; c->rsi = w->r[13]; c->rbp = w->r[14]; c->rsp = w->r[15];
+    c->rax = w->registers.named.rax; c->rcx = w->registers.named.rcx;
+    c->rdx = w->registers.named.rdx; c->rbx = w->registers.named.rbx;
+    c->rsp = w->registers.named.rsp; c->rbp = w->registers.named.rbp;
+    c->rsi = w->registers.named.rsi; c->rdi = w->registers.named.rdi;
+    c->r8 = w->registers.named.r8; c->r9 = w->registers.named.r9;
+    c->r10 = w->registers.named.r10; c->r11 = w->registers.named.r11;
+    c->r12 = w->registers.named.r12; c->r13 = w->registers.named.r13;
+    c->r14 = w->registers.named.r14; c->r15 = w->registers.named.r15;
     c->rip = w->rip;
     memcpy(c->xmm, w->vector, sizeof(c->xmm));
 }
@@ -169,10 +177,12 @@ LWK_C_HANDLER_RESULT lwk_c_specific_handler_dispatch(const LWK_RUNTIME_FUNCTION*
         scratch_alloc(sizeof(LWK_WIN64_DISPATCHER_CONTEXT), &dc_guest, &dc_host) != 0)
         return LWK_C_HANDLER_UNSUPPORTED;
     LWK_WIN64_EXCEPTION_RECORD* er = er_host;
-    er->exception_code = (uint32_t)e->code;
+    er->exception_code = e->code == LWK_EXCEPTION_INVALID_ACCESS
+        ? (uint32_t)STATUS_ACCESS_VIOLATION : (uint32_t)e->code;
     er->exception_address = e->rip;
-    er->number_parameters = e->address ? 1 : 0;
-    er->exception_information[0] = e->address;
+    er->number_parameters = e->code == LWK_EXCEPTION_INVALID_ACCESS ? 2 : (e->address ? 1 : 0);
+    er->exception_information[0] = e->is_write ? 1 : 0;
+    er->exception_information[1] = e->address;
     LWK_WIN64_CONTEXT* wc = ctx_host;
     wire_from_cpu(exception_context, wc);
     LWK_WIN64_DISPATCHER_CONTEXT* dc = dc_host;

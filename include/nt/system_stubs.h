@@ -7,7 +7,8 @@
 #define SystemBasicInformation           0
 #define SystemProcessorInformation       1
 #define SystemTimeOfDayInformation       3
-#define SystemModuleInformation          77
+#define SystemModuleInformation          11
+#define SystemModuleInformationEx        77
 #define SystemProcessInformation         5
 #define SystemCodeIntegrityInformation    0x67
 #define SystemSecureBootPolicyInformation 0xB7
@@ -142,7 +143,7 @@ __attribute__((ms_abi))
 unsigned KeRegisterBugCheckReasonCallback(
     void* CallbackRecord,
     void* CallbackRoutine,
-    unsigned long Reason,
+    ULONG Reason,
     const unsigned char* Component
 );
 
@@ -153,11 +154,11 @@ unsigned KeDeregisterBugCheckReasonCallback(
 
 __attribute__((ms_abi)) void ObfDereferenceObject(void* Object);
 __attribute__((ms_abi)) void* IoGetCurrentProcess(void);
-__attribute__((ms_abi)) NTSTATUS IoQueryFileInformation(void* FileObject, unsigned long FileInformationClass, void* FileInformation, unsigned long Length, unsigned long* ReturnedLength);
+__attribute__((ms_abi)) NTSTATUS IoQueryFileInformation(void* FileObject, ULONG FileInformationClass, void* FileInformation, ULONG Length, ULONG* ReturnedLength);
 __attribute__((ms_abi)) void* IoAllocateWorkItem(void* DeviceObject);
 __attribute__((ms_abi)) void IoInitializeWorkItem(void* DeviceObject, void* IoWorkItem);
-__attribute__((ms_abi)) void IoQueueWorkItem(void* IoWorkItem, void* WorkerRoutine, unsigned long QueueType, void* Context);
+__attribute__((ms_abi)) void IoQueueWorkItem(void* IoWorkItem, void* WorkerRoutine, ULONG QueueType, void* Context);
 
-__attribute__((ms_abi)) unsigned long KeIpiGenericCall(void* BroadcastFunction, unsigned long Context);
+__attribute__((ms_abi)) ULONG KeIpiGenericCall(void* BroadcastFunction, ULONG Context);
 
 #endif

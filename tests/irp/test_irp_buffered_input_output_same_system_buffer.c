@@ -21,22 +21,13 @@ int main() {
 
     int failures = 0;
 
-    // IOCTL_INFO layout (undocumented internal struct):
-    //   +0x00: IoControlCode (ULONG, 4)
-    //   +0x04: Method (ULONG, 4)
-    //   +0x08: OriginalInputBuffer (void*, 8)
-    //   +0x10: InputBufferLength (ULONG, 4)
-    //   +0x14: padding (4)
-    //   +0x18: OriginalOutputBuffer (void*, 8)
-    //   +0x20: OutputBufferLength (ULONG, 4)
-    //   +0x24: padding (4)
-    //   +0x28: LowInputBuffer (void*, 8)
-    //   +0x30: LowOutputBuffer (void*, 8)
-    //   +0x38: LowInputAllocSize (size_t, 8)
-    //   +0x40: LowOutputAllocSize (size_t, 8)
-    char* info = (char*)irp->RuntimeContext;
-    void* low_in = *(void**)(info + 0x28);
-    void* low_out = *(void**)(info + 0x30);
+    void* low_in = NULL;
+    void* low_out = NULL;
+    if (irp_get_device_control_info(irp, NULL, &low_in, NULL,
+                                    &low_out, NULL) != STATUS_SUCCESS) {
+        LOG_ERROR("FAIL: could not query private IOCTL state");
+        failures++;
+    }
 
     if (low_in != low_out) {
         LOG_ERROR("FAIL: LowInputBuffer=%p != LowOutputBuffer=%p", low_in, low_out);

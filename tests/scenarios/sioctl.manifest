@@ -1,0 +1,9 @@
+version=1
+name=sioctl
+driver_path=data/drivers/sioctl.sys
+source=repository fixture
+persisted_state=disabled
+mode=exploratory
+
+# The runner may override driver_path with LWK_SCENARIO_DRIVER_PATH.
+# Regression mode is enabled with LWK_SCENARIO_REGRESSION=1.

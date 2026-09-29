@@ -4,6 +4,7 @@
 #include "nt/ioctl_decode.h"
 #include "nt/ntstatus_decode.h"
 #include "nt/guest_ptr.h"
+#include "nt/amd64_unwind.h"
 #include "driver/log.h"
 #include <string.h>
 #include <stdlib.h>
@@ -17,7 +18,7 @@ void dispatch_initialize_table(PDRIVER_OBJECT DriverObject) {
 
     LOG_DEBUG("Initializing dispatch table for driver %p", DriverObject);
 
-    for (int i = 0; i < IRP_MJ_MAXIMUM_FUNCTION; i++) {
+    for (int i = 0; i < IRP_MJ_FUNCTION_COUNT; i++) {
         DriverObject->MajorFunction[i] = NULL;
     }
 
@@ -45,7 +46,7 @@ void dispatch_initialize_guest_loader_profile(PDRIVER_OBJECT DriverObject,
     dispatch_initialize_loader_profile(DriverObject, Image);
     DriverObject->DriverSection = (PVOID)(uintptr_t)Module->driver_section_guest_va;
     DriverObject->DriverExtension = (PVOID)(uintptr_t)Objects->driver_extension.guest_va;
-    for (int i = 0; i < IRP_MJ_MAXIMUM_FUNCTION; ++i)
+    for (int i = 0; i < IRP_MJ_FUNCTION_COUNT; ++i)
         DriverObject->MajorFunction[i] =
             (PDRIVER_DISPATCH)(uintptr_t)Objects->default_dispatch.guest_va;
 }
@@ -69,7 +70,7 @@ NTSTATUS dispatch_register(PDRIVER_OBJECT DriverObject,
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (MajorFunction < 0 || MajorFunction >= IRP_MJ_MAXIMUM_FUNCTION) {
+    if (MajorFunction < 0 || MajorFunction >= IRP_MJ_FUNCTION_COUNT) {
         LOG_ERROR("Invalid major function code: %d", MajorFunction);
         return STATUS_INVALID_PARAMETER;
     }
@@ -87,7 +88,7 @@ PDRIVER_DISPATCH dispatch_lookup(PDRIVER_OBJECT DriverObject, int MajorFunction)
         return NULL;
     }
 
-    if (MajorFunction < 0 || MajorFunction >= IRP_MJ_MAXIMUM_FUNCTION) {
+    if (MajorFunction < 0 || MajorFunction >= IRP_MJ_FUNCTION_COUNT) {
         LOG_ERROR("Invalid major function code: %d", MajorFunction);
         return NULL;
     }
@@ -119,13 +120,27 @@ NTSTATUS dispatch_irp(PDRIVER_OBJECT DriverObject,
         return STATUS_NOT_IMPLEMENTED;
     }
 
-    guest_ptr_result_t modeled = runtime_guest_to_host(
-        (uint64_t)(uintptr_t)handler, 1, GUEST_ACCESS_READ);
-    if (modeled.host_ptr && (uint64_t)(uintptr_t)handler >=
-        UINT64_C(0xFFFF900000000000)) {
-        Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
-        Irp->IoStatus.Information = 0;
-        return STATUS_INVALID_DEVICE_REQUEST;
+    if (Irp->Tail.Overlay.CurrentStackLocation) {
+        Irp->Tail.Overlay.CurrentStackLocation->DeviceObject = DeviceObject;
+        Irp->Tail.Overlay.CurrentStackLocation->FileObject = Irp->Tail.Overlay.OriginalFileObject;
+        Irp->Tail.Overlay.CurrentStackLocation->MajorFunction = (UCHAR)MajorFunction;
+    }
+
+    PDRIVER_DISPATCH call_handler = handler;
+    if ((uint64_t)(uintptr_t)handler >= UINT64_C(0xFFFF900000000000)) {
+        LWK_GUEST_CALL call = {
+            .entry = (uint64_t)(uintptr_t)handler,
+            .rcx = (uint64_t)(uintptr_t)DeviceObject,
+            .rdx = (uint64_t)(uintptr_t)Irp,
+        };
+        if (lwk_guest_call_msabi(&call) != 0) {
+            Irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+            Irp->IoStatus.Information = 0;
+            return STATUS_NOT_SUPPORTED;
+        }
+        NTSTATUS status = (NTSTATUS)(uint32_t)call.result_rax;
+        Irp->IoStatus.Status = status;
+        return status;
     }
 
     LOG_INFO("Invoking driver dispatch: MajorFunction=%d Handler=%p", MajorFunction, handler);
@@ -133,6 +148,8 @@ NTSTATUS dispatch_irp(PDRIVER_OBJECT DriverObject,
 
     if (Irp->Tail.Overlay.CurrentStackLocation) {
         Irp->Tail.Overlay.CurrentStackLocation->DeviceObject = DeviceObject;
+        Irp->Tail.Overlay.CurrentStackLocation->FileObject = Irp->Tail.Overlay.OriginalFileObject;
+        Irp->Tail.Overlay.CurrentStackLocation->MajorFunction = (UCHAR)MajorFunction;
     }
 
     // Dump stack location for debugging
@@ -159,7 +176,7 @@ NTSTATUS dispatch_irp(PDRIVER_OBJECT DriverObject,
         fflush(stdout);
     }
 
-    NTSTATUS status = handler(DeviceObject, Irp);
+    NTSTATUS status = call_handler(DeviceObject, Irp);
 
     LOG_DEBUG("Handler returned status: 0x%08X (%s)", status, ntstatus_to_string(status));
     return status;
@@ -174,7 +191,7 @@ void dispatch_print_table(PDRIVER_OBJECT DriverObject) {
     LOG_INFO("=== Dispatch Table for Driver %p ===", DriverObject);
 
     int registered_count = 0;
-    for (int i = 0; i < IRP_MJ_MAXIMUM_FUNCTION; i++) {
+    for (int i = 0; i < IRP_MJ_FUNCTION_COUNT; i++) {
         if (DriverObject->MajorFunction[i] != NULL) {
             LOG_INFO("  IRP_MJ_%02d: %p", i, DriverObject->MajorFunction[i]);
             registered_count++;
