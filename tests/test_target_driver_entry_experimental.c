@@ -764,6 +764,24 @@ static volatile sig_atomic_t g_trace_ignore_rearm_trap = 0;
 static volatile sig_atomic_t g_trace_ignore_rearm_same_rip = 0;
 static unsigned g_local_sink_c0_occurrences = 0;
 
+/*
+ * Multi step-in/step-out pairs.  Each pair is start_rip -> end_rip: when the
+ * tracer retires start_rip it arms the execute HWBP at end_rip and suspends
+ * single-step until that HWBP fires.  Pairs come from
+ * LWK_TRACE_IGNORE_PAIRS="0xSTART:0xEND,0xSTART2:0xEND2"; the legacy single
+ * LWK_TRACE_IGNORE_START_RIP/EXIT_RIP is accepted as one pair.  The trace
+ * ignore machinery is only active when at least one pair is configured.
+ */
+#define TRACE_IGNORE_MAX_PAIRS 4
+typedef struct _TRACE_IGNORE_PAIR {
+    uintptr_t start_rip;
+    uintptr_t end_rip;
+    int fd; /* execute HWBP at end_rip, armed on the start hit */
+} TRACE_IGNORE_PAIR;
+static TRACE_IGNORE_PAIR g_trace_ignore_pairs[TRACE_IGNORE_MAX_PAIRS];
+static unsigned g_trace_ignore_pair_count = 0;
+static volatile sig_atomic_t g_trace_ignore_configured = 0;
+
 static FRAME_RETURN_BREAKPOINT g_frame_return_bps[5] = {
     {-1, 5, 0, 0}, {-1, 4, 0, 0}, {-1, 3, 0, 0},
     {-1, 2, 0, 0}, {-1, 1, 0, 0}
@@ -1214,16 +1232,24 @@ static void rktrace_emit_pre(const GPR_SNAPSHOT* regs) {
 }
 
 static void rktrace_close(void) {
-    if (g_trace_ignore_fd >= 0) {
-        uint64_t count = 0;
-        ssize_t bytes = read(g_trace_ignore_fd, &count, sizeof(count));
-        fprintf(stderr, "[TRACE_IGNORE_HWBP_COUNT] fd=%d count=%" PRIu64
-                        " read=%zd signal_hits=%d valid=%d active_at_signal=%d signal_fd=%d"
-                        " signal_rip=0x%016" PRIXPTR "\n", g_trace_ignore_fd,
-                count, bytes, g_trace_ignore_signal_hits,
-                g_trace_ignore_signal_valid, g_trace_ignore_signal_active,
-                g_trace_ignore_signal_fd,
-                 (uintptr_t)g_trace_ignore_signal_rip);
+    if (g_trace_ignore_pair_count > 0 || g_trace_ignore_fd >= 0) {
+        for (unsigned i = 0; i < g_trace_ignore_pair_count; ++i) {
+            int fd = g_trace_ignore_pairs[i].fd;
+            if (fd < 0) continue;
+            uint64_t count = 0;
+            ssize_t bytes = read(fd, &count, sizeof(count));
+            fprintf(stderr, "[TRACE_IGNORE_HWBP_COUNT] pair=%u fd=%d count=%" PRIu64
+                            " read=%zd signal_hits=%d valid=%d active_at_signal=%d signal_fd=%d"
+                            " signal_rip=0x%016" PRIXPTR "\n", i, fd,
+                    count, bytes, g_trace_ignore_signal_hits,
+                    g_trace_ignore_signal_valid, g_trace_ignore_signal_active,
+                    g_trace_ignore_signal_fd,
+                     (uintptr_t)g_trace_ignore_signal_rip);
+            (void)ioctl(fd, PERF_EVENT_IOC_DISABLE, 0);
+            close(fd);
+            g_trace_ignore_pairs[i].fd = -1;
+        }
+        g_trace_ignore_fd = -1;
         fprintf(stderr, "[TRACE_IGNORE_COUNTERS] in_region_trap_trace=%d"
                         " in_region_guest_db=%d rearm_trap=%d"
                         " rearm_same_rip=%d\n",
@@ -1250,9 +1276,6 @@ static void rktrace_close(void) {
                     record->guest_trap, record->epoch,
                     record->last_writer_reason, record->last_writer_rip);
         }
-        (void)ioctl(g_trace_ignore_fd, PERF_EVENT_IOC_DISABLE, 0);
-        close(g_trace_ignore_fd);
-        g_trace_ignore_fd = -1;
     }
     if (g_rktrace_fd >= 0) {
         if (g_rktrace_v2) (void)rktrace_v2_flush_block();
@@ -3755,102 +3778,75 @@ static void disable_cmov_sink_probes(void) {
     g_cmov_sink_probe_next = 0;
 }
 
-static uintptr_t discover_image_pattern(const uint8_t* pattern,
-                                        const char* mask, size_t length) {
-    uintptr_t found = 0;
-    uintptr_t first = 0;
-    unsigned matches = 0;
-    if (!pattern || !mask || !length || g_image_end <= g_image_base) return 0;
-    const uint8_t* image = (const uint8_t*)g_image_base;
-    size_t image_size = (size_t)(g_image_end - g_image_base);
-    if (length > image_size) return 0;
-    for (size_t offset = 0; offset + length <= image_size; ++offset) {
-        int match = 1;
-        for (size_t i = 0; i < length; ++i) {
-            if (mask[i] == 'x' && image[offset + i] != pattern[i]) {
-                match = 0;
-                break;
-            }
-        }
-        if (match) {
-            found = g_image_base + offset;
-            if (++matches == 1) first = found;
-            else {
-                fprintf(stderr, "[TRACE_IGNORE_DISCOVERY] non_unique length=%zu"
-                                " first=0x%016" PRIXPTR " second=0x%016" PRIXPTR "\n",
-                        length, first, found);
-                return 0;
-            }
-        }
-    }
-    return matches == 1 ? found : 0;
+static int trace_ignore_parse_u64(const char* text, uintptr_t* out) {
+    if (!text || !*text || !out) return 0;
+    char* end = NULL;
+    unsigned long long value = strtoull(text, &end, 0);
+    if (end == text) return 0;
+    *out = (uintptr_t)value;
+    return 1;
 }
 
-static uintptr_t discover_frame14_exit(uintptr_t start_rip) {
-    const uint8_t* image = (const uint8_t*)g_image_base;
-    size_t image_size = (size_t)(g_image_end - g_image_base);
-    uintptr_t selected = 0;
-    uintptr_t selected_continuation = 0;
-    for (size_t offset = 0; offset + 21 <= image_size; ++offset) {
-        if (image[offset] != 0xFF || image[offset + 1] != 0xB4 ||
-            image[offset + 2] != 0x24 || image[offset + 3] != 0x60)
-            continue;
-        uintptr_t candidate = g_image_base + offset;
-        int32_t displacement = 0;
-        memcpy(&displacement, image + offset + 17, sizeof(displacement));
-        uintptr_t continuation = candidate + 21 + displacement;
-        if (image[offset + 16] == 0xE9 && candidate < start_rip &&
-            continuation < start_rip && continuation > selected_continuation) {
-            selected = candidate;
-            selected_continuation = continuation;
+static int configure_trace_ignore_pairs(void) {
+    g_trace_ignore_pair_count = 0;
+    const char* list = getenv("LWK_TRACE_IGNORE_PAIRS");
+    if (list && *list) {
+        const char* cursor = list;
+        while (*cursor && g_trace_ignore_pair_count < TRACE_IGNORE_MAX_PAIRS) {
+            while (*cursor == ',' || *cursor == ';' || *cursor == ' ' ||
+                   *cursor == '\t' || *cursor == '\n')
+                ++cursor;
+            if (!*cursor) break;
+            const char* sep = cursor;
+            while (*sep && *sep != ':') ++sep;
+            if (*sep != ':') break;
+            char start_buf[32];
+            size_t start_len = (size_t)(sep - cursor);
+            if (start_len == 0 || start_len >= sizeof(start_buf)) break;
+            memcpy(start_buf, cursor, start_len);
+            start_buf[start_len] = '\0';
+            const char* exit_begin = sep + 1;
+            const char* exit_end = exit_begin;
+            while (*exit_end && *exit_end != ',' && *exit_end != ';')
+                ++exit_end;
+            char exit_buf[32];
+            size_t exit_len = (size_t)(exit_end - exit_begin);
+            if (exit_len == 0 || exit_len >= sizeof(exit_buf)) break;
+            memcpy(exit_buf, exit_begin, exit_len);
+            exit_buf[exit_len] = '\0';
+            uintptr_t start = 0, exit_rip = 0;
+            if (trace_ignore_parse_u64(start_buf, &start) &&
+                trace_ignore_parse_u64(exit_buf, &exit_rip) &&
+                start && exit_rip) {
+                TRACE_IGNORE_PAIR* pair =
+                    &g_trace_ignore_pairs[g_trace_ignore_pair_count++];
+                pair->start_rip = start;
+                pair->end_rip = exit_rip;
+                pair->fd = -1;
+            }
+            cursor = exit_end;
         }
     }
-    return selected;
-}
-
-static int discover_frame14_ignore_region(void) {
-    const char* override_start = getenv("LWK_TRACE_IGNORE_START_RIP");
-    const char* override_exit = getenv("LWK_TRACE_IGNORE_EXIT_RIP");
-    if (override_start && *override_start && override_exit && *override_exit) {
-        g_trace_ignore_region.start_rip =
-            (uintptr_t)strtoull(override_start, NULL, 0);
-        g_trace_ignore_region.end_rip =
-            (uintptr_t)strtoull(override_exit, NULL, 0);
-        if (!g_trace_ignore_region.start_rip ||
-            !g_trace_ignore_region.end_rip) {
-            fprintf(stderr, "[TRACE_IGNORE_DISCOVERY] invalid override\n");
-            return -1;
+    if (g_trace_ignore_pair_count == 0) {
+        uintptr_t start = 0, exit_rip = 0;
+        if (trace_ignore_parse_u64(getenv("LWK_TRACE_IGNORE_START_RIP"),
+                                   &start) &&
+            trace_ignore_parse_u64(getenv("LWK_TRACE_IGNORE_EXIT_RIP"),
+                                   &exit_rip) &&
+            start && exit_rip) {
+            g_trace_ignore_pairs[0].start_rip = start;
+            g_trace_ignore_pairs[0].end_rip = exit_rip;
+            g_trace_ignore_pairs[0].fd = -1;
+            g_trace_ignore_pair_count = 1;
         }
-        fprintf(stderr, "[TRACE_IGNORE_DISCOVERY] override start=0x%016"
-                        PRIXPTR " exit=0x%016" PRIXPTR "\n",
-                g_trace_ignore_region.start_rip,
-                g_trace_ignore_region.end_rip);
-        return 0;
     }
-    /* The relative call/jump displacements are intentionally wild-carded;
-     * the boundary is found from the image's instruction shape, not an RVA. */
-    static const uint8_t start_pattern[] = {
-        0x0F, 0x83, 0xC8, 0xF3, 0xFF, 0xFF, 0xE8, 0x3C, 0xB7, 0xF6,
-        0xFF, 0xEB, 0x42, 0xE8, 0xD3, 0x4B, 0xF7, 0xFF, 0x0F, 0x8C,
-        0xF9, 0xFD, 0xFF, 0xFF
-    };
-    static const char start_mask[] = "xxxxxxxxxxxxxxxxxxxxxxxx";
-    uintptr_t start_context = discover_image_pattern(
-        start_pattern, start_mask, sizeof(start_pattern));
-    uintptr_t exit_rip = discover_frame14_exit(start_context + 6);
-    if (!start_context || !exit_rip) {
-        fprintf(stderr, "[TRACE_IGNORE_DISCOVERY] failed start_context=0x%016"
-                        PRIXPTR " exit_jump=0x%016" PRIXPTR "\n",
-                start_context, exit_rip);
-        return -1;
-    }
-    g_trace_ignore_region.start_rip = start_context + 6;
-    g_trace_ignore_region.end_rip = exit_rip;
-    fprintf(stderr, "[TRACE_IGNORE_DISCOVERY] start=0x%016" PRIXPTR
-                    " exit=0x%016" PRIXPTR "\n",
-            g_trace_ignore_region.start_rip,
-            g_trace_ignore_region.end_rip);
-    return 0;
+    for (unsigned i = 0; i < g_trace_ignore_pair_count; ++i)
+        fprintf(stderr, "[TRACE_IGNORE_PAIR] #%u start=0x%016" PRIXPTR
+                        " exit=0x%016" PRIXPTR "\n",
+                i, g_trace_ignore_pairs[i].start_rip,
+                g_trace_ignore_pairs[i].end_rip);
+    g_trace_ignore_configured = g_trace_ignore_pair_count > 0;
+    return (int)g_trace_ignore_pair_count;
 }
 
 static void trace_ignore_async_handler(int signal_number, siginfo_t* info,
@@ -3874,6 +3870,8 @@ static void trace_ignore_async_handler(int signal_number, siginfo_t* info,
                                  (raw[REG_EFL] & LWK_X86_EFLAGS_TF) != 0, 0);
     g_trace_ignore_region.active = 0;
     ++g_trace_ignore_region.exit_count;
+    /* Disarm the exit breakpoint; it is re-armed on the next matching start. */
+    (void)ioctl(info->si_fd, PERF_EVENT_IOC_DISABLE, 0);
     g_trace_ignore_signal_valid = 1;
     trace_ignore_set_state(TRACE_IGNORE_REARM_PENDING,
                            IGNORE_WRITE_SIGRT_EXIT,
@@ -3911,6 +3909,8 @@ static int open_execute_hwbp(uintptr_t address, pid_t tid) {
     attr.exclude_hv = 1;
     g_trace_ignore_attr = attr;
     g_trace_ignore_setup_tid = tid;
+    int fd = (int)syscall(SYS_perf_event_open, &attr, tid, -1, -1,
+                          PERF_FLAG_FD_CLOEXEC);
     fprintf(stderr, "[TRACE_IGNORE_HWBP_ATTR] tid=%d type=%u size=%u config=%" PRIu64
                     " bp_type=%u bp_addr=0x%016" PRIXPTR " bp_len=%" PRIu64
                     " disabled=%u exclude_user=%u"
@@ -3920,35 +3920,31 @@ static int open_execute_hwbp(uintptr_t address, pid_t tid) {
             (uint64_t)attr.bp_len, attr.disabled,
              attr.exclude_user, attr.exclude_kernel, attr.exclude_hv,
             (uint64_t)attr.sample_period);
-    g_trace_ignore_fd = (int)syscall(SYS_perf_event_open, &attr, tid, -1, -1,
-                                     PERF_FLAG_FD_CLOEXEC);
-    if (g_trace_ignore_fd < 0) {
+    if (fd < 0) {
         fprintf(stderr, "[TRACE_IGNORE_HWBP_SETUP] perf_event_open failed"
                         " rip=0x%016" PRIXPTR " errno=%d\n", address, errno);
         return -1;
     }
     struct f_owner_ex owner = {
         .type = F_OWNER_TID,
-        .pid = g_trace_ignore_setup_tid,
+        .pid = tid,
     };
     g_trace_ignore_signal = SIGRTMIN + 6;
-    int file_flags = fcntl(g_trace_ignore_fd, F_GETFL);
-    if (file_flags < 0 || fcntl(g_trace_ignore_fd, F_SETFL,
+    int file_flags = fcntl(fd, F_GETFL);
+    if (file_flags < 0 || fcntl(fd, F_SETFL,
                                file_flags | O_ASYNC | O_NONBLOCK) != 0 ||
-        fcntl(g_trace_ignore_fd, F_SETOWN_EX, &owner) != 0 ||
-        fcntl(g_trace_ignore_fd, F_SETSIG, g_trace_ignore_signal) != 0 ||
-        ioctl(g_trace_ignore_fd, PERF_EVENT_IOC_RESET, 0) != 0 ||
-        ioctl(g_trace_ignore_fd, PERF_EVENT_IOC_ENABLE, 0) != 0) {
+        fcntl(fd, F_SETOWN_EX, &owner) != 0 ||
+        fcntl(fd, F_SETSIG, g_trace_ignore_signal) != 0 ||
+        ioctl(fd, PERF_EVENT_IOC_RESET, 0) != 0) {
         fprintf(stderr, "[TRACE_IGNORE_HWBP_SETUP] configure failed errno=%d\n", errno);
-        close(g_trace_ignore_fd);
-        g_trace_ignore_fd = -1;
+        close(fd);
         return -1;
     }
+    /* Opened disabled: enabled in trap_handler() when the start retires. */
     fprintf(stderr, "[TRACE_IGNORE_HWBP_SETUP] target=0x%016" PRIXPTR
                     " slot=DR%d tid=%d fd=%d\n", address,
-            g_trace_ignore_region.entry_dr, (int)g_trace_ignore_setup_tid,
-            g_trace_ignore_fd);
-    return 0;
+            g_trace_ignore_region.entry_dr, (int)tid, fd);
+    return fd;
 }
 
 static void disable_frame_return_breakpoints(void) {
@@ -4469,9 +4465,26 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
         memcpy(host, &value, width);
     } else {
         memcpy(&value, host, width);
-        if (is_movsxd)
+        if (is_movsxd) {
             value = (uint64_t)(int64_t)(int32_t)(uint32_t)value;
-        fault_reg_store(regs, reg, value, is_movsxd ? 8 : width);
+            fault_reg_store(regs, reg, value, 8);
+        } else if (two_byte && (opcode2 == 0xB6 || opcode2 == 0xB7)) {
+            /* MOVZX zero-extends the loaded byte/word to the destination
+             * register width; writing r8d must clear bits 63:32, while a 0x66
+             * (16-bit) destination only rewrites the low 16 bits. */
+            unsigned dest_width = (rex & 8) ? 8 : (operand16 ? 2 : 4);
+            fault_reg_store(regs, reg, value, dest_width);
+        } else if (two_byte && (opcode2 == 0xBE || opcode2 == 0xBF)) {
+            /* MOVSX sign-extends the loaded byte/word to the destination. */
+            unsigned dest_width = (rex & 8) ? 8 : (operand16 ? 2 : 4);
+            if (width == 1)
+                value = (uint64_t)(int64_t)(int8_t)value;
+            else
+                value = (uint64_t)(int64_t)(int16_t)value;
+            fault_reg_store(regs, reg, value, dest_width);
+        } else {
+            fault_reg_store(regs, reg, value, width);
+        }
     }
     record_nt_environment_access(ea, width, is_load || is_compare, is_store,
                                  value);
@@ -5099,10 +5112,24 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                                  raw, guest_tf_before, tracer_trap, guest_trap);
     trace_ignore_debug_snapshot(IGNDBG_TRAP_POST_NOTE_TRAP, signal_number, info,
                                  raw, guest_tf_before, tracer_trap, guest_trap);
+    const TRACE_IGNORE_PAIR* ignore_pair = NULL;
     if (trap_code == TRAP_TRACE && !guest_trap &&
-        g_trace_ignore_fd >= 0 &&
-        current.rip == g_trace_ignore_region.start_rip &&
+        g_trace_ignore_configured &&
         g_trace_ignore_async.state == TRACE_IGNORE_IDLE) {
+        for (unsigned i = 0; i < g_trace_ignore_pair_count; ++i) {
+            if (g_trace_ignore_pairs[i].fd >= 0 &&
+                g_trace_ignore_pairs[i].start_rip == current.rip) {
+                ignore_pair = &g_trace_ignore_pairs[i];
+                break;
+            }
+        }
+    }
+    if (ignore_pair) {
+        g_trace_ignore_region.start_rip = ignore_pair->start_rip;
+        g_trace_ignore_region.end_rip = ignore_pair->end_rip;
+        g_trace_ignore_fd = ignore_pair->fd;
+        /* Arm the exit HWBP now that the matching start retires. */
+        (void)ioctl(ignore_pair->fd, PERF_EVENT_IOC_ENABLE, 0);
         g_trace_ignore_debug_capture =
             getenv("LWK_TRACE_IGNORE_TRANSPARENT") == NULL;
         trace_ignore_debug_snapshot(IGNDBG_ENTRY_PRE, signal_number, info,
@@ -7728,18 +7755,16 @@ int main(void) {
         install_breakpoint(&g_start_bp, g_trace_start_address);
     const int disable_trace_ignore_hwbp =
         getenv("LWK_DISABLE_TRACE_IGNORE_HWBP") != NULL;
-    if (!no_single_step && !disable_trace_ignore_hwbp) {
-        int discovered = discover_frame14_ignore_region();
-        if (discovered == 0)
-            fprintf(stderr, "[TRACE_IGNORE_EXIT_CHECK] rip=0x%016" PRIXPTR
-                            " in_image=%d bytes=%02X %02X %02X %02X\n",
-                    g_trace_ignore_region.end_rip,
-                    g_trace_ignore_region.end_rip >= g_image_base &&
-                        g_trace_ignore_region.end_rip < g_image_end,
-                    *(const uint8_t*)g_trace_ignore_region.end_rip,
-                    *(const uint8_t*)(g_trace_ignore_region.end_rip + 1),
-                    *(const uint8_t*)(g_trace_ignore_region.end_rip + 2),
-                    *(const uint8_t*)(g_trace_ignore_region.end_rip + 3));
+    /*
+     * Multi step-in/step-out.  LWK_TRACE_IGNORE_PAIRS="0xS1:0xE1,0xS2:0xE2"
+     * defines start->exit pairs; when a start retires the tracer arms the
+     * execute HWBP at the matching exit and suspends single-step until it
+     * fires.  The legacy single LWK_TRACE_IGNORE_START_RIP/EXIT_RIP is one
+     * pair.  The trace-ignore machinery is only active when at least one pair
+     * is configured; the default stays faithful single-step.
+     */
+    const int configured_pairs = configure_trace_ignore_pairs();
+    if (!no_single_step && configured_pairs > 0 && !disable_trace_ignore_hwbp) {
         g_trace_ignore_signal_hits = 0;
         g_trace_ignore_signal_valid = 0;
         g_trace_ignore_signal_active = 0;
@@ -7748,18 +7773,27 @@ int main(void) {
         memset((void*)&g_trace_ignore_async, 0, sizeof(g_trace_ignore_async));
         g_ignore_dbg_count = 0;
         g_trace_ignore_debug_capture = 0;
-        if (discovered != 0 ||
-            open_execute_hwbp(g_trace_ignore_region.end_rip,
-                              (pid_t)syscall(SYS_gettid)) != 0)
-            fprintf(stderr, "[TRACE_IGNORE_HWBP_SETUP] unavailable errno=%d\n", errno);
-        else
-            fprintf(stderr, "[TRACE_IGNORE_HWBP_ENABLE] entry=0x%016" PRIXPTR
-                            " exit=0x%016" PRIXPTR " signal=%d enabled=1\n",
-                    g_trace_ignore_region.start_rip,
-                    g_trace_ignore_region.end_rip, g_trace_ignore_signal);
+        for (unsigned i = 0; i < g_trace_ignore_pair_count; ++i) {
+            int fd = open_execute_hwbp(g_trace_ignore_pairs[i].end_rip,
+                                       (pid_t)syscall(SYS_gettid));
+            if (fd < 0) {
+                fprintf(stderr, "[TRACE_IGNORE_HWBP_SETUP] unavailable pair=%u"
+                                " errno=%d\n", i, errno);
+                break;
+            }
+            g_trace_ignore_pairs[i].fd = fd;
+            fprintf(stderr, "[TRACE_IGNORE_HWBP_ENABLE] pair=%u entry=0x%016"
+                            PRIXPTR " exit=0x%016" PRIXPTR " fd=%d signal=%d"
+                            " enabled=0 arm_on_start=1\n",
+                    i, g_trace_ignore_pairs[i].start_rip,
+                    g_trace_ignore_pairs[i].end_rip, fd, g_trace_ignore_signal);
+        }
+        g_trace_ignore_configured = g_trace_ignore_pair_count > 0;
     } else if (!no_single_step) {
-        fprintf(stderr, "[TRACE_IGNORE_HWBP_DISABLED] enabled=0 reason=%s\n",
-                getenv("LWK_CMOV_PROBE") ? "CMOV_PROBE" : "EXPLICIT");
+        fprintf(stderr, "[TRACE_IGNORE_HWBP_DISABLED] enabled=0 reason=%s pairs=%d\n",
+                getenv("LWK_CMOV_PROBE") ? "CMOV_PROBE" :
+                (configured_pairs == 0 ? "NO_PAIRS" : "EXPLICIT"),
+                configured_pairs);
     }
     if (getenv("LWK_CMOV_PROBE")) {
         static const uintptr_t probe_offsets[4] = {
