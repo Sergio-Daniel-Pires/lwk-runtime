@@ -18,6 +18,7 @@ extern "C" {
 // PTR_CLASS_LIBC     = 6
 // PTR_CLASS_UNKNOWN  = 7
 // PTR_CLASS_LOW32    = 8
+// PTR_CLASS_OBJECT   = 9
 typedef uint32_t ptr_class_t;
 
 // === Provenance tracking ===
@@ -55,7 +56,8 @@ typedef struct {
 #define ASSERT_GUEST_TRANSLATED(ptr, stub_name) do { \
     uintptr_t _p = (uintptr_t)(ptr); \
     ptr_class_t _c = ptr_classify(_p); \
-    if (_c == PTR_CLASS_IMAGE || _c == PTR_CLASS_POOL || _c == PTR_CLASS_LOW32) { \
+    if (_c == PTR_CLASS_IMAGE || _c == PTR_CLASS_POOL || \
+        _c == PTR_CLASS_OBJECT || _c == PTR_CLASS_LOW32) { \
         ptr_die(_p, _c, stub_name, __FILE__, __LINE__, "ASSERT_GUEST_TRANSLATED"); \
     } \
 } while(0)

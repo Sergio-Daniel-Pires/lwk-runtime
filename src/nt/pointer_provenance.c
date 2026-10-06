@@ -1,4 +1,6 @@
 #include "nt/pointer_provenance.h"
+#include "runtime/address_space.h"
+#include "runtime/memory_region.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -26,6 +28,43 @@ void ptr_classify_init(uintptr_t image_base, uintptr_t image_end,
 }
 
 ptr_class_t ptr_classify(uintptr_t p) {
+    /* The live address-space registry takes precedence over legacy range
+     * profiles. This keeps guest identity independent from VA placement. */
+    const LwkGuestRegion* guest = lwk_address_space_lookup_guest((uint64_t)p);
+    if (guest) {
+        switch (guest->region_class) {
+            case LWK_REGION_IMAGE_CODE:
+            case LWK_REGION_IMAGE_DATA:
+            case LWK_REGION_KERNEL_EXPORT:
+                return PTR_CLASS_IMAGE;
+            case LWK_REGION_POOL:
+                return PTR_CLASS_POOL;
+            case LWK_REGION_KUSER:
+                return PTR_CLASS_KUSER;
+            case LWK_REGION_STACK:
+            case LWK_REGION_RETURN_GATE:
+                return PTR_CLASS_STACK;
+            case LWK_REGION_OBJECT:
+            case LWK_REGION_BUFFER:
+                return PTR_CLASS_OBJECT;
+            case LWK_REGION_UNKNOWN:
+            default:
+                return PTR_CLASS_UNKNOWN;
+        }
+    }
+    const lwk_memory_region_t* legacy_guest = lwk_mem_region_lookup((uint64_t)p);
+    if (legacy_guest) {
+        switch (legacy_guest->kind) {
+            case MEM_IMAGE: return PTR_CLASS_IMAGE;
+            case MEM_POOL: return PTR_CLASS_POOL;
+            case MEM_KUSER: return PTR_CLASS_KUSER;
+            case MEM_KERNEL_OBJECT: return PTR_CLASS_OBJECT;
+            case MEM_HOST: return PTR_CLASS_HOST;
+            case MEM_UNKNOWN: break;
+        }
+    }
+    if (lwk_address_space_lookup_host((const void*)p)) return PTR_CLASS_HOST;
+
     if (!g_ptr_ctx.initialized) {
         // No guest regions registered yet — assume host pointer (safe)
         // Once ptr_classify_init is called, guest regions become active
@@ -70,6 +109,7 @@ static const char* class_name(ptr_class_t c) {
         case PTR_CLASS_HOST:    return "HOST";
         case PTR_CLASS_LIBC:    return "LIBC";
         case PTR_CLASS_LOW32:   return "LOW32(truncated)";
+        case PTR_CLASS_OBJECT:  return "GUEST_OBJECT";
         case PTR_CLASS_UNKNOWN: return "UNKNOWN";
         default: return "?";
     }

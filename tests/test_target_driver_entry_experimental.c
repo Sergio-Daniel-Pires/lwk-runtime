@@ -34,6 +34,8 @@
 #include "nt/c_specific_handler.h"
 #include "nt/kernel_profile.h"
 #include "nt/module_runtime.h"
+#include "nt/guest_address_profile.h"
+#include "nt/amd64_processor_layout.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -90,7 +92,7 @@ static int diagnostic_trace_enabled(void) {
 #ifdef _WIN32
 
 /* Restored from the previous harness: VEH that emulates canonical KUSER
- * accesses (0xFFFFF78000000000..+0x1000) against the modeled shadow page.
+ * accesses (KUSER_SHARED_DATA_ADDRESS..+KUSER_SHARED_DATA_SIZE) against the modeled shadow page.
  * Emulation keys on the fault address, so computed addressing such as
  * "mov r8,[rax+rcx]" (no register holding the canonical base) also works. */
 static LONG WINAPI win32_veh_handler(EXCEPTION_POINTERS* ep) {
@@ -99,7 +101,7 @@ static LONG WINAPI win32_veh_handler(EXCEPTION_POINTERS* ep) {
         return EXCEPTION_CONTINUE_SEARCH;
 
     ULONG_PTR fault_addr = (ULONG_PTR)ep->ExceptionRecord->ExceptionInformation[1];
-    ULONG_PTR kuser_base = (ULONG_PTR)UINT64_C(0xFFFFF78000000000);
+    ULONG_PTR kuser_base = (ULONG_PTR)KUSER_SHARED_DATA_ADDRESS;
     ULONG_PTR kuser_end  = kuser_base + KUSER_SHARED_DATA_SIZE;
 
     if (fault_addr < kuser_base || fault_addr >= kuser_end)
@@ -227,22 +229,82 @@ int main(void) {
 /* Investigation target                                                      */
 /* ------------------------------------------------------------------------- */
 
-/* The module is loaded at PE ImageBase 0x140000000 in the reference run.
- * 0x142C8A000 is an internal logical base used by the obfuscator, not the PE
- * base and therefore must not be used for RVA conversion. */
-#define TARGET_PE_BASE         UINT64_C(0x140000000)
-#define TRACE_START_ABS        UINT64_C(0x142E7D29D) /* first state[0x140] read */
-#define CANDIDATE_READ_ABS     UINT64_C(0x142E7E50A) /* mov rdx,[rsp+rcx+688] */
-#define TRACE_START_RVA        ((uintptr_t)(TRACE_START_ABS - TARGET_PE_BASE))
-#define CANDIDATE_READ_RVA     ((uintptr_t)(CANDIDATE_READ_ABS - TARGET_PE_BASE))
+/* Build-specific target RVAs live in one selectable profile. The defaults are
+ * the reference vgk build; LWK_TARGET_PROFILE_PATH may override every field. */
+#define LWK_TARGET_PROFILE_MAX_GAPS 16
+typedef struct {
+    uint64_t rip_rva;
+    uint64_t writer_value;
+    uint64_t observed_value;
+    uint64_t required_mask;
+} LWK_TARGET_GAP_PROFILE;
+
+static uint64_t g_image_preferred_base = 0;
+
+typedef struct {
+    uint64_t trace_start_rva;
+    uint64_t candidate_read_rva;
+    uint64_t cmov_gate_rva;
+    uint64_t route_r15_bt_rva;
+    uint64_t selector_store_rva;
+    uint64_t dispatcher_rva;
+    uint64_t sgm_entry_rva;
+    uint64_t sgm1_jmp_rva;
+    uint64_t sgm2_jmp_rva;
+    uint64_t continuation_context_rva;
+    uint64_t continuation_base_rva;
+    uint64_t continuation_read_rva;
+    uint64_t continuation_writer_rva;
+    uint64_t pool_decode_rva;
+    uint64_t state_selector_offset;
+    uint64_t state_base_offset;
+    size_t gap_count;
+    LWK_TARGET_GAP_PROFILE gaps[LWK_TARGET_PROFILE_MAX_GAPS];
+} LWK_TARGET_PROFILE;
+
+static LWK_TARGET_PROFILE g_target_profile = {
+    .trace_start_rva = UINT64_C(0x02E7D29D),
+    .candidate_read_rva = UINT64_C(0x02E7E50A),
+    .cmov_gate_rva = UINT64_C(0x02E7D64D),
+    .route_r15_bt_rva = UINT64_C(0x02E7D5F9),
+    .selector_store_rva = UINT64_C(0x02E7D651),
+    .dispatcher_rva = UINT64_C(0x02E81693),
+    .sgm_entry_rva = UINT64_C(0x02E7CE6F),
+    .sgm1_jmp_rva = UINT64_C(0x02D444D0),
+    .sgm2_jmp_rva = UINT64_C(0x02D2B075),
+    .continuation_context_rva = UINT64_C(0x02C29000),
+    .continuation_base_rva = UINT64_C(0x02C29010),
+    .continuation_read_rva = UINT64_C(0x02CBE173),
+    .continuation_writer_rva = UINT64_C(0x02CCC351),
+    .pool_decode_rva = UINT64_C(0x02D229AC),
+    .state_selector_offset = UINT64_C(0x140),
+    .state_base_offset = UINT64_C(0x688),
+    .gap_count = 11,
+    .gaps = {
+        {UINT64_C(0x031E3384), UINT64_C(0x18), UINT64_C(0x246), UINT64_MAX},
+        {UINT64_C(0x031A1740), UINT64_C(0x142C8A000), UINT64_C(0x246), UINT64_MAX},
+        {UINT64_C(0x030A8F56), UINT64_C(0x873FFE0F70), UINT64_C(0x206), UINT64_MAX},
+        {UINT64_C(0x02FB1F3F), UINT64_C(0x142CBE0C0), UINT64_C(0x246), UINT64_MAX},
+        {UINT64_C(0x031E85E4), UINT64_C(0), UINT64_C(0x202), UINT64_MAX},
+        {UINT64_C(0x02D4D2B2), UINT64_C(0), UINT64_C(0x246), UINT64_MAX},
+        {UINT64_C(0x03227D7A), UINT64_C(0x873FFE0F70), UINT64_C(0x246), UINT64_MAX},
+        {UINT64_C(0x02CCED1A), UINT64_C(0xFFFFFFFFFFFFFFE7), UINT64_C(0x246), UINT64_MAX},
+        {UINT64_C(0x02FDE4CA), UINT64_C(1), UINT64_C(0x246), UINT64_MAX},
+        {UINT64_C(0x02CF3749), UINT64_C(0), UINT64_C(0x246), UINT64_MAX},
+        {UINT64_C(0x0319B244), UINT64_C(0x199530349B0), UINT64_C(0x246), UINT64_MAX},
+    }
+};
+
+#define TRACE_START_RVA (g_target_profile.trace_start_rva)
+#define CANDIDATE_READ_RVA (g_target_profile.candidate_read_rva)
+#define TARGET_VA(field) (g_image_base + (uintptr_t)g_target_profile.field)
+#define LEGACY_IMAGE_BASE (g_image_preferred_base)
 
 #define EXPECTED_STATUS_LOW32  UINT32_C(0xD4494E49)
 
 /* The PE occasionally computes addresses from this legacy base.  We do not
  * rewrite image bytes; on a fault, only the register holding that address is
  * redirected to the loaded image at the same offset. */
-#define LEGACY_IMAGE_BASE      TARGET_PE_BASE
-
 #define SIGNAL_STACK_SIZE      (1u << 20)
 #define DRIVER_STACK_SIZE      (8u << 20)
 
@@ -251,20 +313,133 @@ int main(void) {
 #define BRANCH_RING_SIZE       8192u
 #define ZF_WRITE_RING_SIZE     32768u
 #define GS_ACCESS_RING_SIZE    4096u
-#define CMOV_GATE_ABS          UINT64_C(0x142E7D64D)
-#define ROUTE_R15_BT_ABS       UINT64_C(0x142E7D5F9)
-#define SELECTOR_STORE_ABS     UINT64_C(0x142E7D651)
-#define DISPATCHER_ABS         UINT64_C(0x142E81693)
-#define SGM_ENTRY_ABS          UINT64_C(0x142E7CE6F)
-#define SGM1_JMP_ABS            UINT64_C(0x142D444D0)
-#define SGM2_JMP_ABS            UINT64_C(0x142D2B075)
-#define CONTINUATION_CONTEXT_ABS UINT64_C(0x142C29000)
-#define CONTINUATION_BASE_ABS    UINT64_C(0x142C29010)
-#define CONTINUATION_READ_ABS    UINT64_C(0x142CBE173)
-#define CONTINUATION_WRITER_ABS  UINT64_C(0x142CCC351)
 #define BYTE_SNAPSHOT          15u
-#define STATE_SELECTOR_OFFSET  UINT64_C(0x140)
-#define STATE_BASE_OFFSET      UINT64_C(0x688)
+#define STATE_SELECTOR_OFFSET (g_target_profile.state_selector_offset)
+#define STATE_BASE_OFFSET (g_target_profile.state_base_offset)
+
+static int set_target_profile_value(const char* key, uint64_t value) {
+#define PROFILE_FIELD(name) if (strcmp(key, #name) == 0) { g_target_profile.name = value; return 1; }
+    PROFILE_FIELD(trace_start_rva)
+    PROFILE_FIELD(candidate_read_rva)
+    PROFILE_FIELD(cmov_gate_rva)
+    PROFILE_FIELD(route_r15_bt_rva)
+    PROFILE_FIELD(selector_store_rva)
+    PROFILE_FIELD(dispatcher_rva)
+    PROFILE_FIELD(sgm_entry_rva)
+    PROFILE_FIELD(sgm1_jmp_rva)
+    PROFILE_FIELD(sgm2_jmp_rva)
+    PROFILE_FIELD(continuation_context_rva)
+    PROFILE_FIELD(continuation_base_rva)
+    PROFILE_FIELD(continuation_read_rva)
+    PROFILE_FIELD(continuation_writer_rva)
+    PROFILE_FIELD(pool_decode_rva)
+    PROFILE_FIELD(state_selector_offset)
+    PROFILE_FIELD(state_base_offset)
+#undef PROFILE_FIELD
+    if (strcmp(key, "gap_count") == 0) {
+        if (value > LWK_TARGET_PROFILE_MAX_GAPS) return -1;
+        g_target_profile.gap_count = (size_t)value;
+        return 1;
+    }
+    unsigned index = 0;
+    char field[32] = {0};
+    if (sscanf(key, "gap.%u.%31s", &index, field) == 2) {
+        if (index >= LWK_TARGET_PROFILE_MAX_GAPS) return -1;
+        LWK_TARGET_GAP_PROFILE* gap = &g_target_profile.gaps[index];
+        if (strcmp(field, "rip_rva") == 0) gap->rip_rva = value;
+        else if (strcmp(field, "writer_value") == 0) gap->writer_value = value;
+        else if (strcmp(field, "observed_value") == 0) gap->observed_value = value;
+        else if (strcmp(field, "required_mask") == 0) gap->required_mask = value;
+        else return -1;
+        if (g_target_profile.gap_count <= index)
+            g_target_profile.gap_count = (size_t)index + 1;
+        return 1;
+    }
+    return -1;
+}
+
+static char* trim_profile_text(char* text) {
+    while (*text == ' ' || *text == '\t' || *text == '\r' || *text == '\n') ++text;
+    size_t length = strlen(text);
+    while (length && (text[length - 1] == ' ' || text[length - 1] == '\t' ||
+                      text[length - 1] == '\r' || text[length - 1] == '\n'))
+        text[--length] = 0;
+    return text;
+}
+
+static int load_target_profile(const PE_IMAGE* image) {
+    const char* path = getenv("LWK_TARGET_PROFILE_PATH");
+    if (!image || !image->image_size) return -1;
+    g_image_preferred_base = image->preferred_base;
+    if (!path || !*path) {
+        fprintf(stderr, "[TARGET_PROFILE] source=embedded-reference"
+                        " preferred_base=0x%016" PRIX64 " gaps=%zu\n",
+                g_image_preferred_base, g_target_profile.gap_count);
+    } else {
+        FILE* file = fopen(path, "r");
+        if (!file) {
+            fprintf(stderr, "[TARGET_PROFILE] open failed path=%s error=%s\n",
+                    path, strerror(errno));
+            return -1;
+        }
+        char line[256];
+        unsigned line_number = 0;
+        int failed = 0;
+        while (fgets(line, sizeof(line), file)) {
+            ++line_number;
+            char* item = trim_profile_text(line);
+            if (!*item || *item == '#') continue;
+            char* equals = strchr(item, '=');
+            if (!equals) { failed = 1; break; }
+            *equals++ = 0;
+            char* key = trim_profile_text(item);
+            char* value_text = trim_profile_text(equals);
+            char* end = NULL;
+            errno = 0;
+            uint64_t value = strtoull(value_text, &end, 0);
+            if (errno || end == value_text || *trim_profile_text(end) ||
+                set_target_profile_value(key, value) < 0) {
+                fprintf(stderr, "[TARGET_PROFILE] invalid line=%u key=%s\n",
+                        line_number, key);
+                failed = 1;
+                break;
+            }
+        }
+        fclose(file);
+        if (failed) return -1;
+        fprintf(stderr, "[TARGET_PROFILE] source=%s preferred_base=0x%016" PRIX64
+                        " gaps=%zu\n", path, g_image_preferred_base,
+                g_target_profile.gap_count);
+    }
+
+    const uint64_t required[] = {
+        g_target_profile.trace_start_rva,
+        g_target_profile.candidate_read_rva,
+        g_target_profile.cmov_gate_rva,
+        g_target_profile.route_r15_bt_rva,
+        g_target_profile.selector_store_rva,
+        g_target_profile.dispatcher_rva,
+        g_target_profile.sgm_entry_rva,
+        g_target_profile.sgm1_jmp_rva,
+        g_target_profile.sgm2_jmp_rva,
+        g_target_profile.continuation_context_rva,
+        g_target_profile.continuation_base_rva,
+        g_target_profile.continuation_read_rva,
+        g_target_profile.continuation_writer_rva,
+    };
+    for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); ++i)
+        if (required[i] >= image->image_size) {
+            fprintf(stderr, "[TARGET_PROFILE] RVA outside target image rva=0x%" PRIX64
+                            " image_size=0x%zX\n", required[i], image->image_size);
+            return -1;
+        }
+    for (size_t i = 0; i < g_target_profile.gap_count; ++i)
+        if (g_target_profile.gaps[i].rip_rva >= image->image_size) {
+            fprintf(stderr, "[TARGET_PROFILE] gap RVA outside image index=%zu\n", i);
+            return -1;
+        }
+    return 0;
+}
 
 /* ------------------------------------------------------------------------- */
 /* Register snapshots                                                        */
@@ -551,8 +726,7 @@ static uint64_t g_registry_path_accesses = 0;
 static uintptr_t g_driver_object_first_access_rip = 0;
 static uintptr_t g_registry_path_first_access_rip = 0;
 static void* g_entry_argument_host_map = NULL;
-static void* g_entry_argument_guest_map = NULL;
-static size_t g_entry_argument_map_size = 0;
+static LWK_GUEST_OBJECT g_entry_argument_object = {0};
 static uint64_t g_zf_write_count = 0;
 static unsigned g_gate_count = 0;
 static uint64_t g_sequence = 0;
@@ -1603,6 +1777,7 @@ static void rktrace_open(const PE_IMAGE* image) {
 }
 
 static PE_IMPORT_AUDIT_REPORT g_identity_report;
+static uint64_t g_rtl_pc_iat_rva;
 
 typedef struct _IAT_ACCESS_COUNTER {
     unsigned call_count;
@@ -1622,6 +1797,20 @@ static const IMPORT_POINTER_IDENTITY* find_import_pointer_identity(uint64_t valu
             return item;
     }
     return NULL;
+}
+
+static int find_import_iat_rva(const char* dll_name, const char* symbol_name,
+                               uint64_t* rva_out) {
+    if (!dll_name || !symbol_name || !rva_out) return 0;
+    for (int i = 0; i < g_identity_report.PointerIdentityCount; ++i) {
+        const IMPORT_POINTER_IDENTITY* item = &g_identity_report.PointerIdentities[i];
+        if (strcmp(item->DllName, dll_name) == 0 &&
+            strcmp(item->SymbolName, symbol_name) == 0 && !item->IsDelayImport) {
+            *rva_out = item->IatRva;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static int find_iat_slot(uintptr_t ea) {
@@ -1670,19 +1859,46 @@ static void* g_gs_object28_page = NULL;
 static void* g_gs_objectb_page = NULL;
 static void* g_gs_nonpaged_lock_page = NULL;
 static void* g_nt_mock_backing = NULL;
-static uint64_t g_gs_kpcr_guest = UINT64_C(0xFFFFF80000000000);
-static uint64_t g_gs_prcb_offset = UINT64_C(0x180);
-static uint64_t g_gs_lock_queue_offset = UINT64_C(0x670);
+static uint64_t g_gs_kpcr_guest = LWK_DEFAULT_KPCR_GUEST_BASE;
+static uint64_t g_gs_prcb_offset;
+static uint64_t g_gs_lock_queue_offset;
 static uint64_t g_gs_lock_array_guest = 0;
 static uint64_t g_gs_nonpaged_lock_guest = 0;
 static size_t g_gs_map_size = 0;
-static const uint64_t g_nt_kernel_guest_base = UINT64_C(0xFFFFF80010000000);
-static const uint64_t g_nt_windows_guest_size = UINT64_C(0x01000000);
-static uint32_t g_nt_e_lfanew_offset = 0x118;
+static uint64_t g_nt_kernel_guest_base = LWK_DEFAULT_NT_GUEST_BASE;
+static uint64_t g_nt_kernel_guest_size = LWK_SYNTHETIC_NT_IMAGE_SIZE;
+static uint64_t g_nt_gs_lock_field_rva = LWK_DEFAULT_NT_GS_LOCK_FIELD_RVA;
+static uint32_t g_nt_e_lfanew_offset = LWK_SYNTHETIC_NT_E_LFANEW;
 static uint64_t g_nt_image_logged_rvas[20];
 static unsigned g_nt_image_logged_count;
 static uint64_t g_mm_physical_memory_block_slot;
 static int g_mm_physical_memory_first_use;
+
+static int initialize_guest_address_profile(void) {
+    const LWK_AMD64_PROCESSOR_LAYOUT* processor_layout =
+        lwk_amd64_processor_layout();
+    if (!processor_layout) return -1;
+    g_gs_prcb_offset = processor_layout->kpcr_prcb_embedded;
+    g_gs_lock_queue_offset = processor_layout->kprcb_lock_queue;
+    const char* nt_base = getenv("LWK_NT_GUEST_BASE");
+    const char* kpcr_base = getenv("LWK_KPCR_GUEST_BASE");
+    const char* gs_field_rva = getenv("LWK_NT_GS_FIELD_RVA");
+    if (nt_base && *nt_base) g_nt_kernel_guest_base = strtoull(nt_base, NULL, 0);
+    if (kpcr_base && *kpcr_base) g_gs_kpcr_guest = strtoull(kpcr_base, NULL, 0);
+    if (gs_field_rva && *gs_field_rva)
+        g_nt_gs_lock_field_rva = strtoull(gs_field_rva, NULL, 0);
+    if (!g_nt_kernel_guest_base || !g_gs_kpcr_guest ||
+        (g_nt_kernel_guest_base >> 48) != UINT64_C(0xFFFF) ||
+        (g_gs_kpcr_guest >> 48) != UINT64_C(0xFFFF) ||
+        !g_nt_gs_lock_field_rva) {
+        fprintf(stderr, "[GUEST_ADDRESS_PROFILE] invalid NT/KPCR/GS profile\n");
+        return -1;
+    }
+    fprintf(stderr, "[GUEST_ADDRESS_PROFILE] nt=0x%016" PRIX64
+                    " kpcr=0x%016" PRIX64 " gs_field_rva=0x%08" PRIX64 "\n",
+            g_nt_kernel_guest_base, g_gs_kpcr_guest, g_nt_gs_lock_field_rva);
+    return 0;
+}
 
 static void record_nt_environment_access(uint64_t ea, unsigned width,
                                          int is_read, int is_store,
@@ -1735,7 +1951,7 @@ void lwk_test_guest_memory_milestone(uint64_t guest_address, size_t size,
     int is_store = access == GUEST_ACCESS_WRITE;
     int is_read = !is_store;
     if (guest_address >= g_nt_kernel_guest_base &&
-        guest_address < g_nt_kernel_guest_base + UINT64_C(0x00200000) &&
+        guest_address - g_nt_kernel_guest_base < g_nt_kernel_guest_size &&
         size <= sizeof(uint64_t)) {
         uint64_t value = 0;
         memcpy(&value, host_ptr, size);
@@ -1747,7 +1963,7 @@ void lwk_test_guest_memory_milestone(uint64_t guest_address, size_t size,
 static int register_mock_nt_kernel(void) {
     const char* enabled = getenv("LWK_MOCK_NTOSKRNL");
     if (!enabled || !*enabled) return 0;
-    const size_t image_size = 0x200000;
+    const size_t image_size = (size_t)g_nt_kernel_guest_size;
     g_nt_mock_backing = mmap(NULL, image_size, PROT_READ | PROT_WRITE,
                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (g_nt_mock_backing == MAP_FAILED) {
@@ -1759,8 +1975,10 @@ static int register_mock_nt_kernel(void) {
     memset(g_nt_mock_backing, 0, image_size);
     DOS_HEADER* dos = (DOS_HEADER*)g_nt_mock_backing;
     dos->e_magic = IMAGE_DOS_SIGNATURE;
-    dos->e_lfanew = 0x118;
-    NT_HEADERS64* nt = (NT_HEADERS64*)((uint8_t*)g_nt_mock_backing + 0x118);
+    dos->e_lfanew = LWK_SYNTHETIC_NT_E_LFANEW;
+    g_nt_e_lfanew_offset = dos->e_lfanew;
+    NT_HEADERS64* nt = (NT_HEADERS64*)((uint8_t*)g_nt_mock_backing +
+                                       LWK_SYNTHETIC_NT_E_LFANEW);
     nt->Signature = IMAGE_NT_SIGNATURE;
     nt->FileHeader.Machine = 0x8664;
     nt->FileHeader.SizeOfOptionalHeader = sizeof(OPTIONAL_HEADER64);
@@ -1770,7 +1988,7 @@ static int register_mock_nt_kernel(void) {
     nt->OptionalHeader.FileAlignment = 0x200;
     nt->OptionalHeader.NumberOfRvaAndSizes = 16;
     nt->OptionalHeader.DataDirectory[0].VirtualAddress = 0x134000;
-    nt->OptionalHeader.SizeOfImage = (uint32_t)g_nt_windows_guest_size;
+    nt->OptionalHeader.SizeOfImage = (uint32_t)image_size;
     nt->OptionalHeader.SizeOfHeaders = 0x400;
     nt->OptionalHeader.Subsystem = 1;
     /* The first consumers of the observed export directory read these two
@@ -1807,8 +2025,9 @@ static int register_mock_nt_kernel(void) {
                 header_rc, nt_headers_rc, body_rc);
         return -1;
     }
+    g_nt_kernel_guest_size = image_size;
     (void)lwk_guest_module_register("ntoskrnl.exe", g_nt_kernel_guest_base,
-                                    g_nt_windows_guest_size);
+                                    g_nt_kernel_guest_size);
     fprintf(stderr, "[NT_KERNEL_MOCK] guest=0x%016" PRIX64
                     " host=%p SizeOfImage=0x%zX SizeOfHeaders=0x400\n",
             g_nt_kernel_guest_base, g_nt_mock_backing, image_size);
@@ -1822,13 +2041,11 @@ static void apply_continuation_base_model(void) {
     if (!value || !*value) return;
 
     uint64_t base = strtoull(value, NULL, 0);
-    uintptr_t address = g_image_base +
-        (uintptr_t)(CONTINUATION_BASE_ABS - TARGET_PE_BASE);
+    uintptr_t address = TARGET_VA(continuation_base_rva);
     memcpy((void*)address, &base, sizeof(base));
     fprintf(stderr, "[CONT_BASE_MODEL] context=0x%016" PRIXPTR
                     " base=0x%016" PRIX64 " source=LWK_MUT_CONT_BASE\n",
-            g_image_base +
-                (uintptr_t)(CONTINUATION_CONTEXT_ABS - TARGET_PE_BASE), base);
+            TARGET_VA(continuation_context_rva), base);
 }
 
 typedef struct _KUSER_STEP_POINT {
@@ -2120,7 +2337,7 @@ static void exercise_target_guest_code_map(void) {
     uintptr_t guest_target = g_identity_report.PointerIdentities[0].VisibleValue;
     void* host_target = lwk_import_host_target(guest_target);
     void* invalid_target = lwk_import_host_target(
-        (uintptr_t)UINT64_C(0xFFFFF8001007FF00));
+        (uintptr_t)(g_nt_kernel_guest_base + UINT64_C(0x0007FF00)));
     fprintf(stderr,
             "[TARGET_GUEST_CODE] guest_va=0x%016" PRIXPTR
             " host_target=%p invalid_target=%p\n",
@@ -2301,61 +2518,34 @@ static int setup_guest_entry_arguments(DRIVER_OBJECT* host_driver,
 
     const size_t page = 0x1000;
     const size_t map_size = page * 3;
-    const uint64_t guest_base = UINT64_C(0x710000000000);
-    int fd = (int)syscall(SYS_memfd_create, "lwk-entry-args", 1u);
-    if (fd < 0 || ftruncate(fd, (off_t)map_size) != 0) {
-        if (fd >= 0) close(fd);
+    memset(&g_entry_argument_object, 0, sizeof(g_entry_argument_object));
+    if (lwk_guest_kernel_alloc(map_size, page, "DriverEntry.Arguments",
+                               &g_entry_argument_object) != 0) {
         return -1;
     }
-    void* host = mmap(NULL, map_size, PROT_READ | PROT_WRITE,
-                      MAP_SHARED, fd, 0);
-    void* guest = mmap((void*)(uintptr_t)guest_base, map_size,
-                       PROT_READ | PROT_WRITE,
-                       MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
-    close(fd);
-    if (host == MAP_FAILED || guest == MAP_FAILED) {
-        if (host != MAP_FAILED) munmap(host, map_size);
-        if (guest != MAP_FAILED) munmap(guest, map_size);
-        return -1;
-    }
+    uint64_t guest_base = g_entry_argument_object.guest_va;
+    void* host = g_entry_argument_object.host_ptr;
 
-    DRIVER_OBJECT* guest_driver = (DRIVER_OBJECT*)guest;
-    UNICODE_STRING* guest_registry = (UNICODE_STRING*)((uint8_t*)guest + page);
-    uint16_t* guest_buffer = (uint16_t*)((uint8_t*)guest + page * 2);
+    DRIVER_OBJECT* guest_driver = (DRIVER_OBJECT*)host;
+    UNICODE_STRING* guest_registry = (UNICODE_STRING*)((uint8_t*)host + page);
+    uint16_t* guest_buffer = (uint16_t*)((uint8_t*)host + page * 2);
     memcpy(guest_driver, host_driver, sizeof(*host_driver));
     memcpy(guest_buffer, host_buffer, page);
     *guest_registry = *host_registry;
-    guest_registry->Buffer = guest_buffer;
+    guest_registry->Buffer = (WCHAR*)(uintptr_t)(guest_base + page * 2);
 
     /* DriverStart is a guest-visible IMAGE identity, not the host alias. */
     guest_driver->DriverStart = (void*)(uintptr_t)g_image_base;
 
-    if (lwk_address_space_register(guest_base, host, page,
-                                   LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
-                                   LWK_REGION_OBJECT, 0, NULL) != 0 ||
-        lwk_address_space_register(guest_base + page, (uint8_t*)host + page,
-                                   page, LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
-                                   LWK_REGION_OBJECT, 0, NULL) != 0 ||
-        lwk_address_space_register(guest_base + page * 2,
-                                   (uint8_t*)host + page * 2, page,
-                                   LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
-                                   LWK_REGION_BUFFER, 0, NULL) != 0) {
-        munmap(guest, map_size);
-        munmap(host, map_size);
-        return -1;
-    }
-
     g_entry_argument_host_map = host;
-    g_entry_argument_guest_map = guest;
-    g_entry_argument_map_size = map_size;
     g_driver_object_host = (uintptr_t)host;
     g_registry_path_host = (uintptr_t)host + page;
     g_registry_buffer_host = (uintptr_t)host + page * 2;
     g_driver_object_guest = guest_base;
     g_registry_path_guest = guest_base + page;
     g_registry_buffer_guest = guest_base + page * 2;
-    *entry_driver = guest_driver;
-    *entry_registry = guest_registry;
+    *entry_driver = (DRIVER_OBJECT*)(uintptr_t)guest_base;
+    *entry_registry = (UNICODE_STRING*)(uintptr_t)(guest_base + page);
     return 1;
 #else
     (void)host_driver; (void)host_registry; (void)host_buffer;
@@ -2368,14 +2558,8 @@ static void teardown_guest_entry_arguments(DRIVER_OBJECT* host_driver) {
 #ifndef _WIN32
     if (!g_entry_argument_host_map) return;
     memcpy(host_driver, g_entry_argument_host_map, sizeof(*host_driver));
-    lwk_address_space_unregister(g_driver_object_guest);
-    lwk_address_space_unregister(g_registry_path_guest);
-    lwk_address_space_unregister(g_registry_buffer_guest);
-    munmap(g_entry_argument_guest_map, g_entry_argument_map_size);
-    munmap(g_entry_argument_host_map, g_entry_argument_map_size);
+    lwk_driver_entry_free_object(&g_entry_argument_object);
     g_entry_argument_host_map = NULL;
-    g_entry_argument_guest_map = NULL;
-    g_entry_argument_map_size = 0;
 #else
     (void)host_driver;
 #endif
@@ -2686,7 +2870,7 @@ static void audit_single_step_memory_operand(const GPR_SNAPSHOT* regs) {
     if (!mem.valid || ((mem.modrm >> 6) & 3u) == 3u) return;
 
     uintptr_t continuation_begin =
-        g_image_base + (CONTINUATION_CONTEXT_ABS - TARGET_PE_BASE);
+        TARGET_VA(continuation_context_rva);
     if (mem.ea >= continuation_begin && mem.ea < continuation_begin + 0x80) {
         fprintf(stderr, "[CONT_CONTEXT_ACCESS] rip=0x%016" PRIXPTR
                         " ea=0x%016" PRIXPTR " read=%d write=%d"
@@ -3125,7 +3309,7 @@ static void append_mem_write(MEM_WRITE_EVENT event) {
     }
 
     uintptr_t continuation_begin =
-        g_image_base + (CONTINUATION_CONTEXT_ABS - TARGET_PE_BASE);
+        TARGET_VA(continuation_context_rva);
     if (event.ea >= continuation_begin && event.ea < continuation_begin + 0x80) {
         uint64_t source_value = event.value;
         if (event.source_reg >= 0)
@@ -3138,14 +3322,14 @@ static void append_mem_write(MEM_WRITE_EVENT event) {
                         " new=0x%016" PRIX64
                         " src_reg=%s src_value=0x%016" PRIX64
                         " source_kind=%u\n",
-                event.ea == g_image_base + (CONTINUATION_BASE_ABS - TARGET_PE_BASE)
+                event.ea == TARGET_VA(continuation_base_rva)
                     ? "[CONT_BASE_WRITE]" : "[CONT_CONTEXT_WRITE]",
                 event.rip, event.ea, event.old_value, event.value,
                  event.source_reg >= 0 && event.source_reg < 16
                      ? g_reg_names[event.source_reg] : "immediate",
                  source_value, event.source_kind);
         if (event.ea == g_image_base +
-                        (CONTINUATION_BASE_ABS - TARGET_PE_BASE)) {
+                        g_target_profile.continuation_base_rva) {
             ++g_continuation_base_writes;
             g_continuation_base_last_write = event.value;
             g_continuation_writer_last_rip = event.rip;
@@ -3155,7 +3339,7 @@ static void append_mem_write(MEM_WRITE_EVENT event) {
                             " new=0x%016" PRIX64 "\n",
                     event.rip, event.ea, event.old_value, event.value);
             if (event.rip == g_image_base +
-                             (CONTINUATION_WRITER_ABS - TARGET_PE_BASE)) {
+                             g_target_profile.continuation_writer_rva) {
                 fprintf(stderr, "[CONT_WRITER_STORE] rip=0x%016" PRIXPTR
                                 " ea=0x%016" PRIXPTR
                                 " old=0x%016" PRIX64
@@ -4548,11 +4732,11 @@ static void prepare_current_instruction(uintptr_t rip,
 }
 
 static void apply_sgm_mutation(greg_t* raw, uintptr_t rip) {
-    uintptr_t entry = g_image_base + (SGM_ENTRY_ABS - TARGET_PE_BASE);
+    uintptr_t entry = TARGET_VA(sgm_entry_rva);
     if (!raw || rip != entry) return;
     uintptr_t previous = g_prev_rip;
-    uintptr_t sgm1_jmp = g_image_base + (SGM1_JMP_ABS - TARGET_PE_BASE);
-    uintptr_t sgm2_jmp = g_image_base + (SGM2_JMP_ABS - TARGET_PE_BASE);
+    uintptr_t sgm1_jmp = TARGET_VA(sgm1_jmp_rva);
+    uintptr_t sgm2_jmp = TARGET_VA(sgm2_jmp_rva);
     int is_sgm1 = previous == sgm1_jmp;
     int is_sgm2 = previous == sgm2_jmp;
     ++g_mut_sgm_occurrence;
@@ -4807,7 +4991,8 @@ static void fault_tx_log_mapping(const char* phase, uint64_t guest, size_t width
 
 static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
     greg_t* regs = ctx->uc_mcontext.gregs;
-    const int pool_decode_focus = (uint64_t)regs[REG_RIP] == UINT64_C(0x142D229AC);
+    const int pool_decode_focus =
+        (uint64_t)regs[REG_RIP] == g_image_base + g_target_profile.pool_decode_rva;
     const uint8_t* code = (const uint8_t*)(uintptr_t)regs[REG_RIP];
     size_t off = 0;
     int operand16 = 0;
@@ -4931,7 +5116,7 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
         is_store ? GUEST_ACCESS_WRITE : GUEST_ACCESS_READ);
     if (!translation.host_ptr && g_nt_mock_backing &&
         ea >= g_nt_kernel_guest_base &&
-        ea < g_nt_kernel_guest_base + UINT64_C(0x00200000) &&
+        ea - g_nt_kernel_guest_base < g_nt_kernel_guest_size &&
         width <= UINT64_C(0x100)) {
         /* The mock reserves the import namespace; materialize only an
          * otherwise-unmapped image-data access instead of covering it. */
@@ -4974,7 +5159,7 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
     if ((translation.region == GUEST_REGION_IMAGE ||
          translation.region == GUEST_REGION_MEMREGION) &&
         ea >= g_nt_kernel_guest_base &&
-        ea < g_nt_kernel_guest_base + UINT64_C(0x00200000)) {
+        ea - g_nt_kernel_guest_base < g_nt_kernel_guest_size) {
         uint64_t rva = ea - g_nt_kernel_guest_base;
         unsigned i;
         for (i = 0; i < g_nt_image_logged_count &&
@@ -5635,7 +5820,11 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
 
     if (trap_code == TRAP_TRACE && raw[REG_RIP] ==
         (greg_t)(g_image_base + UINT64_C(0x32C2EF0))) {
-        uintptr_t slot = g_image_base + UINT64_C(0xA3080);
+        if (!g_rtl_pc_iat_rva) {
+            fprintf(stderr, "[RTLPC_THUNK_TARGET] IAT identity unavailable\n");
+            return;
+        }
+        uintptr_t slot = g_image_base + (uintptr_t)g_rtl_pc_iat_rva;
         uint64_t slot_value = *(volatile uint64_t*)slot;
         fprintf(stderr,
                 "[RTLPC_THUNK_TARGET] thunk=0x%016" PRIXPTR
@@ -6183,7 +6372,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                 (unsigned)((g_prev_regs.gpr[15] >> 54) & 1u));
     }
     if (getenv("LWK_ROUTE_TRACE") &&
-        current.rip == g_image_base + (ROUTE_R15_BT_ABS - TARGET_PE_BASE)) {
+        current.rip == TARGET_VA(route_r15_bt_rva)) {
         fprintf(stderr,
                 "[ROUTE_R15_BT] step=%" PRIu64
                 " rip=0x%016" PRIXPTR " prev_rip=0x%016" PRIXPTR
@@ -6196,7 +6385,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                 current.rflags);
     }
     if (current.rip == g_image_base +
-                       (CONTINUATION_WRITER_ABS - TARGET_PE_BASE))
+                       g_target_profile.continuation_writer_rva)
         print_continuation_writer_enter(&current);
     apply_sgm_mutation(raw, current.rip);
     apply_bcd_source_mutation(raw, current.rip);
@@ -6208,7 +6397,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         fprintf(stderr, "[REDUCER_INPUT_INTERVENTION] dil=1\n");
     }
     if (g_mut_route_r15_bit54 &&
-        current.rip == g_image_base + (ROUTE_R15_BT_ABS - TARGET_PE_BASE) &&
+        current.rip == TARGET_VA(route_r15_bt_rva) &&
         g_mut_route_r15_applied == 0) {
         raw[REG_R15] |= (greg_t)(UINT64_C(1) << 54);
         ++g_mut_route_r15_applied;
@@ -6357,7 +6546,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
     }
 
     if (!g_trace_raw &&
-        g_prev_rip == g_image_base + (CONTINUATION_READ_ABS - TARGET_PE_BASE)) {
+        g_prev_rip == TARGET_VA(continuation_read_rva)) {
         uintptr_t context = (uintptr_t)g_prev_regs.gpr[0];
         uint64_t base = current.gpr[0];
         uint64_t offset = UINT64_C(0x4BE84);
@@ -6418,15 +6607,15 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
     /* Capture the CMOV with the flags produced by the preceding instruction.
      * The optional mutation is applied only after that baseline bookkeeping,
      * so the recorded ZF writer remains the real writer, not the experiment. */
-    if (current.rip == g_image_base + (CMOV_GATE_ABS - TARGET_PE_BASE)) {
+    if (current.rip == TARGET_VA(cmov_gate_rva)) {
         if (g_invert_zf_at_gate) {
             raw[REG_EFL] ^= (greg_t)0x40;
             snapshot_regs(raw, &current);
         }
         capture_gate_before(&current);
-    } else if (current.rip == g_image_base + (SELECTOR_STORE_ABS - TARGET_PE_BASE)) {
+    } else if (current.rip == TARGET_VA(selector_store_rva)) {
         capture_gate_slot(&current);
-    } else if (current.rip == g_image_base + (DISPATCHER_ABS - TARGET_PE_BASE)) {
+    } else if (current.rip == TARGET_VA(dispatcher_rva)) {
         capture_gate_dispatcher(&current);
     }
 
@@ -6478,13 +6667,14 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                 branch_kind, branch_target, target_source,
                 g_prev_regs.gpr[0], g_prev_regs.gpr[3],
                 g_prev_regs.gpr[1], g_prev_regs.gpr[2]);
-        if (branch_target < UINT64_C(0x00200000)) {
+        if (branch_target < g_nt_kernel_guest_size) {
             fprintf(stderr, "[LOW_TARGET_LOOKS_LIKE_RVA] raw_target=0x%016" PRIX64
                             " candidate_module=ntoskrnl.exe"
                             " module_base=0x%016" PRIX64
-                            " size_of_image=0x00200000 candidate_rva=0x%06" PRIX64
+                            " size_of_image=0x%08" PRIX64 " candidate_rva=0x%06" PRIX64
                             " candidate_va=0x%016" PRIX64 " autofix=false\n",
-                    branch_target, g_nt_kernel_guest_base, branch_target,
+                    branch_target, g_nt_kernel_guest_base,
+                    g_nt_kernel_guest_size, branch_target,
                     g_nt_kernel_guest_base + branch_target);
         }
     }
@@ -6886,7 +7076,9 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                     (uint64_t)ctx->uc_mcontext.gregs[REG_EFL],
                     (unsigned long long)ctx->uc_mcontext.gregs[REG_ERR]);
             fault_tx_dump_code();
-            fault_tx_log_mapping("FAULT_TX_CAS_EA", UINT64_C(0xFFFFF80010100018),
+            fault_tx_log_mapping("FAULT_TX_CAS_EA",
+                                 g_nt_kernel_guest_base +
+                                     g_nt_gs_lock_field_rva + 0x18,
                                  4, GUEST_ACCESS_READ);
             fault_tx_log_mapping("FAULT_TX_RAX68", (uint64_t)ctx->uc_mcontext.gregs[REG_RAX] + 0x68,
                                  8, GUEST_ACCESS_READ);
@@ -7147,37 +7339,14 @@ static MEM_DECODE decode_memory_operand(uintptr_t rip,
                                         size_t immediate_length,
                                         const GPR_SNAPSHOT* regs);
 
-typedef struct {
-    uintptr_t rip;
-    uint64_t writer_value;
-    uint64_t observed_value;
-    uint64_t required_mask;
-} GAP_INTERVENTION;
-
-static const GAP_INTERVENTION g_gap_interventions[] = {
-    {UINT64_C(0x1431E3384), UINT64_C(0x18), UINT64_C(0x246), UINT64_MAX},
-    {UINT64_C(0x1431A1740), UINT64_C(0x142C8A000), UINT64_C(0x246), UINT64_MAX},
-    {UINT64_C(0x1430A8F56), UINT64_C(0x873FFE0F70), UINT64_C(0x206), UINT64_MAX},
-    {UINT64_C(0x142FB1F3F), UINT64_C(0x142CBE0C0), UINT64_C(0x246), UINT64_MAX},
-    {UINT64_C(0x1431E85E4), UINT64_C(0), UINT64_C(0x202), UINT64_MAX},
-    {UINT64_C(0x142D4D2B2), UINT64_C(0), UINT64_C(0x246), UINT64_MAX},
-    {UINT64_C(0x143227D7A), UINT64_C(0x873FFE0F70), UINT64_C(0x246), UINT64_MAX},
-    {UINT64_C(0x142CCED1A), UINT64_C(0xFFFFFFFFFFFFFFE7), UINT64_C(0x246), UINT64_MAX},
-    {UINT64_C(0x142FDE4CA), UINT64_C(1), UINT64_C(0x246), UINT64_MAX},
-    {UINT64_C(0x142CF3749), UINT64_C(0), UINT64_C(0x246), UINT64_MAX},
-    {UINT64_C(0x14319B244), UINT64_C(0x199530349B0), UINT64_C(0x246), UINT64_MAX},
-    {UINT64_C(0x142CD1F7C), UINT64_C(0xCAF1CD855F5E5E03), UINT64_C(0x202), UINT64_MAX},
-};
-
 static void intervene_gap_load(const GPR_SNAPSHOT* regs) {
     const char* id_text = getenv("LWK_GAP_ID");
     const char* mode = getenv("LWK_GAP_MODE");
     if (!regs || !id_text || !mode || !*mode) return;
     long id = strtol(id_text, NULL, 0);
-    if (id < 1 || (size_t)id > sizeof(g_gap_interventions) /
-                              sizeof(g_gap_interventions[0])) return;
-    const GAP_INTERVENTION* gap = &g_gap_interventions[id - 1];
-    if (regs->rip != g_image_base + (gap->rip - TARGET_PE_BASE)) return;
+    if (id < 1 || (size_t)id > g_target_profile.gap_count) return;
+    const LWK_TARGET_GAP_PROFILE* gap = &g_target_profile.gaps[id - 1];
+    if (regs->rip != g_image_base + gap->rip_rva) return;
 
     uint8_t bytes[BYTE_SNAPSHOT];
     copy_instruction_bytes(regs->rip, bytes);
@@ -8456,8 +8625,9 @@ static int print_environment_milestones(void) {
                   g_env_milestones.lockarray6_value == g_gs_nonpaged_lock_guest;
     int rtlpc_ok = g_env_milestones.rtlpc_calls > 0 &&
                    g_env_milestones.rtlpc_returned &&
-                   g_env_milestones.rtlpc_pc == UINT64_C(0xFFFFF80010100008) &&
-                   g_env_milestones.rtlpc_result == UINT64_C(0xFFFFF80010000000);
+                   g_env_milestones.rtlpc_pc ==
+                       g_nt_kernel_guest_base + g_nt_gs_lock_field_rva + 8 &&
+                   g_env_milestones.rtlpc_result == g_nt_kernel_guest_base;
     int pe_ok = g_env_milestones.nt_mz && g_env_milestones.nt_e_lfanew &&
                 g_env_milestones.nt_pe && g_env_milestones.nt_optional_magic == 0x20B;
     int state_ok = g_env_milestones.nt_state_write_1 &&
@@ -8532,6 +8702,7 @@ int main(void) {
     memset(&image, 0, sizeof(image));
     memset(&kernel_runtime, 0, sizeof(kernel_runtime));
     memset(&driver, 0, sizeof(driver));
+    if (initialize_guest_address_profile() != 0) return 1;
 
     struct sigaction old_segv;
     struct sigaction old_trap;
@@ -8682,13 +8853,30 @@ int main(void) {
                         "LWK_NTOSKRNL_PATH\n");
         goto cleanup;
     }
-    if (nt_image_mode && !getenv("LWK_IMPORT_GUEST_BASE")) {
-        if (setenv("LWK_IMPORT_GUEST_BASE", "0xFFFFF80200000000", 1) != 0) {
+    if (nt_image_mode) {
+        char import_base_text[32];
+        char import_data_text[32];
+        const char* import_base_env = getenv("LWK_IMPORT_GUEST_BASE");
+        uint64_t import_base = import_base_env && *import_base_env
+            ? strtoull(import_base_env, NULL, 0)
+            : g_nt_kernel_guest_base + LWK_IMAGE_IMPORT_NAMESPACE_OFFSET;
+        const char* import_data_env = getenv("LWK_IMPORT_DATA_GUEST_BASE");
+        uint64_t import_data_base = import_data_env && *import_data_env
+            ? strtoull(import_data_env, NULL, 0)
+            : import_base + LWK_IMAGE_IMPORT_DATA_OFFSET;
+        snprintf(import_base_text, sizeof(import_base_text), "0x%016" PRIX64,
+                 import_base);
+        snprintf(import_data_text, sizeof(import_data_text), "0x%016" PRIX64,
+                 import_data_base);
+        if (setenv("LWK_IMPORT_GUEST_BASE", import_base_text, 1) != 0 ||
+            setenv("LWK_IMPORT_DATA_GUEST_BASE", import_data_text, 1) != 0) {
             fprintf(stderr, "[NT_KERNEL_PE] failed to select image import namespace: %s\n",
                     strerror(errno));
             goto cleanup;
         }
-        fprintf(stderr, "[NT_KERNEL_PE] import_namespace=0xFFFFF80200000000\n");
+        fprintf(stderr, "[NT_KERNEL_PE] import_namespace=0x%016" PRIX64
+                        " data_namespace=0x%016" PRIX64 "\n",
+                import_base, import_data_base);
     }
 
     image = pe_load(TARGET_DRIVER_PATH);
@@ -8696,6 +8884,7 @@ int main(void) {
         fprintf(stderr, "pe_load failed\n");
         goto cleanup;
     }
+    if (load_target_profile(&image) != 0) goto cleanup;
 
     if (!image.fixed_base && pe_apply_relocations(&image) != 0) {
         fprintf(stderr, "pe_apply_relocations failed\n");
@@ -8710,6 +8899,9 @@ int main(void) {
         goto cleanup;
     }
     g_identity_report = audit;
+    if (!find_import_iat_rva("ntoskrnl.exe", "RtlPcToFileHeader",
+                             &g_rtl_pc_iat_rva))
+        fprintf(stderr, "[NT_KERNEL_PE_BINDING] RtlPcToFileHeader IAT RVA unavailable\n");
 
     g_host_image_base = (uintptr_t)image.base_address;
     g_image_base = (uintptr_t)image.executable_base;
@@ -8746,7 +8938,8 @@ int main(void) {
         }
         const char* mm_rva_env = getenv("LWK_NT_MM_PHYSICAL_MEMORY_BLOCK_RVA");
         uint64_t mm_rva = mm_rva_env && *mm_rva_env
-            ? strtoull(mm_rva_env, NULL, 0) : UINT64_C(0xFC0CB0);
+            ? strtoull(mm_rva_env, NULL, 0)
+            : LWK_DEFAULT_NT_MM_PHYSICAL_MEMORY_BLOCK_RVA;
         kernel_symbols.mm_physical_memory_block_rva = mm_rva;
         kernel_symbols.mm_physical_memory_block_valid = 1;
         lwk_kernel_profile_set_mm_physical_memory_block_rva(mm_rva);
@@ -8758,6 +8951,14 @@ int main(void) {
             fprintf(stderr, "[NT_KERNEL_PE] kernel bootstrap failed: 0x%08X\n",
                     (uint32_t)kernel_status);
             goto cleanup;
+        }
+        kernel_image = &kernel_runtime.image;
+        g_nt_kernel_guest_size = kernel_image->image_size;
+        if (kernel_image->host_backing) {
+            uint32_t pe_offset = 0;
+            memcpy(&pe_offset, (uint8_t*)kernel_image->host_backing + 0x3C,
+                   sizeof(pe_offset));
+            g_nt_e_lfanew_offset = pe_offset;
         }
         fprintf(stderr, "[KERNEL_BOOT_PHYSICAL_MEMORY] kernel_base=0x%016" PRIX64
                         " symbol_rva=0x%llX symbol_va=0x%016" PRIX64
@@ -8771,7 +8972,6 @@ int main(void) {
                 kernel_runtime.boot_state.physical_memory.total_pages);
         g_mm_physical_memory_block_slot =
             kernel_runtime.boot_state.mm_physical_memory_block_symbol_guest;
-        kernel_image = &kernel_runtime.image;
         if (!kernel_image->base_address) {
             fprintf(stderr, "[NT_KERNEL_PE] failed path=%s\n", nt_path);
         } else {
@@ -8795,7 +8995,7 @@ int main(void) {
     if (!mock_kernel && (!kernel_image || !kernel_image->base_address))
         (void)lwk_guest_module_register("ntoskrnl.exe",
                                         g_nt_kernel_guest_base,
-                                        g_nt_windows_guest_size);
+                                        g_nt_kernel_guest_size);
     else if (kernel_image && kernel_image->base_address) {
         (void)lwk_guest_module_register_image("vgk.sys", &image);
         const IMPORT_REGISTRY_ENTRY* rtl_pc = import_registry_lookup(
@@ -8814,8 +9014,11 @@ int main(void) {
             (void)pe_find_export(kernel_image, "RtlPcToFileHeader",
                                  &rtl_guest, &rtl_kind);
             uint64_t rtl_iat = 0;
-            memcpy(&rtl_iat, (uint8_t*)image.base_address + 0xA3080,
-                   sizeof(rtl_iat));
+            if (g_rtl_pc_iat_rva)
+                memcpy(&rtl_iat, (uint8_t*)image.base_address + g_rtl_pc_iat_rva,
+                       sizeof(rtl_iat));
+            else
+                fprintf(stderr, "[NT_KERNEL_PE_BINDING] IAT identity missing\n");
             fprintf(stderr, "[NT_KERNEL_PE_BINDING] iat=0x%016" PRIX64
                             " guest_export=0x%016" PRIX64
                             " host_binding=%p kind=%d\n",
@@ -8826,9 +9029,9 @@ int main(void) {
     (void)lwk_guest_module_register("vgk.sys", image.guest_base,
                                     image.image_size);
     uint64_t arena_lookup = lwk_guest_module_find_base(
-        UINT64_C(0xFFFFF80000003008));
+        g_gs_kpcr_guest + LWK_DEFAULT_NT_KPCR_ARENA_PROBE_OFFSET);
     uint64_t guest_pc_lookup = lwk_guest_module_find_base(
-        g_nt_kernel_guest_base + UINT64_C(0x00D23888));
+        g_nt_kernel_guest_base + g_nt_gs_lock_field_rva + 8);
     fprintf(stderr, "[GUEST_MODULE_LOOKUP] kipcr_arena=0x%016" PRIX64
                     " guest_pc=0x%016" PRIX64 "\n",
             arena_lookup, guest_pc_lookup);
@@ -8993,7 +9196,7 @@ int main(void) {
     }
     if (!no_single_step && (g_mut_sgm1_r8_enabled || g_mut_sgm1_rax_enabled)) {
         install_breakpoint(&g_sgm1_bp,
-                           g_image_base + (SGM1_JMP_ABS - TARGET_PE_BASE));
+                           TARGET_VA(sgm1_jmp_rva));
     }
     /* Keep the logical address available even when start and candidate share
      * one breakpoint; the single-step trace still sees later occurrences. */
@@ -9163,7 +9366,7 @@ int main(void) {
             binding.valid = 1;
             snprintf(binding.module_name, sizeof(binding.module_name),
                      "%s", "ntoskrnl.exe");
-            binding.field_rva = UINT64_C(0x00D23880);
+            binding.field_rva = g_nt_gs_lock_field_rva;
             binding.pc_value_delta = 8;
             binding.writable_size = 0x1000;
             /* A KSPIN_LOCK must start unlocked (0); preserving the mapped

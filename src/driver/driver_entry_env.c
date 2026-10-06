@@ -9,11 +9,24 @@
 
 #define LWK_GUEST_KERNEL_OBJECT_BASE UINT64_C(0xFFFF900000000000)
 
-static uint64_t g_next_object = LWK_GUEST_KERNEL_OBJECT_BASE;
+static uint64_t g_next_object;
+
+static int initialize_guest_object_arena(void) {
+    if (g_next_object) return 0;
+    const char* configured = getenv("LWK_GUEST_OBJECT_ARENA_BASE");
+    uint64_t base = configured && *configured
+        ? strtoull(configured, NULL, 0) : LWK_GUEST_KERNEL_OBJECT_BASE;
+    /* This arena models kernel object VAs and is serviced by the guest fault
+     * translator; it must remain canonical and must not wrap. */
+    if (!base || (base >> 48) != UINT64_C(0xFFFF) || (base & 0xF)) return -1;
+    g_next_object = base;
+    return 0;
+}
 
 int lwk_guest_kernel_alloc(size_t size, size_t alignment, const char* name,
                            LWK_GUEST_OBJECT* out) {
     if (!size || !out || !alignment || (alignment & (alignment - 1))) return -1;
+    if (initialize_guest_object_arena() != 0) return -1;
     uint64_t guest = (g_next_object + alignment - 1) & ~(uint64_t)(alignment - 1);
     uint64_t end = guest + size;
     if (end < guest) return -1;

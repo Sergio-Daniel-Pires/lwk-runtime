@@ -1,4 +1,5 @@
 #include "runtime/memory_region.h"
+#include "nt/kuser_shared_data.h"
 #include "driver/log.h"
 #include <string.h>
 #include <stdlib.h>
@@ -43,6 +44,16 @@ void lwk_mem_region_remove(uint64_t guest_base) {
             return;
         }
     }
+}
+
+const lwk_memory_region_t* lwk_mem_region_lookup(uint64_t guest_addr) {
+    if (!g_inited) lwk_mem_region_init();
+    for (int i = 0; i < g_region_count; i++) {
+        const lwk_memory_region_t* region = &g_regions[i];
+        if (!region->size || guest_addr < region->guest_base) continue;
+        if (guest_addr - region->guest_base < region->size) return region;
+    }
+    return NULL;
 }
 
 void* lwk_mem_translate(uint64_t guest_addr, size_t len, int access, uint64_t* out_guest_remaining, size_t* out_host_remaining) {
@@ -143,7 +154,8 @@ void* lwk_mem_dynamic_region_for_fault(uint64_t fault_addr, uint64_t rip) {
     if (fault_addr >= 0xFFFF800001000000ULL && fault_addr < 0xFFFF800002000000ULL) kind_guess = "pool_data";
     else if (fault_addr >= 0xFFFF800000000000ULL && fault_addr < 0xFFFF800001000000ULL) kind_guess = "pool_header";
     else if (fault_addr >= 0xFFFF800200000000ULL && fault_addr < 0xFFFF800400000000ULL) kind_guess = "driver_ctx";
-    else if (fault_addr >= 0xFFFFF78000000000ULL && fault_addr < 0xFFFFF78000001000ULL) kind_guess = "kuser";
+    else if (fault_addr >= KUSER_SHARED_DATA_ADDRESS &&
+             fault_addr - KUSER_SHARED_DATA_ADDRESS < KUSER_SHARED_DATA_SIZE) kind_guess = "kuser";
     else kind_guess = "kernel_obj";
     
     snprintf(name, sizeof(name), "dyn_%s_%lx", kind_guess, (unsigned long)guest_base);

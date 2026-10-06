@@ -4,6 +4,7 @@
 #include "pe/import_address_space.h"
 #include "runtime/address_space.h"
 #include "nt/guest_module_registry.h"
+#include "nt/guest_address_profile.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
@@ -64,7 +65,8 @@ int main(int argc, char** argv) {
         LwkAddressSpaceMetrics after;
         lwk_address_space_metrics(&before);
         if (!lwk_import_host_target(guest_target) ||
-            lwk_import_host_target((uintptr_t)UINT64_C(0xFFFFF8001007FF00)) != NULL) {
+            lwk_import_host_target((uintptr_t)(
+                LWK_DEFAULT_NT_GUEST_BASE + UINT64_C(0x0007FF00))) != NULL) {
             fprintf(stderr, "guest code map lookup failed\n");
             return 1;
         }
@@ -79,8 +81,8 @@ int main(int argc, char** argv) {
 
         lwk_guest_module_registry_reset();
         if (lwk_guest_module_register("ntoskrnl.exe",
-                                      UINT64_C(0xFFFFF80010000000),
-                                      UINT64_C(0x00200000)) != 0) {
+                                      LWK_DEFAULT_NT_GUEST_BASE,
+                                      LWK_SYNTHETIC_NT_IMAGE_SIZE) != 0) {
             fprintf(stderr, "guest module registration failed\n");
             return 1;
         }

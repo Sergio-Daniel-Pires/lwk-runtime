@@ -1,4 +1,6 @@
 #include "runtime/address_space.h"
+#include "nt/guest_ptr.h"
+#include "nt/pointer_provenance.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -81,6 +83,26 @@ int main(void) {
         metrics.guest_exec_faults != 1 ||
         metrics.guest_read_faults != 1) {
         fprintf(stderr, "unexpected metrics\n");
+        return 1;
+    }
+
+    /* Guest pointer classification follows the registered region class rather
+     * than a hardcoded VA range. */
+    uint8_t object_backing[32] = {0};
+    lwk_address_space_reset();
+    if (lwk_address_space_register(UINT64_C(0xFFFF900000123000),
+                                   object_backing, sizeof(object_backing),
+                                   LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
+                                   LWK_REGION_OBJECT, 9, NULL) != 0 ||
+        ptr_classify(UINT64_C(0xFFFF900000123008)) != PTR_CLASS_OBJECT) {
+        fprintf(stderr, "registered object pointer classification failed\n");
+        return 1;
+    }
+    guest_ptr_result_t translated = runtime_guest_to_host(
+        UINT64_C(0xFFFF900000123008), 8, GUEST_ACCESS_READ);
+    if (!translated.host_ptr || translated.region != GUEST_REGION_OBJECT ||
+        translated.host_ptr != object_backing + 8) {
+        fprintf(stderr, "registered object translation failed\n");
         return 1;
     }
     printf("address-space-registry=ok generation=%llu\n",

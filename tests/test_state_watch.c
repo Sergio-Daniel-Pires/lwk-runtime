@@ -10,14 +10,14 @@
 #include <windows.h>
 #endif
 
-/* VEH que emula KUSER_SHARED_DATA (traduz FFFFF78000000000+off -> shadow) */
+/* VEH que emula KUSER_SHARED_DATA (guest base + offset -> shadow). */
 static LONG WINAPI kuser_veh(EXCEPTION_POINTERS* ep) {
     DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (code != EXCEPTION_ACCESS_VIOLATION)
         return EXCEPTION_CONTINUE_SEARCH;
 
     uintptr_t fault = (uintptr_t)ep->ExceptionRecord->ExceptionInformation[1];
-    uintptr_t kbase = 0xFFFFF78000000000ULL;
+    uintptr_t kbase = KUSER_SHARED_DATA_ADDRESS;
     uintptr_t kend  = kbase + 0x1000;
     if (fault < kbase || fault >= kend)
         return EXCEPTION_CONTINUE_SEARCH;

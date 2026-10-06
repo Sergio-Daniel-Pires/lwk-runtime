@@ -131,13 +131,19 @@ static NTSTATUS native_driver_entry_call(DRIVER_RUNTIME* runtime,
     uint64_t stack_base = UINT64_C(0x600000000000);
     const char* requested = getenv("LWK_STACK_BASE");
     if (requested && *requested) stack_base = strtoull(requested, NULL, 0);
+    uint64_t return_gate_base = UINT64_C(0x670000000000);
+    const char* requested_gate = getenv("LWK_RETURN_GATE_BASE");
+    if (requested_gate && *requested_gate)
+        return_gate_base = strtoull(requested_gate, NULL, 0);
     uint64_t execution_id = g_next_execution_id++;
     if (!execution_id) execution_id = g_next_execution_id++;
     if (lwk_guest_stack_create_owned(&runtime->NativeGuestStack, execution_id,
                                      stack_base, 1u << 20) != 0)
         return STATUS_INSUFFICIENT_RESOURCES;
-    if (lwk_guest_return_gate_create(&runtime->NativeReturnGate,
-                                     UINT64_C(0x670000000000)) != 0) {
+    if (!return_gate_base || (return_gate_base & 0xFFFu) ||
+        return_gate_base >= UINT64_C(0x800000000000) ||
+        lwk_guest_return_gate_create(&runtime->NativeReturnGate,
+                                     return_gate_base) != 0) {
         lwk_guest_stack_destroy(&runtime->NativeGuestStack);
         return STATUS_INSUFFICIENT_RESOURCES;
     }

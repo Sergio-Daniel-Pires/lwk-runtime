@@ -16,6 +16,8 @@ typedef enum {
     GUEST_REGION_IMAGE,      // PE imagem carregada (0x140000000+)
     GUEST_REGION_MEMREGION,  // memory_region dinâmica
     GUEST_REGION_STACK,      // stack do driver (0x7FF...)
+    GUEST_REGION_OBJECT,     // objetos guest (DriverObject, contextos, etc.)
+    GUEST_REGION_RETURN_GATE,// gate de retorno guest
     GUEST_REGION_UNKNOWN,    // não reconhecido → erro
 } guest_region_kind_t;
 

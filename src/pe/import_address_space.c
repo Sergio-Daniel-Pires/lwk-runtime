@@ -1,12 +1,11 @@
 #include "pe/import_address_space.h"
 #include "nt/guest_module_registry.h"
+#include "nt/guest_address_profile.h"
 #include "runtime/address_space.h"
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
-#define LWK_IMPORT_GUEST_BASE UINT64_C(0xFFFFF80010000000)
-#define LWK_IMPORT_DATA_GUEST_BASE UINT64_C(0xFFFFF80011000000)
 #define LWK_IMPORT_GUEST_STRIDE 0x100
 #define LWK_IMPORT_MAX_TARGETS 2048
 
@@ -24,14 +23,16 @@ static LWK_IMPORT_TARGET g_targets[LWK_IMPORT_MAX_TARGETS];
 static size_t g_target_count;
 
 static uint64_t import_guest_base(int is_data) {
-    const char* override = getenv("LWK_IMPORT_GUEST_BASE");
-    uint64_t base = override && *override
-        ? strtoull(override, NULL, 0)
-        : LWK_IMPORT_GUEST_BASE;
-    if (is_data)
-        base += override && *override
-            ? UINT64_C(0x10000000) : UINT64_C(0x01000000);
-    return base;
+    const char* code_override = getenv("LWK_IMPORT_GUEST_BASE");
+    const char* data_override = getenv("LWK_IMPORT_DATA_GUEST_BASE");
+    if (is_data) {
+        if (data_override && *data_override)
+            return strtoull(data_override, NULL, 0);
+        return LWK_DEFAULT_IMPORT_DATA_GUEST_BASE;
+    }
+    return code_override && *code_override
+        ? strtoull(code_override, NULL, 0)
+        : LWK_DEFAULT_IMPORT_GUEST_BASE;
 }
 
 int lwk_import_guest_lazy_enabled(void) {

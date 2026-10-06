@@ -101,6 +101,8 @@ typedef struct _LWK_KERNEL_PROFILE {
     LWK_PHYSICAL_RUN physical_runs[LWK_PHYS_MAX_RUNS];
     uint64_t mm_physical_memory_block_rva;
     uint8_t mm_physical_memory_block_rva_valid;
+    uint64_t highest_user_address;
+    uint8_t highest_user_address_valid;
     LWK_MODULE_RUNTIME_BINDING module_runtime;
 } LWK_KERNEL_PROFILE;
 
@@ -123,6 +125,7 @@ int lwk_kernel_profile_set_entry_tf(uint8_t tf,
 int lwk_kernel_profile_set_physical_memory(const LWK_PHYSICAL_RUN* runs,
                                            uint32_t count);
 int lwk_kernel_profile_set_mm_physical_memory_block_rva(uint64_t rva);
+int lwk_kernel_profile_set_highest_user_address(uint64_t address);
 int lwk_kernel_profile_set_module_runtime(const LWK_MODULE_RUNTIME_BINDING* binding);
 
 #endif

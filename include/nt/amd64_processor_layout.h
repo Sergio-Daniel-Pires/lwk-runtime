@@ -3,6 +3,10 @@
 
 #include <stdint.h>
 
+/* Windows AMD64 user VA ceiling (exclusive comparison uses the inclusive
+ * MmHighestUserAddress value in the kernel profile). */
+#define LWK_AMD64_DEFAULT_HIGHEST_USER_ADDRESS UINT64_C(0x00007FFFFFFEFFFF)
+
 typedef struct _LWK_AMD64_PROCESSOR_LAYOUT {
     uint32_t kpcr_self;
     uint32_t kpcr_current_prcb;

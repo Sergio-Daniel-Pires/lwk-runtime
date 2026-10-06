@@ -1,4 +1,7 @@
 #include "nt/guest_ptr.h"
+#include "nt/kuser_shared_data.h"
+#include "nt/kernel_profile.h"
+#include "nt/amd64_processor_layout.h"
 
 extern void lwk_test_guest_memory_milestone(uint64_t guest_address,
                                              size_t size, int access,
@@ -40,7 +43,24 @@ static guest_region_kind_t guest_kind_from_lwk(LwkRegionClass region_class) {
         case LWK_REGION_KUSER: return GUEST_REGION_KUSER;
         case LWK_REGION_POOL: return GUEST_REGION_POOL;
         case LWK_REGION_IMAGE_CODE:
-        case LWK_REGION_IMAGE_DATA: return GUEST_REGION_IMAGE;
+        case LWK_REGION_IMAGE_DATA:
+        case LWK_REGION_KERNEL_EXPORT: return GUEST_REGION_IMAGE;
+        case LWK_REGION_STACK: return GUEST_REGION_STACK;
+        case LWK_REGION_RETURN_GATE: return GUEST_REGION_RETURN_GATE;
+        case LWK_REGION_OBJECT: return GUEST_REGION_OBJECT;
+        case LWK_REGION_BUFFER: return GUEST_REGION_MEMREGION;
+        default: return GUEST_REGION_MEMREGION;
+    }
+}
+
+static guest_region_kind_t guest_kind_from_mem(lwk_mem_kind_t kind) {
+    switch (kind) {
+        case MEM_KUSER: return GUEST_REGION_KUSER;
+        case MEM_POOL: return GUEST_REGION_POOL;
+        case MEM_IMAGE: return GUEST_REGION_IMAGE;
+        case MEM_KERNEL_OBJECT: return GUEST_REGION_OBJECT;
+        case MEM_HOST:
+        case MEM_UNKNOWN:
         default: return GUEST_REGION_MEMREGION;
     }
 }
@@ -54,6 +74,8 @@ static const char* region_kind_name(guest_region_kind_t k) {
         case GUEST_REGION_IMAGE:     return "IMAGE";
         case GUEST_REGION_MEMREGION: return "MEMREGION";
         case GUEST_REGION_STACK:     return "STACK";
+        case GUEST_REGION_OBJECT:    return "OBJECT";
+        case GUEST_REGION_RETURN_GATE: return "RETURN_GATE";
         case GUEST_REGION_UNKNOWN:   return "UNKNOWN";
         default:                     return "?";
     }
@@ -82,7 +104,24 @@ static size_t validate_string_terminator(const void* host, size_t bound, int is_
 // === Classification: determine region kind from guest address ===
 
 static guest_region_kind_t classify_guest_address(uint64_t addr) {
-    // Stack range: 0x7FF000000000 - 0x800000000000
+    /* Live registry entries are authoritative. Numeric ranges below remain
+     * only as compatibility fallback for legacy regions not yet registered. */
+    const LwkGuestRegion* registered = lwk_address_space_lookup_guest(addr);
+    if (registered) return guest_kind_from_lwk(registered->region_class);
+    const lwk_memory_region_t* memory_region = lwk_mem_region_lookup(addr);
+    if (memory_region) return guest_kind_from_mem(memory_region->kind);
+
+    /* KUSER has a fixed Windows ABI address; keep this fallback in every mode. */
+    if (addr >= KUSER_SHARED_DATA_ADDRESS &&
+        addr - KUSER_SHARED_DATA_ADDRESS < KUSER_SHARED_DATA_SIZE)
+        return GUEST_REGION_KUSER;
+
+    /* Unregistered legacy ranges are recognized only in native compatibility
+     * mode. Fidelity modes require a live region registration. */
+    if (lwk_address_mode() != LWK_ADDRESS_MODE_NATIVE)
+        return GUEST_REGION_UNKNOWN;
+
+    // Legacy identity-mapped stack range.
     if (addr >= 0x7FF000000000ULL && addr < 0x800000000000ULL)
         return GUEST_REGION_STACK;
 
@@ -93,10 +132,6 @@ static guest_region_kind_t classify_guest_address(uint64_t addr) {
     // Legacy kernel pool range (0xFFFF8000xxxxxxxx) — for diagnostics
     if (addr >= 0xFFFF800000000000ULL && addr < 0xFFFF810000000000ULL)
         return GUEST_REGION_POOL;
-
-    // KUSER: 0xFFFFF78000000000 - 0xFFFFF78000001000
-    if (addr >= 0xFFFFF78000000000ULL && addr < 0xFFFFF78000001000ULL)
-        return GUEST_REGION_KUSER;
 
     // Image: 0x140000000 - 0x170000000 (approximate)
     if (addr >= 0x140000000ULL && addr < 0x170000000ULL)
@@ -204,6 +239,8 @@ guest_ptr_result_t runtime_guest_to_host(
         __attribute__((fallthrough));
     }
     case GUEST_REGION_KUSER:
+    case GUEST_REGION_OBJECT:
+    case GUEST_REGION_RETURN_GATE:
     case GUEST_REGION_MEMREGION:
     case GUEST_REGION_IMAGE: {
         if (lwk_address_mode_is_strict()) {
@@ -297,9 +334,17 @@ lwk_probe_result_t runtime_probe_guest_read(
         return LWK_PROBE_OVERFLOW;
 
     uint64_t last = guest_address + length - 1;
-    if (previous_mode == 1 &&
-        (guest_address >= 0x800000000000ULL || last >= 0x800000000000ULL))
-        return LWK_PROBE_WRONG_ADDRESS_CLASS;
+    if (previous_mode == 1) {
+        LWK_KERNEL_PROFILE profile;
+        lwk_kernel_profile_get(&profile);
+        uint64_t highest_user = profile.highest_user_address_valid
+            ? profile.highest_user_address
+            : LWK_AMD64_DEFAULT_HIGHEST_USER_ADDRESS;
+        const LwkGuestRegion* region = lwk_address_space_lookup_guest(guest_address);
+        if ((region && region->region_class != LWK_REGION_BUFFER) ||
+            guest_address > highest_user || last > highest_user)
+            return LWK_PROBE_WRONG_ADDRESS_CLASS;
+    }
 
     guest_ptr_result_t translated = runtime_guest_to_host(
         guest_address, (size_t)length, GUEST_ACCESS_READ);
@@ -324,7 +369,21 @@ void guest_ptr_register_region(
     reg.size       = size;
     reg.host_base  = host_base;
     reg.perms      = MEM_PERM_READ | MEM_PERM_WRITE;
-    reg.kind       = (lwk_mem_kind_t)kind; // compatible enum values
+    switch (kind) {
+        case GUEST_REGION_KUSER: reg.kind = MEM_KUSER; break;
+        case GUEST_REGION_POOL: reg.kind = MEM_POOL; break;
+        case GUEST_REGION_IMAGE: reg.kind = MEM_IMAGE; break;
+        case GUEST_REGION_OBJECT:
+        case GUEST_REGION_RETURN_GATE:
+        case GUEST_REGION_STACK:
+            reg.kind = MEM_KERNEL_OBJECT;
+            break;
+        case GUEST_REGION_MEMREGION:
+        case GUEST_REGION_UNKNOWN:
+        default:
+            reg.kind = MEM_UNKNOWN;
+            break;
+    }
     reg.name       = name;
     lwk_mem_region_add(&reg);
 }
@@ -429,6 +488,8 @@ const char* guest_ptr_describe(uint64_t guest) {
         return "MEMREGION (not backed)";
     }
     case GUEST_REGION_STACK:   return "STACK (identity mapping)";
+    case GUEST_REGION_OBJECT:  return "GUEST_OBJECT";
+    case GUEST_REGION_RETURN_GATE: return "RETURN_GATE";
     case GUEST_REGION_UNKNOWN:
     default:
         if (guest < 0x10000) return "SMALL_INT";

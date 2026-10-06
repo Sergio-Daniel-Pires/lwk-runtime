@@ -54,6 +54,7 @@ typedef enum {
 #define PTR_CLASS_LIBC    6
 #define PTR_CLASS_UNKNOWN 7
 #define PTR_CLASS_LOW32   8
+#define PTR_CLASS_OBJECT  9
 
 // === Libc function IDs (stored in a3 for TRACE_HOST_LIBC_CALL) ===
 #define TRACE_HOST_STRSTR    1

@@ -18,16 +18,40 @@
 
 int g_dfg_enabled = 0;
 
-// Kernel pool mapped at guest VA 0x700000000000 (userspace-mappable range)
-// This is semantically the "kernel VA" of LWK — the driver sees these addresses.
-#define KERNEL_POOL_USER_BASE   0x700000010000ULL
-#define KERNEL_POOL_HEADER_SIZE 0x10000ULL
-#define KERNEL_POOL_BASE        (KERNEL_POOL_USER_BASE - KERNEL_POOL_HEADER_SIZE)
-#define KERNEL_POOL_SIZE        (64 * 1024 * 1024)  // 64MB
+#define KERNEL_POOL_DEFAULT_BASE UINT64_C(0x700000000000)
+#define KERNEL_POOL_DEFAULT_HEADER_SIZE UINT64_C(0x10000)
+#define KERNEL_POOL_DEFAULT_SIZE (64u * 1024u * 1024u)
+
+static uint64_t g_pool_base = KERNEL_POOL_DEFAULT_BASE;
+static uint64_t g_pool_header_size = KERNEL_POOL_DEFAULT_HEADER_SIZE;
+static size_t g_pool_size = KERNEL_POOL_DEFAULT_SIZE;
+static uint64_t g_pool_user_base =
+    KERNEL_POOL_DEFAULT_BASE + KERNEL_POOL_DEFAULT_HEADER_SIZE;
+static uint64_t g_pool_next;
+static int g_pool_configured;
+
+static int configure_kernel_pool(void) {
+    if (g_pool_configured) return 0;
+    const char* base_env = getenv("LWK_POOL_GUEST_BASE");
+    const char* size_env = getenv("LWK_POOL_GUEST_SIZE");
+    const char* header_env = getenv("LWK_POOL_HEADER_SIZE");
+    if (base_env && *base_env) g_pool_base = strtoull(base_env, NULL, 0);
+    if (size_env && *size_env) g_pool_size = (size_t)strtoull(size_env, NULL, 0);
+    if (header_env && *header_env)
+        g_pool_header_size = strtoull(header_env, NULL, 0);
+    if (!g_pool_base || !g_pool_size || !g_pool_header_size ||
+        (g_pool_base & 0xFFFu) ||
+        g_pool_header_size > UINT64_MAX - g_pool_base ||
+        (uint64_t)g_pool_size > UINT64_MAX - g_pool_base - g_pool_header_size)
+        return -1;
+    g_pool_user_base = g_pool_base + g_pool_header_size;
+    g_pool_next = g_pool_user_base;
+    g_pool_configured = 1;
+    return 0;
+}
 
 static int   g_pool_mapped   = 0;   // 1 if pool is mmap'd at its guest VA
 static void* g_pool_ptr      = NULL; // points to base of pool memory (guest VA if mapped, or backing)
-static uint64_t g_pool_next  = KERNEL_POOL_USER_BASE;
 static int   g_pool_inited   = 0;
 
 // Allocation metadata for diagnostics
@@ -93,22 +117,26 @@ static void pool_track_free(uint64_t guest) {
 
 static void kernel_pool_init(void) {
     if (g_pool_inited) return;
-    size_t total_size = KERNEL_POOL_SIZE + KERNEL_POOL_HEADER_SIZE;
+    if (configure_kernel_pool() != 0) {
+        LOG_ERROR("[KERNEL_POOL] invalid guest arena profile");
+        return;
+    }
+    size_t total_size = (size_t)g_pool_header_size + g_pool_size;
 
     // Native preserves identity mapping; fidelity modes must exercise the
     // guest-to-backing fault path instead of making guest VAs directly valid.
     void* mapped = NULL;
     if (lwk_address_mode() == LWK_ADDRESS_MODE_NATIVE) {
-        mapped = lwk_vm_map((void*)KERNEL_POOL_BASE, total_size,
+        mapped = lwk_vm_map((void*)(uintptr_t)g_pool_base, total_size,
                             LWK_VM_PROT_RW,
                             LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_FIXED_NOREPLACE);
     }
-    if (mapped == (void*)KERNEL_POOL_BASE) {
+    if (mapped == (void*)(uintptr_t)g_pool_base) {
         g_pool_mapped = 1;
         g_pool_ptr = mapped;
         g_pool_inited = 1;
         LOG_INFO("[KERNEL_POOL] MAPPED at guest VA base=0x%lx size=%zuMB",
-                 (unsigned long)KERNEL_POOL_BASE, total_size/(1024*1024));
+                  (unsigned long)g_pool_base, total_size/(1024*1024));
     } else {
         // Fallback: mmap at any address, use a separate backing
         void* backing = lwk_vm_map(NULL, total_size,
@@ -122,7 +150,7 @@ static void kernel_pool_init(void) {
                      "(guest VAs not mapped, POOL_REDIR required)",
                      backing, total_size/(1024*1024));
             // Register the backing for translation
-            guest_ptr_register_region(KERNEL_POOL_BASE, total_size,
+            guest_ptr_register_region(g_pool_base, total_size,
                                       backing, GUEST_REGION_POOL, "kernel_pool");
         }
     }
@@ -135,8 +163,9 @@ static void* kernel_pool_alloc(size_t size, size_t* rounded_out, uint64_t* previ
     if (size > SIZE_MAX - 15) return NULL;
     size_t rounded = (size + 15) & ~15ULL;
     uint64_t ret = g_pool_next;
-    uint64_t offset = ret - KERNEL_POOL_BASE;
-    if (offset > KERNEL_POOL_SIZE || rounded > KERNEL_POOL_SIZE - offset) {
+    uint64_t offset = ret - g_pool_base;
+    if (offset < g_pool_header_size || offset - g_pool_header_size > g_pool_size ||
+        rounded > g_pool_size - (size_t)(offset - g_pool_header_size)) {
         LOG_ERROR("[KERNEL_POOL] OOM");
         return NULL;
     }
@@ -148,7 +177,7 @@ static void* kernel_pool_alloc(size_t size, size_t* rounded_out, uint64_t* previ
     if (g_pool_mapped) {
         ptr = (void*)(uintptr_t)ret;
     } else {
-        uintptr_t offset = ret - KERNEL_POOL_BASE;
+        uintptr_t offset = ret - g_pool_base;
         ptr = (void*)((uintptr_t)g_pool_ptr + offset);
     }
     memset(ptr, 0, rounded);
@@ -164,8 +193,8 @@ void* kernel_pool_translate(void* addr) {
     if (!g_pool_inited) return addr;
     if (g_pool_mapped) return addr; // identity
     uintptr_t ua = (uintptr_t)addr;
-    if (ua >= KERNEL_POOL_BASE && ua < KERNEL_POOL_BASE + KERNEL_POOL_SIZE + KERNEL_POOL_HEADER_SIZE) {
-        uintptr_t offset = ua - KERNEL_POOL_BASE;
+    if (ua >= g_pool_base && ua - g_pool_base < g_pool_size + g_pool_header_size) {
+        uintptr_t offset = ua - g_pool_base;
         return (void*)((uintptr_t)g_pool_ptr + offset);
     }
     return addr;
@@ -183,11 +212,13 @@ void* kernel_pool_backing_ptr(void) {
 }
 
 uint64_t kernel_pool_guest_base(void) {
-    return KERNEL_POOL_BASE;
+    if (configure_kernel_pool() != 0) return 0;
+    return g_pool_base;
 }
 
 size_t kernel_pool_total_size(void) {
-    return KERNEL_POOL_SIZE + KERNEL_POOL_HEADER_SIZE;
+    if (configure_kernel_pool() != 0) return 0;
+    return g_pool_size + (size_t)g_pool_header_size;
 }
 
 int kernel_pool_is_mapped(void) {

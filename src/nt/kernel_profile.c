@@ -1,4 +1,5 @@
 #include "nt/kernel_profile.h"
+#include "nt/amd64_processor_layout.h"
 #include "nt/thread_environment.h"
 #include <string.h>
 
@@ -32,6 +33,8 @@ void lwk_kernel_profile_reset(void) {
     g_profile.cpu.rflags = UINT64_C(0x202);
     g_profile.cpu.rflags_valid = 1;
     g_profile.cpu.cpl = 0;
+    g_profile.highest_user_address = LWK_AMD64_DEFAULT_HIGHEST_USER_ADDRESS;
+    g_profile.highest_user_address_valid = 1;
 }
 
 void lwk_kernel_profile_get(LWK_KERNEL_PROFILE* out) {
@@ -45,6 +48,9 @@ int lwk_kernel_profile_set(const LWK_KERNEL_PROFILE* profile) {
         !valid_oracle_source(profile->driver_object_flags_source) ||
         !valid_oracle_source(profile->entry_tf_source) ||
         profile->msr_count > LWK_PROFILE_MAX_MSR ||
+        (profile->highest_user_address_valid &&
+         (!profile->highest_user_address ||
+          profile->highest_user_address > LWK_AMD64_DEFAULT_HIGHEST_USER_ADDRESS)) ||
         profile->entry_stack_size > sizeof(profile->entry_stack) ||
          profile->physical_run_count > LWK_PHYS_MAX_RUNS ||
          !valid_module_runtime(&profile->module_runtime) ||
@@ -139,6 +145,14 @@ int lwk_kernel_profile_set_mm_physical_memory_block_rva(uint64_t rva) {
     if (!rva) return -1;
     g_profile.mm_physical_memory_block_rva = rva;
     g_profile.mm_physical_memory_block_rva_valid = 1;
+    return 0;
+}
+
+int lwk_kernel_profile_set_highest_user_address(uint64_t address) {
+    /* AMD64 Windows user addresses are canonical low-half VAs. */
+    if (!address || address > LWK_AMD64_DEFAULT_HIGHEST_USER_ADDRESS) return -1;
+    g_profile.highest_user_address = address;
+    g_profile.highest_user_address_valid = 1;
     return 0;
 }
 

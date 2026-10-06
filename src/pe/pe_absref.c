@@ -9,6 +9,7 @@
 #include <unistd.h>
 #endif
 #include "nt/platform/platform.h"
+#include "nt/kuser_shared_data.h"
 
 #define ABSREF_PAGE_SIZE      0x1000
 #define ABSREF_MAX_PAGES      256
@@ -57,7 +58,8 @@ static void* get_or_create_fake_page(uint64_t original_addr) {
 }
 
 static int is_kuser_range(uint64_t val) {
-    return val >= 0xFFFFF78000000000ULL && val < 0xFFFFF78000001000ULL;
+    return val >= KUSER_SHARED_DATA_ADDRESS &&
+           val - KUSER_SHARED_DATA_ADDRESS < KUSER_SHARED_DATA_SIZE;
 }
 
 static int is_canonical_kernel_va(uint64_t val) {

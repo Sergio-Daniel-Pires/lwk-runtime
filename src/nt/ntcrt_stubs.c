@@ -1,4 +1,6 @@
 #include "nt/ntcrt_stubs.h"
+#include "nt/kuser_shared_data.h"
+#include "nt/pointer_provenance.h"
 #include "nt/runtime_event_trace.h"
 #include "nt/guest_ptr.h"
 #include "runtime/address_space.h"
@@ -18,16 +20,18 @@ extern void* pool_kernel_translate(void* addr);
 static const char* classify_arg(uintptr_t v) {
     if (v == 0) return "ZERO";
     if (v < 0x1000) return "SMALL_INT";
-    if (v >= 0x700000000000ULL && v < 0x708000000000ULL) return "POOL_PTR";
-    if (v >= 0xFFFF800000000000ULL && v < 0xFFFF810000000000ULL) return "POOL_PTR(legacy)";
-    if (v >= 0xFFFFF78000000000ULL && v < 0xFFFFF78000001000ULL) return "KUSER_PTR";
-    if (v >= 0x7F0000000000ULL && v < 0x800000000000ULL) return "STACK_PTR";
-    if (v >= 0x560000000000ULL && v < 0x570000000000ULL) return "HOST_PTR";
-    if (v >= 0x140000000ULL && v < 0x170000000ULL) return "IMAGE_PTR";
-    if (v < 0x10000) return "SMALL_INT";
-    if (v > 0x10000 && v < 0x800000000000ULL) return "USER_PTR";
-    if (v > 0x800000000000ULL) return "KERNEL_OR_ENC";
-    return "GARBAGE";
+    switch (ptr_classify(v)) {
+        case PTR_CLASS_IMAGE: return "IMAGE_PTR";
+        case PTR_CLASS_POOL: return "POOL_PTR";
+        case PTR_CLASS_STACK: return "STACK_PTR";
+        case PTR_CLASS_KUSER: return "KUSER_PTR";
+        case PTR_CLASS_OBJECT: return "GUEST_OBJECT_PTR";
+        case PTR_CLASS_LOW32: return "LOW32_PTR";
+        case PTR_CLASS_HOST:
+        case PTR_CLASS_LIBC: return "HOST_PTR";
+        case PTR_CLASS_UNKNOWN:
+        default: return "UNKNOWN_PTR";
+    }
 }
 
 // Returns 1 if the pointer looks like a Windows VA that is NOT a valid host pointer.
