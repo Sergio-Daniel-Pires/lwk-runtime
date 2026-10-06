@@ -1,494 +1,622 @@
-# Investigação: Divergência Stepped vs No-Step e o Fault `0x4BE84`
+# Investigação C365 (nova)
 
-Data: 2026-10-06
-Build: `build/test_target_driver_entry_experimental` (mtime 2026-10-06 01:42)
-Estado do working tree: muitas mudanças não commitadas (P0.0 guest stack,
-`module_runtime`, `physical_memory`, `processor_control_region`). HEAD = `8272e9a`.
+Data: 2026-10-06. Build: `build/test_target_driver_entry_experimental`.
+HEAD: `85bc823` (milestone: fix do contrato GS, `0x4BE84` eliminado).
 
-> Observação de processo: o `proxy.md` no working tree estava com 0 bytes, mas o
-> HEAD tem 1165 linhas (relatório do reducer). O conteúdo do HEAD foi salvo em
-> `/tmp/opencode/proxy-head.md` e este arquivo foi reescrito com o relatório
-> atual (tópico diferente). Nada foi perdido: o relatório do reducer continua no
-> git.
+> Nota de limpeza: o conteúdo anterior do `proxy.md` (divergência stepped/no-step
+> e o fault `0x4BE84`) já está preservado em
+> `docs/d449_investigation.md` §"Regressão Do Campo GS E Fix Permanente (2026-10-06)"
+> e em `docs/hardcoded_inventory.md`. Este arquivo foi reescrito para a
+> investigação do `C365`. O relatório antigo do reducer continua no git (HEAD).
 
 ---
 
-## 1. Objetivo
-
-Confirmar e explicar por que:
-
-- o run **stepped** morre com `STATUS_ACCESS_VIOLATION` lendo/executando
-  `0x4BE84`;
-- o run **sem single-step** (`LWK_NO_SINGLE_STEP=1`) termina em `D449` sem crash;
-- e o que isso diz sobre o vazamento de TF / divergência induzida pelo tracer.
-
----
-
-## 2. Reprodução (FATO)
-
-Comandos exatos (executados a partir da raiz do repositório):
-
-```bash
-# stepped
-GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image \
-  LWK_TRACE_FROM_ENTRY=1 LWK_TRACE_MAX_STEPS=1000000 \
-  LWK_RKTRACE=/tmp/opencode/lwk-tfleak-stepped.rktrace \
-  ./build/test_target_driver_entry_experimental \
-  > /tmp/opencode/lwk-tfleak-stepped.log 2>&1
-
-# no-step (referência)
-GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image \
-  LWK_NO_SINGLE_STEP=1 \
-  ./build/test_target_driver_entry_experimental \
-  > /tmp/opencode/lwk-tfleak-nostep.log 2>&1
-```
-
-Resultado (FATO):
+## 1. Estado terminal (FATO)
 
 ```text
-stepped:
-  [CONT_BASE_READ] rip=0x142CBE173 context=0x142C29000 base=0x0
-                   offset=0x4BE84 target=0x4BE84
-  [FAULT_ENTRY] signal=11 si_addr=0x4be84
-  driver_status=0xC0000005 (STATUS_ACCESS_VIOLATION)
-  crashed=1 steps_captured=694809
-  [CONTINUATION_CONTRACT] reads=1 writes=0 ... base=0 target=0x4BE84 valid=NO
-
-no-step:
-  [NATIVE_DRIVER_ENTRY] entry=0x142CBE13C guest_rsp=0x6000007FDFD8
-                        gate_seen=1 gate_error=0 status=0xD4494E49
-  driver_status=0xD4494E49 (STATUS_UNKNOWN)
-  crashed=0 steps_captured=0
-  [CONTINUATION_CONTRACT] reads=0 writes=0 ... valid=YES
+stepped (LWK_TRACE_FROM_ENTRY=1, cap 1M):
+  driver_status=0xC0000365 crashed=0 steps_captured=637391
+no-step (LWK_NO_SINGLE_STEP=1):
+  driver_status=0xC0000365 crashed=0 steps_captured=0
+0x4BE84: 0 ocorrências (eliminado)
 ```
 
-O sintoma do usuário está **confirmado** e é reprodutível.
+`0xC0000365` = `STATUS_FAILED_DRIVER_ENTRY`.
 
 ---
 
-## 3. Cadeia terminal (FATO, do RKTRACE + disassembly)
+## 2. `C365` NÃO é o caminho de #DB (FATO)
 
-No RKTRACE stepped (694816 registros), o consumidor é alcançado **uma vez**:
+Contagem nos dois runs (mesmo build):
 
 ```text
-seq 694799  0x142d43950   (ret)
-seq 694800  0x142cbe156
-...
-seq 694811  0x142cbe173   <-- consumidor
-seq 694815  0x142cbe17e   (jmp *rax)  -> si_addr=0x4be84
+                 stepped   no-step
+GUEST_DB_ENTER     63694        0
+GUEST_TF_0_TO_1        1        0
 ```
 
-`0x142CCC351` (writer conhecido do `CONTINUATION_BASE`) **não aparece nenhuma vez**
-no RKTRACE stepped (`writer_0x142CCC351_count=0`). Ou seja, o caminho de setup
-não é percorrido no run stepped atual.
+O **no-step entrega zero #DB** e ainda assim termina em `C365`. Logo o `C365` é a
+**falha do DriverEntry**, independente do single-step e do #DB. (A hipótese
+anterior "C365 vem do #DB" está descartada.)
 
-Disassembly do consumidor (`data/drivers/target_driver.sys`):
+---
+
+## 3. Origem documentada do C365 e validação no no-step
+
+A investigação anterior em `archive/docs/olhar_depois/error_status.md` já
+documenta o caminho:
+
+```text
+vgkbootstatus.dat -> E000006B -> E000006C -> E0000050 -> C0000365
+```
+
+O documento classifica `E0000050` como evento privado de falha de inicialização
+e `C0000365` como o NTSTATUS final. Também documenta `E000006B` imediatamente
+após a leitura do bootstatus (payload observado `"1"`), `E000006C` como
+diagnóstico secundário e experimento em que alterar o texto de `6C` não mudou
+C365. A semântica exata do probe/estado do arquivo permanece como hipótese
+nesse documento; a **rota de origem** está documentada.
+
+O no-step atual (`/tmp/opencode/c365-no-step-watch.log`) corrobora a cadeia de
+eventos/retorno: há `E000006B`, `E000006C` e `E0000050` nos contextos de logging,
+e no dispatch de logging aparecem juntos `RDX=0xE0000050` e `R9=0xC0000365`:
+
+```text
+GUEST_API_DISPATCH_REGS guest_va=0xFFFFF800107344F0
+  rdx=0x00000000E0000050 r9=0x00000000C0000365
+GUEST_API_DISPATCH_REGS guest_va=0xFFFFF800104E4950
+  rdx=0x00000000E0000050 r9=0x00000000C0000365
+```
+
+O mesmo run loga duas chamadas ao formatter do driver:
+
+```text
+[C0000365_TRACE] _vsnwprintf fmt='%X?' first_arg=0xc0000365
+                  buf=0x700000019800 count=2047 caller=0x14005b993
+ [C0000365_TRACE] _vsnwprintf fmt='%X?' first_arg=0xc0000365
+                  buf=0x70000001a0d0 count=2047 caller=0x14005b993
+```
+
+O `caller=0x14005b993` é o return site da chamada em `0x14005b98e`. Isso
+confirma a propagação/formatação do status na rota atual. O estado do
+`vgkbootstatus.dat` que dispara essa falha deve ser validado contra o finding
+anterior, em vez de reabrir a origem como desconhecida.
+
+O candidato antigo `ZwQueryInformationFile` (`0xFFFFF80010734530`) **não foi
+executado** no no-step atual; não atribuir a ele o C365 só porque um fallback
+histórico do stub podia retornar esse valor. A atribuição antiga no fim de
+`docs/d449_investigation.md` está marcada como histórica/obsoleta; o documento
+será corrigido para apontar a rota de evento já registrada.
+
+---
+
+## 4. Ponto de TF: `popf` em `0x142D57FD0` (FATO)
+
+Snippet (driver ofuscado):
 
 ```asm
-142cbe14e  mov  r8, rbx                 ; rbx = 0x142CBE0C0 (wrapper)
-142cbe151  callq 0x142cb5e27           ; dispatcher: jmp 0x142d43471
-142cbe156  add  rsp,0x20
-...
-142cbe160  test eax,eax
-142cbe162  je   0x142cbe180            ; EAX == 0      -> ret (D449 path)
-142cbe164  cmp  eax,0xd4494e49
-142cbe169  je   0x142cbe180            ; EAX == D449   -> ret
-142cbe16b  movslq 0x28(rbx),rax        ; context = wrapper + signext([wrapper+0x28])
-142cbe16f  lea  (rax,rbx,1),rax
-142cbe173  mov  0x10(rax),rax          ; CONTINUATION_BASE = [context+0x10]
-142cbe177  mov  0x5c(rbx),ebx          ; CONTINUATION_OFFSET
-142cbe17a  add  rbx,rax
-142cbe17d  pop  rbx
-142cbe17e  jmpq *rax                   ; target = base + offset = 0x4BE84
+142d57fc9: push QWORD PTR [rsp+0x1a0]   ; empilha o candidato a flags
+142d57fd0: popf                          ; carrega flags
+142d57fd1: mov rdx,QWORD PTR [rsp+0xf8]
 ```
 
-Disassembly do writer (bloco de setup):
+Valor efetivamente carregado (HWBP `.gdb` no-step vs run stepped):
+
+```text
+no-step (gdb hbreak 0x142d57fd0):
+  [C365_POPF] rsp=0x6000007fd658  [rsp]=0x246        (TF=0)
+
+stepped (RKTRACE seq 637364 + audit):
+  [GUEST_FLAGS_RESTORE] source=POPFQ rsp=0x6000007FD658 flags=0x346   (TF=1)
+  [GUEST_TF_0_TO_1] reason=guest_restore rip=0x142D57FD1 step=637361
+```
+
+Diferença exata: `0x100` (TF). O mesmo `popf` carrega **sem TF** no nativo e
+**com TF** no stepped.
+
+### 4.1 Código do harness (simulação de flags) (FATO)
+
+**PUSHFQ é virtualizado** (a instrução é substituída; materializa `guest_rflags`
+sem o TF do tracer) — `tests/test_target_driver_entry_experimental.c`:
+
+```c
+static int virtualize_pushfq(greg_t* raw, const GPR_SNAPSHOT* current) {
+    ...
+    const uint8_t* op = (const uint8_t*)(uintptr_t)current->rip;
+    unsigned width = 0;
+    if (op[0] == 0x9C) width = 8;
+    else if (op[0] == 0x66 && op[1] == 0x9C) width = 2;
+    else return 0;
+
+    uintptr_t new_rsp = (uintptr_t)raw[REG_RSP] - width;
+    uint64_t flags = lwk_debug_flags_guest_visible(&g_debug_flags);
+    flags &= ~(X86_EFLAGS_RF | X86_EFLAGS_VM);
+    ...
+    memcpy((void*)new_rsp, &flags, sizeof(flags));
+    raw[REG_RSP] = (greg_t)new_rsp;
+    raw[REG_RIP] += (greg_t)(width == 2 ? 2 : 1);
+    return 1;
+}
+```
+
+**POPFQ NÃO é virtualizado** — não existe `virtualize_popfq`. O `popf` real
+executa e o harness só observa e aplica o valor lido do stack
+(`observe_guest_debug_flags`):
+
+```c
+    if (g_pending_popfq_width) {
+        uint64_t restored = 0;
+        memcpy(&restored, (const void*)g_pending_popfq_rsp, g_pending_popfq_width);
+        ...
+        lwk_debug_flags_guest_restore(&g_debug_flags, restored);
+        ...
+    }
+    ...
+    unsigned pop_width = instruction[0] == 0x66 && instruction[1] == 0x9D ? 2 :
+                         instruction[0] == 0x9D ? 8 : 0;
+    if (pop_width) {
+        g_pending_popfq_rsp = (uintptr_t)raw[REG_RSP];
+        g_pending_popfq_width = pop_width;
+        ...
+        return;
+    }
+```
+
+`lwk_debug_flags_guest_restore` (`src/runtime/debug_flags.c`) é quem entrega a
+posse do TF ao guest:
+
+```c
+void lwk_debug_flags_guest_restore(LWK_DEBUG_FLAGS_STATE* state, uint64_t guest_rflags) {
+    uint64_t old_guest = state->guest_rflags;
+    state->guest_rflags = guest_rflags;
+    /* A guest-written TF is no longer tracer-owned. */
+    if (guest_rflags & LWK_X86_EFLAGS_TF)
+        state->tracer_forced_mask &= ~LWK_X86_EFLAGS_TF;
+    state->physical_rflags = lwk_debug_flags_resume(state);
+    audit_guest_tf_transition("guest_restore", old_guest, state->guest_rflags,
+                              state->physical_rflags, state->tracer_forced_mask);
+}
+```
+
+Assimetria: `PUSHFQ` esconde o TF do tracer; `POPFQ` aceita o valor do stack e,
+se tiver TF, o guest passa a ser dono do TF.
+
+---
+
+## 5. Cadeia de writers até o `popf` (FATO, do RKTRACE stepped)
+
+O `popf` lê `[rsp+0x1a0]` = `0x6000007FD800`. Quem escreveu esse slot:
+
+```text
+[STACK_STORE] kind=MOV rip=0x143044180 dst_ea=0x60000007FD800
+              dst_new=0x0000000000000346 src_value=0x346 step=637350
+```
+
+Snippet do trampolim/epílogo ofuscado:
 
 ```asm
-142ccc32c  mov  0x98(rsp),r12          ; R12 = imagem base (0x140000000)
-...
-142ccc351  mov  r12,0x10(rsi)          ; [context+0x10] = R12
-142ccc355  mov  rcx,0x40(rsi)
+143044180: mov [rsp+r9+0x28], r15     ; r9=0x1a0 -> slot 0x7FD800 = r15 (0x346)
+143044185: mov [rsp+rdx+0x28], r10
+14304418a: mov [rsp+r11+0x28], rsi
+14304418f: mov [rsp+rdi+0x28], rbx
+143044194: pop rbx / pop rdi / pop rsi / pop r14 / pop r15
+14304419b: jmp r8
 ```
 
-**Conclusão da cadeia (FATO):** o consumidor só desvia para a continuação quando
-o status retornado pelo dispatcher (`call 0x142cb5e27`) é diferente de `0` e de
-`0xD4494E49`. No run stepped esse status difere; por isso o guest executa
-`jmp 0x4BE84`. No run no-step a mesma rotina termina em `D449`/`0` e retorna
-normalmente (o consumidor nem é alcançado: `reads=0`).
+`r15 = 0x346` é carregado logo antes:
 
-O driver é ofuscado (control-flow flattening / `riot1`): o dispatcher é uma
-máquina de estados feita de `jmp` + `pushfq`/`popfq`/`jcc`, por isso é muito
-sensível a flags.
+```asm
+143044100: imul edx,eax,0x2ef109a8
+143044106: mov r15,QWORD PTR [rsp+rdx+0x28]   ; rdx=0xf8 -> r15 = [rsp+0x120]
+14304410b: imul r9d,eax,0xe362c5e0
+```
 
----
-
-## 4. Bisseção de `LWK_TRACE_MAX_STEPS` (FATO)
-
-`LWK_TRACE_MAX_STEPS=N` single-steppa as primeiras `N` instruções e depois roda o
-restante nativamente. Resultado determinístico e reprodutível:
+No RKTRACE:
 
 ```text
-N=1        OK   (D449, crashed=0)
-N=10       OK
-N=100      OK
-N=1000     OK
-N=10000    OK
-N=10398    OK   (D449, crashed=0, steps_captured=10398)   [repetido 2x]
-N=10399    CRASH (segfault bruto, rc=139)                  [repetido 2x]
-N=10400+   CRASH
-N=...      CRASH
-N=690000   CRASH (fault no tail nativo em 0x4BE84)
-N=1000000  CRASH (handler captura, crashed=1, steps=694809)
+seq=637329 rip=0x143044106 ... rdx=0xf8 r15=0x0
+seq=637330 rip=0x14304410b ... r15=0x346     <- r15 = [rsp+0x120]
 ```
 
-Interpretação (OBSERVAÇÃO): existe uma instrução por volta do step **10399**
-cujo single-step altera de forma persistente o estado do guest; a partir daí a
-execução (stepped ou o tail nativo pós-cap) converge para o dispatch inválido.
+Ou seja, o TF já está em `[rsp+0x120]` (`0x6000007FD758`) antes de virar `r15`.
 
-Instrução na fronteira (do `[TRACE_MAX_STOP]`/`[TRACE_EVENT_LIMIT]`):
+---
+
+## 6. Registradores no `push` (FATO, HWBP `.gdb` no-step)
 
 ```text
-N=10398: [TRACE_MAX_STOP] step=10398 first_native_rip=0x142F7D0A4
-N=10399: [TRACE_EVENT_LIMIT] events=10399 step=10398 rip=0x142F7D0B0
-
-142f7d0a4  mov r8,[rax+rcx]     ; guest_ea=0xFFFFF78000000320 (KUSER_SHARED_DATA+0x320)
+[C365_PUSH] rip=0x142d57fc9 rflags=0x10246 rsp=0x6000007fd660
+  rax=0x3d733a83 rcx=0x42 rdx=0xf8 rsi=0x0 rdi=0xfffff80010d23888
+  r8=0x142d57fc9 r9=0x1a0 r10=0x6000007fd8c0 r11=0x1e0 r12=0x140000000
+  r13=0x7fffffffe1b0 r14=0x0 r15=0x0
+  [rsp+0x1a0]=0x246
 ```
 
-Eventos nos dois lados (mesma leitura KUSER, só muda `trace_active`):
+Notas: `rdi=0xfffff80010d23888` (o `PcValue` do campo de lock GS via
+`MODULE_RUNTIME`), `r12=0x140000000` (base da imagem), `r9=0x1a0` (offset do slot).
 
-```text
-N=10398 (OK)   [KUSER_STEP] ... [FAULT_ENTRY] ... trace_active=0
-               [KUSER_FAULT #1] rip=0x142F7D0A4 guest_ea=0xFFFFF78000000320
-N=10399 (CRASH)[KUSER_STEP] ... [FAULT_ENTRY] ... trace_active=1
-               [KUSER_FAULT #1] rip=0x142F7D0A4 guest_ea=0xFFFFF78000000320
-               [TRACE_EVENT_LIMIT] ... [KUSER_FAULT #2] ...
+---
+
+## 7. Método HWBP (FATO)
+
+O HWBP usado é `.gdb` com `hbreak *<addr>` + `commands`, rodado por
+`gdb -q -batch -x <script> <bin>` (padrão de `lwk-tools/find_step_divergence.py`).
+**Não** é o `TF_SLOT_HWBP` (perf_event) do harness.
+
+Padrão que funciona (não setar `handle SIGTRAP`; usar `LWK_SINGLE_STEP 0`):
+
+```gdb
+set pagination off
+set confirm off
+set breakpoint pending on
+set environment GS_VARIANT windows_minimal
+set environment LWK_ADDRESS_MODE hybrid
+set environment LWK_NT_MODE image
+set environment LWK_SINGLE_STEP 0
+set environment LWK_STACK_BASE 0x600000000000
+start
+handle SIGSEGV nostop noprint pass
+handle SIGBUS nostop noprint pass
+hbreak *0x142d57fc9
+commands
+silent
+printf "[C365_PUSH] rip=%p rflags=0x%lx rsp=0x%lx ...\n", $pc,$eflags,$rsp,...
+continue
+end
+continue
 ```
 
-**CUIDADO / ressalva (Hipótese):** o limite cair exatamente numa leitura KUSER
-pode ser artefato da transição do cap (o `LWK_TRACE_MAX_STEPS` desliga TF e passa
-a nativo), não a causa raiz. O modelo KUSER (`src/nt/kuser_shared_data.c`,
-`apply_kuser_mutations`) é antigo e estável; o próprio usuário aponta isso. Não
-tratar o KUSER como culpado sem mais evidência.
+Observação: no modo stepped o gdb intercepta o SIGTRAP do tracer e o programa
+morre; por isso o `hbreak` sob gdb foi usado no no-step. Os dados do stepped
+vêm do RKTRACE/`[GUEST_*]`.
 
 ---
 
-## 5. A/B de TF / flags no run stepped completo (FATO)
+## 8. Pontos em aberto (FATO/OBSERVAÇÃO)
 
-Mesmo run (cap 1M), variando só as alavancas de TF:
-
-```text
-baseline (defaults)                 -> crashed=1  steps=694809  ACCESS_VIOLATION
-LWK_GUEST_DB_RETURN=0               -> crashed=1  steps=694809  ACCESS_VIOLATION
-LWK_DIAG_CLEAR_ESCAPED_GUEST_TF=1   -> crashed=1  steps=694809  ACCESS_VIOLATION
-LWK_TRACE_HIDE_TF_PUSHFQ=0          -> crashed=0  steps=606104  D449  (!)
-```
-
-`LWK_TRACE_HIDE_TF_PUSHFQ=0` (desliga a virtualização de `PUSHFQ`) faz o crash
-desaparecer. **MAS** isso não é correção: com a virtualização desligada o guest
-enxerga o TF físico no `pushfq`, o `popfq` restaura TF arquitetural e a sequência
-de traps muda (o tracer passa a tratar traps de TF guest-owned), alterando o
-fluxo por acidente. Serve só como evidência de que a divergência está ligada ao
-tratamento de `PUSHFQ`/flags.
-
-Medição adicional (FATO): com `LWK_PUSHFQ_EMU_TRACE=1` no run stepped, todas as
-21 virtualizações de `PUSHFQ` têm `guest_matches_native=1`
-(`/tmp/opencode/pushfq-emu.log`). Ou seja, `virtualize_pushfq` está materializando
-`physical & ~tracer_mask` corretamente; não há staleness óbvia de `guest_rflags`
-naquele ponto.
-
-Também (FATO): os runs atuais **não** emitem
-`[UNHANDLED_GUEST_DB_ESCAPE]` e não têm nenhum `GUEST_DB_*`. O caminho de TF
-escapando historicamente documentado **não está ativo** nesta regressão.
-
----
-
-## 6. Cruzamento com a investigação existente
-
-- `docs/project_findings.md` §"PUSHFQ E Escape Do TF Do Tracer": o harness
-  virtualiza todo `PUSHFQ` guest via `lwk_debug_flags_guest_visible()`,
-  removendo `TF`/`RF`/`VM` da imagem empilhada. Isso está implementado e ativo.
-- `docs/d449_investigation.md` §"Step-Out HWBP E Ownership De `#DB`": correções
-  de ownership de `#DB`, fail-closed do step-out, e a nota de que `PcValue`
-  derivado do objeto + identidade de módulo são gaps ambientais independentes do
-  writer de `CONTINUATION_BASE`.
-- `docs/contracts/continuation_context.md`: contrato formal. `0x4BE84` é offset,
-  nunca alvo absoluto; base zero viola o contrato quando o consumidor é
-  alcançado. O writer conhecido é `0x142CCC351`. Não reparar com
-  `LWK_MUT_CONT_BASE`.
-- `docs/singlestep_investigation.md`: histórico da stack `LWK_REGION_STACK`, do
-  writer `0x142CCC351` e do P0.0 (guest stack nativa). A migração P0.0 está
-  ativa neste build (guest stack em `0x600000000000`, `entry=0x142CBE13C`).
-- `docs/leak_bisection_sop.md`: SOP de leak. O caso atual é o **inverso** do SOP
-  (stepped faulta, nativo não), então a leitura "single-step induz a
-  divergência" é a correta, não "nativo reproduz o leak".
-
-Fatos históricos relevantes: em runs stepped antigos (ex.:
-`/tmp/lwk-canonical-boot-1m.log`, stack host `0x7FED...`) o writer
-`0x142CCC351` executava e o run chegava a 1M passos com `D449` e `crashed=0`. O
-run stepped atual (guest stack `0x600000000000`) não executa o writer. Isso
-aponta para regressão introduzida nas mudanças não commitadas (P0.0 guest
-stack / module_runtime), não para o KUSER.
-
----
-
-## 7. Hipóteses (ranqueadas)
-
-- **H1 (principal):** o single-step altera o fluxo de controle do guest. O
-  tracer, por instrução, muda um valor/flags que a máquina de estados ofuscada
-  observa, e o dispatcher retorna um status `∉ {0, D449}`, forçando a
-  continuação com `base=0`. É uma divergência *induzida pelo harness*, não um
-  valor de entrada ausente.
-- **H2:** a fronteira em `0x2F7D0A4` (KUSER) é artefato da transição do cap.
-  KUSER é antigo e estável. Precisa de confirmação independente.
-- **H3:** `LWK_TRACE_HIDE_TF_PUSHFQ=0` "resolve" por mudar a sequência de traps,
-  não por corrigir semântica. Não aplicar como fix.
-- **H4:** a regressão veio das mudanças não commitadas do P0.0 (guest stack
-  arquitetural) / module_runtime, que trocaram `RSP` host por VA guest fixa
-  (`0x600000000000`) e alteraram o ambiente observado pelo driver.
-
----
-
-## 8. Próximos experimentos concretos (para o agente com contexto)
-
-1. Achar a **primeira divergência real** stepped vs nativo, não via cap. Sugestão:
-   `tools/find_step_divergence.py` com o RKTRACE stepped atual e sonda no-step,
-   numa janela em torno de `seq 10000..11000` (fronteira do cap) e também em
-   torno de `seq 694700..694816` (fim). Ver `docs/singlestep_investigation.md`
-   §"Uso Canônico De `find_step_divergence.py`".
-2. Comparar o RKTRACE stepped atual com um RKTRACE stepped **saudável** que
-   execute o writer `0x142CCC351` sob a mesma guest stack. Existe algum?
-   (os antigos usam stack host). Se não existir, gerar um com o build imediatamente
-   anterior à migração P0.0 e comparar.
-3. Confirmar/refutar H2: rodar `LWK_TRACE_MAX_STEPS=10398`/`10399` com
-   `LWK_MUT_KUSER_320`/`LWK_MUT_KUSER_004` fixos e ver se a fronteira muda; e
-   instrumentar o valor efetivamente carregado em R8 na leitura KUSER em ambos os
-   modos (o `[KUSER_VALUE]` só imprime quando a instrução foi traced).
-4. Se H4: bisseccionar via `git stash`/checkout do conjunto não commitado
-   (guest stack vs host stack) mantendo o resto, para localizar a mudança que
-   reintroduziu a divergência.
-5. Não usar `LWK_MUT_CONT_BASE`, não otimizar para `STATUS_SUCCESS`.
+- O writer de `0x346` no slot-fonte `0x60000007FD758` **não** foi capturado pelo
+  `stack_store_probe` (`LWK_SLOT_WATCH_EA`) entre o step 637179 (`0x20E`) e o
+  step 637351 (`0x346`). O probe só decodifica MOV/PUSH/POP; um store SSE ou o
+  `memcpy` da virtualização de `PUSHFQ` não aparecem.
+- `GUEST_DB_ENTER` no stepped (63694) é artefato do tracer; não muda o terminal.
 
 ---
 
 ## 9. Artefatos
 
 ```text
-/tmp/opencode/lwk-tfleak-stepped.log
-/tmp/opencode/lwk-tfleak-stepped.rktrace        (694816 records)
-/tmp/opencode/lwk-tfleak-nostep.log
-/tmp/opencode/scan-n10398.log                   (OK)
-/tmp/opencode/scan-n10399.log                   (CRASH)
-/tmp/opencode/scan_n.sh                         (script de varredura de N)
-/tmp/opencode/find_cont.py                      (varredura do RKTRACE)
-/tmp/opencode/full-baseline.log
-/tmp/opencode/full-tf-hide-off.log              (D449, crashed=0)
-/tmp/opencode/full-db-return-off.log
-/tmp/opencode/full-diag-clear-tf.log
-/tmp/opencode/pushfq-emu.log                    (21 PUSHFQ_EMU, 0 mismatch)
-/tmp/opencode/ab-*.log                          (A/B cap=200000)
-/tmp/opencode/proxy-head.md                     (proxy.md original do HEAD)
+/tmp/opencode/c365.rktrace                         (stepped, 748069 records)
+/tmp/opencode/c365.log                             (stepped)
+/tmp/opencode/c365-vtf.log                         (LWK_VIRTUALIZE_GUEST_TF=1)
+/tmp/opencode/c365-tf-nostep.gdb / c365-tf-nostep.log   (gdb HWBP no-step)
+/tmp/opencode/c365-tf-stepped.gdb                  (gdb HWBP; stepped morre no SIGTRAP)
+/tmp/opencode/slotwatch.log / slotwatch2.log       (LWK_SLOT_WATCH_EA)
+/tmp/opencode/milestone-stepped.log / milestone-nostep.log
 ```
 
 ## 10. Classificação
 
 ```text
-FATO:    A/B stepped crasha / no-step D449.
-FATO:    writer 0x142CCC351 ausente no RKTRACE stepped atual.
-FATO:    consumidor 0x142CBE173 desvia só quando EAX do dispatcher != {0,D449}.
-FATO:    bisseção determinística N=10398 OK / N=10399 CRASH.
-FATO:    HIDE_TF_PUSHFQ=0 remove o crash no run stepped completo.
-FATO:    run atual não tem UNHANDLED_GUEST_DB_ESCAPE nem GUEST_DB.
-HIPÓTESE:H1 single-step induz a divergência de fluxo.
-HIPÓTESE:H2 fronteira KUSER é artefato do cap.
-HIPÓTESE:H4 regressão vem do P0.0 guest stack / module_runtime não commitado.
-NÃO É FIX: LWK_TRACE_HIDE_TF_PUSHFQ=0; LWK_MUT_CONT_BASE.
+FATO: stepped e no-step terminam em C365 (STATUS_FAILED_DRIVER_ENTRY).
+FATO: 0x4BE84 eliminado; writer 0x142CCC351 ainda não alcançado.
+FATO: no-step entrega 0 #DB; stepped entrega 63694; ambos C365.
+FATO: C365 não vem do stub ZwQueryInformationFile (VA ausente; backend emulado).
+FATO: popf em 0x142D57FD0 carrega 0x246 (nativo) vs 0x346 (stepped); difere só em TF.
+FATO: cadeia [rsp+0x120] -> r15 (0x143044106) -> slot 0x7FD800 (0x143044180)
+      -> push (0x142D57FC9) -> popf (0x142D57FD0).
+OBSERVAÇÃO: o TF em [rsp+0x120] surge no stepped; writer não capturado pelo probe.
+HIPÓTESE (usuário): TF do tracer vazando para o estado do guest.
+NÃO É FIX: LWK_TRACE_HIDE_TF_PUSHFQ=0; LWK_MUT_CONT_BASE; virtualizar o TF do guest.
 ```
 
 ---
 
-## 11. CAUSA RAIZ LOCALIZADA: Objeto de Lock GS fora do módulo (2026-10-06)
+## 11. Virtualização POPFQ implementada (opt-in) — 2026-10-06
 
-### 11.1 KUSER descartado (FATO)
+Implementado o plano de `archive/docs/popfq_tf_virtualization.md`:
 
-Mutação/fixação do KUSER não muda absolutamente nada:
+- `virtualize_popfq` + `virtualize_flags_instruction`
+  (`tests/test_target_driver_entry_experimental.c`).
+- Política de ownership `lwk_debug_flags_apply_guest_flags`
+  (`src/runtime/debug_flags.c` + `include/runtime/debug_flags.h`), testada em
+  `tests/test_debug_flags.c` (`build/test_debug_flags` PASSA).
+- Fallback observado e `IRETQ` também aplicam a política.
+- **Opt-in**: `LWK_POPFQ_VIRTUALIZE=1` e `LWK_POPFQ_OWNERSHIP=1` (default OFF),
+  para não alterar o run de referência.
 
-```text
-LKUSER baseline      -> crashed=1 steps=694809  KUSER[0x320]=0x879B9D5E
-LWK_MUT_KUSER_320=0  -> crashed=1 steps=694809  KUSER[0x320]=0x0
-LWK_MUT_KUSER_004=0  -> crashed=1 steps=694809  KUSER[0x320]=0x879B9D6F
-LWK_KUSER_FIXED_TIME -> crashed=1 steps=694809  KUSER[0x320]=0x38400
-```
-
-E os runs saudáveis (Sep 14) têm exatamente o mesmo
-`[KUSER_STEP] rip=image+0x2F7D0A4` / `[KUSER_FAULT]` com os mesmos
-`RAX/R10/R14`. Logo KUSER **não é** a condição de desvio.
-
-### 11.2 Primeira divergência arquitetural GOOD × BAD (FATO)
-
-Comparando o milestone GS no **mesmo RIP** (`0x142D5F381`, `step=621206`),
-lendo `[GS28 + 0x68]`:
+Resultados:
 
 ```text
-GOOD (Sep14 canonical-boot):
-  [GS_DERIVED_ACCESS] step=621206 root=0xFFFFF800000007F0 offset=0x068
-      rip=0x142D5F381 ... value=0xFFFFF80010100000
-  [GS_KPCR_LOCK_ARRAY] ... lock=0xFFFFF80010100000
-  [ENV_MILESTONE] LOCKARRAY6 value=0xFFFFF80010100000
-  [RTLPC_STUB_RESULT] pc=0xFFFFF80010100008 module_base=0xFFFFF80010000000
-  [CONT_BASE_WRITE] rip=0x142CCC351 new=0x140000000
+default / A/B OFF (LWK_POPFQ_VIRTUALIZE=0 LWK_POPFQ_OWNERSHIP=0):
+  driver_status=0xC0000365 crashed=0 steps_captured=637391   (igual a 85bc823)
 
-BAD (atual stepped):
-  [GS_DERIVED_ACCESS] step=621206 root=0xFFFFF800000007F0 offset=0x068
-      rip=0x142D5F381 ... value=0xFFFF900000300000
-  [LOCK_QUEUE_TARGET] queue=6 guest=0xFFFF900000300000 source=MODELED
-  [GS_KPCR_LOCK_ARRAY] ... lock=0xFFFF900000300000
-  [RTLPC_STUB_RESULT] pc=0xFFFF900000300008 module_base=0x0
-  (writer 0x142CCC351 ausente)
+feature ON (LWK_POPFQ_VIRTUALIZE=1):
+  [POPFQ_VIRTUALIZE] rip=0x142D57FD0 popped=0x346 applied=0x246 stripped_tf=256
+  [GUEST_TF_0_TO_1] count=0
+  driver_status=0xC0000005 crashed=1 steps_captured=999799 (limite de eventos)
+  com cap 3M: idem, step=2998872 crashed=1
 ```
 
-Ou seja, a **primeira divergência** entre o build saudável e o atual é o valor
-do campo GS `[GS28+0x68]`: aponta para `0xFFFFF80010100000` (dentro do módulo
-kernel `0xFFFFF80010000000`) no GOOD, e para `0xFFFF900000300000` (objeto
-`OBJECT` fora de qualquer módulo) no BAD.
+FATO: no teste da feature ON, `0x142D57FD0` aplicou `0x246` em vez de `0x346`.
+FATO: o run feature-ON de 12M não terminou dentro do cap; portanto não prova
+equivalência semântica com no-step nem que o stepped adotou o caminho nativo.
+OBSERVAÇÃO: a regra condicional não distingue TF intencional do guest de TF
+vazado apenas pelo estado local de ownership.
 
-### 11.3 A mudança que causou isso (FATO)
+Correção: o "loop de fault em `0x142DC07F0`" (`si_addr=0xFFFFF8001017xxxx`) NÃO
+é divergência nova — `0x142DC07F0` está em `.riot1`
+(`0x142C8B000..0x142DCD000`), entre os trampolins `CALL_RET_OPAQUE_JUMP`
+(`0x142DC0446/0792/07FE`). As 4777 iterações também aparecem na captura de
+referência em `0x142CC3D75 jne 0x143084000 [OBSERVED_VARIES x4777]`, conforme
+`lwk-tools/out/lwk-16mi-new.flow.txt`; logo esse laço não é, por si, prova de
+falha ou de equivalência entre os runs. O stepped feature-ON com cap 2M e três
+pares atingiu `TRACE_EVENT_LIMIT` e depois abortou em `ExFreePoolWithTag` por
+`ASSERT_ARG_GUEST` (ponteiro host); esse abort não é um endpoint válido para a
+bisseção atual.
 
-O HEAD (commit `8272e9a`) tinha:
+Artefatos: `/tmp/opencode/popfq-default.log`, `popfq-ab-old.log`,
+`popfq-step.log` (feature ON), `popfq-fix3m.log`, `popfq-fix12m.log`,
+`popfq-nostep.log`.
 
-```c
-static const uint64_t g_nt_kernel_data_guest = UINT64_C(0xFFFFF80010100000);
-static void register_gs_nonpaged_lock_alias(void) { ... }   // alias sobre a imagem
-```
+---
 
-As mudanças **não commitadas** removeram `register_gs_nonpaged_lock_alias` e
-adicionaram:
+## 12. Plano de investigação: C365 no no-step e progresso stepped
 
-```c
-static void materialize_gs_nonpaged_lock_object(void) {
-    ...
-    const uint64_t guest = UINT64_C(0xFFFF900000300000);   // <-- regressão
-    g_gs_nonpaged_lock_page = mmap(...);
-    guest_ptr_register_region(guest, 0x1000, ...);
-    lwk_address_space_register(guest, ..., LWK_REGION_OBJECT, ...);
-    g_gs_nonpaged_lock_guest = guest;
-}
-```
+### Perguntas operacionais
 
-`git log -S 'FFFF900000300000'` / `-S 'materialize_gs_nonpaged_lock_object'`
-**não retorna commit algum**: é código puramente não commitado.
+1. Por que a execução nativa termina em `0xC0000365` (`crashed=0`)? Identificar
+   o caller/condição que escolhe esse status e qual estado ambiental o antecede;
+   não tratar o status como fault nem tentar forçá-lo a zero.
+2. Qual é a primeira fronteira em que prefixo single-step seguido de tail nativo
+   altera o resultado? Testar a hipótese de bisseção **inversa** somente se os
+   endpoints mostrarem uma transição monotônica classificável.
+3. No stepped com `LWK_POPFQ_VIRTUALIZE=1`, avançar em prefixos exponenciais
+   `1M, 2M, 4M, 8M, 16M, 32M` (ou cap experimental explícito). Em cada captura,
+   detectar sequências repetidas com mais de 50 ocorrências (destacar `>100`),
+   classificar frame/loop e aplicar `LWK_TRACE_IGNORE_PAIRS` aos loops grandes
+   fora do alvo da rodada. Esses pares desativam TF na região; não pulam as
+   instruções.
 
-Isso viola o contrato congelado em `docs/d449_investigation.md`
-§"Contrato De Identidade Do `PcValue` GS-Derivado (2026-10-05)":
+### Fase A — Referência no-step (primeiro)
+
+Usar o run completo mais recente com os parâmetros canônicos e código runtime
+inalterado; reutilizar `/tmp/opencode/ref-nostep.log` se a identidade do binário
+for a mesma. Caso contrário, repetir primeiro o no-step e registrar log novo.
+Não colocar `LWK_TRACE_MAX_STEPS`: a referência é `LWK_NO_SINGLE_STEP=1`.
+
+Registrar, no mínimo:
 
 ```text
-Windows field VA -> Windows module RVA -> guest field VA -> guest PcValue
-guest PcValue belongs to the registered guest module
-RtlPcToFileHeader resolves through the normal module registry
+NT_KERNEL_PE mode=image
+driver_status / crashed / final_signal
+GS18, GS28, LOCKARRAY6, RtlPcToFileHeader, NT_PE, NT_STATE_WRITES, D449
+caller e writer observados do 0xC0000365
 ```
 
-A própria doc diz explicitamente que `0xFFFF900000300000` **não é um contrato
-válido** ("Quando o campo apontava para a página modelada independente
-`0xFFFF900000300000`, ... a resolução normal em `RtlPcToFileHeader` retornava
-zero. Isso não é um contrato válido para esse consumer").
+Baseline já observado: `/tmp/opencode/ref-nostep.log` terminou em
+`driver_status=0xC0000365 crashed=0 steps_captured=0`. `C365` é terminal limpo,
+portanto o critério de fault do SOP de bisseção não se satisfaz nesse endpoint.
 
-### 11.4 O fix ingênuo falha (FATO)
+### Fase B — causa do C365 nativo
 
-Override temporário do endereço do lock para o RVA de módulo:
+A **origem documentada** não está em branco: `archive/docs/olhar_depois/error_status.md`
+atribui o terminal à rota de falha de init associada a
+`vgkbootstatus.dat -> E000006B -> E000006C -> E0000050 -> C0000365`. O no-step
+atual confirma `E000006B/6C/50` nos contexts e confirma `RDX=E0000050,
+R9=C0000365` no dispatch de logging. Portanto a pergunta agora é validar a
+mesma rota/condição de bootstatus nesta execução e explicar por que ela escolhe
+falha de init — não redescobrir se há uma origem conhecida.
+
+O fallback de `ZwQueryInformationFile` é um candidato histórico, mas não foi
+executado no no-step atual (`guest_va=0xFFFFF80010734530` ausente). Não confundir
+o stub que pode sintetizar C365 em outras entradas com a origem observada do
+terminal atual. Manter separados:
 
 ```text
-LWK_GS_LOCK_GUEST=0xFFFFF80010D23880 -> warning: nonpaged lock guest registration failed
-LWK_GS_LOCK_GUEST=0xFFFFF80010100000 -> warning: nonpaged lock guest registration failed
+terminal STATUS_FAILED_DRIVER_ENTRY (C365, sem crash)
+fault do harness/guest (crashed=1, RIP e si_addr)
 ```
 
-`lwk_address_space_register(..., LWK_REGION_OBJECT, ...)` no range da imagem
-kernel **falha** (conflito com a região da imagem). O run então crasha cedo
-(`steps=621206`) com lock object indisponível. Isso confirma a advertência da
-doc: **não criar alias `OBJECT` sobre a imagem**. O fix correto deve reusar o
-backing da imagem registrada (rebase na imagem, tornando o campo gravável),
-como descrito na doc, e não registrar uma página `OBJECT` nova.
+#### Evidência recém-confirmada no no-step
 
-### 11.5 Ressalva crítica: o lock object é necessário mas não é o único fator
-
-O run **no-step atual** usa o MESMO lock object `0xFFFF900000300000`, obtém o
-MESMO `RtlPcToFileHeader(pc=0xFFFF900000300008) = 0`, e mesmo assim termina
-`D449` saudável:
+Run diagnóstico (mudança de parâmetro: `LWK_WATCH_C365=1`), artefato
+`/tmp/opencode/c365-no-step-watch.log`:
 
 ```text
-no-step:
-  [LOCK_QUEUE_TARGET] guest=0xFFFF900000300000
-  [RTLPC_STUB_RESULT] pc=0xFFFF900000300008 module_base=0x0
-  [ENV_MILESTONE] D449 reached=YES
-  crashed=0
+driver_status=0xC0000365 crashed=0 trace_active=0 trace_done=0 steps_captured=0
+[C0000365_TRACE] fmt='%X?' first_arg=0xc0000365 caller=0x14005b993
 ```
 
-Portanto:
+A linha aparece duas vezes. O caller é o retorno da chamada em `0x14005B98E`.
+Isso prova que o driver passa `0xC0000365` ao seu formatter/log. A origem
+anterior está documentada como a rota de bootstatus/E0000050 e é corroborada
+pelos argumentos de logging desta execução. Na mesma execução a lista
+`[GUEST_API_EXEC]` não contém `guest_va=0xFFFFF80010734530` (`ZwQueryInformationFile`);
+assim, a alegação histórica no fim de `docs/d449_investigation.md` de que o
+terminal vem desse stub está contrariada pela observação atual e não é premissa.
+
+Milestones do mesmo no-step: `NT_PE=YES`, `RtlPcToFileHeader returned=YES`,
+`GS18/GS28/LOCKARRAY6=NO`, `NT_STATE_WRITES=NO`, `D449=NO` (valor terminal
+`0xC0000365`). As leituras `GS*=NO` são observações do milestone logger neste
+modo; não inferir que o guest não executou esses RIPs sem confirmar a cobertura
+do logger no no-step.
+
+Tentativa GDB ad hoc não alcançou o caller: o inferior parou em `SIGTRAP` antes
+dele. Os scripts/logs descartáveis foram removidos. Os probes subsequentes usam
+o fluxo canônico `lwk-tools/find_step_divergence.py`, sem criar outra variante.
+
+### Fase C — avaliar bisseção inversa
+
+`lwk-tools/bisect_leak.sh --inverse` procura um intervalo onde N pequeno é OK e
+um prefixo stepped maior passa a CRASH. Antes da bisseção, validar dois
+endpoints no mesmo build, mesmos pares de loops e mesma configuração
+`LWK_POPFQ_VIRTUALIZE`:
 
 ```text
-lock object regression = NECESSÁRIA para o corredor stepped atual,
-                         mas NÃO suficiente sozinha
-stepped vs no-step     = interação adicional induzida pelo single-step
-                         (nativo tolera RtlPc=0; stepped chega ao consumer)
+N baixo: cleanup_complete=1, crashed=0
+N alto:  cleanup_complete=1, crashed=1
 ```
 
-A regressão de lock object explica a mudança **Sep-14 → atual** (o stepped
-deixou de executar o writer). A diferença **stepped → nativo no build atual**
-continua sendo a interação do tracer, ainda não reduzida a uma instrução única
-(a fronteira N=10398/10399 é artefato do cap, ver §11.1).
+Usar o script apenas se essa transição existir e for monotônica. `C365` versus
+outro NTSTATUS, por si só, **não** define CRASH/OK para o script. O no-step é
+`crashed=0`, e o stepped feature-ON de 1M termina em fail-fast sem
+`cleanup_complete=1`; por isso ainda não há endpoints válidos para
+`--inverse`. O prefixo 1M mostra apenas que o stepped atingiu outro erro antes
+de chegar ao evento C365. Se os endpoints não forem classificáveis, usar o
+comparador GDB canônico em checkpoints e registrar a divergência de estado; não
+transformar `TRACE_EVENT_LIMIT`, assert ou outro NTSTATUS em “resolução” do C365.
 
-### 11.6 Próximo passo concreto para o agente com contexto
+### Fase D — escada stepped exponencial
 
-1. Reimplementar o rebase do campo GS na imagem do kernel (o fix de 05/10 que
-   não está mais no working tree): `guest field VA = ntoskrnl guest base +
-   0xD23880`, `guest PcValue = base + 0xD23888`, sem `LWK_REGION_OBJECT` novo,
-   garantindo `writable=YES` no backing da imagem.
-2. Rodar stepped e no-step e exigir: `[RTLPC_STUB_RESULT] module_base=
-   0xFFFFF80010000000`, `[CONT_BASE_WRITE] new=0x140000000`, `crashed=0`.
-3. Só então reavaliar a interação stepped/nativo. Não usar `LWK_MUT_CONT_BASE`,
-   não usar `LWK_TRACE_HIDE_TF_PUSHFQ=0`, não mutar KUSER.
-
-### 11.7 Artefatos desta fase
+Começar com o no-step já classificado. Executar feature ON, mantendo constantes
+imagem, variantes e demais flags; aumentar `LWK_TRACE_MAX_STEPS` em degraus
+`1000000, 2000000, 4000000, 8000000, 16000000, 32000000`. Registrar cada run
+em log/RKTRACE próprios sob `/tmp/opencode/`. Se já houver captura longa, só
+reutilizar se build, `LWK_POPFQ_VIRTUALIZE`, `LWK_TRACE_IGNORE_PAIRS` e mode
+forem compatíveis. Reutilizar os loops documentados até aparecer um loop novo:
 
 ```text
-/tmp/opencode/kuser-baseline.log / kuser-fixed-time.log
-/tmp/opencode/kuser-mut320-zero.log / kuser-mut004-zero.log
-/tmp/opencode/fix-lock-kernelD23880.log
-/tmp/opencode/fix-lock-kernel100000.log
-/tmp/lwk-canonical-boot-1m.log        (GOOD Sep-14)
-/tmp/opencode/lwk-tfleak-stepped.log  (BAD stepped)
-/tmp/opencode/lwk-tfleak-nostep.log   (no-step, mesmo lock, saudável)
+frame 14: 0x142D4AFA9:0x142CCBBDA
+LOOP GRANDE/companheiro: 0x142D40488:0x142D1A7DE
+.riot1 observado no POPFQ A/B: 0x142DBE18D:0x142CC3D7B
 ```
 
-> A edição temporária `LWK_GS_LOCK_GUEST` foi revertida; o working tree voltou ao
-> estado original desta seção (apenas `proxy.md` alterado).
+Para cada captura, processar o RKTRACE com `tools/collapse_jumps_callstack.py`;
+registrar `[REPEAT xN]`, sequência/índices, bloco/frame e contagem. Se `N>50`
+(prioridade máxima para `N>100`) e esse loop não for o objeto investigado,
+validar o par START:END pelos boundaries observados e adicioná-lo aos pares do
+próximo prefixo. Não assumir que a contagem reduzida de control events equivale
+a steps; registrar ambas.
 
-### 11.8 FIX APLICADO (2026-10-06)
-
-Fix permanente aplicado em `tests/test_target_driver_entry_experimental.c`:
-o campo de lock GS agora é ligado via `lwk_module_runtime_bind_profile`
-(módulo `ntoskrnl.exe`, `field_rva=0xD23880`, `pc_value_delta=8`,
-`writable_size=0x1000`, `INITIAL_ZERO`), que promove a página de imagem a
-writable e valida o registry. `materialize_gs_nonpaged_lock_object` usa o
-`field_guest_va` do binding; `0xFFFF900000300000` fica só como fallback
-não-image.
-
-Resultado:
+Continuar até ocorrer um destes resultados classificáveis:
 
 ```text
-[LOCK_QUEUE_TARGET] guest=0xFFFFF80010D23880 pc_value=0xFFFFF80010D23888
-                    source=MODULE_RUNTIME
-[RTLPC_STUB_RESULT] pc=0xFFFFF80010D23888 module_base=0xFFFFF80010000000
-stepped:  crashed=0 driver_status=0xC0000365 steps=637391
-no-step:  crashed=0 driver_status=0xC0000365
-crash em 0x4BE84: ELIMINADO
-writer 0x142CCC351: ainda não alcançado (próximo gap)
+execução termina (cleanup_complete=1): registrar NTSTATUS/crashed e milestones
+fault real do guest/harness: registrar RIP, si_addr, trap/error code e estado
+novo loop grande: validar boundary, acrescentar ignore e retomar com +1M
+cap/assert/timeout: classificar como run truncado/incompleto, não como terminal
 ```
 
-Testes: `guest_resources`, `module_runtime`, `processor_control_region`,
-`kernel_boot_state`, `physical_memory` passam.
+### Estado desta rodada
 
-Documentação canônica (não-proxy):
-- `docs/d449_investigation.md` §"Regressão Do Campo GS E Fix Permanente".
-- `docs/hardcoded_inventory.md` (inventário de hardcoded + snippets dinâmicos).
+```text
+no-step de referência: /tmp/opencode/ref-nostep.log
+  C365, crashed=0; o binário é o mesmo compilado às 16:52 antes desse run.
+no-step com watch: /tmp/opencode/c365-no-step-watch.log
+  C365 formatado 2x por _vsnwprintf; E000006B/6C/50 aparecem no mesmo caminho.
+GDB ad hoc descartado e limpo: parou num SIGTRAP anterior ao caller;
+substituído pelo fluxo canônico de `lwk-tools/find_step_divergence.py`.
+stepped POPFQ+loops: /tmp/opencode/fix-skip3.log
+  os três HWBPs dispararam; cap de eventos 2M foi atingido; o tail nativo
+  terminou em ASSERT_ARG_GUEST de ExFreePoolWithTag (ponteiro host).
+collapse desse stepped: /tmp/opencode/collapse/popfq-skip.*
+  repetição .riot1 identificada; os próximos prefixos avançam 1M por rodada.
+stepped prefixo 1M (feature ON, três pares): /tmp/opencode/c365-step-1m.log
+  cap em step=998916, depois ASSERT_ARG_GUEST de ExFreePoolWithTag; sem C365/E0050.
+collapse: /tmp/opencode/collapse/c365-step-1m.*
+  [REPEAT x62] idx=28988 (62-round fold; manter porque pode ser causal para o status);
+  [REPEAT x64] idx=808380 (sequence dentro da call frame 16);
+  [REPEAT x119] idx=902546, fill explícito de 239 bytes em 0x142C9C693..6A4.
+stepped prefixo 2M (feature ON, x119 fill ignorado): /tmp/opencode/c365-step-2m.log
+  cap em step=1998804, depois o mesmo ASSERT_ARG_GUEST em ExFreePoolWithTag;
+  sem C365/E0050 antes do cap.
+collapse: /tmp/opencode/collapse/c365-step-2m.*
+  mantém x62; confirma x64; novo [REPEAT x61] idx=1046400 com
+  `jne 0x142D3F956 -> 0x14301B3CE` observado 428 vezes.
+stepped prefixo 3M: /tmp/opencode/c365-step-3m.log
+  o runtime aceita no máximo 4 pares; deste comando, só #0..#3 foram
+  configurados (frame 14, frame 5, .riot1, fill x119). x64 e x61 NÃO foram
+  ignorados. O run atingiu cap=3M e voltou ao mesmo ASSERT_ARG_GUEST.
+collapse: /tmp/opencode/collapse/c365-step-3m.*
+  x61 cresceu para [REPEAT x146] (sequence len=42, idx=1046400); não apareceu
+  outro REPEAT >50 novo. C365/E0000050 continuam ausentes antes do cap.
+stepped prefixo 4M: /tmp/opencode/c365-step-4m.log
+  com frame 5/14, .riot1 e x61 configurados, atingiu cap=4M em
+  step=3990577 rip=0x142CB756F; tail nativo abortou novamente no
+  `ExFreePoolWithTag` por ponteiro HOST. Foram 205 entradas observadas no head
+  x61 `0x142DA107F`; esse ignore removeu o REPEAT x61 da captura colapsada. Não
+  houve C365/E0000050 no log antes do cap.
+collapse: `/tmp/opencode/collapse/c365-step-4m.*`
+  ainda mostra x62, x64 e x119 (>50); o x61 está TF-off. x119 é fill explícito
+  curto; x64 fica candidato de otimização; x62 permanece protegido como possível
+  caminho causal do status.
+stepped prefixo 5M: `/tmp/opencode/c365-step-5m.log`
+  cap em step=4986445 e o mesmo ASSERT_ARG_GUEST no tail nativo; sem C365/E0050.
+collapse: `/tmp/opencode/collapse/c365-step-5m.*`
+  seguem x62, x64, x119; nenhum REPEAT >50 adicional. O x61 segue TF-off.
+stepped prefixo 6M: `/tmp/opencode/c365-step-6m.log`
+  cap=6M e o mesmo ASSERT_ARG_GUEST no tail nativo; sem C365/E0000050.
+  x61 teve 202 entradas observadas; aparecem faults em `0x142CB7281` com TF
+  ativo fora da região ignorada.
+GDB canônico (janela 630k..638k): `/tmp/opencode/c365-divergence-630-638.log`
+  confirmed=false; últimos checkpoints sondados iguais. Janela 650k..700k:
+  timeout aos 180s após 8 probes, sem resultado final; não há finding confirmado.
+GDB canônico 638k..650k: `/tmp/opencode/c365-divergence-638-650.log`, sem
+divergência confirmada na janela sondada.
+GDB canônico 650k..655k: `/tmp/opencode/c365-divergence-650-655.log`, candidato
+local `0x142D1E5A3`: no-step `RFLAGS=0x10202`, trace `logical=0x212` (diferença
+AF=0x10); o `test rax,rax` em `0x142D1E5AE` sobrescreve flags antes do consumer.
+`confirmed=false`: transiente, não atribuir a causa do C365.
+GDB canônico 655k..660k: `/tmp/opencode/c365-divergence-655-660.log`, candidato
+`0x142FB91C3` e estados posteriores diferentes, mas `previous_three_equal=false`
+e `confirmed=false`; ocorrência/identidade de ponteiro host ainda precisa ser
+realinhada.
+run longo existente: `/tmp/opencode/frame14-unlimited-skip.log` tem
+`steps_captured=22317363`, `crashed=0`, status `0xC0000258`; mostra somente o
+ignore do frame 14 (`TRACE_IGNORE_PAIR #0`). Não comprova feature POPFQ ON nem
+configuração dos quatro pares atuais; é um artefato de ~22.3M, mas não uma run
+comparável deste ramo.
+run de 7M: `/tmp/opencode/c365-step-7m.log` atingiu cap em
+`step=6981302 rip=0x142D32C1A`; tail nativo voltou ao assert de `ExFreePoolWithTag`.
+Não registrou C365/E0000050 antes do cap.
+stub-call counts em runs completos com POPFQ feature OFF: no-step e stepped
+default concordam (`total=24 unique=8`). O feature-ON 30M ainda não terminou;
+não há contagem final de stubs dessa variante.
+run stepped 30M sem arquivo RKTRACE: sessão tmux `c365_step30m_v2`, log
+`/tmp/opencode/c365-step-30m-x53-no-rktrace.log`. Configurado com
+`LWK_TRACE_FROM_ENTRY=1`, `LWK_TRACE_MAX_STEPS=30000000`,
+`LWK_POPFQ_VIRTUALIZE=1`, quatro ignores (frame 5/14, `.riot1`, loop x53
+`0x142CB727C:0x142CB7291`) e `LWK_RKTRACE` unset.
 
-Artefatos: `/tmp/opencode/final-stepped.log`, `/tmp/opencode/final-nostep.log`.
+Verificado no log: `trace_from_entry=1`, `trace_max_steps=30000000`,
+`no_single_step=0`, sem `[RKTRACE] path=`; os três primeiros HWBPs já dispararam.
+Às 21:21 o log tinha ~6.1 MB; ainda sem terminal/C365/E0000050 nem entry do
+loop x53. A 50 s por 1M, estimativa nominal é ~25 min total (aprox. 19 min
+restantes naquele horário); sem I/O de RKTRACE e com regiões TF-off o tempo real
+pode ser menor.
+```
+
+Limite do harness: `TRACE_IGNORE_MAX_PAIRS=4`. Para prefixos posteriores,
+priorizar os pares frame 5/14, `.riot1` e o loop x61
+`0x142DA107F:0x142D3F95C` (head/back-edge e fall-through do `JNE`
+disassemblados); deixar o fill x119 em single-step, pois custa poucas instruções.
+Manter x62 sem ignore por enquanto: é o fold de 62 rounds potencialmente
+relacionado à decisão de init/C365. O call/frame x64 (`0x142D4ACF6` até o RET
+`0x142D4AD71`) é candidato validado pelo calltree, mas fica fora deste conjunto
+de quatro; seus 64 repeats ficam registrados para uma rodada posterior. O
+runtime truncou a lista para quatro pares; conferir `[TRACE_IGNORE_PAIR]` em todo
+run e não assumir que os pares 5+ foram ativados.
+
+Após cada degrau exponencial, colapsar o RKTRACE e revisar loops `>50` antes de
+avançar. Usar
+`lwk-tools/find_step_divergence.py` para checkpoints; a janela 650k..700k foi
+grande demais para 180s, então subdividi-la. Até aqui, GDB só produziu candidatos
+não confirmados. Não classificar C365 ausente num run truncado como resolução.
+Os prefixos 1M--7M não chegaram aos eventos E0000050/C365; o erro
+`ExFreePoolWithTag` veio do tail nativo após cada cap.
+
+### Probe de performance sem arquivo RKTRACE
+
+O código confirma que faz sentido remover o arquivo sem remover TF:
+
+```text
+rktrace_open(): sem LWK_RKTRACE retorna sem abrir fd
+rktrace_emit_pre(): sem fd retorna; não altera g_trace_active nem TF
+LWK_TRACE_FROM_ENTRY=1 + no_single_step=0: ativa o tracing/TF do harness
+```
+
+Logo, para o run longo, manter `LWK_TRACE_FROM_ENTRY=1`, não definir
+`LWK_NO_SINGLE_STEP`/`LWK_SINGLE_STEP=0`, e deixar `LWK_RKTRACE` unset. O log
+`c365-step-30m-x53-no-rktrace.log` confirma `no_single_step=0`. `LWK_TRACE_MAX_STEPS=30M`
+mantém TF até o cap; ao alcançá-lo, o harness limpa TF e o tail passa a nativo,
+o que deve ser considerado ao classificar o terminal.

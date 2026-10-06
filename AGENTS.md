@@ -63,7 +63,7 @@ repair this by writing a literal base through `LWK_MUT_CONT_BASE`.
 
 Before changing continuation behavior, verify the guest stack is registered as
 `LWK_REGION_STACK`, `RtlPcToFileHeader` resolves normally, and the setup writer
-path is observable. See `docs/contracts/continuation_context.md`.
+path is observable. See `archive/docs/continuation_context.md`.
 
 ## Default Run
 
@@ -109,6 +109,38 @@ This limit reaches frame 14 and exposes the stable loop without requiring a
 the stable repeated region began at `760285`. The representative cycle ends
 at `1044937`, so use `LWK_TRACE_MAX_STEPS=1100000` only when a complete first
 cycle is required. Do not use the 10M run as the default loop input.
+
+### Skip The Two Dominant Loops
+
+Two repeated regions dominate the full run; each contributes roughly 14M
+steps, so when the question is outside them, skip both:
+
+```text
+LWK_TRACE_IGNORE_PAIRS=0x142D4AFA9:0x142CCBBDA,0x142D40488:0x142D1A7DE
+```
+
+- `0x142D4AFA9:0x142CCBBDA` — **frame 14** A/B loop (HEAD_A `0x142D4AFA9`,
+  back-edge `0x142CC30B8`). Confirmed in
+  `lwk-tools/out/lwk-16mi-new.events_calltree.txt` as
+  `[REPEAT x201] sequence len=5 idx=759974..819786`; the alternation is
+  `0x142D4AFA9 -> 0x142CB66EA` (A) / `0x142D4AFF2 -> 0x142D0AD98` (B).
+- `0x142D40488:0x142D1A7DE` — **frame 5** companion loop documented in
+  `docs/project_findings.md` ("LOOP GRANDE", 248 A/B pairs). The frame 5 gate
+  itself is `0x142D0B0D8 -> 0x142D4A00F` (which nests the frame 14 call).
+
+A third loop dominates the single-stepped run with `LWK_POPFQ_VIRTUALIZE=1`
+(and any path that diverges before frame 14): the `.riot1` trampoline loop,
+entered/back-edged at `0x142DBE18D`, body `0x142DC0446..0x143084168`, exit
+branch `jne 0x142CC3D75` (fall-through `0x142CC3D7B`). Observed as
+`[REPEAT x137]` in the 1M feature-ON collapse and ~5237 iterations at 12M.
+Skip it with:
+
+```text
+LWK_TRACE_IGNORE_PAIRS=0x142D4AFA9:0x142CCBBDA,0x142D40488:0x142D1A7DE,0x142DBE18D:0x142CC3D7B
+```
+
+`LWK_TRACE_IGNORE_PAIRS` only turns off TF over the region; it does not skip
+instructions (`docs/leak_bisection_sop.md`).
 
 ## Unlimited Run
 

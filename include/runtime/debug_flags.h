@@ -22,6 +22,12 @@ uint64_t lwk_debug_flags_guest_visible(const LWK_DEBUG_FLAGS_STATE* state);
 uint64_t lwk_debug_flags_resume(const LWK_DEBUG_FLAGS_STATE* state);
 void lwk_debug_flags_guest_restore(LWK_DEBUG_FLAGS_STATE* state, uint64_t guest_rflags);
 void lwk_debug_flags_iret_restore(LWK_DEBUG_FLAGS_STATE* state, uint64_t frame_rflags);
+/* Apply a guest flags image sourced from POPFQ/IRETQ.  Strips a TF that the
+ * guest did not own but the tracer was forcing (the tracer's single-step bit),
+ * so a guest flags restore cannot promote the tracer's TF into guest ownership.
+ * Returns the value actually applied.  See docs/popfq_tf_virtualization.md. */
+uint64_t lwk_debug_flags_apply_guest_flags(LWK_DEBUG_FLAGS_STATE* state,
+                                           uint64_t guest_rflags);
 void lwk_debug_flags_observe(LWK_DEBUG_FLAGS_STATE* state, uint64_t physical_rflags);
 uint64_t lwk_debug_flags_note_trap(LWK_DEBUG_FLAGS_STATE* state,
                                    uint64_t physical_rflags,

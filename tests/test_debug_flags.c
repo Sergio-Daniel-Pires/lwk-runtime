@@ -43,5 +43,30 @@ int main(void) {
     assert((lwk_debug_flags_note_trap(&state, 0x346, &tracer_owned, &guest_owned) & LWK_X86_DR6_BS) != 0);
     assert(!tracer_owned && guest_owned);
 
+    /* Ownership policy helper (POPFQ/IRETQ): a TF that the guest did not own
+     * and that the tracer was forcing is the tracer's single-step bit and must
+     * not be promoted into guest ownership. */
+    LWK_DEBUG_FLAGS_STATE policy;
+    lwk_debug_flags_init(&policy, 0x246);
+    lwk_debug_flags_set_tracer(&policy, 1);
+    assert(lwk_debug_flags_apply_guest_flags(&policy, 0x346) == 0x246);
+    assert(lwk_debug_flags_guest_visible(&policy) == 0x246);
+    assert((policy.tracer_forced_mask & LWK_X86_EFLAGS_TF) != 0);
+    assert(lwk_debug_flags_resume(&policy) == 0x346);
+
+    /* A guest that already owns TF keeps it across a flags restore. */
+    LWK_DEBUG_FLAGS_STATE owned;
+    lwk_debug_flags_init_with_guest(&owned, 0x346, 0x346);
+    lwk_debug_flags_set_tracer(&owned, 1);
+    assert(lwk_debug_flags_apply_guest_flags(&owned, 0x346) == 0x346);
+    assert(lwk_debug_flags_guest_visible(&owned) == 0x346);
+
+    /* A guest value without TF is applied verbatim. */
+    LWK_DEBUG_FLAGS_STATE plain;
+    lwk_debug_flags_init(&plain, 0x246);
+    lwk_debug_flags_set_tracer(&plain, 1);
+    assert(lwk_debug_flags_apply_guest_flags(&plain, 0x246) == 0x246);
+    assert(lwk_debug_flags_guest_visible(&plain) == 0x246);
+
     return 0;
 }

@@ -1006,6 +1006,13 @@ static void print_continuation_writer_enter(const GPR_SNAPSHOT* regs) {
     fputc('\n', stderr);
 }
 
+/* Ownership policy for the non-virtualized POPFQ/IRETQ fallback paths.  Opt-in
+ * via LWK_POPFQ_OWNERSHIP=1; off by default so the reference run is unchanged. */
+static int popfq_ownership_enabled(void) {
+    const char* v = getenv("LWK_POPFQ_OWNERSHIP");
+    return v && strcmp(v, "1") == 0;
+}
+
 static void observe_guest_debug_flags(greg_t* raw, const GPR_SNAPSHOT* current) {
     if (!raw || !current || !g_debug_flags_initialized) return;
     if (g_pending_popfq_width) {
@@ -1081,17 +1088,19 @@ static void observe_guest_debug_flags(greg_t* raw, const GPR_SNAPSHOT* current) 
                 }
             }
         }
-        /* Symmetric to PUSHFQ virtualization: do not let a guest POPFQ promote
-         * the guest into TF ownership (the driver's anti-trace single-step).
-         * Keeping the tracer as the sole TF owner lets the tracer continue to
-         * single-step every instruction, including the guest #DB handler. */
-        if (getenv("LWK_VIRTUALIZE_GUEST_TF") && (restored & LWK_X86_EFLAGS_TF)) {
-            fprintf(stderr, "[GUEST_TF_VIRTUALIZED] rip=0x%016" PRIX64
-                            " rsp=0x%016" PRIXPTR " flags=0x%016" PRIX64 "\n",
-                    g_debug_flags_audit_rip, g_pending_popfq_rsp, restored);
-            restored &= ~((uint64_t)LWK_X86_EFLAGS_TF);
-        }
-        lwk_debug_flags_guest_restore(&g_debug_flags, restored);
+        /* Fallback when POPFQ was not virtualized (LWK_POPFQ_VIRTUALIZE=0 or an
+         * unrecognized encoding).  Apply the same ownership rule as
+         * virtualize_popfq: a TF that the guest did not own and that the tracer
+         * was forcing is the tracer's single-step bit, not guest state. */
+        uint64_t applied = popfq_ownership_enabled()
+            ? lwk_debug_flags_apply_guest_flags(&g_debug_flags, restored)
+            : (lwk_debug_flags_guest_restore(&g_debug_flags, restored), restored);
+        if ((restored ^ applied) & LWK_X86_EFLAGS_TF)
+            fprintf(stderr, "[POPFQ_FALLBACK_TF_STRIP] rip=0x%016" PRIX64
+                            " rsp=0x%016" PRIXPTR " flags=0x%016" PRIX64
+                            " applied=0x%016" PRIX64 "\n",
+                    g_debug_flags_audit_rip, g_pending_popfq_rsp, restored, applied);
+        restored = applied;
         if ((restored & LWK_X86_EFLAGS_TF) != 0)
             fprintf(stderr, "[GUEST_FLAGS_RESTORE] source=POPFQ rsp=0x%016" PRIXPTR
                             " flags=0x%016" PRIX64 "\n", g_pending_popfq_rsp, restored);
@@ -1103,7 +1112,16 @@ static void observe_guest_debug_flags(greg_t* raw, const GPR_SNAPSHOT* current) 
     if (instruction[0] == 0xCF) {
         uint64_t restored = 0;
         memcpy(&restored, (const void*)(uintptr_t)((uintptr_t)raw[REG_RSP] + 16), sizeof(restored));
-        lwk_debug_flags_iret_restore(&g_debug_flags, restored);
+        /* Same ownership rule as POPFQ: do not let the frame promote a
+         * tracer-owned TF into guest_rflags. */
+        uint64_t applied = popfq_ownership_enabled()
+            ? lwk_debug_flags_apply_guest_flags(&g_debug_flags, restored)
+            : (lwk_debug_flags_iret_restore(&g_debug_flags, restored), restored);
+        if ((restored ^ applied) & LWK_X86_EFLAGS_TF)
+            fprintf(stderr, "[IRETQ_TF_STRIP] rip=0x%016" PRIX64
+                            " rsp=0x%016" PRIX64 " frame_flags=0x%016" PRIX64
+                            " applied=0x%016" PRIX64 "\n",
+                    current->rip, (uint64_t)raw[REG_RSP], restored, applied);
         tracer_resume_flags(raw);
         return;
     }
@@ -1246,6 +1264,56 @@ static int virtualize_pushfq(greg_t* raw, const GPR_SNAPSHOT* current) {
                     " materialized=0x%016" PRIX64 "\n",
             (uint64_t)current->rip, width, new_rsp, flags);
     return 1;
+}
+
+/* POPF/POPFQ applies a guest stack value to RFLAGS.  Without virtualization the
+ * real instruction runs and can promote the tracer's single-step TF into
+ * guest_rflags (the driver's anti-trace).  Virtualize it the same way as
+ * PUSHFQ: apply the value ourselves, but strip a TF that belongs to the tracer
+ * (guest did not own it and the tracer mask did) so the tracer keeps single-
+ * stepping the region.  See docs/popfq_tf_virtualization.md. */
+static int virtualize_popfq(greg_t* raw, const GPR_SNAPSHOT* current) {
+    if (!raw || !current || !g_debug_flags_initialized) return 0;
+    /* Opt-in: LWK_POPFQ_VIRTUALIZE=1 enables the POPFQ virtualization.  It is
+     * off by default because stripping the guest-visible TF changes the
+     * driver's anti-trace control flow (see docs/popfq_tf_virtualization.md). */
+    const char* enable = getenv("LWK_POPFQ_VIRTUALIZE");
+    if (!enable || strcmp(enable, "1") != 0) return 0;
+    const uint8_t* op = (const uint8_t*)(uintptr_t)current->rip;
+    unsigned width = 0;
+    if (op[0] == 0x9D) width = 8;
+    else if (op[0] == 0x66 && op[1] == 0x9D) width = 2;
+    else return 0;
+
+    uintptr_t rsp = (uintptr_t)raw[REG_RSP];
+    uint64_t popped = 0;
+    memcpy(&popped, (const void*)rsp, width);
+    if (width == 2) popped = (uint64_t)(uint16_t)popped;
+
+    uint64_t old_guest = lwk_debug_flags_guest_visible(&g_debug_flags);
+    uint64_t tracer_mask = g_debug_flags.tracer_forced_mask;
+    uint64_t applied = lwk_debug_flags_apply_guest_flags(&g_debug_flags, popped);
+    raw[REG_RSP] = (greg_t)(rsp + width);
+    raw[REG_RIP] += (greg_t)(width == 2 ? 2 : 1);
+    /* The observe path may already have queued this POPFQ.  Consume it here so
+     * the following trap does not apply the same value a second time. */
+    g_pending_popfq_width = 0;
+    g_pending_popfq_rsp = 0;
+    if ((popped & LWK_X86_EFLAGS_TF) || ((popped ^ applied) & LWK_X86_EFLAGS_TF))
+        fprintf(stderr, "[POPFQ_VIRTUALIZE] rip=0x%016" PRIX64
+                        " width=%u rsp=0x%016" PRIXPTR
+                        " popped=0x%016" PRIX64 " applied=0x%016" PRIX64
+                        " old_guest=0x%016" PRIX64 " tracer_mask=0x%016" PRIX64
+                        " stripped_tf=%d\n",
+                (uint64_t)current->rip, width, rsp, popped, applied,
+                old_guest, tracer_mask,
+                (int)((popped ^ applied) & LWK_X86_EFLAGS_TF));
+    return 1;
+}
+
+static int virtualize_flags_instruction(greg_t* raw, const GPR_SNAPSHOT* current) {
+    if (virtualize_pushfq(raw, current)) return 1;
+    return virtualize_popfq(raw, current);
 }
 static void rktrace_put16(uint8_t* p, uint16_t value) { memcpy(p, &value, 2); }
 static void rktrace_put32(uint8_t* p, uint32_t value) { memcpy(p, &value, 4); }
@@ -5388,7 +5456,7 @@ static int virtualize_resume_sensitive_instruction(ucontext_t* ctx) {
     greg_t* raw = ctx->uc_mcontext.gregs;
     GPR_SNAPSHOT current;
     snapshot_regs(raw, &current);
-    if (!virtualize_pushfq(raw, &current)) return 0;
+    if (!virtualize_flags_instruction(raw, &current)) return 0;
 
     GPR_SNAPSHOT next;
     snapshot_regs(raw, &next);

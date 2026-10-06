@@ -70,6 +70,21 @@ void lwk_debug_flags_iret_restore(LWK_DEBUG_FLAGS_STATE* state, uint64_t frame_r
     lwk_debug_flags_guest_restore(state, frame_rflags);
 }
 
+uint64_t lwk_debug_flags_apply_guest_flags(LWK_DEBUG_FLAGS_STATE* state,
+                                           uint64_t guest_rflags) {
+    if (!state) return guest_rflags;
+    uint64_t applied = guest_rflags;
+    /* TF ownership rule: a TF that the guest did not already own and that the
+     * tracer was forcing is the tracer's single-step bit, not guest state. */
+    if ((guest_rflags & LWK_X86_EFLAGS_TF) &&
+        !(state->guest_rflags & LWK_X86_EFLAGS_TF) &&
+        (state->tracer_forced_mask & LWK_X86_EFLAGS_TF)) {
+        applied &= ~LWK_X86_EFLAGS_TF;
+    }
+    lwk_debug_flags_guest_restore(state, applied);
+    return applied;
+}
+
 void lwk_debug_flags_observe(LWK_DEBUG_FLAGS_STATE* state, uint64_t physical_rflags) {
     if (!state) return;
     uint64_t old_guest = state->guest_rflags;
