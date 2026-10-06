@@ -24,11 +24,7 @@ typedef struct {
     uint8_t irql;
     int previous_mode_valid;
     KPROCESSOR_MODE previous_mode;
-    uint64_t gs18;
-    uint64_t gs28;
-    uint64_t gs30;
-    uint64_t gs60;
-    uint64_t gs188;
+    uint64_t gs_base;
 } LWK_DRIVER_ENTRY_THREAD_PROFILE;
 
 typedef struct {
@@ -54,6 +50,8 @@ typedef struct {
 
 int lwk_guest_kernel_alloc(size_t size, size_t alignment, const char* name,
                            LWK_GUEST_OBJECT* out);
+int lwk_guest_kernel_alloc_paged(size_t size, size_t alignment, const char* name,
+                                 LWK_GUEST_OBJECT* out);
 int lwk_driver_entry_build_registry_path(LWK_GUEST_UNICODE_STRING* out);
 int lwk_driver_entry_build_guest_objects(const char* module_name,
                                          LWK_DRIVER_ENTRY_OBJECTS* out);

@@ -204,13 +204,18 @@ void* ExAllocatePoolWithTag(int PoolType, SIZE_T NumberOfBytes, ULONG Tag) {
     (void)PoolType;
     TRACE_STUB_ENTER(STUB_EXALLOC, (uint64_t)NumberOfBytes, (uint64_t)Tag);
 
-    if (NumberOfBytes == 0) { TRACE_STUB_EXIT(STUB_EXALLOC, 0); return NULL; }
+    if (NumberOfBytes == 0) {
+        TRACE_STUB_EXIT(STUB_EXALLOC, 0);
+        return NULL;
+    }
 
     // Legacy mode: use host heap calloc (set LWK_POOL_LEGACY_HOST_ADDR=1)
     const char* legacy_env = getenv("LWK_POOL_LEGACY_HOST_ADDR");
     if (legacy_env && atoi(legacy_env) && !lwk_address_mode_is_strict()) {
         void* p = calloc(1, NumberOfBytes);
-        if (!p) return NULL;
+        if (!p) {
+            return NULL;
+        }
         char txt[96];
         snprintf(txt, sizeof(txt), "guest=HOST_HEAP host=%p size=%zu tag=0x%08lX",
                  p, NumberOfBytes, (unsigned long)Tag);
@@ -230,7 +235,10 @@ void* ExAllocatePoolWithTag(int PoolType, SIZE_T NumberOfBytes, ULONG Tag) {
     size_t rounded_size = 0;
     uint64_t previous_next = 0;
     void* kaddr = kernel_pool_alloc(NumberOfBytes, &rounded_size, &previous_next);
-    if (!kaddr) { TRACE_STUB_EXIT(STUB_EXALLOC, 0); return NULL; }
+    if (!kaddr) {
+        TRACE_STUB_EXIT(STUB_EXALLOC, 0);
+        return NULL;
+    }
 
     uint64_t guest = (uint64_t)(uintptr_t)kaddr;
 

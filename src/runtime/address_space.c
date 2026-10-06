@@ -110,8 +110,20 @@ int lwk_address_space_register(uint64_t guest_base, void* host_base, size_t size
         return -1;
     for (size_t i = 0; i < g_region_count; i++) {
         if (ranges_overlap(guest_base, size, g_regions[i].guest_base,
-                           g_regions[i].size))
+                           g_regions[i].size)) {
+            if ((region_class == LWK_REGION_OBJECT &&
+                 (g_regions[i].region_class == LWK_REGION_IMAGE_CODE ||
+                  g_regions[i].region_class == LWK_REGION_IMAGE_DATA)) ||
+                ((region_class == LWK_REGION_IMAGE_CODE || region_class == LWK_REGION_IMAGE_DATA) &&
+                 g_regions[i].region_class == LWK_REGION_OBJECT)) {
+                fprintf(stderr, "[ADDRESS_SPACE_INVARIANT_FAILURE]"
+                                " kind=%d guest=0x%016" PRIX64
+                                " overlaps_kind=%d overlaps_guest=0x%016" PRIX64 "\n",
+                        (int)region_class, guest_base,
+                        (int)g_regions[i].region_class, g_regions[i].guest_base);
+            }
             return -1;
+        }
     }
 
     LwkGuestRegion* region = &g_regions[g_region_count++];
@@ -139,6 +151,19 @@ int lwk_address_space_unregister(uint64_t guest_base) {
         for (size_t j = 0; j < g_pointer_event_count; j++)
             if (g_pointer_lifecycles[j].event.guest_address == guest_base)
                 g_pointer_lifecycles[j].state = LWK_POINTER_RELEASED;
+        return 0;
+    }
+    return -1;
+}
+
+int lwk_address_space_promote_image_write(uint64_t guest_address, size_t size) {
+    if (!size) return -1;
+    for (size_t i = 0; i < g_region_count; ++i) {
+        LwkGuestRegion* region = &g_regions[i];
+        if (!range_contains_u64(region->guest_base, region->size, guest_address, size))
+            continue;
+        if (region->region_class != LWK_REGION_IMAGE_DATA) return -1;
+        region->permissions |= LWK_REGION_PERM_WRITE;
         return 0;
     }
     return -1;

@@ -12,6 +12,16 @@ static int valid_oracle_source(LWK_ORACLE_SOURCE source) {
     return source >= LWK_ORACLE_STRUCTURAL && source <= LWK_ORACLE_UNKNOWN;
 }
 
+static int valid_module_runtime(const LWK_MODULE_RUNTIME_BINDING* binding) {
+    if (!binding->valid) return binding->module_name[0] == 0;
+    return binding->module_name[0] && binding->writable_size &&
+        binding->initial_source >= LWK_MODULE_RUNTIME_INITIAL_NONE &&
+        binding->initial_source <= LWK_MODULE_RUNTIME_INITIAL_PROFILE_BYTES &&
+        binding->initial_size <= LWK_MODULE_RUNTIME_INITIAL_MAX &&
+        (binding->initial_source != LWK_MODULE_RUNTIME_INITIAL_PROFILE_BYTES ||
+         binding->initial_size <= binding->writable_size);
+}
+
 void lwk_kernel_profile_reset(void) {
     memset(&g_profile, 0, sizeof(g_profile));
     g_profile.version = LWK_KERNEL_PROFILE_VERSION;
@@ -35,12 +45,34 @@ int lwk_kernel_profile_set(const LWK_KERNEL_PROFILE* profile) {
         !valid_oracle_source(profile->driver_object_flags_source) ||
         !valid_oracle_source(profile->entry_tf_source) ||
         profile->msr_count > LWK_PROFILE_MAX_MSR ||
-        profile->entry_stack_size > sizeof(profile->entry_stack))
+        profile->entry_stack_size > sizeof(profile->entry_stack) ||
+         profile->physical_run_count > LWK_PHYS_MAX_RUNS ||
+         !valid_module_runtime(&profile->module_runtime) ||
+        (profile->physical_memory_valid && !profile->physical_run_count))
         return -1;
+    if (profile->physical_memory_valid) {
+        LWK_PHYSICAL_MEMORY memory;
+        lwk_physical_memory_reset(&memory);
+        for (uint32_t i = 0; i < profile->physical_run_count; ++i) {
+            if (lwk_physical_memory_add_run(&memory,
+                                            profile->physical_runs[i].base_pfn,
+                                            profile->physical_runs[i].page_count,
+                                            profile->physical_runs[i].node,
+                                            profile->physical_runs[i].flags) != 0)
+                return -1;
+        }
+    }
     g_profile = *profile;
     g_profile.windows_build[sizeof(g_profile.windows_build) - 1] = 0;
     g_profile.target_hash[sizeof(g_profile.target_hash) - 1] = 0;
     g_profile.profile_name[sizeof(g_profile.profile_name) - 1] = 0;
+    return 0;
+}
+
+int lwk_kernel_profile_set_module_runtime(const LWK_MODULE_RUNTIME_BINDING* binding) {
+    if (!binding || !valid_module_runtime(binding)) return -1;
+    g_profile.module_runtime = *binding;
+    g_profile.module_runtime.module_name[sizeof(g_profile.module_runtime.module_name) - 1] = 0;
     return 0;
 }
 
@@ -86,6 +118,30 @@ int lwk_kernel_profile_set_entry_tf(uint8_t tf,
     return 0;
 }
 
+int lwk_kernel_profile_set_physical_memory(const LWK_PHYSICAL_RUN* runs,
+                                           uint32_t count) {
+    if (!runs || !count || count > LWK_PHYS_MAX_RUNS) return -1;
+    LWK_PHYSICAL_MEMORY memory;
+    lwk_physical_memory_reset(&memory);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (lwk_physical_memory_add_run(&memory, runs[i].base_pfn,
+                                        runs[i].page_count, runs[i].node,
+                                        runs[i].flags) != 0)
+            return -1;
+    }
+    g_profile.physical_memory_valid = 1;
+    g_profile.physical_run_count = count;
+    memcpy(g_profile.physical_runs, runs, count * sizeof(*runs));
+    return 0;
+}
+
+int lwk_kernel_profile_set_mm_physical_memory_block_rva(uint64_t rva) {
+    if (!rva) return -1;
+    g_profile.mm_physical_memory_block_rva = rva;
+    g_profile.mm_physical_memory_block_rva_valid = 1;
+    return 0;
+}
+
 int lwk_kernel_profile_set_msr(uint32_t number, uint64_t value) {
     for (size_t i = 0; i < g_profile.msr_count; ++i) {
         if (g_profile.msrs[i].number == number) {
@@ -128,8 +184,7 @@ int lwk_kernel_profile_apply_thread_graph(void) {
     context.system_thread = 1;
     context.guest_kthread_va = g_profile.objects.current_thread;
     context.guest_process_va = g_profile.objects.current_process;
-    context.gs18 = g_profile.objects.kpcr;
-    context.gs188 = g_profile.objects.current_thread;
+    context.gs_base = g_profile.objects.kpcr;
     lwk_bind_thread_context(&context);
     return 0;
 }

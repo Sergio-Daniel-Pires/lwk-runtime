@@ -3,6 +3,7 @@
 #include "runtime/address_space.h"
 #include "nt/guest_ptr.h"
 #include "nt/guest_module_registry.h"
+#include "nt/page_provider.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -30,6 +31,28 @@ int lwk_guest_kernel_alloc(size_t size, size_t alignment, const char* name,
     out->host_ptr = host;
     out->size = size;
     g_next_object = (end + 0xF) & ~UINT64_C(0xF);
+    return 0;
+}
+
+int lwk_guest_kernel_alloc_paged(size_t size, size_t alignment, const char* name,
+                                 LWK_GUEST_OBJECT* out) {
+    if (!size || size > SIZE_MAX - (LWK_PAGE_SIZE - 1)) return -1;
+    size_t rounded = (size + LWK_PAGE_SIZE - 1) & ~(size_t)(LWK_PAGE_SIZE - 1);
+    if (lwk_guest_kernel_alloc(rounded, alignment, name, out) != 0) return -1;
+    for (size_t offset = 0; offset < rounded; offset += LWK_PAGE_SIZE) {
+        LWK_PAGE_INFO page = {
+            out->guest_va + offset,
+            (out->guest_va + offset) & ~(uint64_t)(LWK_PAGE_SIZE - 1),
+            LWK_PAGE_PRESENT | LWK_PAGE_WRITE,
+            LWK_PAGE_MODELED,
+            (uint8_t*)out->host_ptr + offset
+        };
+        if (lwk_page_provider_register(&page) != 0) {
+            lwk_page_provider_unregister_range(out->guest_va, rounded);
+            lwk_driver_entry_free_object(out);
+            return -1;
+        }
+    }
     return 0;
 }
 

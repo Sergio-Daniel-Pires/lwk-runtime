@@ -1,4 +1,5 @@
 #include "nt/thread_environment.h"
+#include "nt/page_provider.h"
 #include <string.h>
 
 typedef struct _LWK_THREAD_ENV {
@@ -19,30 +20,22 @@ void lwk_bind_thread_context(const LWK_THREAD_CONTEXT* context) {
 }
 
 void lwk_bind_driver_entry_thread_profile(uint8_t irql, int previous_mode_valid,
-                                          KPROCESSOR_MODE previous_mode,
-                                          uint64_t gs18, uint64_t gs28,
-                                          uint64_t gs30, uint64_t gs60,
-                                          uint64_t gs188) {
+                                           KPROCESSOR_MODE previous_mode,
+                                           uint64_t gs_base) {
     LWK_THREAD_CONTEXT* ctx = &g_thread_env.context;
     ctx->irql = irql;
     ctx->previous_mode_valid = previous_mode_valid;
     ctx->previous_mode = previous_mode;
-    ctx->gs18 = gs18;
-    ctx->gs28 = gs28;
-    ctx->gs30 = gs30;
-    ctx->gs60 = gs60;
-    ctx->gs188 = gs188;
+    ctx->gs_base = gs_base;
 }
 
 uint64_t lwk_current_gs_field(unsigned offset) {
-    switch (offset) {
-        case 0x18: return g_thread_env.context.gs18;
-        case 0x28: return g_thread_env.context.gs28;
-        case 0x30: return g_thread_env.context.gs30;
-        case 0x60: return g_thread_env.context.gs60;
-        case 0x188: return g_thread_env.context.gs188;
-        default: return 0;
-    }
+    uint64_t value = 0;
+    if (!g_thread_env.context.gs_base ||
+        !NT_SUCCESS(lwk_page_provider_read(g_thread_env.context.gs_base + offset,
+                                           &value, sizeof(value))))
+        return 0;
+    return value;
 }
 
 void lwk_set_current_irql(uint8_t irql) {

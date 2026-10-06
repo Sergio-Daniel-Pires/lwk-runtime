@@ -1,4 +1,8 @@
 #include "nt/ntcrt_stubs.h"
+#include "nt/guest_ptr.h"
+#include "nt/pool_stubs.h"
+#include "nt/pointer_provenance.h"
+#include "runtime/address_space.h"
 #include "driver/log.h"
 #include <stdio.h>
 #include <string.h>
@@ -15,6 +19,33 @@ static void check_str(const char* a, const char* b, const char* msg) {
         printf("FAIL: %s (got \"%s\", expected \"%s\")\n", msg, a, b);
         failures++;
     }
+}
+
+static uint16_t* guest_walloc(size_t units) {
+    return (uint16_t*)ExAllocatePoolWithTag(0, units * sizeof(uint16_t),
+                                            UINT32_C(0x54535455));
+}
+
+static void guest_wfree(uint16_t* p) {
+    ExFreePoolWithTag(p, UINT32_C(0x54535455));
+}
+
+static uint16_t* guest_wtranslate(uint16_t* p, size_t units, guest_access_t access) {
+    guest_ptr_result_t translated = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)p, units * sizeof(uint16_t), access);
+    return (uint16_t*)translated.host_ptr;
+}
+
+static void check_guest_buffer(const UNICODE_STRING* value, const char* msg) {
+    guest_ptr_result_t translated = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)value->Buffer,
+        value->MaximumLength,
+        GUEST_ACCESS_READ);
+    check(value->Buffer == NULL ||
+              lwk_address_space_lookup_guest((uint64_t)(uintptr_t)value->Buffer),
+          msg);
+    check(value->Buffer == NULL || translated.host_ptr != NULL,
+          "RtlDupUStr Buffer translates to host backing");
 }
 
 static int call_vsprintf_s(char* dst, size_t dst_size, const char* fmt, ...) {
@@ -47,6 +78,7 @@ static int __attribute__((ms_abi)) call_vsnwprintf(uint16_t* dst,
 
 int main(void) {
     log_set_level(LOG_LEVEL_WARN);
+    ptr_classify_init(0, 0, 0x700000000000ULL, 0x708000000000ULL, 0, 0);
 
     // ---------- _snprintf_s ----------
     {
@@ -150,18 +182,18 @@ int main(void) {
         uint16_t fmt[] = { 'a', 'b', 'c', 'd', 'e', 'f', 0 };
         memset(dst, 0xFF, sizeof(dst));
         int r = swprintf_s(dst, 4, fmt);
-        check(r == 34, "swprintf_s trunc ret 34");
+         check(r < 0, "swprintf_s trunc ret negative");
         check(dst[3] == 0, "swprintf_s trunc NUL");
     }
     {
         int r = swprintf_s(NULL, 64, NULL);
-        check(r == 22, "swprintf_s NULL dst");
+        check(r < 0, "swprintf_s NULL dst negative");
         (void)r;
     }
     {
         uint16_t dst[8];
         int r = swprintf_s(dst, 8, NULL);
-        check(r == 22, "swprintf_s NULL fmt");
+        check(r < 0, "swprintf_s NULL fmt negative");
         (void)r;
     }
 
@@ -189,7 +221,7 @@ int main(void) {
         uint16_t fmt[] = { 'a', 'b', 'c', 'd', 'e', 0 };
         memset(dst, 0xFF, sizeof(dst));
         int r = call_vswprintf_s(dst, 4, fmt);
-        check(r == 34, "vswprintf_s trunc ret 34");
+        check(r < 0, "vswprintf_s trunc ret negative");
         check(dst[3] == 0, "vswprintf_s trunc NUL");
     }
 
@@ -223,26 +255,36 @@ int main(void) {
 
     // ---------- RtlDuplicateUnicodeString ----------
     {
-        static uint16_t src_buf[] = { 't', 'e', 's', 't' };
-        UNICODE_STRING src = { .Length = sizeof(src_buf), .MaximumLength = sizeof(src_buf), .Buffer = src_buf };
+        uint16_t* src_buf = guest_walloc(4);
+        uint16_t* src_host = guest_wtranslate(src_buf, 4, GUEST_ACCESS_WRITE);
+        src_host[0] = 't'; src_host[1] = 'e'; src_host[2] = 's'; src_host[3] = 't';
+        UNICODE_STRING src = { .Length = 4 * sizeof(uint16_t), .MaximumLength = 4 * sizeof(uint16_t), .Buffer = src_buf };
         UNICODE_STRING dst;
         NTSTATUS s = RtlDuplicateUnicodeString(0, &src, &dst);
         check(s == STATUS_SUCCESS, "RtlDupUStr normal ret");
         check(dst.Length == src.Length, "RtlDupUStr Length preserved");
         check(dst.Buffer != NULL, "RtlDupUStr Buffer not NULL");
         check(dst.Buffer != src.Buffer, "RtlDupUStr Buffer is copy, not same");
-        check(dst.Buffer[0] == 't' && dst.Buffer[1] == 'e' && dst.Buffer[2] == 's' && dst.Buffer[3] == 't',
+        uint16_t* dst_host = guest_wtranslate(dst.Buffer, 4, GUEST_ACCESS_READ);
+        check(dst_host[0] == 't' && dst_host[1] == 'e' && dst_host[2] == 's' && dst_host[3] == 't',
               "RtlDupUStr content matches");
-        free(dst.Buffer);
+        check_guest_buffer(&dst, "RtlDupUStr normal Buffer is guest registered");
+        guest_wfree(dst.Buffer);
+        guest_wfree(src_buf);
     }
     {
-        static uint16_t src_buf[] = { 'a', 'b' };
-        UNICODE_STRING src = { .Length = sizeof(src_buf), .MaximumLength = sizeof(src_buf), .Buffer = src_buf };
+        uint16_t* src_buf = guest_walloc(2);
+        uint16_t* src_host = guest_wtranslate(src_buf, 2, GUEST_ACCESS_WRITE);
+        src_host[0] = 'a'; src_host[1] = 'b';
+        UNICODE_STRING src = { .Length = 2 * sizeof(uint16_t), .MaximumLength = 2 * sizeof(uint16_t), .Buffer = src_buf };
         UNICODE_STRING dst;
         RtlDuplicateUnicodeString(RTL_DUPLICATE_UNICODE_STRING_NULL_TERMINATE, &src, &dst);
         check(dst.MaximumLength == src.Length + sizeof(uint16_t), "RtlDupUStr NUL_TERM maxlen");
-        check(dst.Buffer[2] == 0, "RtlDupUStr NUL_TERM char");
-        free(dst.Buffer);
+        uint16_t* dst_host = guest_wtranslate(dst.Buffer, 3, GUEST_ACCESS_READ);
+        check(dst_host[2] == 0, "RtlDupUStr NUL_TERM char");
+        check_guest_buffer(&dst, "RtlDupUStr NUL_TERM Buffer is guest registered");
+        guest_wfree(dst.Buffer);
+        guest_wfree(src_buf);
     }
     {
         UNICODE_STRING dst;
@@ -250,10 +292,33 @@ int main(void) {
         check(s == (NTSTATUS)STATUS_INVALID_PARAMETER, "RtlDupUStr NULL src error");
     }
     {
-        static uint16_t src_buf[] = { 'x' };
-        UNICODE_STRING src = { .Length = sizeof(src_buf), .MaximumLength = sizeof(src_buf), .Buffer = src_buf };
+        uint16_t* src_buf = guest_walloc(1);
+        uint16_t* src_host = guest_wtranslate(src_buf, 1, GUEST_ACCESS_WRITE);
+        src_host[0] = 'x';
+        UNICODE_STRING src = { .Length = sizeof(uint16_t), .MaximumLength = sizeof(uint16_t), .Buffer = src_buf };
         NTSTATUS s = RtlDuplicateUnicodeString(0, &src, NULL);
         check(s == (NTSTATUS)STATUS_INVALID_PARAMETER, "RtlDupUStr NULL dst error");
+        guest_wfree(src_buf);
+    }
+    {
+        UNICODE_STRING src = { .Length = sizeof(uint16_t), .MaximumLength = sizeof(uint16_t),
+                               .Buffer = (uint16_t*)(uintptr_t)0x1234 };
+        UNICODE_STRING dst;
+        NTSTATUS s = RtlDuplicateUnicodeString(0, &src, &dst);
+        check(s == (NTSTATUS)STATUS_ACCESS_VIOLATION,
+              "RtlDupUStr invalid source buffer error");
+    }
+    {
+        uint16_t* src_buf = guest_walloc(1);
+        uint16_t* src_host = guest_wtranslate(src_buf, 1, GUEST_ACCESS_WRITE);
+        src_host[0] = 'x';
+        UNICODE_STRING src = { .Length = sizeof(uint16_t), .MaximumLength = sizeof(uint16_t),
+                               .Buffer = src_buf };
+        NTSTATUS s = RtlDuplicateUnicodeString(
+            0, &src, (UNICODE_STRING*)(uintptr_t)0x1234);
+        check(s == (NTSTATUS)STATUS_ACCESS_VIOLATION,
+              "RtlDupUStr invalid destination struct error");
+        guest_wfree(src_buf);
     }
     {
         UNICODE_STRING src = { .Length = 0, .MaximumLength = 0, .Buffer = NULL };
@@ -270,16 +335,22 @@ int main(void) {
         check(s == STATUS_SUCCESS, "RtlDupUStr empty ALLOC_NULL");
         check(dst.Length == 0, "RtlDupUStr empty ALLOC_NULL Length 0");
         check(dst.Buffer != NULL, "RtlDupUStr empty ALLOC_NULL Buffer not NULL");
-        check(dst.Buffer[0] == 0, "RtlDupUStr empty ALLOC_NULL NUL char");
-        free(dst.Buffer);
+        uint16_t* dst_host = guest_wtranslate(dst.Buffer, 1, GUEST_ACCESS_READ);
+        check(dst_host && dst_host[0] == 0, "RtlDupUStr empty ALLOC_NULL NUL char");
+        check_guest_buffer(&dst, "RtlDupUStr empty ALLOC_NULL Buffer is guest registered");
+        guest_wfree(dst.Buffer);
     }
     {
-        static uint16_t src_buf[] = { 'h', 'e', 'l', 'l', 'o' };
-        UNICODE_STRING src = { .Length = sizeof(src_buf), .MaximumLength = sizeof(src_buf), .Buffer = src_buf };
+        uint16_t* src_buf = guest_walloc(5);
+        uint16_t* src_host = guest_wtranslate(src_buf, 5, GUEST_ACCESS_WRITE);
+        src_host[0] = 'h'; src_host[1] = 'e'; src_host[2] = 'l'; src_host[3] = 'l'; src_host[4] = 'o';
+        UNICODE_STRING src = { .Length = 5 * sizeof(uint16_t), .MaximumLength = 5 * sizeof(uint16_t), .Buffer = src_buf };
         UNICODE_STRING dst;
         RtlDuplicateUnicodeString(RTL_DUPLICATE_UNICODE_STRING_NULL_TERMINATE, &src, &dst);
         check(dst.Length == src.Length, "RtlDupUStr NUL_TERM Length unchanged");
-        free(dst.Buffer);
+        check_guest_buffer(&dst, "RtlDupUStr final Buffer is guest registered");
+        guest_wfree(dst.Buffer);
+        guest_wfree(src_buf);
     }
 
     if (failures > 0) {

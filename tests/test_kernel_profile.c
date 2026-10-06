@@ -41,6 +41,13 @@ int main(void) {
     assert(profile.driver_object_flags_valid && profile.driver_object_flags == 2);
     assert(profile.driver_object_flags_source == LWK_ORACLE_NTLOADDRIVER);
     assert(profile.entry_tf_valid && profile.entry_tf == 0);
+    LWK_PHYSICAL_RUN run = {0x100, 0x1000, 0, 0};
+    assert(lwk_kernel_profile_set_physical_memory(&run, 1) == 0);
+    assert(lwk_kernel_profile_set_mm_physical_memory_block_rva(0x1234) == 0);
+    lwk_kernel_profile_get(&profile);
+    assert(profile.physical_memory_valid && profile.physical_run_count == 1);
+    assert(profile.mm_physical_memory_block_rva_valid &&
+           profile.mm_physical_memory_block_rva == 0x1234);
 
     memset(page, 0, sizeof(page));
     lwk_page_provider_reset();

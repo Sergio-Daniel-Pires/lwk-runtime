@@ -15,16 +15,7 @@
 static void lwk_context_thread_start(void* unused) { (void)unused; }
 
 static int lwk_context_alloc_range(LWK_GUEST_OBJECT* object, size_t size, const char* name) {
-    if (lwk_guest_kernel_alloc(size, LWK_PAGE_SIZE, name, object) != 0)
-        return -1;
-    for (size_t offset = 0; offset < size; offset += LWK_PAGE_SIZE) {
-        LWK_PAGE_INFO page = { object->guest_va + offset,
-            (object->guest_va + offset) / LWK_PAGE_SIZE * LWK_PAGE_SIZE,
-            LWK_PAGE_PRESENT | LWK_PAGE_WRITE, LWK_PAGE_MODELED,
-            (uint8_t*)object->host_ptr + offset };
-        if (lwk_page_provider_register(&page) != 0) return -1;
-    }
-    return 0;
+    return lwk_guest_kernel_alloc_paged(size, LWK_PAGE_SIZE, name, object);
 }
 
 static int lwk_context_alloc(LWK_GUEST_OBJECT* object, const char* name) {
@@ -69,6 +60,8 @@ int lwk_kernel_execution_context_build(const LWK_KERNEL_PROFILE* profile,
     context->return_pc_guest_va = profile->cpu.rip;
     LWK_MODULE kernel;
     if (lwk_guest_module_find("ntoskrnl.exe", &kernel) != 0) {
+        if (profile->load_mode == LWK_LOAD_MODE_BOOT)
+            return -1;
         if (lwk_guest_module_register("ntoskrnl.exe",
                 UINT64_C(0xFFFF800000000000), UINT64_C(0x2000000)) != 0 ||
             lwk_guest_module_find("ntoskrnl.exe", &kernel) != 0)
@@ -88,16 +81,15 @@ NTSTATUS lwk_kernel_execution_context_materialize(LWK_KERNEL_EXECUTION_CONTEXT* 
     if (c->materialized) return lwk_kernel_execution_context_validate(c);
     if (!c->return_pc_guest_va || !c->cr3 || c->rsp < c->stack_low || c->rsp >= c->stack_high)
         return STATUS_INVALID_PARAMETER;
-    if (lwk_context_alloc(&c->kpcr_object, "KernelExecutionContext.KPCR") != 0 ||
-        lwk_context_alloc(&c->kprcb_object, "KernelExecutionContext.KPRCB") != 0 ||
+    if (lwk_processor_state_create(&c->processor) != 0 ||
         lwk_context_alloc(&c->kthread_object, "KernelExecutionContext.KTHREAD") != 0 ||
         lwk_context_alloc(&c->ethread_object, "KernelExecutionContext.ETHREAD") != 0 ||
         lwk_context_alloc(&c->eprocess_object, "KernelExecutionContext.EPROCESS") != 0 ||
         lwk_context_alloc_range(&c->stack_object, LWK_CONTEXT_STACK_SIZE,
                          "KernelExecutionContext.Stack") != 0)
         return STATUS_INSUFFICIENT_RESOURCES;
-    c->kpcr_guest_va = c->kpcr_object.guest_va;
-    c->kprcb_guest_va = c->kprcb_object.guest_va;
+    c->kpcr_guest_va = c->processor.region.kpcr_guest;
+    c->kprcb_guest_va = c->processor.region.kprcb_guest;
     c->kthread_guest_va = c->kthread_object.guest_va;
     c->ethread_guest_va = c->ethread_object.guest_va;
     c->eprocess_guest_va = c->eprocess_object.guest_va;
@@ -105,8 +97,10 @@ NTSTATUS lwk_kernel_execution_context_materialize(LWK_KERNEL_EXECUTION_CONTEXT* 
     c->stack_low = c->stack_object.guest_va;
     c->stack_high = c->stack_low + c->stack_object.size;
     c->rsp = c->stack_high - 0x80;
-    lwk_context_write64(&c->kpcr_object, LWK_CONTEXT_KPCR_PRCB_OFFSET, c->kprcb_guest_va);
-    lwk_context_write64(&c->kprcb_object, LWK_CONTEXT_KPRCB_CURRENT_THREAD_OFFSET, c->kthread_guest_va);
+    if (!NT_SUCCESS(lwk_processor_state_materialize(&c->processor)) ||
+        !NT_SUCCESS(lwk_processor_state_bind_current_thread(&c->processor,
+                                                             c->kthread_guest_va)))
+        return STATUS_INSUFFICIENT_RESOURCES;
     lwk_context_write64(&c->kthread_object, LWK_CONTEXT_KTHREAD_PROCESS_OFFSET, c->eprocess_guest_va);
     lwk_context_write64(&c->ethread_object, LWK_CONTEXT_ETHREAD_KTHREAD_OFFSET, c->kthread_guest_va);
     lwk_context_write64(&c->eprocess_object,
@@ -121,7 +115,8 @@ NTSTATUS lwk_kernel_execution_context_validate(const LWK_KERNEL_EXECUTION_CONTEX
     if (!c || !c->materialized || c->mode > LWK_LOAD_MODE_REPLAY || !c->cr3 ||
         c->gsbase != c->kpcr_guest_va || c->rsp < c->stack_low || c->rsp >= c->stack_high ||
         !c->return_pc_guest_va || c->previous_mode != KernelMode ||
-        !c->previous_mode_valid || c->irql != PASSIVE_LEVEL ||
+         !c->previous_mode_valid || c->irql != PASSIVE_LEVEL ||
+         !NT_SUCCESS(lwk_processor_state_validate(&c->processor)) ||
         lwk_guest_module_find_base(c->return_pc_guest_va) == 0)
         return STATUS_UNSUCCESSFUL;
     return STATUS_SUCCESS;
@@ -139,7 +134,7 @@ NTSTATUS lwk_kernel_execution_context_activate(LWK_KERNEL_EXECUTION_CONTEXT* c) 
     thread.irql = c->irql; thread.previous_mode_valid = c->previous_mode_valid;
     thread.previous_mode = (KPROCESSOR_MODE)c->previous_mode; thread.system_thread = c->system_thread;
     thread.guest_kthread_va = c->kthread_guest_va; thread.guest_process_va = c->eprocess_guest_va;
-    thread.gs18 = c->kpcr_guest_va; thread.gs188 = c->kthread_guest_va;
+    thread.gs_base = c->gsbase;
     lwk_bind_thread_context(&thread);
     lwk_process_registry_add_thread(&(LWK_THREAD_RECORD){
         c->ethread_guest_va, c->kthread_guest_va, c->thread_id, c->process_id,

@@ -4,6 +4,7 @@
 #include "runtime/address_space.h"
 #include "nt/trace_ring.h"
 #include "nt/runtime_crt_isolated.h"
+#include "nt/pool_stubs.h"
 #include "driver/log.h"
 #include <string.h>
 #include <stdlib.h>
@@ -432,6 +433,7 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
             case 's': {
                 const WCHAR16* s = __builtin_va_arg(args, const WCHAR16*);
                 const WCHAR16* null_text = (const WCHAR16*)(uintptr_t)L"(null)";
+                const WCHAR16* host_s = s;
                 g_s_track_count++;  // track which %s this is
                 if (!s) s = null_text;
 
@@ -491,16 +493,18 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
                             }
                             break;
                         }
+                        if (gr.host_ptr) host_s = (const WCHAR16*)gr.host_ptr;
                     }
                 }
-                while (*s) {
+                while (*host_s) {
                     if (pos + 1 >= sizeOfBuffer) { buffer[sizeOfBuffer - 1] = 0; return -1; }
-                    buffer[pos++] = *s++; buffer[pos] = 0;
+                    buffer[pos++] = *host_s++; buffer[pos] = 0;
                 }
                 break;
             }
             case 'S': {
                 const char* s = __builtin_va_arg(args, const char*);
+                const char* host_s = s;
                 {
                     uintptr_t sp = (uintptr_t)s;
                     if (sp > 0x10000) {
@@ -520,14 +524,23 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
                             if (w16_put_ascii(buffer, sizeOfBuffer, &pos, bad) != 0) return -1;
                             break;
                         }
+                        if (gr.host_ptr) host_s = (const char*)gr.host_ptr;
                     }
                 }
-                if (w16_put_ascii(buffer, sizeOfBuffer, &pos, s) != 0) return -1;
+                if (w16_put_ascii(buffer, sizeOfBuffer, &pos, host_s) != 0) return -1;
                 break;
             }
             case 'c':
                 if (w16_putc(buffer, sizeOfBuffer, &pos, (char)__builtin_va_arg(args, int)) != 0) return -1;
                 break;
+            case 'p': {
+                uint64_t value = (uint64_t)(uintptr_t)__builtin_va_arg(args, void*);
+                if (w16_put_ascii(buffer, sizeOfBuffer, &pos, "0x") != 0 ||
+                    w16_put_uint(buffer, sizeOfBuffer, &pos, value, 16,
+                                 width, zero_pad, 0) != 0)
+                    return -1;
+                break;
+            }
             default:
                 buffer[0] = 0;
                 return -1;
@@ -540,15 +553,17 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
 #ifndef _WIN32
 __attribute__((ms_abi))
 int vswprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ms_va_list args) {
-    if (!buffer || sizeOfBuffer == 0) return 22;
-    if (!format) return 22;
+    if (!buffer || sizeOfBuffer == 0 || !format) {
+        if (buffer && sizeOfBuffer) buffer[0] = 0;
+        return -1;
+    }
     TRACE_STUB_ENTER(STUB_VSWPRINTF_S, buffer, format);
 
     char fmt_preview[256];
     w16_format_preview(format, fmt_preview, sizeof(fmt_preview));
 
     int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, args);
-    if (ret < 0) ret = 34;
+    if (ret < 0 && buffer && sizeOfBuffer) buffer[0] = 0;
     TRACE_STUB_EXIT(STUB_VSWPRINTF_S, ret);
     return ret;
 }
@@ -557,8 +572,10 @@ int vswprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, m
 #ifndef _WIN32
 __attribute__((ms_abi))
 int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ...) {
-    if (!buffer || sizeOfBuffer == 0) return 22;
-    if (!format) return 22;
+    if (!buffer || sizeOfBuffer == 0 || !format) {
+        if (buffer && sizeOfBuffer) buffer[0] = 0;
+        return -1;
+    }
     TRACE_STUB_ENTER(STUB_SWPRINTF_S, buffer, format);
 
     char fmt_preview[256];
@@ -577,7 +594,7 @@ int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ..
     int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, args);
     __builtin_ms_va_end(args);
 
-    if (ret < 0) ret = 34;
+    if (ret < 0 && buffer && sizeOfBuffer) buffer[0] = 0;
 
     // Dump driver log messages (behind env var for debugging)
     if (getenv("LWK_DUMP_SWPRINTF") && ret > 0 && buffer) {
@@ -653,6 +670,9 @@ int _vsnwprintf(uint16_t* buffer, size_t count, const uint16_t* format, ms_va_li
         uintptr_t first_arg = *(uintptr_t*)args;
         if (first_arg == 0xC0000365ULL || first_arg == 0xC0000365) {
             void* caller2 = __builtin_return_address(0);
+            if (getenv("LWK_WATCH_C365"))
+                fprintf(stderr, "[C0000365_TRACE] _vsnwprintf fmt='%s' first_arg=0x%lx buf=%p count=%zu caller=%p\n",
+                          fmt_preview, (unsigned long)first_arg, (void*)buffer, count, caller2);
             if (getenv("LWK_DIAG") || log_dev_enabled())
                 LOG_ERROR("[C0000365_TRACE] _vsnwprintf fmt='%s' first_arg=0x%lx buf=%p count=%zu caller=%p",
                           fmt_preview, (unsigned long)first_arg, (void*)buffer, count, caller2);
@@ -681,46 +701,87 @@ NTSTATUS RtlDuplicateUnicodeString(
     const UNICODE_STRING* SourceString,
     UNICODE_STRING* DestinationString
 ) {
+    uint64_t source_guest = (uint64_t)(uintptr_t)SourceString;
+    uint64_t destination_guest = (uint64_t)(uintptr_t)DestinationString;
+    guest_ptr_result_t source_translation = runtime_guest_to_host(
+        source_guest, sizeof(UNICODE_STRING), GUEST_ACCESS_STRUCT);
+    guest_ptr_result_t destination_translation = runtime_guest_to_host(
+        destination_guest, sizeof(UNICODE_STRING), GUEST_ACCESS_WRITE);
+
     if (!SourceString || !DestinationString) {
         return STATUS_INVALID_PARAMETER;
     }
+    if (!source_translation.host_ptr || !destination_translation.host_ptr) {
+        return STATUS_ACCESS_VIOLATION;
+    }
 
-    memset(DestinationString, 0, sizeof(*DestinationString));
+    const UNICODE_STRING* source =
+        (const UNICODE_STRING*)source_translation.host_ptr;
+    UNICODE_STRING* destination =
+        (UNICODE_STRING*)destination_translation.host_ptr;
 
-    if (SourceString->Length == 0) {
+    memset(destination, 0, sizeof(*destination));
+
+    if ((source->Length & 1u) != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (source->Length == 0) {
         if (Flags & RTL_DUPLICATE_UNICODE_STRING_ALLOCATE_NULL_STRING) {
-            DestinationString->Buffer = (uint16_t*)malloc(sizeof(uint16_t));
-            if (!DestinationString->Buffer) {
+            uint16_t* guest_buffer = (uint16_t*)ExAllocatePoolWithTag(
+                0, sizeof(uint16_t), UINT32_C(0x72746C52));
+            if (!guest_buffer) {
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
-            DestinationString->Buffer[0] = 0;
-            DestinationString->MaximumLength = sizeof(uint16_t);
+            guest_ptr_result_t buffer_translation = runtime_guest_to_host(
+                (uint64_t)(uintptr_t)guest_buffer, sizeof(uint16_t),
+                GUEST_ACCESS_WRITE);
+            if (!buffer_translation.host_ptr) {
+                ExFreePoolWithTag(guest_buffer, UINT32_C(0x72746C52));
+                return STATUS_ACCESS_VIOLATION;
+            }
+            *(uint16_t*)buffer_translation.host_ptr = 0;
+            destination->Buffer = guest_buffer;
+            destination->MaximumLength = sizeof(uint16_t);
         }
-        DestinationString->Length = 0;
+        destination->Length = 0;
         return STATUS_SUCCESS;
     }
 
-    USHORT byteLength = SourceString->Length;
+    USHORT byteLength = source->Length;
     USHORT copyLength = byteLength;
 
     if (Flags & RTL_DUPLICATE_UNICODE_STRING_NULL_TERMINATE) {
         copyLength += sizeof(uint16_t);
     }
 
-    uint16_t* buf = (uint16_t*)malloc(copyLength);
-    if (!buf) {
+    uint16_t* guest_buffer = (uint16_t*)ExAllocatePoolWithTag(
+        0, copyLength, UINT32_C(0x72746C52));
+    if (!guest_buffer) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    memcpy(buf, SourceString->Buffer, byteLength);
-
-    if (Flags & RTL_DUPLICATE_UNICODE_STRING_NULL_TERMINATE) {
-        buf[byteLength / sizeof(uint16_t)] = 0;
+    guest_ptr_result_t source_buffer_translation = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)source->Buffer, byteLength, GUEST_ACCESS_READ);
+    guest_ptr_result_t destination_buffer_translation = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)guest_buffer, copyLength, GUEST_ACCESS_WRITE);
+    if (!source_buffer_translation.host_ptr ||
+        !destination_buffer_translation.host_ptr) {
+        ExFreePoolWithTag(guest_buffer, UINT32_C(0x72746C52));
+        return STATUS_ACCESS_VIOLATION;
     }
 
-    DestinationString->Length = byteLength;
-    DestinationString->MaximumLength = copyLength;
-    DestinationString->Buffer = buf;
+    memcpy(destination_buffer_translation.host_ptr,
+           source_buffer_translation.host_ptr, byteLength);
+
+    if (Flags & RTL_DUPLICATE_UNICODE_STRING_NULL_TERMINATE) {
+        ((uint16_t*)destination_buffer_translation.host_ptr)[
+            byteLength / sizeof(uint16_t)] = 0;
+    }
+
+    destination->Length = byteLength;
+    destination->MaximumLength = copyLength;
+    destination->Buffer = guest_buffer;
 
     return STATUS_SUCCESS;
 }

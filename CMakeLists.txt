@@ -240,8 +240,23 @@ target_link_libraries(test_kernel_environment runtime m)
 add_executable(test_kernel_profile tests/test_kernel_profile.c)
 target_link_libraries(test_kernel_profile runtime m)
 
+add_executable(test_physical_memory tests/test_physical_memory.c)
+target_link_libraries(test_physical_memory runtime m)
+add_test(NAME physical_memory COMMAND test_physical_memory)
+
+add_executable(test_kernel_boot_state tests/test_kernel_boot_state.c)
+target_link_libraries(test_kernel_boot_state runtime m)
+add_test(NAME kernel_boot_state COMMAND test_kernel_boot_state)
+
 add_executable(test_kernel_execution_context tests/test_kernel_execution_context.c)
 target_link_libraries(test_kernel_execution_context runtime m)
+add_executable(test_processor_control_region tests/test_processor_control_region.c)
+target_link_libraries(test_processor_control_region runtime m)
+add_test(NAME processor_control_region COMMAND test_processor_control_region)
+
+add_executable(test_module_runtime tests/test_module_runtime.c)
+target_link_libraries(test_module_runtime runtime m)
+add_test(NAME module_runtime COMMAND test_module_runtime)
 
 add_executable(test_environment_foundations tests/test_environment_foundations.c)
 target_link_libraries(test_environment_foundations runtime m)

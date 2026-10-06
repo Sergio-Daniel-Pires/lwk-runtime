@@ -1,7 +1,9 @@
 #include "nt/page_provider.h"
 #include <string.h>
 
-#define LWK_MAX_PAGES 4096
+/* The cached ntoskrnl image alone can exceed 4,096 pages. Image-backed module
+ * runtime pages must coexist with kernel objects and the target image. */
+#define LWK_MAX_PAGES 32768
 static LWK_PAGE_INFO g_pages[LWK_MAX_PAGES];
 static size_t g_page_count;
 
@@ -19,6 +21,47 @@ int lwk_page_provider_register(const LWK_PAGE_INFO* page) {
         if (g_pages[i].guest_page == page->guest_page) return -1;
     g_pages[g_page_count++] = *page;
     return 0;
+}
+
+int lwk_page_provider_replace(const LWK_PAGE_INFO* page) {
+    if (!page || !page->host_page || (page->guest_page % LWK_PAGE_SIZE) ||
+        (page->physical_page % LWK_PAGE_SIZE) ||
+        !(page->permissions & LWK_PAGE_PRESENT))
+        return -1;
+    for (size_t i = 0; i < g_page_count; ++i) {
+        if (g_pages[i].guest_page == page->guest_page) {
+            g_pages[i] = *page;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+int lwk_page_provider_promote(uint64_t guest_page, uint32_t permissions,
+                              LWK_PAGE_SOURCE source) {
+    LWK_PAGE_INFO page;
+    if ((guest_page % LWK_PAGE_SIZE) ||
+        (source != LWK_PAGE_MODULE_RUNTIME) ||
+        lwk_page_provider_lookup(guest_page, &page) != 0 ||
+        page.source != LWK_PAGE_IMAGE)
+        return -1;
+    page.permissions |= LWK_PAGE_PRESENT | permissions;
+    page.source = source;
+    return lwk_page_provider_replace(&page);
+}
+
+void lwk_page_provider_unregister_range(uint64_t guest_base, size_t size) {
+    uint64_t end = guest_base + size;
+    if (end < guest_base) return;
+    size_t old_count = g_page_count;
+    size_t write = 0;
+    for (size_t i = 0; i < old_count; ++i) {
+        uint64_t page_end = g_pages[i].guest_page + LWK_PAGE_SIZE;
+        if (g_pages[i].guest_page >= guest_base && page_end <= end) continue;
+        g_pages[write++] = g_pages[i];
+    }
+    memset(&g_pages[write], 0, (old_count - write) * sizeof(g_pages[0]));
+    g_page_count = write;
 }
 
 int lwk_page_provider_lookup(uint64_t guest_va, LWK_PAGE_INFO* out) {

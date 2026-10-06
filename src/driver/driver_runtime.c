@@ -90,8 +90,7 @@ static DWORD WINAPI driverentry_thread_start(LPVOID param) {
     if (a->ExecutionContext)
         lwk_kernel_execution_context_activate(a->ExecutionContext);
     else
-        lwk_bind_driver_entry_thread_profile(PASSIVE_LEVEL, 0, KernelMode,
-                                             0, 0, 0, 0, 0);
+        lwk_bind_driver_entry_thread_profile(PASSIVE_LEVEL, 0, KernelMode, 0);
     lwk_current_thread_context()->system_thread = 1;
 
     if (getenv("LWK_WINDOWS_ENTRY_PROFILE")) {
@@ -236,29 +235,35 @@ static NTSTATUS native_driver_entry_call(DRIVER_RUNTIME* runtime,
 }
 #endif
 
-NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
+static NTSTATUS driver_runtime_load_internal(
+    DRIVER_RUNTIME* Runtime, const char* DriverPath,
+    const LWK_KERNEL_RUNTIME* Kernel) {
     if (!Runtime || !DriverPath) {
         return STATUS_INVALID_PARAMETER;
     }
 
     memset(Runtime, 0, sizeof(*Runtime));
-    lwk_kernel_profile_reset();
-    const char* load_mode = getenv("LWK_LOAD_MODE");
-    if (load_mode && strcmp(load_mode, "ntloaddriver") == 0) {
-        lwk_kernel_profile_set_load_context(LWK_LOAD_MODE_NTLOADDRIVER,
-                                            LWK_ORACLE_NTLOADDRIVER,
-                                            "ntloaddriver");
-    } else if (load_mode && strcmp(load_mode, "boot") == 0) {
-        lwk_kernel_profile_set_load_context(LWK_LOAD_MODE_BOOT,
-                                            LWK_ORACLE_BOOT, "boot");
-    } else if (load_mode && strcmp(load_mode, "replay") == 0) {
-        lwk_kernel_profile_set_load_context(LWK_LOAD_MODE_REPLAY,
-                                            LWK_ORACLE_MODELED, "replay");
+    if (Kernel) {
+        Runtime->KernelProfile = Kernel->profile;
     } else {
-        lwk_kernel_profile_set_load_context(LWK_LOAD_MODE_ANALYSIS,
-                                            LWK_ORACLE_MODELED, "analysis");
+        lwk_kernel_profile_reset();
+        const char* load_mode = getenv("LWK_LOAD_MODE");
+        if (load_mode && strcmp(load_mode, "ntloaddriver") == 0) {
+            lwk_kernel_profile_set_load_context(LWK_LOAD_MODE_NTLOADDRIVER,
+                                                LWK_ORACLE_NTLOADDRIVER,
+                                                "ntloaddriver");
+        } else if (load_mode && strcmp(load_mode, "boot") == 0) {
+            lwk_kernel_profile_set_load_context(LWK_LOAD_MODE_BOOT,
+                                                LWK_ORACLE_BOOT, "boot");
+        } else if (load_mode && strcmp(load_mode, "replay") == 0) {
+            lwk_kernel_profile_set_load_context(LWK_LOAD_MODE_REPLAY,
+                                                LWK_ORACLE_MODELED, "replay");
+        } else {
+            lwk_kernel_profile_set_load_context(LWK_LOAD_MODE_ANALYSIS,
+                                                LWK_ORACLE_MODELED, "analysis");
+        }
+        lwk_kernel_profile_get(&Runtime->KernelProfile);
     }
-    lwk_kernel_profile_get(&Runtime->KernelProfile);
     lwk_driver_entry_stack_context_init(&Runtime->EntryStackContext);
     Runtime->EntryCpuContext.rflags_valid = 0;
 
@@ -512,8 +517,7 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
     if (execution_context && atoi(execution_context) != 0)
         lwk_kernel_execution_context_activate(&Runtime->KernelExecutionContext);
     else
-        lwk_bind_driver_entry_thread_profile(PASSIVE_LEVEL, 0, KernelMode,
-                                             0, 0, 0, 0, 0);
+        lwk_bind_driver_entry_thread_profile(PASSIVE_LEVEL, 0, KernelMode, 0);
     lwk_current_thread_context()->system_thread = 1;
     const char* native_entry = getenv("LWK_NATIVE_ENTRY");
     int use_native_entry = native_entry && atoi(native_entry) != 0;
@@ -560,6 +564,20 @@ NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
               driver_host->MajorFunction[IRP_MJ_DEVICE_CONTROL]);
 
     return STATUS_SUCCESS;
+}
+
+NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
+    return driver_runtime_load_internal(Runtime, DriverPath, NULL);
+}
+
+NTSTATUS driver_runtime_load_with_kernel(DRIVER_RUNTIME* Runtime,
+                                          const char* DriverPath,
+                                          const LWK_KERNEL_RUNTIME* Kernel) {
+    if (!Kernel || !Kernel->bootstrapped ||
+        !NT_SUCCESS(lwk_kernel_runtime_validate(Kernel)))
+        return STATUS_INVALID_PARAMETER;
+    if (lwk_kernel_profile_set(&Kernel->profile) != 0) return STATUS_INVALID_PARAMETER;
+    return driver_runtime_load_internal(Runtime, DriverPath, Kernel);
 }
 
 NTSTATUS driver_runtime_device_io_control(

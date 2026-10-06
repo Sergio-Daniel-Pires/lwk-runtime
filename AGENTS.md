@@ -22,6 +22,15 @@
 - Treat claims as proven facts, observations, or hypotheses; do not promote
   `OBSOLETE` or `INFERENCE` claims in `docs/d449_investigation.md`.
 - Use new tmux session for heavy commands such as semantics jsonl.
+- Always run the target both with single-step (`LWK_TRACE_FROM_ENTRY=1`) and
+  without (`LWK_NO_SINGLE_STEP=1`) to check for native-execution leaks. The
+  no-single-step run is the reference and must not fault; if it faults while
+  the single-stepped run completes, the harness is doing per-instruction work
+  that native execution does not reproduce. Bisect where single-step is
+  required with `lwk-tools/bisect_leak.sh` (see
+  `docs/leak_bisection_sop.md`). Note that `LWK_TRACE_IGNORE_PAIRS` only turns
+  off TF over a region (it does not skip instructions) and `LWK_RKTRACE` only
+  controls the capture file, so neither disables single-step.
 
 ## Objective
 
@@ -42,6 +51,19 @@ RtlPcToFileHeader resolves through the normal module registry
 
 The current target result may remain `0xD4494E49`; record it as an observed
 terminal outcome while working on the specific environmental contract.
+
+## Non-Regression Contracts
+
+### Continuation Dispatch
+
+`0x4BE84` is a continuation offset, never an absolute execution target. When
+the continuation consumer is reached, require a nonzero base derived from the
+registered target module and a target that belongs to that module. Do not
+repair this by writing a literal base through `LWK_MUT_CONT_BASE`.
+
+Before changing continuation behavior, verify the guest stack is registered as
+`LWK_REGION_STACK`, `RtlPcToFileHeader` resolves normally, and the setup writer
+path is observable. See `docs/contracts/continuation_context.md`.
 
 ## Default Run
 
@@ -167,6 +189,9 @@ to `710206` events; these are different counts.
 - `tools/rktrace.py`: RKTRACE reader/validation.
 - `tools/validate_htrace.py`: Windows HTRACE V1 validation.
 - `tools/compare_traces.py`: normalized execution-trace comparison.
+- `lwk-tools/bisect_leak.sh`: binary-search the single-step prefix
+  (`LWK_TRACE_MAX_STEPS=N`) where native execution first diverges; see
+  `docs/leak_bisection_sop.md`.
 - `archive/tools/compare_trace64_htrace.py`: legacy `.trace64` versus Windows HTRACE comparison.
 
 ## Concise Trace Investigation Workflow
@@ -211,3 +236,9 @@ Use this sequence for a concrete environmental/modeling question:
    fact, observation, or hypothesis.
 9. Keep generated traces, logs, semantic events, and provenance under `/tmp`
    or `out/`; do not leave one-off files or tool variants in the project root.
+
+## Run Times
+
+```text
+1M: 47.41s
+```

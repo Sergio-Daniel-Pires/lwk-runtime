@@ -66,16 +66,25 @@ int main(void) {
         lwk_address_space_translate_write(UINT64_MAX - 3, 8) != NULL)
         return fail("stack bounds or overflow translation failed");
 
-    if (lwk_guest_module_register("test-module", UINT64_C(0x140000000),
-                                 0x2000) != 0)
+    const uint64_t module_bases[] = {
+        UINT64_C(0x140000000), UINT64_C(0x180000000),
+    };
+    const uint64_t continuation_offset = UINT64_C(0x4BE84);
+    if (lwk_guest_module_register("test-module-a", module_bases[0], 0x200000) != 0 ||
+        lwk_guest_module_register("test-module-b", module_bases[1], 0x200000) != 0)
         return fail("module registration failed");
     void** output = (void**)((uint8_t*)stack.host_base + 0x200);
-    *output = NULL;
-    void* result = RtlPcToFileHeader((void*)UINT64_C(0x140001000),
-                                     (void**)(stack.guest_base + 0x200));
-    if ((uint64_t)(uintptr_t)result != UINT64_C(0x140000000) ||
-        (uint64_t)(uintptr_t)*output != UINT64_C(0x140000000))
-        return fail("RtlPcToFileHeader did not translate guest output");
+    for (size_t i = 0; i < sizeof(module_bases) / sizeof(module_bases[0]); ++i) {
+        uint64_t base = module_bases[i];
+        uint64_t target = base + continuation_offset;
+        *output = NULL;
+        void* result = RtlPcToFileHeader((void*)(uintptr_t)(base + 0x1000),
+                                         (void**)(stack.guest_base + 0x200));
+        if ((uint64_t)(uintptr_t)result != base ||
+            (uint64_t)(uintptr_t)*output != base ||
+            lwk_guest_module_find_base(target) != base)
+            return fail("RtlPcToFileHeader or continuation target contract failed");
+    }
 
     if (lwk_address_space_register(UINT64_C(0x700000000000), backing,
                                    sizeof(backing), LWK_REGION_PERM_READ,

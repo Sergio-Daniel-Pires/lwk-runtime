@@ -39,6 +39,10 @@ void ExSystemTimeToLocalTime(
     LARGE_INTEGER* LocalTime
 );
 
+/* Deterministic local-time model: local = UTC - configured bias. */
+void runtime_set_timezone_bias_minutes(int minutes);
+int64_t runtime_get_timezone_bias_100ns(void);
+
 __attribute__((ms_abi))
 void lwk_stub_RtlTimeToTimeFields(
     const LARGE_INTEGER* Time,

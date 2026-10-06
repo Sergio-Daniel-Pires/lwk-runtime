@@ -3,11 +3,11 @@
 
 #include "nt/kernel_profile.h"
 #include "nt/ntdef.h"
+#include "nt/processor_control_region.h"
 #include "driver/driver_entry_env.h"
 #include <stdint.h>
 
 /* Modeled offsets are deliberately independent of any KACE/KD dump. */
-#define LWK_CONTEXT_KPCR_PRCB_OFFSET       0x18u
 #define LWK_CONTEXT_KPRCB_CURRENT_THREAD_OFFSET 0x8u
 #define LWK_CONTEXT_KTHREAD_PROCESS_OFFSET 0x220u
 #define LWK_CONTEXT_EPROCESS_DIRECTORY_TABLE_BASE_OFFSET 0x28u
@@ -39,8 +39,7 @@ typedef struct _LWK_KERNEL_EXECUTION_CONTEXT {
     uint8_t previous_mode_valid;
     uint8_t irql;
     uint8_t reserved;
-    LWK_GUEST_OBJECT kpcr_object;
-    LWK_GUEST_OBJECT kprcb_object;
+    LWK_PROCESSOR_STATE processor;
     LWK_GUEST_OBJECT kthread_object;
     LWK_GUEST_OBJECT ethread_object;
     LWK_GUEST_OBJECT eprocess_object;

@@ -31,7 +31,8 @@ static void run_case(LWK_LOAD_MODE mode, LWK_ORACLE_SOURCE source) {
     assert(context.mode == mode && context.source == source);
     assert(lwk_kernel_execution_context_materialize(&context) == STATUS_SUCCESS);
     assert(lwk_kernel_execution_context_validate(&context) == STATUS_SUCCESS);
-    assert(context.kpcr_guest_va == context.kpcr_object.guest_va);
+    assert(context.kpcr_guest_va == context.processor.region.kpcr_guest);
+    assert(context.kprcb_guest_va == context.processor.region.kprcb_guest);
     assert(context.kthread_guest_va == context.kthread_object.guest_va);
     assert(context.eprocess_guest_va == context.eprocess_object.guest_va);
     assert(context.gsbase == context.kpcr_guest_va);
@@ -49,6 +50,8 @@ static void run_case(LWK_LOAD_MODE mode, LWK_ORACLE_SOURCE source) {
     assert(value == context.return_pc_guest_va);
     assert(lwk_kernel_execution_context_activate(&context) == STATUS_SUCCESS);
     assert(lwk_current_gs_field(0x18) == context.kpcr_guest_va);
+    assert(lwk_current_gs_field(0x20) == context.kprcb_guest_va);
+    assert(lwk_current_gs_field(0x28) == context.processor.region.lock_array_guest);
     assert(lwk_current_gs_field(0x188) == context.kthread_guest_va);
     assert(lwk_current_thread_context()->guest_process_va == context.eprocess_guest_va);
     assert(lwk_current_thread_context()->irql == PASSIVE_LEVEL);

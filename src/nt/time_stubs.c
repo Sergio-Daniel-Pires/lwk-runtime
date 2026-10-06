@@ -2,9 +2,20 @@
 #include "driver/log.h"
 #include <time.h>
 #include <string.h>
+#include <limits.h>
 
 #define EPOCH_OFFSET_SECONDS 11644473600ULL
 #define NS100_PER_SEC        10000000ULL
+
+static int64_t g_timezone_bias_100ns = 0;
+
+void runtime_set_timezone_bias_minutes(int minutes) {
+    g_timezone_bias_100ns = (int64_t)minutes * 60 * (int64_t)NS100_PER_SEC;
+}
+
+int64_t runtime_get_timezone_bias_100ns(void) {
+    return g_timezone_bias_100ns;
+}
 
 __attribute__((ms_abi))
 void KeQuerySystemTimePrecise(PLARGE_INTEGER CurrentTime) {
@@ -41,7 +52,7 @@ void ExSystemTimeToLocalTime(
     LARGE_INTEGER* LocalTime
 ) {
     if (!SystemTime || !LocalTime) return;
-    LocalTime->QuadPart = SystemTime->QuadPart;
+    LocalTime->QuadPart = SystemTime->QuadPart - g_timezone_bias_100ns;
 }
 
 __attribute__((ms_abi))
@@ -54,7 +65,13 @@ void lwk_stub_RtlTimeToTimeFields(
     memset(TimeFields, 0, sizeof(*TimeFields));
 
     int64_t nt_time = Time->QuadPart;
-    int64_t unix_sec = nt_time / NS100_PER_SEC - (int64_t)EPOCH_OFFSET_SECONDS;
+    int64_t seconds_1601 = nt_time / (int64_t)NS100_PER_SEC;
+    int64_t remainder_100ns = nt_time % (int64_t)NS100_PER_SEC;
+    if (remainder_100ns < 0) {
+        remainder_100ns += (int64_t)NS100_PER_SEC;
+        seconds_1601--;
+    }
+    int64_t unix_sec = seconds_1601 - (int64_t)EPOCH_OFFSET_SECONDS;
 
     time_t t = (time_t)unix_sec;
     struct tm gmt;
@@ -70,6 +87,6 @@ void lwk_stub_RtlTimeToTimeFields(
     TimeFields->Hour = gmt.tm_hour;
     TimeFields->Minute = gmt.tm_min;
     TimeFields->Second = gmt.tm_sec;
-    TimeFields->Milliseconds = 0;
-    TimeFields->Weekday = gmt.tm_wday + 1;
+    TimeFields->Milliseconds = (short)(remainder_100ns / 10000);
+    TimeFields->Weekday = (short)gmt.tm_wday;
 }

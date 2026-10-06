@@ -32,6 +32,8 @@
 #include "nt/amd64_unwind.h"
 #include "nt/exception_dispatch.h"
 #include "nt/c_specific_handler.h"
+#include "nt/kernel_profile.h"
+#include "nt/module_runtime.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -490,6 +492,12 @@ static uintptr_t g_gs_derived_roots[32];
 static unsigned g_gs_derived_root_count = 0;
 
 static uint64_t g_mem_write_count = 0;
+static uint64_t g_continuation_base_writes = 0;
+static uint64_t g_continuation_base_reads = 0;
+static uint64_t g_continuation_base_last_write = 0;
+static uint64_t g_continuation_base_last_read = 0;
+static uint64_t g_continuation_target_last = 0;
+static uintptr_t g_continuation_writer_last_rip = 0;
 static uint64_t g_reg_event_count = 0;
 static uint64_t g_branch_count = 0;
 static uint64_t g_return_addr_pushed = 0;
@@ -551,6 +559,8 @@ static uint64_t g_sequence = 0;
 static uint64_t g_p33_step = 0;
 static LWK_DEBUG_FLAGS_STATE g_debug_flags;
 static int g_debug_flags_initialized = 0;
+static uint64_t g_debug_flags_audit_rip = 0;
+static unsigned g_guest_tf_audit_count = 0;
 static volatile sig_atomic_t g_guest_db_pending = 0;
 static uint64_t g_guest_db_count = 0;
 static uint64_t g_guest_db_delivered_count = 0;
@@ -637,6 +647,14 @@ static uintptr_t g_state_watch_ea = 0;
 static WATCHPOINT_HIT g_state_watch_hits[16];
 static unsigned g_state_watch_hit_count = 0;
 
+/* One-shot write watchpoint used to catch the first writer that puts a
+ * TF-bearing value into a specific guest stack slot (absolute EA). */
+static int g_tf_slot_watch_fd = -1;
+static uintptr_t g_tf_slot_watch_ea = 0;
+static uint64_t g_tf_slot_watch_arm_step = 0;
+static int g_tf_slot_watch_armed = 0;
+static int g_tf_slot_watch_done = 0;
+
 typedef struct _FRAME_RETURN_BREAKPOINT {
     int fd;
     unsigned frame_id;
@@ -709,6 +727,7 @@ typedef struct _TRACE_IGNORE_ASYNC_STATE {
     volatile sig_atomic_t write_seq;
     volatile sig_atomic_t last_writer_reason;
     volatile uintptr_t last_writer_rip;
+    volatile sig_atomic_t trace_active_before;
 } TRACE_IGNORE_ASYNC_STATE;
 
 typedef struct _TRACE_IGNORE_DEBUG_RECORD {
@@ -736,6 +755,7 @@ typedef struct _TRACE_IGNORE_DEBUG_RECORD {
 
 #define TRACE_IGNORE_DEBUG_MAX 32
 #define X86_EFLAGS_RF (UINT64_C(1) << 16)
+#define X86_EFLAGS_VM (UINT64_C(1) << 17)
 
 static volatile TRACE_IGNORE_ASYNC_STATE g_trace_ignore_async;
 static TRACE_IGNORE_DEBUG_RECORD g_ignore_dbg[TRACE_IGNORE_DEBUG_MAX];
@@ -795,8 +815,23 @@ static volatile sig_atomic_t g_single_step_disabled = 0;
 static uintptr_t g_emulated_resume_rip = 0;
 static uintptr_t g_prev_rip = 0;
 static GPR_SNAPSHOT g_prev_regs = {0};
+
+static void guest_tf_transition_audit(const char* reason,
+                                      uint64_t old_guest, uint64_t new_guest,
+                                      uint64_t physical, uint64_t tracer_mask) {
+    ++g_guest_tf_audit_count;
+    fprintf(stderr,
+            "[GUEST_TF_0_TO_1] n=%u reason=%s rip=0x%016" PRIX64
+            " old=0x%016" PRIX64 " new=0x%016" PRIX64
+            " physical=0x%016" PRIX64 " tracer_mask=0x%016" PRIX64
+            " prev_rip=0x%016" PRIXPTR " step=%" PRIu64 "\n",
+            g_guest_tf_audit_count, reason, g_debug_flags_audit_rip,
+            old_guest, new_guest, physical, tracer_mask,
+            g_prev_rip, g_p33_step);
+}
 static uintptr_t g_image_base = 0;
 static uintptr_t g_image_end = 0;
+static unsigned g_db_oracle_count = 0;
 static void clear_trace_flag(void);
 static void trace_ignore_abort_fast_path(uintptr_t rip);
 
@@ -804,6 +839,47 @@ static uint64_t guest_visible_rflags(const GPR_SNAPSHOT* current) {
     if (g_debug_flags_initialized)
         return lwk_debug_flags_guest_visible(&g_debug_flags);
     return current ? current->rflags & ~LWK_X86_EFLAGS_TF : 0;
+}
+
+static int db_oracle_enabled(void) {
+    return getenv("LWK_DB_ORACLE_TRACE") != NULL;
+}
+
+static void db_oracle_log(const char* phase, int signal_number,
+                          const siginfo_t* info, const greg_t* raw,
+                          int guest_tf_before, int tracer_tf, int guest_trap) {
+    uintptr_t oracle_rip = raw ? (uintptr_t)raw[REG_RIP] : 0;
+    int target_rip = g_image_base &&
+        (((oracle_rip >= g_image_base + UINT64_C(0x2D1C9D0)) &&
+          (oracle_rip <= g_image_base + UINT64_C(0x2D1CA00))) ||
+         ((oracle_rip >= g_image_base + UINT64_C(0x2D57FC8)) &&
+          (oracle_rip <= g_image_base + UINT64_C(0x2D58030))));
+    if (!db_oracle_enabled() || !raw || !target_rip || g_db_oracle_count >= 64)
+        return;
+    uint64_t guest_flags = g_debug_flags_initialized
+        ? lwk_debug_flags_guest_visible(&g_debug_flags)
+        : ((uint64_t)raw[REG_EFL] & ~LWK_X86_EFLAGS_TF);
+    fprintf(stderr,
+            "[DB_ORACLE] n=%u phase=%s signal=%d si_code=%d"
+            " rip=0x%016" PRIX64 " rsp=0x%016" PRIX64
+            " physical_flags=0x%016" PRIX64
+            " guest_flags=0x%016" PRIX64
+            " tf_owner=%s trace_active=%d debug_init=%d"
+            " forced_mask=0x%016" PRIX64 " guest_tf_before=%d"
+            " guest_db_pending=%d tracer_tf=%d guest_trap=%d"
+            " dr6=0x%016" PRIX64 " step=%" PRIu64 "\n",
+            g_db_oracle_count, phase, signal_number, info ? info->si_code : 0,
+            (uint64_t)raw[REG_RIP], (uint64_t)raw[REG_RSP],
+            (uint64_t)raw[REG_EFL], guest_flags,
+            ((uint64_t)raw[REG_EFL] & LWK_X86_EFLAGS_TF) != 0
+                ? (guest_flags & LWK_X86_EFLAGS_TF) != 0 ? "BOTH" : "TRACER"
+                : (guest_flags & LWK_X86_EFLAGS_TF) != 0 ? "GUEST" : "NONE",
+            g_trace_active, g_debug_flags_initialized,
+            g_debug_flags_initialized ? g_debug_flags.tracer_forced_mask : 0,
+            guest_tf_before, g_guest_db_pending, tracer_tf, guest_trap,
+            g_debug_flags_initialized ? g_debug_flags.guest_dr6 : 0,
+            g_p33_step);
+    ++g_db_oracle_count;
 }
 
 static inline void trace_ignore_set_state(
@@ -866,6 +942,16 @@ static inline void trace_ignore_debug_snapshot(
     ++g_ignore_dbg_count;
 }
 
+/* Record that the tracer owns the physical single-step TF at this moment.
+ * Calling the sites that set TF directly keeps the model consistent so a later
+ * observe() cannot promote the tracer bit into guest_rflags. */
+static void tracer_claim_tf(void) {
+    if (!g_debug_flags_initialized) return;
+    if (g_debug_flags.guest_rflags & LWK_X86_EFLAGS_TF) return;
+    g_debug_flags.tracer_forced_mask |= LWK_X86_EFLAGS_TF;
+    g_debug_flags.physical_rflags |= LWK_X86_EFLAGS_TF;
+}
+
 static void tracer_resume_flags(greg_t* raw) {
     if (!raw) return;
     if (g_single_step_disabled) {
@@ -878,6 +964,13 @@ static void tracer_resume_flags(greg_t* raw) {
         : value | LWK_X86_EFLAGS_TF;
     raw[REG_EFL] = (greg_t)((value & ~LWK_X86_EFLAGS_TF) |
                             (resume & LWK_X86_EFLAGS_TF));
+    /* Any TF the tracer arms for single-step is tracer-owned unless the guest
+     * already recorded ownership; keep the model in sync so observe() cannot
+     * promote the tracer bit into guest_rflags. */
+    if ((raw[REG_EFL] & (greg_t)LWK_X86_EFLAGS_TF) &&
+        g_debug_flags_initialized &&
+        !(g_debug_flags.guest_rflags & LWK_X86_EFLAGS_TF))
+        g_debug_flags.tracer_forced_mask |= LWK_X86_EFLAGS_TF;
 }
 
 static void print_sink_snapshot(const greg_t* raw, uintptr_t rip) {
@@ -942,6 +1035,61 @@ static void observe_guest_debug_flags(greg_t* raw, const GPR_SNAPSHOT* current) 
                             " materialized_value=0x%016" PRIX64
                             " origin_match=no\n",
                     g_pending_popfq_rsp, restored);
+            if (getenv("LWK_SLOT_RING_SCAN") &&
+                (restored & LWK_X86_EFLAGS_TF)) {
+                const char* want_env = getenv("LWK_SLOT_WANT");
+                uintptr_t want = want_env && *want_env
+                    ? (uintptr_t)strtoull(want_env, NULL, 0)
+                    : g_pending_popfq_rsp + 0x1a8;
+                uint64_t total = g_mem_write_count;
+                unsigned shown = 0;
+                for (uint64_t back = 0; back < total && shown < 8; ++back) {
+                    uint64_t abs = total - 1 - back;
+                    const MEM_WRITE_EVENT* ev =
+                        &g_mem_writes[abs % MEM_WRITE_RING_SIZE];
+                    if (ev->ea == want ||
+                        ((ev->value & LWK_X86_EFLAGS_TF) &&
+                         ev->ea >= UINT64_C(0x600000000000) &&
+                         ev->ea < UINT64_C(0x600000080000))) {
+                        fprintf(stderr,
+                                "[SLOT_RING] want=0x%016" PRIXPTR
+                                " seq=%" PRIu64 " rip=0x%016" PRIXPTR
+                                " ea=0x%016" PRIXPTR " old=0x%016" PRIX64
+                                " new=0x%016" PRIX64 " width=%u src_reg=%d\n",
+                                want, ev->sequence, ev->rip, ev->ea,
+                                ev->old_value, ev->value, ev->width,
+                                (int)ev->source_reg);
+                        ++shown;
+                    }
+                }
+                if (!shown)
+                    fprintf(stderr, "[SLOT_RING] want=0x%016" PRIXPTR
+                                    " no matching write captured\n", want);
+            }
+            if (getenv("LWK_TF_SLOT_SCAN") &&
+                (restored & LWK_X86_EFLAGS_TF)) {
+                for (unsigned off = 0; off < 0x800; off += 8) {
+                    uint64_t v = load_memory_value(g_pending_popfq_rsp + off, 8);
+                    if ((v & LWK_X86_EFLAGS_TF) && (v & ~LWK_X86_EFLAGS_TF) ==
+                        (restored & ~LWK_X86_EFLAGS_TF))
+                        fprintf(stderr,
+                                "[TF_SLOT_SCAN] base=0x%016" PRIXPTR
+                                " off=0x%03X ea=0x%016" PRIXPTR
+                                " value=0x%016" PRIX64 "\n",
+                                g_pending_popfq_rsp, off,
+                                g_pending_popfq_rsp + off, v);
+                }
+            }
+        }
+        /* Symmetric to PUSHFQ virtualization: do not let a guest POPFQ promote
+         * the guest into TF ownership (the driver's anti-trace single-step).
+         * Keeping the tracer as the sole TF owner lets the tracer continue to
+         * single-step every instruction, including the guest #DB handler. */
+        if (getenv("LWK_VIRTUALIZE_GUEST_TF") && (restored & LWK_X86_EFLAGS_TF)) {
+            fprintf(stderr, "[GUEST_TF_VIRTUALIZED] rip=0x%016" PRIX64
+                            " rsp=0x%016" PRIXPTR " flags=0x%016" PRIX64 "\n",
+                    g_debug_flags_audit_rip, g_pending_popfq_rsp, restored);
+            restored &= ~((uint64_t)LWK_X86_EFLAGS_TF);
         }
         lwk_debug_flags_guest_restore(&g_debug_flags, restored);
         if ((restored & LWK_X86_EFLAGS_TF) != 0)
@@ -1044,6 +1192,17 @@ static void rktrace_close(void);
 static void rktrace_observe_frame14(const GPR_SNAPSHOT* regs);
 
 static int virtualize_pushfq(greg_t* raw, const GPR_SNAPSHOT* current) {
+    if (current && g_image_base &&
+        current->rip == g_image_base + (uintptr_t)UINT64_C(0x2CD1A6F)) {
+        const uint8_t* o = (const uint8_t*)(uintptr_t)current->rip;
+        fprintf(stderr, "[PUSHFQ_CALL] rip=0x%016" PRIX64
+                " raw=%p init=%d hide=%s op=0x%02x%02x\n",
+                (uint64_t)current->rip, (void*)raw,
+                g_debug_flags_initialized,
+                getenv("LWK_TRACE_HIDE_TF_PUSHFQ")
+                    ? getenv("LWK_TRACE_HIDE_TF_PUSHFQ") : "(null)",
+                o[0], o[1]);
+    }
     if (!raw || !current || !g_debug_flags_initialized) return 0;
     const char* hide_tf = getenv("LWK_TRACE_HIDE_TF_PUSHFQ");
     if (hide_tf && strcmp(hide_tf, "0") == 0) return 0;
@@ -1055,6 +1214,19 @@ static int virtualize_pushfq(greg_t* raw, const GPR_SNAPSHOT* current) {
 
     uintptr_t new_rsp = (uintptr_t)raw[REG_RSP] - width;
     uint64_t flags = lwk_debug_flags_guest_visible(&g_debug_flags);
+    /* PUSHFQ's architectural image never exposes RF or VM.  Keep the
+     * tracer-owned TF out by sourcing the image from guest_visible_rflags. */
+    flags &= ~(X86_EFLAGS_RF | X86_EFLAGS_VM);
+    if (getenv("LWK_PUSHFQ_EMU_TRACE")) {
+        uint64_t phys = (uint64_t)current->rflags;
+        uint64_t mask = g_debug_flags.tracer_forced_mask;
+        fprintf(stderr,
+                "[PUSHFQ_EMU] rip=0x%016" PRIX64 " phys=0x%016" PRIX64
+                " guest=0x%016" PRIX64 " tracer_mask=0x%016" PRIX64
+                " native_equiv=0x%016" PRIX64 " guest_matches_native=%d\n",
+                (uint64_t)current->rip, phys, flags, mask,
+                phys & ~mask, (int)(flags == (phys & ~mask)));
+    }
     g_flags_slot = new_rsp;
     g_flags_writer_rip = current->rip;
     g_flags_writer_logical = flags;
@@ -1069,7 +1241,7 @@ static int virtualize_pushfq(greg_t* raw, const GPR_SNAPSHOT* current) {
     }
     raw[REG_RSP] = (greg_t)new_rsp;
     raw[REG_RIP] += (greg_t)(width == 2 ? 2 : 1);
-    fprintf(stderr, "[RKTRACE_HIDE_TF_PUSHFQ] rip=0x%016" PRIX64
+    fprintf(stderr, "[PUSHFQ_VIRTUALIZE] rip=0x%016" PRIX64
                     " width=%u rsp=0x%016" PRIXPTR
                     " materialized=0x%016" PRIX64 "\n",
             (uint64_t)current->rip, width, new_rsp, flags);
@@ -1393,6 +1565,8 @@ static int find_iat_slot(uintptr_t ea) {
 }
 static uintptr_t g_trace_start_address = 0;
 static uint64_t g_trace_max_steps = 0;
+static uint64_t g_trace_event_count = 0;
+static volatile sig_atomic_t g_trace_events_stopped = 0;
 static int g_trace_raw = 0;
 static int g_force_zero_predicates = 0;
 static int g_force_one_predicates = 0;
@@ -1426,10 +1600,8 @@ static void* g_gs_page = NULL;
 static void* g_gs_prcb = NULL;
 static void* g_gs_object28_page = NULL;
 static void* g_gs_objectb_page = NULL;
-static void* g_gs_kernel_data_page = NULL;
+static void* g_gs_nonpaged_lock_page = NULL;
 static void* g_nt_mock_backing = NULL;
-static void* g_nt_image_backing = NULL;
-static size_t g_nt_image_size = 0;
 static uint64_t g_gs_kpcr_guest = UINT64_C(0xFFFFF80000000000);
 static uint64_t g_gs_prcb_offset = UINT64_C(0x180);
 static uint64_t g_gs_lock_queue_offset = UINT64_C(0x670);
@@ -1437,17 +1609,32 @@ static uint64_t g_gs_lock_array_guest = 0;
 static uint64_t g_gs_nonpaged_lock_guest = 0;
 static size_t g_gs_map_size = 0;
 static const uint64_t g_nt_kernel_guest_base = UINT64_C(0xFFFFF80010000000);
-static const uint64_t g_nt_kernel_data_guest = UINT64_C(0xFFFFF80010100000);
-/* HTRACE exposes the real ntoskrnl image window used by the GS-derived PC. */
-static const uint64_t g_nt_windows_guest_base = UINT64_C(0xFFFFF80158A00000);
 static const uint64_t g_nt_windows_guest_size = UINT64_C(0x01000000);
 static uint32_t g_nt_e_lfanew_offset = 0x118;
 static uint64_t g_nt_image_logged_rvas[20];
 static unsigned g_nt_image_logged_count;
+static uint64_t g_mm_physical_memory_block_slot;
+static int g_mm_physical_memory_first_use;
 
 static void record_nt_environment_access(uint64_t ea, unsigned width,
                                          int is_read, int is_store,
                                          uint64_t value) {
+    if (is_read && !g_mm_physical_memory_first_use &&
+        ea == g_mm_physical_memory_block_slot && width >= sizeof(uint64_t)) {
+        const LWK_PHYSICAL_MEMORY_DESCRIPTOR_WIRE* descriptor =
+            (const LWK_PHYSICAL_MEMORY_DESCRIPTOR_WIRE*)
+                lwk_address_space_translate_read(value,
+                    sizeof(LWK_PHYSICAL_MEMORY_DESCRIPTOR_WIRE));
+        g_mm_physical_memory_first_use = 1;
+        fprintf(stderr, "[PHYSICAL_MEMORY_FIRST_USE] slot_va=0x%016" PRIX64
+                        " descriptor=0x%016" PRIX64 " number_of_runs=%u"
+                        " number_of_pages=%" PRIu64 " run0.base_page=0x%" PRIX64
+                        " run0.page_count=0x%" PRIX64 "\n",
+                ea, value, descriptor ? descriptor->NumberOfRuns : 0,
+                descriptor ? descriptor->NumberOfPages : 0,
+                descriptor && descriptor->NumberOfRuns ? descriptor->Run[0].BasePage : 0,
+                descriptor && descriptor->NumberOfRuns ? descriptor->Run[0].PageCount : 0);
+    }
     if (is_read && ea == g_nt_kernel_guest_base && width >= 2 &&
         (value & UINT64_C(0xFFFF)) == UINT64_C(0x5A4D))
         g_env_milestones.nt_mz = 1;
@@ -1463,12 +1650,12 @@ static void record_nt_environment_access(uint64_t ea, unsigned width,
     }
     if (is_read && ea == g_nt_kernel_guest_base + g_nt_e_lfanew_offset + 0x18 && width >= 2)
         g_env_milestones.nt_optional_magic = (uint16_t)value;
-    if (is_store && ea == g_nt_kernel_data_guest + 8 && width >= 4 &&
+    if (is_store && ea == g_gs_nonpaged_lock_guest + 8 && width >= 4 &&
         (uint32_t)value == UINT32_C(0xE0000135)) {
         g_env_milestones.nt_state_write_1 = 1;
         g_env_milestones.nt_state_value_1 = value;
     }
-    if (is_store && ea == g_nt_kernel_data_guest + 0xC && width >= 4 &&
+    if (is_store && ea == g_gs_nonpaged_lock_guest + 0xC && width >= 4 &&
         (uint32_t)value == UINT32_C(0x696E6930)) {
         g_env_milestones.nt_state_write_2 = 1;
         g_env_milestones.nt_state_value_2 = value;
@@ -1705,7 +1892,7 @@ static void register_gs_guest_alias(void) {
             guest_base, g_gs_kpcr);
 }
 
-static void register_gs_object28_alias(void) {
+static void materialize_gs_lock_queue(void) {
     const char* value = getenv("LWK_GS_OBJECT28_GUEST_BASE");
     if (!g_gs_kpcr) return;
     uint64_t guest_base = g_gs_kpcr_guest + g_gs_prcb_offset + g_gs_lock_queue_offset;
@@ -1722,26 +1909,10 @@ static void register_gs_object28_alias(void) {
         fprintf(stderr, "warning: LockArray view is outside KIPCR arena\n");
         return;
     }
-    value = getenv("LWK_GS_OBJECT28_FIELD68");
-    uint64_t field = g_nt_kernel_data_guest;
-    if (value && *value) {
-        uint64_t windows_field = strtoull(value, NULL, 0);
-        if (windows_field >= g_nt_windows_guest_base &&
-            windows_field < g_nt_windows_guest_base + g_nt_windows_guest_size) {
-            uint64_t field_rva = windows_field - g_nt_windows_guest_base;
-            field = g_nt_kernel_guest_base + field_rva;
-            fprintf(stderr, "[MODULE_IDENTITY] windows_field=0x%016" PRIX64
-                            " field_rva=0x%08" PRIX64
-                            " guest_field=0x%016" PRIX64
-                            " guest_pc=0x%016" PRIX64
-                            " module_base=0x%016" PRIX64
-                            " in_range=%s\n",
-                    windows_field, field_rva, field, field + 8,
-                    lwk_guest_module_find_base(field + 8),
-                    lwk_guest_module_find_base(field + 8) != 0 ? "YES" : "NO");
-        } else {
-            field = windows_field;
-        }
+    uint64_t field = g_gs_nonpaged_lock_guest;
+    if (!field) {
+        fprintf(stderr, "warning: nonpaged lock object is unavailable\n");
+        return;
     }
     memcpy((uint8_t*)g_gs_kpcr + object_offset + 0x68, &field, sizeof(field));
     g_gs_lock_array_guest = guest_base;
@@ -1753,66 +1924,52 @@ static void register_gs_object28_alias(void) {
             guest_base, g_gs_prcb_offset, g_gs_lock_queue_offset, field);
 }
 
-static void register_nt_kernel_data_alias(void) {
-    if (g_nt_mock_backing) {
-        g_gs_kernel_data_page = (uint8_t*)g_nt_mock_backing +
-                                (g_nt_kernel_data_guest - g_nt_kernel_guest_base);
-        fprintf(stderr, "[NT_KERNEL_DATA] guest=0x%016" PRIX64
-                        " host=%p size=0x1000 source=mock-image\n",
-                g_nt_kernel_data_guest, g_gs_kernel_data_page);
+static void materialize_gs_nonpaged_lock_object(void) {
+    if (g_gs_nonpaged_lock_guest) {
+        fprintf(stderr, "[LOCK_QUEUE_TARGET] queue=6 guest=0x%016" PRIX64
+                        " source=PRECONFIGURED\n",
+                g_gs_nonpaged_lock_guest);
         return;
     }
-    if (g_nt_image_backing &&
-        g_nt_kernel_data_guest >= g_nt_kernel_guest_base &&
-        g_nt_kernel_data_guest - g_nt_kernel_guest_base + 0x1000 <=
-            g_nt_image_size) {
-        g_gs_kernel_data_page = (uint8_t*)g_nt_image_backing +
-                                (g_nt_kernel_data_guest - g_nt_kernel_guest_base);
-        guest_ptr_register_region(g_nt_kernel_data_guest, 0x1000,
-                                  g_gs_kernel_data_page,
-                                  GUEST_REGION_MEMREGION, "NT_KERNEL_DATA");
-        int registry_rc = lwk_address_space_register(
-            g_nt_kernel_data_guest, g_gs_kernel_data_page, 0x1000,
-            LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
-            LWK_REGION_OBJECT, 0, NULL);
-        fprintf(stderr, "[NT_KERNEL_DATA] guest=0x%016" PRIX64
-                        " host=%p size=0x1000 source=real-image"
-                        " registry_rc=%d\n",
-                g_nt_kernel_data_guest, g_gs_kernel_data_page, registry_rc);
+    /* Contract (docs/d449_investigation.md, GS-derived PcValue): the GS field
+     * consumed as PcValue must belong to a registered guest module so that
+     * RtlPcToFileHeader resolves through the normal module registry. Bind it
+     * through the module-runtime profile (module + RVA); that path promotes
+     * the image-data page to writable and validates the registry. It must not
+     * create an independent OBJECT page (invalid contract). */
+    LWK_MODULE_RUNTIME lock_runtime;
+    if (lwk_module_runtime_bind_profile(&lock_runtime) == STATUS_SUCCESS) {
+        g_gs_nonpaged_lock_guest = lock_runtime.field_guest_va;
+        fprintf(stderr, "[LOCK_QUEUE_TARGET] queue=6 guest=0x%016" PRIX64
+                        " pc_value=0x%016" PRIX64 " source=MODULE_RUNTIME\n",
+                lock_runtime.field_guest_va, lock_runtime.pc_value);
         return;
     }
-    g_gs_kernel_data_page = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE,
-                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (g_gs_kernel_data_page == MAP_FAILED) {
-        fprintf(stderr, "warning: ntoskrnl data backing map failed (%s)\n",
-                strerror(errno));
-        g_gs_kernel_data_page = NULL;
+    const char* lock_guest_env = getenv("LWK_GS_LOCK_GUEST");
+    const uint64_t guest = lock_guest_env && *lock_guest_env
+        ? strtoull(lock_guest_env, NULL, 0)
+        : UINT64_C(0xFFFF900000300000);
+    g_gs_nonpaged_lock_page = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (g_gs_nonpaged_lock_page == MAP_FAILED) {
+        g_gs_nonpaged_lock_page = NULL;
+        fprintf(stderr, "warning: nonpaged lock backing map failed (%s)\n", strerror(errno));
         return;
     }
-    memset(g_gs_kernel_data_page, 0, 0x1000);
-    guest_ptr_register_region(g_nt_kernel_data_guest, 0x1000,
-                              g_gs_kernel_data_page,
-                              GUEST_REGION_MEMREGION, "NT_KERNEL_DATA");
-    fprintf(stderr, "[NT_KERNEL_DATA] guest=0x%016" PRIX64
-                    " host=%p size=0x1000\n",
-            g_nt_kernel_data_guest, g_gs_kernel_data_page);
-}
-
-static void register_gs_nonpaged_lock_alias(void) {
-    if (!g_gs_kernel_data_page ||
-        g_gs_nonpaged_lock_guest == g_nt_kernel_data_guest)
+    memset(g_gs_nonpaged_lock_page, 0, 0x1000);
+    guest_ptr_register_region(guest, 0x1000, g_gs_nonpaged_lock_page,
+                              GUEST_REGION_MEMREGION, "LockQueueNonPagedPoolLock");
+    if (lwk_address_space_register(guest, g_gs_nonpaged_lock_page, 0x1000,
+                                   LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
+                                   LWK_REGION_OBJECT, 0, NULL) != 0) {
+        munmap(g_gs_nonpaged_lock_page, 0x1000);
+        g_gs_nonpaged_lock_page = NULL;
+        fprintf(stderr, "warning: nonpaged lock guest registration failed\n");
         return;
-    guest_ptr_register_region(g_gs_nonpaged_lock_guest, 0x1000,
-                              g_gs_kernel_data_page,
-                              GUEST_REGION_MEMREGION,
-                              "NT_KERNEL_DATA_ALIAS");
-    (void)lwk_address_space_register(
-        g_gs_nonpaged_lock_guest, g_gs_kernel_data_page, 0x1000,
-        LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
-        LWK_REGION_OBJECT, 0, NULL);
-    fprintf(stderr, "[NT_KERNEL_DATA_ALIAS] guest=0x%016" PRIX64
-                    " host=%p size=0x1000\n",
-            g_gs_nonpaged_lock_guest, g_gs_kernel_data_page);
+    }
+    g_gs_nonpaged_lock_guest = guest;
+    fprintf(stderr, "[LOCK_QUEUE_TARGET] queue=6 guest=0x%016" PRIX64
+                    " host=%p source=MODELED\n", guest, g_gs_nonpaged_lock_page);
 }
 
 static void register_gs_objectb_alias(void) {
@@ -2214,11 +2371,19 @@ static void copy_instruction_bytes(uintptr_t rip, uint8_t out[BYTE_SNAPSHOT]) {
     }
     /* Synthetic import VAs are executable identities, not host-readable
      * addresses.  Keep the guest RIP in the trace, but decode bytes from its
-     * execute-map target when instrumentation needs to inspect the opcode. */
-    uintptr_t readable_rip = rip;
+     * execute-map target when instrumentation needs to inspect the opcode.
+     * A binding VA that the guest executes may live in an execute identity
+     * outside the execute map (e.g. an NT kernel PE binding); fall back to the
+     * read map so the window is snapshotted from the backing instead of
+     * faulting once per byte on a raw guest dereference. */
     void* mapped = lwk_address_space_translate_exec(rip, 1);
-    if (mapped) readable_rip = (uintptr_t)mapped;
-    const volatile uint8_t* p = (const volatile uint8_t*)readable_rip;
+    if (!mapped) mapped = lwk_address_space_translate_read(rip, BYTE_SNAPSHOT);
+    if (!mapped && lwk_address_space_lookup_guest(rip)) {
+        memset(out, 0, BYTE_SNAPSHOT);
+        return;
+    }
+    const volatile uint8_t* p = mapped ? (const volatile uint8_t*)mapped
+                                       : (const volatile uint8_t*)rip;
     for (unsigned i = 0; i < BYTE_SNAPSHOT; ++i) out[i] = p[i];
 }
 
@@ -2871,6 +3036,26 @@ static void append_mem_write(MEM_WRITE_EVENT event) {
     g_mem_writes[g_mem_write_count % MEM_WRITE_RING_SIZE] = event;
     ++g_mem_write_count;
 
+    if (getenv("LWK_TF_STACK_WRITE") &&
+        (event.value & LWK_X86_EFLAGS_TF) &&
+        event.ea >= UINT64_C(0x600000000000) &&
+        event.ea < UINT64_C(0x600000080000)) {
+        uint64_t src_value = event.source_reg >= 0
+            ? reg_value_width(&event.pre, (unsigned)event.source_reg,
+                              event.width, 1)
+            : 0;
+        fprintf(stderr,
+                "[TF_STACK_WRITE] seq=%" PRIu64 " rip=0x%016" PRIXPTR
+                " ea=0x%016" PRIXPTR " old=0x%016" PRIX64
+                " new=0x%016" PRIX64 " width=%u src_reg=%s"
+                " src_value=0x%016" PRIX64 " rsp=0x%016" PRIX64
+                " step=%" PRIu64 "\n",
+                event.sequence, event.rip, event.ea, event.old_value,
+                event.value, event.width,
+                event.source_reg >= 0 ? g_reg_names[event.source_reg] : "?",
+                src_value, (uint64_t)event.pre.gpr[4], g_p33_step);
+    }
+
     uintptr_t continuation_begin =
         g_image_base + (CONTINUATION_CONTEXT_ABS - TARGET_PE_BASE);
     if (event.ea >= continuation_begin && event.ea < continuation_begin + 0x80) {
@@ -2893,6 +3078,9 @@ static void append_mem_write(MEM_WRITE_EVENT event) {
                  source_value, event.source_kind);
         if (event.ea == g_image_base +
                         (CONTINUATION_BASE_ABS - TARGET_PE_BASE)) {
+            ++g_continuation_base_writes;
+            g_continuation_base_last_write = event.value;
+            g_continuation_writer_last_rip = event.rip;
             fprintf(stderr, "[CONT_BASE_ANY_WRITE] writer_rip=0x%016" PRIXPTR
                             " ea=0x%016" PRIXPTR
                             " old=0x%016" PRIX64
@@ -3670,10 +3858,9 @@ static int install_state_watchpoint(uintptr_t ea) {
     attr.bp_addr = ea;
     attr.bp_len = HW_BREAKPOINT_LEN_8;
     attr.sample_period = 1;
+    attr.sample_type = PERF_SAMPLE_IP;
     attr.wakeup_events = 1;
     attr.disabled = 1;
-    attr.exclude_kernel = 1;
-    attr.exclude_hv = 1;
     g_state_watch_fd = (int)syscall(__NR_perf_event_open, &attr, 0, -1, -1, 0);
     if (g_state_watch_fd < 0) return -1;
     g_state_watch_ea = ea;
@@ -3693,6 +3880,56 @@ static int install_state_watchpoint(uintptr_t ea) {
         return -1;
     }
     return 0;
+}
+
+static int install_tf_slot_watchpoint(uintptr_t ea) {
+    struct perf_event_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.type = PERF_TYPE_BREAKPOINT;
+    attr.size = sizeof(attr);
+    attr.bp_type = HW_BREAKPOINT_W;
+    attr.bp_addr = ea;
+    attr.bp_len = HW_BREAKPOINT_LEN_8;
+    attr.sample_period = 1;
+    attr.wakeup_events = 1;
+    attr.disabled = 1;
+    attr.exclude_kernel = 1;
+    attr.exclude_hv = 1;
+    g_tf_slot_watch_fd = (int)syscall(__NR_perf_event_open, &attr, gettid(), -1, -1,
+                                      PERF_FLAG_FD_CLOEXEC);
+    if (g_tf_slot_watch_fd < 0) {
+        fprintf(stderr, "[TF_SLOT_HWBP_SETUP] perf_event_open failed errno=%d\n",
+                errno);
+        return -1;
+    }
+    g_tf_slot_watch_ea = ea;
+    struct f_owner_ex owner = {
+        .type = F_OWNER_TID,
+        .pid = gettid(),
+    };
+    int flags = fcntl(g_tf_slot_watch_fd, F_GETFL);
+    if (flags < 0 || fcntl(g_tf_slot_watch_fd, F_SETOWN_EX, &owner) != 0 ||
+        fcntl(g_tf_slot_watch_fd, F_SETSIG, SIGRTMIN + 7) != 0 ||
+        fcntl(g_tf_slot_watch_fd, F_SETFL, flags | O_ASYNC | O_NONBLOCK) != 0 ||
+        ioctl(g_tf_slot_watch_fd, PERF_EVENT_IOC_RESET, 0) != 0 ||
+        ioctl(g_tf_slot_watch_fd, PERF_EVENT_IOC_ENABLE, 0) != 0) {
+        fprintf(stderr, "[TF_SLOT_HWBP_SETUP] fcntl/ioctl failed errno=%d\n",
+                errno);
+        close(g_tf_slot_watch_fd);
+        g_tf_slot_watch_fd = -1;
+        return -1;
+    }
+    fprintf(stderr, "[TF_SLOT_HWBP_SETUP] ea=0x%016" PRIXPTR
+                    " step=%" PRIu64 " fd=%d sig=%d\n",
+            ea, g_p33_step, g_tf_slot_watch_fd, SIGRTMIN + 7);
+    return 0;
+}
+
+static void disable_tf_slot_watchpoint(void) {
+    if (g_tf_slot_watch_fd < 0) return;
+    (void)ioctl(g_tf_slot_watch_fd, PERF_EVENT_IOC_DISABLE, 0);
+    close(g_tf_slot_watch_fd);
+    g_tf_slot_watch_fd = -1;
 }
 
 static int install_frame_return_breakpoint(FRAME_RETURN_BREAKPOINT* bp,
@@ -3870,6 +4107,8 @@ static void trace_ignore_async_handler(int signal_number, siginfo_t* info,
                                  (raw[REG_EFL] & LWK_X86_EFLAGS_TF) != 0, 0);
     g_trace_ignore_region.active = 0;
     ++g_trace_ignore_region.exit_count;
+    /* Native step-out must use the same fault path as the no-step run. */
+    g_trace_active = g_trace_ignore_async.trace_active_before;
     /* Disarm the exit breakpoint; it is re-armed on the next matching start. */
     (void)ioctl(info->si_fd, PERF_EVENT_IOC_DISABLE, 0);
     g_trace_ignore_signal_valid = 1;
@@ -3888,6 +4127,43 @@ static void trace_ignore_async_handler(int signal_number, siginfo_t* info,
                                 g_guest_tf_before_instruction, 1, 0);
     trace_ignore_debug_snapshot(IGNDBG_SIGRT_POST_DEBUG, signal_number, info, raw,
                                 g_guest_tf_before_instruction, 1, 0);
+}
+
+static void tf_slot_hwbp_handler(int signal_number, siginfo_t* info,
+                                 void* context_ptr) {
+    (void)signal_number;
+    if (g_tf_slot_watch_done) return;
+    if (!context_ptr || !info || info->si_fd != g_tf_slot_watch_fd) return;
+    ucontext_t* ctx = (ucontext_t*)context_ptr;
+    greg_t* raw = ctx->uc_mcontext.gregs;
+    uint64_t slot_value = load_memory_value(g_tf_slot_watch_ea, 8);
+    if ((slot_value & LWK_X86_EFLAGS_TF) == 0) return;
+    g_tf_slot_watch_done = 1;
+    fprintf(stderr,
+            "[TF_SLOT_HWBP] ea=0x%016" PRIXPTR " value=0x%016" PRIX64
+            " rip=0x%016" PRIXPTR " rsp=0x%016" PRIX64
+            " raw_flags=0x%016" PRIX64 " guest_flags=0x%016" PRIX64
+            " tracer_mask=0x%016" PRIX64 " prev_rip=0x%016" PRIXPTR
+            " step=%" PRIu64 " tid=%d owner_tid=%d\n",
+            g_tf_slot_watch_ea, slot_value,
+            (uintptr_t)raw[REG_RIP], (uint64_t)raw[REG_RSP],
+            (uint64_t)raw[REG_EFL],
+            g_debug_flags_initialized
+                ? lwk_debug_flags_guest_visible(&g_debug_flags) : 0,
+            g_debug_flags_initialized
+                ? g_debug_flags.tracer_forced_mask : 0,
+            g_prev_rip, g_p33_step, gettid(), getpid());
+    uintptr_t post_rip = (uintptr_t)raw[REG_RIP];
+    fprintf(stderr, "[TF_SLOT_HWBP_CODE] post_rip=0x%016" PRIXPTR " bytes=",
+            post_rip);
+    for (int i = -16; i < 16; ++i)
+        fprintf(stderr, "%02X", ((const uint8_t*)post_rip)[i]);
+    fputc('\n', stderr);
+    for (unsigned i = 0; i < 16; ++i)
+        fprintf(stderr, "  %s=0x%016" PRIX64 "\n", g_reg_names[i],
+                (uint64_t)ctx->uc_mcontext.gregs[g_ucontext_regs[i]]);
+    (void)ioctl(g_tf_slot_watch_fd, PERF_EVENT_IOC_DISABLE, 0);
+    disable_tf_slot_watchpoint();
 }
 
 static int open_execute_hwbp(uintptr_t address, pid_t tid) {
@@ -4069,7 +4345,119 @@ static int host_swap_bp_dispatch(greg_t* raw, int is_breakpoint, int trap_code) 
     g_host_swap_step_bp = (unsigned)id;
     g_host_swap_step_active = 1;
     raw[REG_EFL] |= (greg_t)0x100;
+    tracer_claim_tf();
     return 1;
+}
+
+/* Targeted probe for the bisected leak instruction 0x14315A7CD (pop rbx) in
+ * the target image.  Set LWK_POP_PROBE=1 to emit.  Only the architectural
+ * fields needed to locate the corrupted phase are printed. */
+static uint64_t pop_probe_read(uint64_t guest_ea) {
+    guest_ptr_result_t t = runtime_guest_to_host(guest_ea, 8, GUEST_ACCESS_READ);
+    if (!t.host_ptr || t.available_bytes < 8) return UINT64_MAX;
+    uint64_t v = 0;
+    memcpy(&v, t.host_ptr, 8);
+    return v;
+}
+
+static void pop_probe(const char* phase, greg_t* raw, uintptr_t prev_rip) {
+    if (!raw || !g_image_base || !getenv("LWK_POP_PROBE")) return;
+    const uintptr_t pop_rip = g_image_base + (uintptr_t)UINT64_C(0x315A7CD);
+    const uintptr_t next_rip = g_image_base + (uintptr_t)UINT64_C(0x315A7CE);
+    uintptr_t rip = (uintptr_t)raw[REG_RIP];
+    if (rip != pop_rip && rip != next_rip && prev_rip != pop_rip) return;
+    fprintf(stderr,
+            "[POP_PROBE] phase=%s rip=0x%016" PRIXPTR " prev=0x%016" PRIXPTR
+            " rsp=0x%016" PRIX64 " rbx=0x%016" PRIX64
+            " mem_rsp=0x%016" PRIX64 " raw_flags=0x%016" PRIX64
+            " guest_flags=0x%016" PRIX64 " physical_tf=%d step=%" PRIu64 "\n",
+            phase, rip, prev_rip, (uint64_t)raw[REG_RSP],
+            (uint64_t)raw[REG_RBX], pop_probe_read((uint64_t)raw[REG_RSP]),
+            (uint64_t)raw[REG_EFL],
+            g_debug_flags_initialized
+                ? (uint64_t)lwk_debug_flags_guest_visible(&g_debug_flags)
+                : 0,
+            (int)((raw[REG_EFL] & LWK_X86_EFLAGS_TF) != 0), g_p33_step);
+}
+
+/* Minimal PUSH/POP/MOV store probe.  decode_memory_store() only covers
+ * 88/89/C6/C7; a VM flags save uses `push [rsp+disp]`, which is invisible to
+ * the ring.  Emit the source/destination of any store that lands on the guest
+ * stack carrying TF, or that hits an explicitly watched absolute slot. */
+static void stack_store_probe(uintptr_t rip, const GPR_SNAPSHOT* regs) {
+    if (!regs || !g_image_base || rip < g_image_base || rip >= g_image_end)
+        return;
+    int tf_trace = getenv("LWK_TF_STACK_WRITE") != NULL;
+    int watched = 0;
+    const char* watch_env = getenv("LWK_SLOT_WATCH_EA");
+    uintptr_t watch_ea = watch_env && *watch_env
+        ? (uintptr_t)strtoull(watch_env, NULL, 0) : 0;
+    if (!tf_trace && !watch_ea) return;
+
+    uint8_t bytes[BYTE_SNAPSHOT];
+    copy_instruction_bytes(rip, bytes);
+    PREFIX_INFO prefix = parse_prefixes(bytes);
+    size_t op = prefix.length;
+    uint8_t opcode = bytes[op];
+
+    uintptr_t store_ea = 0;
+    uint64_t store_value = 0;
+    uintptr_t src_ea = 0;
+    const char* kind = "?";
+    int have = 0;
+    uint64_t rsp = regs->gpr[4];
+
+    if (opcode >= 0x50 && opcode <= 0x57) {
+        store_ea = rsp - 8;
+        store_value = regs->gpr[opcode - 0x50];
+        kind = "PUSH_REG"; have = 1;
+    } else if (opcode == 0x6A || opcode == 0x68) {
+        store_ea = rsp - 8;
+        store_value = (opcode == 0x6A)
+            ? (uint64_t)(int64_t)(int8_t)bytes[op + 1]
+            : (uint64_t)(int64_t)(int32_t)load_u32(bytes + op + 1);
+        kind = "PUSH_IMM"; have = 1;
+    } else if (opcode == 0xFF && ((bytes[op + 1] >> 3) & 7u) == 6u) {
+        MEM_DECODE mem = decode_memory_operand(rip, bytes, prefix, 1, 0, regs);
+        if (mem.valid && ((mem.modrm >> 6) & 3u) != 3u) {
+            store_ea = rsp - 8;
+            src_ea = mem.ea;
+            store_value = load_memory_value(src_ea, 8);
+            kind = "PUSH_MEM"; have = 1;
+        }
+    } else if (opcode == 0x8F && ((bytes[op + 1] >> 3) & 7u) == 0u) {
+        MEM_DECODE mem = decode_memory_operand(rip, bytes, prefix, 1, 0, regs);
+        if (mem.valid && ((mem.modrm >> 6) & 3u) != 3u) {
+            store_ea = mem.ea;
+            store_value = load_memory_value(rsp, 8);
+            src_ea = rsp;
+            kind = "POP_MEM"; have = 1;
+        }
+    } else {
+        MEM_WRITE_EVENT ev;
+        if (decode_memory_store(rip, regs, &ev)) {
+            store_ea = ev.ea; store_value = ev.value;
+            kind = "MOV"; have = 1;
+        }
+    }
+    if (!have) return;
+
+    int is_stack = store_ea >= UINT64_C(0x600000000000) &&
+                   store_ea < UINT64_C(0x600000080000);
+    int has_tf = (store_value & LWK_X86_EFLAGS_TF) != 0;
+    if (watch_ea && store_ea == watch_ea) watched = 1;
+    if (!watched && !(tf_trace && is_stack && has_tf)) return;
+
+    uint64_t old_value = load_memory_value(store_ea, 8);
+    fprintf(stderr,
+            "[STACK_STORE] kind=%s rip=0x%016" PRIXPTR
+            " dst_ea=0x%016" PRIXPTR " dst_old=0x%016" PRIX64
+            " dst_new=0x%016" PRIX64 " src_ea=0x%016" PRIXPTR
+            " src_value=0x%016" PRIX64 " rsp=0x%016" PRIX64
+            " watched=%d step=%" PRIu64 "\n",
+            kind, rip, store_ea, old_value, store_value, src_ea,
+            src_ea ? load_memory_value(src_ea, 8) : store_value,
+            rsp, watched, g_p33_step);
 }
 
 static void prepare_current_instruction(uintptr_t rip,
@@ -4079,6 +4467,7 @@ static void prepare_current_instruction(uintptr_t rip,
         g_pending_write.valid = 0;
         return;
     }
+    stack_store_probe(rip, regs);
     g_pending_write.valid = decode_memory_store(rip, regs, &g_pending_write.event);
     if (g_pending_write.valid) {
         size_t width = g_pending_write.event.width;
@@ -4292,12 +4681,71 @@ static void fault_set_sub_flags(greg_t* regs, uint64_t left, uint64_t right,
     regs[REG_EFL] = (greg_t)flags;
 }
 
+static int fault_tx_trace_enabled(void) {
+    return getenv("LWK_FAULT_TX_TRACE") != NULL;
+}
+
+static volatile sig_atomic_t g_fault_tx_active;
+static volatile sig_atomic_t g_fault_tx_count;
+
+static int fault_tx_is_target_rip(uintptr_t rip);
+
+static int fault_tx_begin(uintptr_t rip) {
+    if (!fault_tx_trace_enabled() || !fault_tx_is_target_rip(rip)) return 0;
+    if (g_fault_tx_count >= 16) return 0;
+    ++g_fault_tx_count;
+    g_fault_tx_active = 1;
+    return 1;
+}
+
+static int fault_tx_is_target_rip(uintptr_t rip) {
+    return rip == g_image_base + UINT64_C(0x2D00088) ||
+           rip == g_image_base + UINT64_C(0x2D2A0A9) ||
+           rip == g_image_base + UINT64_C(0x2D2A0B1);
+}
+
+static void fault_tx_dump_code(void) {
+    static int dumped;
+    if (dumped || !fault_tx_trace_enabled()) return;
+    dumped = 1;
+    const uint64_t rvas[] = {
+        UINT64_C(0x2D00080), UINT64_C(0x2D2A090)
+    };
+    for (unsigned n = 0; n < sizeof(rvas) / sizeof(rvas[0]); ++n) {
+        const uint8_t* code = (const uint8_t*)(uintptr_t)(g_image_base + rvas[n]);
+        fprintf(stderr, "[FAULT_TX_BYTES] guest=0x%016" PRIX64 " bytes=",
+                g_image_base + rvas[n]);
+        for (unsigned i = 0; i < 0x30; ++i)
+            fprintf(stderr, "%02X%s", code[i], i == 0x2F ? "" : " ");
+        fprintf(stderr, "\n");
+    }
+}
+
+static void fault_tx_log_mapping(const char* phase, uint64_t guest, size_t width,
+                                 guest_access_t access) {
+    if (!fault_tx_trace_enabled()) return;
+    guest_ptr_result_t mapping = runtime_guest_to_host(guest, width, access);
+    uint64_t value = 0;
+    if (mapping.host_ptr && width <= sizeof(value))
+        memcpy(&value, mapping.host_ptr, width);
+    fprintf(stderr,
+            "[%s] guest=0x%016" PRIX64 " width=%zu access=%s host=%p"
+            " exact=%d region=%s value=0x%016" PRIX64 "\n",
+            phase, guest, width,
+            access == GUEST_ACCESS_WRITE ? "WRITE" : "READ",
+            mapping.host_ptr, mapping.exact,
+            mapping.region_name ? mapping.region_name : "UNKNOWN", value);
+}
+
 static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
     greg_t* regs = ctx->uc_mcontext.gregs;
+    const int pool_decode_focus = (uint64_t)regs[REG_RIP] == UINT64_C(0x142D229AC);
     const uint8_t* code = (const uint8_t*)(uintptr_t)regs[REG_RIP];
     size_t off = 0;
     int operand16 = 0;
     if (code[off] == 0x66) { operand16 = 1; off++; }
+    int lock_prefix = 0;
+    if (code[off] == 0xF0) { lock_prefix = 1; off++; }
     uint8_t rex = 0;
     if ((code[off] & 0xF0) == 0x40) rex = code[off++];
     uint8_t opcode = code[off++];
@@ -4308,14 +4756,26 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
     int is_compare = opcode == 0x39 || opcode == 0x3B;
     int is_immediate_compare = opcode == 0x80 || opcode == 0x81 || opcode == 0x83;
     int is_movsxd = opcode == 0x63;
+    int is_cmpxchg = two_byte && opcode2 == 0xB1;
     int is_sse_store = two_byte && (opcode2 == 0x11 || opcode2 == 0x29);
     int is_load = opcode == 0x8A || opcode == 0x8B || is_movsxd || is_compare ||
         is_immediate_compare || (two_byte &&
-        (opcode2 == 0xB6 || opcode2 == 0xB7 || opcode2 == 0xBE || opcode2 == 0xBF));
+        (opcode2 == 0xB1 || opcode2 == 0xB6 || opcode2 == 0xB7 ||
+         opcode2 == 0xBE || opcode2 == 0xBF));
     int is_store = opcode == 0x88 || opcode == 0x89 || opcode == 0xC6 || opcode == 0xC7 ||
-        is_sse_store;
-    if (!is_load && !is_store) return 0;
-    if (((regs[REG_ERR] & 0x2) != 0) != is_store) return 0;
+        is_sse_store || is_cmpxchg;
+    (void)lock_prefix;
+    if (!is_load && !is_store) {
+        if (pool_decode_focus)
+            fprintf(stderr, "[POOL_DECODE_EMULATE_REJECT] reason=opcode opcode=0x%02X\n", opcode);
+        return 0;
+    }
+    if (!is_cmpxchg && ((regs[REG_ERR] & 0x2) != 0) != is_store) {
+        if (pool_decode_focus)
+            fprintf(stderr, "[POOL_DECODE_EMULATE_REJECT] reason=access err=0x%llX is_store=%d\n",
+                    (unsigned long long)regs[REG_ERR], is_store);
+        return 0;
+    }
 
     uint8_t modrm = code[off++];
     unsigned mod = modrm >> 6;
@@ -4339,7 +4799,8 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
             ea = (uint64_t)(uintptr_t)regs[REG_RIP] + off + disp;
         } else {
             ea = fault_reg_value(regs, base);
-            if ((sib & 7) != 5 || mod != 0)
+            /* SIB index=4 means no index unless REX.X selects R12. */
+            if ((sib & 7) != 4 || (rex & 2))
                 ea += fault_reg_value(regs, index) << scale;
         }
     } else if ((rm & 7) == 5 && mod == 0) {
@@ -4351,13 +4812,32 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
     }
     if (mod == 1) { int8_t disp = (int8_t)code[off++]; ea += disp; }
     if (mod == 2) { int32_t disp; memcpy(&disp, code + off, sizeof(disp)); off += sizeof(disp); ea += disp; }
-    if ((uintptr_t)info->si_addr != (uintptr_t)ea) return 0;
+    if ((uintptr_t)info->si_addr != (uintptr_t)ea) {
+        if (pool_decode_focus)
+            fprintf(stderr,
+                    "[POOL_DECODE_EMULATE_REJECT] reason=ea fault=0x%016" PRIXPTR
+                    " decoded=0x%016" PRIX64 " r12=0x%016" PRIX64 " modrm=0x%02X\n",
+                    (uintptr_t)info->si_addr, ea, fault_reg_value(regs, 12), modrm);
+        return 0;
+    }
+    int fault_tx = g_fault_tx_active;
+    if (fault_tx) {
+        fprintf(stderr,
+                "[FAULT_TX_DECODE] rip=0x%016" PRIX64
+                " fault_ea=0x%016" PRIXPTR " ea=0x%016" PRIX64
+                " opcode=0x%02X opcode2=0x%02X modrm=0x%02X width_pending\n",
+                (uint64_t)regs[REG_RIP], (uintptr_t)info->si_addr, ea,
+                opcode, opcode2, modrm);
+        fault_tx_dump_code();
+    }
     if (opcode2 == 0x29 && (ea & 0x0F) != 0) return 0;
 
     unsigned width = operand16 ? 2 : 8;
     unsigned immediate_width = 0;
     if (is_sse_store)
         width = 16;
+    else if (is_cmpxchg)
+        width = (rex & 8) ? 8 : (operand16 ? 2 : 4);
     else if (two_byte)
         width = (opcode2 == 0xB6 || opcode2 == 0xBE) ? 1 : 2;
     else if (opcode == 0xC6) {
@@ -4395,7 +4875,23 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
             is_store ? GUEST_ACCESS_WRITE : GUEST_ACCESS_READ);
     }
     void* host = translation.host_ptr;
-    if (!host) return 0;
+    if (!host) {
+        if (pool_decode_focus)
+            fprintf(stderr,
+                    "[POOL_DECODE_EMULATE_REJECT] reason=translation ea=0x%016" PRIX64
+                    " width=%u access=%s\n", ea, width,
+                    is_store ? "WRITE" : "READ");
+        return 0;
+    }
+    if (fault_tx) {
+        fprintf(stderr,
+                "[FAULT_TX_TRANSLATE] rip=0x%016" PRIX64
+                " ea=0x%016" PRIX64 " width=%u access=%s host=%p"
+                " exact=%d region=%s\n",
+                (uint64_t)regs[REG_RIP], ea, width,
+                is_store ? "WRITE" : "READ", host, translation.exact,
+                translation.region_name ? translation.region_name : "UNKNOWN");
+    }
 
     if (translation.region == GUEST_REGION_KUSER) {
         static unsigned kuser_fault_count;
@@ -4449,6 +4945,41 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
         if (!ctx->uc_mcontext.fpregs) return 0;
         memcpy(host, &ctx->uc_mcontext.fpregs->_xmm[reg], width);
         memcpy(&value, host, sizeof(value));
+    } else if (is_cmpxchg) {
+        uint64_t memory_value = 0;
+        uint64_t accumulator = fault_reg_value(regs, 0) & fault_width_mask(width);
+        uint64_t source = fault_reg_value(regs, reg) & fault_width_mask(width);
+        int cmpxchg_trace = getenv("LWK_CMPXCHG_TRACE") != NULL &&
+            (uintptr_t)regs[REG_RIP] == g_image_base + UINT64_C(0x2D00088);
+        memcpy(&memory_value, host, width);
+        memory_value &= fault_width_mask(width);
+        fault_set_sub_flags(regs, accumulator, memory_value, width);
+        if (accumulator == memory_value) {
+            memcpy(host, &source, width);
+            value = source;
+        } else {
+            fault_reg_store(regs, 0, memory_value, width);
+            value = memory_value;
+        }
+        if (cmpxchg_trace) {
+            static unsigned cmpxchg_trace_count;
+            if (cmpxchg_trace_count < 8) {
+                uint64_t memory_after = 0;
+                memcpy(&memory_after, host, width);
+                fprintf(stderr,
+                        "[CMPXCHG_TRACE] attempt=%u ea=0x%016" PRIX64
+                        " mem_before=0x%08" PRIX64
+                        " eax_before=0x%08" PRIX64
+                        " ecx=0x%08" PRIX64
+                        " zf_after=%d eax_after=0x%08" PRIX64
+                        " mem_after=0x%08" PRIX64 "\n",
+                        ++cmpxchg_trace_count, ea, memory_value,
+                        accumulator, source,
+                        ((uint64_t)regs[REG_EFL] & UINT64_C(0x40)) != 0,
+                        (uint64_t)regs[REG_RAX] & UINT64_C(0xFFFFFFFF),
+                        memory_after & UINT64_C(0xFFFFFFFF));
+            }
+        }
     } else if (is_store) {
         if (opcode == 0xC6 || opcode == 0xC7) {
             if (opcode == 0xC7 && width == 8 && immediate_width == 4) {
@@ -4485,6 +5016,18 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
         } else {
             fault_reg_store(regs, reg, value, width);
         }
+    }
+    if (fault_tx) {
+        uint64_t post_value = 0;
+        if (width <= sizeof(post_value)) memcpy(&post_value, host, width);
+        fprintf(stderr,
+                "[FAULT_TX_EMU_POST] rip=0x%016" PRIX64
+                " ea=0x%016" PRIX64 " width=%u value=0x%016" PRIX64
+                " rax=0x%016" PRIX64 " rcx=0x%016" PRIX64
+                " r8=0x%016" PRIX64 " eflags=0x%016" PRIX64 "\n",
+                (uint64_t)regs[REG_RIP], ea, width, post_value,
+                (uint64_t)regs[REG_RAX], (uint64_t)regs[REG_RCX],
+                (uint64_t)regs[REG_R8], (uint64_t)regs[REG_EFL]);
     }
     record_nt_environment_access(ea, width, is_load || is_compare, is_store,
                                  value);
@@ -4553,6 +5096,7 @@ static int redirect_guest_pointer_fault(siginfo_t* info, ucontext_t* ctx) {
     if (restore_count) {
         g_guest_register_restore_count = (sig_atomic_t)restore_count;
         regs[REG_EFL] |= (greg_t)0x100;
+        tracer_claim_tf();
     }
     return changed != 0;
 }
@@ -4687,7 +5231,7 @@ static void trap_audit_cleanup(TRAP_AUDIT* audit) {
             audit->before.rip, audit->before.gpr[4], changed_regs, rsp_changed,
             rip_changed,
             flags_changed, stack_changed, changed_bytes, first_changed,
-            audit->expected_stack_write ? "yes:TRACE_HIDE_TF_PUSHFQ" : "no");
+            audit->expected_stack_write ? "yes:PUSHFQ_VIRTUALIZE" : "no");
 }
 
 static int guest_db_return_enabled(void) {
@@ -4695,24 +5239,66 @@ static int guest_db_return_enabled(void) {
     return !value || strcmp(value, "0") != 0;
 }
 
-static void register_guest_stack_window(uint64_t rsp) {
-    uintptr_t page = (uintptr_t)rsp & ~(uintptr_t)(LWK_PAGE_SIZE - 1);
-    for (unsigned i = 0; i < 32; ++i) {
+static int db_causal_diagnostics_enabled(void) {
+    const char* value = getenv("LWK_DB_CAUSAL_DIAGNOSTICS");
+    return value && strcmp(value, "0") != 0;
+}
+
+static int db_loop_rip(uintptr_t rip) {
+    return rip == g_image_base + UINT64_C(0x2D00088) ||
+           rip == g_image_base + UINT64_C(0x2D0008E) ||
+           rip == g_image_base + UINT64_C(0x2D2A0A9) ||
+           rip == g_image_base + UINT64_C(0x2D2A0B1);
+}
+
+static void db_loop_log(const GPR_SNAPSHOT* current) {
+    if (!db_causal_diagnostics_enabled() || !current ||
+        !db_loop_rip(current->rip))
+        return;
+    fprintf(stderr,
+            "[DB_LOOP] rip=0x%016" PRIXPTR " bytes=",
+            current->rip);
+    for (unsigned i = 0; i < 15; ++i)
+        fprintf(stderr, "%02X", ((const uint8_t*)current->rip)[i]);
+    fprintf(stderr,
+            " rsp=0x%016" PRIX64 " stack0=0x%016" PRIX64
+            " logical_tf=%d physical_tf=%d\n",
+            (uint64_t)current->gpr[REG_RSP],
+            load_memory_value((uintptr_t)current->gpr[REG_RSP], 8),
+            (lwk_debug_flags_guest_visible(&g_debug_flags) & LWK_X86_EFLAGS_TF) != 0,
+            ((uint64_t)current->rflags & LWK_X86_EFLAGS_TF) != 0);
+}
+
+typedef enum {
+    GUEST_DB_NOT_APPLICABLE = 0,
+    GUEST_DB_HANDLED = 1,
+    GUEST_DB_UNHANDLED = 2,
+} GUEST_DB_RESULT;
+
+static void register_guest_stack_window(uint64_t guest_rsp,
+                                        uint64_t host_rsp) {
+    uint64_t guest_page = guest_rsp & ~(uint64_t)(LWK_PAGE_SIZE - 1);
+    uintptr_t host_page = (uintptr_t)host_rsp & ~(uintptr_t)(LWK_PAGE_SIZE - 1);
+    uint64_t guest_end = g_guest_stack.guest_end;
+    for (unsigned i = 0;
+         i < 32 && guest_page <= guest_end - LWK_PAGE_SIZE;
+         ++i) {
         LWK_PAGE_INFO info = {
-            page + (uintptr_t)i * LWK_PAGE_SIZE,
-            page + (uintptr_t)i * LWK_PAGE_SIZE,
+            guest_page + (uint64_t)i * LWK_PAGE_SIZE,
+            guest_page + (uint64_t)i * LWK_PAGE_SIZE,
             LWK_PAGE_PRESENT | LWK_PAGE_WRITE,
             LWK_PAGE_MODELED,
-            (void*)(page + (uintptr_t)i * LWK_PAGE_SIZE)
+            (void*)(host_page + (uintptr_t)i * LWK_PAGE_SIZE)
         };
         (void)lwk_page_provider_register(&info);
     }
 }
 
-static int deliver_guest_db_and_return(ucontext_t* ctx,
-                                       const GPR_SNAPSHOT* current,
-                                       int tracer_owned) {
-    if (!ctx || !current || !guest_db_return_enabled()) return 0;
+static GUEST_DB_RESULT deliver_guest_db_and_return(ucontext_t* ctx,
+                                                   const GPR_SNAPSHOT* current,
+                                                   int tracer_owned) {
+    if (!ctx || !current || !guest_db_return_enabled())
+        return GUEST_DB_NOT_APPLICABLE;
 
     greg_t* raw = ctx->uc_mcontext.gregs;
     uint64_t resume_rip = (uint64_t)raw[REG_RIP];
@@ -4724,42 +5310,129 @@ static int deliver_guest_db_and_return(ucontext_t* ctx,
                     " guest_owned=1 tracer_owned=%d dr6_bs=1\n",
             resume_rip, tracer_owned);
 
-    /* Consume guest TF, then resume with tracer-only TF for RKTRACE. */
-    raw[REG_EFL] &= ~((greg_t)LWK_X86_EFLAGS_TF);
-    lwk_debug_flags_guest_restore(&g_debug_flags,
-                                  lwk_debug_flags_guest_visible(&g_debug_flags) &
-                                  ~LWK_X86_EFLAGS_TF);
+    /* Do NOT mutate the guest context (TF/RIP) until a handler is found.
+     * UNHANDLED must not be turned into a fabricated successful resume. */
     LWK_AMD64_CONTEXT logical;
     LWK_AMD64_CONTEXT unwound;
     uint64_t establisher = 0;
     LWK_EXCEPTION_DISPATCH_RESULT dispatch_result = LWK_EXCEPTION_DISPATCH_SEARCH;
+    int handled = 0;
     if (lwk_amd64_context_from_ucontext(ctx, &logical) == 0) {
         logical.rip = resume_rip;
         logical.rflags = lwk_debug_flags_guest_visible(&g_debug_flags);
         logical.dr6 = UINT64_C(1); /* BS: guest debug exception cause. */
-        register_guest_stack_window(logical.rsp);
+        const LwkGuestRegion* stack_region =
+            lwk_address_space_lookup_guest(logical.rsp);
+        uint64_t host_rsp = logical.rsp;
+        if (stack_region && stack_region->host_base) {
+            host_rsp = (uint64_t)(uintptr_t)stack_region->host_base +
+                       (logical.rsp - stack_region->guest_base);
+        }
+        register_guest_stack_window(logical.rsp, host_rsp);
         dispatch_result = lwk_exception_dispatch(&exception, &logical, &unwound,
                                                   &establisher);
         fprintf(stderr, "[GUEST_EXCEPTION_DISPATCH] rip=0x%016" PRIX64
                         " result=%d establisher=0x%016" PRIX64 "\n",
                 resume_rip, dispatch_result, establisher);
-        if (dispatch_result == LWK_EXCEPTION_DISPATCH_CONTINUE_EXECUTION)
+        if (dispatch_result == LWK_EXCEPTION_DISPATCH_CONTINUE_EXECUTION) {
+            /* The guest unwinder accepted the #DB: consume guest TF and apply
+             * the unwound context. */
+            raw[REG_EFL] &= ~((greg_t)LWK_X86_EFLAGS_TF);
+            lwk_debug_flags_guest_restore(
+                &g_debug_flags,
+                lwk_debug_flags_guest_visible(&g_debug_flags) &
+                ~LWK_X86_EFLAGS_TF);
             (void)lwk_amd64_context_to_ucontext(&unwound, ctx);
+            handled = 1;
+        }
     }
-    /* LWK_GUEST_DB_RETURN remains the explicit compatibility fallback for
-     * an unhandled/unsupported guest #DB; never invoke it after handling. */
-    if (dispatch_result != LWK_EXCEPTION_DISPATCH_CONTINUE_EXECUTION)
-        (void)lwk_guest_exception_dispatch(&exception);
+    /* LWK_GUEST_DB_RETURN remains the explicit compatibility fallback for an
+     * unhandled/unsupported guest #DB. */
+    if (!handled && lwk_guest_exception_dispatch(&exception) > 0) {
+        raw[REG_EFL] &= ~((greg_t)LWK_X86_EFLAGS_TF);
+        lwk_debug_flags_guest_restore(
+            &g_debug_flags,
+            lwk_debug_flags_guest_visible(&g_debug_flags) &
+            ~LWK_X86_EFLAGS_TF);
+        handled = 1;
+    }
+    if (!handled) {
+        /* No guest handler nor compatibility handler accepted the #DB.  Do not
+         * fabricate a resume: leave the pre-dispatch guest context intact and
+         * report UNHANDLED so the caller can take the real unhandled path. */
+        fprintf(stderr,
+                "[UNHANDLED_GUEST_DB] rip=0x%016" PRIX64
+                " dispatch_result=%d\n", resume_rip, dispatch_result);
+        db_oracle_log("UNHANDLED", SIGTRAP, NULL, raw, 1,
+                      (raw[REG_EFL] & LWK_X86_EFLAGS_TF) != 0, 1);
+        return GUEST_DB_UNHANDLED;
+    }
     g_guest_db_pending = 0;
     ++g_guest_db_delivered_count;
     lwk_debug_flags_set_tracer(&g_debug_flags, 1);
-    if (dispatch_result != LWK_EXCEPTION_DISPATCH_CONTINUE_EXECUTION) {
-        raw[REG_RIP] = (greg_t)resume_rip;
-        raw[REG_EFL] |= (greg_t)LWK_X86_EFLAGS_TF;
-    }
 
     fprintf(stderr, "[GUEST_DB_RETURN] rip=0x%016" PRIX64
                     " guest_tf=0 tracer_tf=1 physical_tf=1\n", resume_rip);
+    return GUEST_DB_HANDLED;
+}
+
+/* Re-run the instruction at the current resume RIP through the PUSHFQ
+ * virtualization so the tracer's TF is never materialized into guest-visible
+ * state.  Used both for the normal single-step resume and, critically, for the
+ * context established by a delivered guest #DB: after the guest handler
+ * resumes at a PUSHFQ, the CPU would otherwise execute it with the tracer's
+ * physical TF and leak it into the guest stack.
+ * Returns 1 if the resume instruction was virtualized (caller must return). */
+static int virtualize_resume_sensitive_instruction(ucontext_t* ctx) {
+    if (!ctx) return 0;
+    greg_t* raw = ctx->uc_mcontext.gregs;
+    GPR_SNAPSHOT current;
+    snapshot_regs(raw, &current);
+    if (!virtualize_pushfq(raw, &current)) return 0;
+
+    GPR_SNAPSHOT next;
+    snapshot_regs(raw, &next);
+    rktrace_emit_pre(&next);
+    g_prev_rip = next.rip;
+    g_prev_regs = next;
+    ++g_p33_step;
+    if (g_trace_max_steps != 0 && g_p33_step >= g_trace_max_steps) {
+        g_trace_done = 1;
+        g_trace_active = 0;
+        lwk_debug_flags_set_tracer(&g_debug_flags, 0);
+        raw[REG_EFL] &= ~((greg_t)0x100);
+        g_debug_flags_initialized = 0;
+        return 1;
+    }
+    if (!g_trace_raw) prepare_current_instruction(next.rip, &next);
+    tracer_resume_flags(raw);
+    return 1;
+}
+
+/* Defensive event budget: every trap or emulated fault counts, independent of
+ * whether the instruction completed a traced step.  A #DB/escape or emulation
+ * loop that never retires a step can then no longer run forever and flood the
+ * log; once the budget is reached the trace is torn down and TF is dropped. */
+static int trace_events_budget_reached(void) {
+    if (g_trace_events_stopped) return 1;
+    /* Setup probes fault through the same handler before DriverEntry reaches
+     * the trace-start breakpoint. They must not consume the target's budget. */
+    if (!g_trace_active) return 0;
+    if (g_trace_max_steps == 0) return 0;
+    if (g_trace_event_count < g_trace_max_steps) {
+        ++g_trace_event_count;
+        return 0;
+    }
+    g_trace_events_stopped = 1;
+    g_trace_done = 1;
+    g_trace_active = 0;
+    if (g_debug_flags_initialized) {
+        lwk_debug_flags_set_tracer(&g_debug_flags, 0);
+        g_debug_flags_initialized = 0;
+    }
+    fprintf(stderr,
+            "[TRACE_EVENT_LIMIT] events=%" PRIu64 " step=%" PRIu64 " rip=0x%016" PRIX64 "\n",
+            g_trace_event_count, g_p33_step, g_debug_flags_audit_rip);
     return 1;
 }
 
@@ -4770,6 +5443,56 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
     ucontext_t* ctx = (ucontext_t*)context_ptr;
     greg_t* raw = ctx->uc_mcontext.gregs;
     int trap_code = info ? info->si_code : 0;
+    g_debug_flags_audit_rip = (uint64_t)(uintptr_t)raw[REG_RIP];
+    if (g_tf_slot_watch_armed == -1 && g_tf_slot_watch_ea &&
+        g_p33_step >= g_tf_slot_watch_arm_step) {
+        g_tf_slot_watch_armed =
+            install_tf_slot_watchpoint(g_tf_slot_watch_ea) == 0 ? 1 : 0;
+    }
+    if (getenv("LWK_WATCH_R15")) {
+        static int r15_init;
+        static uint64_t r15_prev;
+        uint64_t r15_now = (uint64_t)raw[REG_R15];
+        if (!r15_init || r15_now != r15_prev) {
+            /* Flag-like values only; R15 usually holds a pointer. */
+            if ((r15_now & LWK_X86_EFLAGS_TF) && r15_now < UINT64_C(0x10000)) {
+                uintptr_t src_ea = 0;
+                uint64_t src_val = 0;
+                if (g_prev_rip == (g_image_base + UINT64_C(0x3044106))) {
+                    src_ea = (uintptr_t)raw[REG_RSP] +
+                             (uintptr_t)raw[REG_RDX] + 0x28;
+                    src_val = load_memory_value(src_ea, 8);
+                }
+                fprintf(stderr,
+                        "[R15_TF] step=%" PRIu64 " rip=0x%016" PRIXPTR
+                        " prev_rip=0x%016" PRIXPTR
+                        " old=0x%016" PRIX64 " new=0x%016" PRIX64
+                        " src_ea=0x%016" PRIXPTR " src_val=0x%016" PRIX64 "\n",
+                        g_p33_step, (uintptr_t)raw[REG_RIP], g_prev_rip,
+                        r15_init ? r15_prev : 0, r15_now, src_ea, src_val);
+            }
+            r15_prev = r15_now;
+            r15_init = 1;
+        }
+    }
+    if (trace_events_budget_reached()) {
+        raw[REG_EFL] &= ~((greg_t)LWK_X86_EFLAGS_TF);
+        return;
+    }
+    db_oracle_log("ENTRY", signal_number, info, raw,
+                  g_guest_tf_before_valid ? g_guest_tf_before_instruction : -1,
+                  (raw[REG_EFL] & LWK_X86_EFLAGS_TF) != 0, 0);
+    if (g_image_base &&
+        ((uintptr_t)raw[REG_RIP] == g_image_base + (uintptr_t)UINT64_C(0x2CD1A6F) ||
+         g_prev_rip == g_image_base + (uintptr_t)UINT64_C(0x2CD1A6F))) {
+        fprintf(stderr, "[AT_PUSHFQ] signal=%d code=%d trace_active=%d"
+                " ignore_state=%d prev=0x%016" PRIXPTR " rip=0x%016" PRIXPTR
+                " raw_flags=0x%016" PRIX64 "\n",
+                signal_number, trap_code, (int)g_trace_active,
+                (int)g_trace_ignore_async.state, g_prev_rip,
+                (uintptr_t)raw[REG_RIP], (uint64_t)raw[REG_EFL]);
+    }
+    pop_probe("DB_ENTRY", raw, g_prev_rip);
     if (trap_code == TRAP_TRACE &&
         g_trace_ignore_async.rearm_pending) {
         trace_ignore_debug_snapshot(IGNDBG_TRAP_RAW, signal_number, info, raw,
@@ -4987,6 +5710,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
             raw[REG_RIP] = (greg_t)bp_address;
             g_single_step_after_active = 1;
             raw[REG_EFL] |= (greg_t)0x100;
+            tracer_claim_tf();
             fprintf(stderr, "[SINGLE_STEP_AFTER_ARMED] before_rip=0x%016" PRIXPTR
                             " rax=0x%016" PRIX64 " rbx=0x%016" PRIX64
                             " rcx=0x%016" PRIX64 " rdx=0x%016" PRIX64
@@ -5065,39 +5789,57 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                 current.gpr[4], current.rflags);
         g_single_step_after_active = 0;
         raw[REG_EFL] &= ~((greg_t)0x100);
+        db_oracle_log("BRANCH_SINGLE_STEP_AFTER", signal_number, info, raw,
+                      g_guest_tf_before_instruction, 0, 0);
         return;
     }
     if (trap_code == TRAP_TRACE && !g_trace_active) {
         raw[REG_EFL] &= ~((greg_t)0x100);
+        db_oracle_log("BRANCH_TRACE_INACTIVE", signal_number, info, raw,
+                      g_guest_tf_before_instruction, 0, 0);
         return;
     }
-    if (trap_code != TRAP_TRACE || !g_trace_active) return;
+    if (trap_code != TRAP_TRACE || !g_trace_active) {
+        db_oracle_log("BRANCH_NON_TRACE_OR_INACTIVE", signal_number, info, raw,
+                      g_guest_tf_before_instruction, 0, 0);
+        return;
+    }
 
     GPR_SNAPSHOT current;
     snapshot_regs(raw, &current);
+    db_loop_log(&current);
     if (g_trace_ignore_async.state == TRACE_IGNORE_IN_REGION &&
         getenv("LWK_TRACE_IGNORE_TRANSPARENT") == NULL) {
         /* A guest-owned #DB is virtualized while the HWBP owns this epoch. */
         ++g_trace_ignore_in_region_trap_trace;
         ++g_trace_ignore_in_region_guest_db;
-        g_guest_tf_before_instruction = 1;
-        g_guest_tf_before_valid = 1;
         raw[REG_EFL] &= ~((greg_t)LWK_X86_EFLAGS_TF);
         lwk_debug_flags_set_tracer(&g_debug_flags, 0);
-        /* The HWBP owns this step-out epoch. Do not execute the guest #DB
-         * dispatcher here: it can restore TF through guest IRET/POPFQ state
-         * and turn the skipped region back into instruction stepping. */
+        /* Do not execute the guest #DB dispatcher in the skipped region. */
         return;
     }
     int popfq_pending = g_pending_popfq_width != 0;
-    int guest_tf_before = g_guest_tf_before_valid
+    int guest_tf_token_valid = g_guest_tf_before_valid;
+    int guest_tf_before = guest_tf_token_valid
         ? g_guest_tf_before_instruction
         : ((guest_visible_rflags(&current) & LWK_X86_EFLAGS_TF) != 0);
+    /* Consume the completed-instruction token exactly once. */
+    g_guest_tf_before_valid = 0;
     observe_guest_debug_flags(raw, &current);
     trace_ignore_debug_snapshot(IGNDBG_TRAP_POST_OBSERVE_FLAGS,
                                  signal_number, info, raw,
                                  guest_tf_before,
                                  (current.rflags & LWK_X86_EFLAGS_TF) != 0, 0);
+    /* Reconcile the current trap state before sourcing guest-visible flags.
+     * Otherwise PUSHFQ emulation can consume a stale logical flag image. */
+    if (virtualize_resume_sensitive_instruction((ucontext_t*)context_ptr)) {
+        audit.expected_stack_write = 1;
+        g_guest_tf_before_instruction =
+            (lwk_debug_flags_guest_visible(&g_debug_flags) &
+             LWK_X86_EFLAGS_TF) != 0;
+        g_guest_tf_before_valid = 1;
+        return;
+    }
     int tracer_trap = 0;
     int guest_trap = 0;
     uint64_t guest_dr6 = lwk_debug_flags_note_trap(
@@ -5108,6 +5850,8 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                   (current.rflags & LWK_X86_EFLAGS_TF) != 0;
     guest_trap = guest_tf_before;
     if (!guest_trap) guest_dr6 &= ~LWK_X86_DR6_BS;
+    db_oracle_log("CLASSIFIED", signal_number, info, raw, guest_tf_before,
+                  tracer_trap, guest_trap);
     trace_ignore_debug_snapshot(IGNDBG_TRAP_CLASSIFIED, signal_number, info,
                                  raw, guest_tf_before, tracer_trap, guest_trap);
     trace_ignore_debug_snapshot(IGNDBG_TRAP_POST_NOTE_TRAP, signal_number, info,
@@ -5144,13 +5888,16 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         g_trace_ignore_async.entry_hits++;
         g_trace_ignore_region.active = 1;
         ++g_trace_ignore_region.enter_count;
+        g_trace_ignore_async.trace_active_before = g_trace_active;
+        g_trace_active = 0;
         if (getenv("LWK_TRACE_IGNORE_TRANSPARENT") == NULL) {
             raw[REG_EFL] &= ~((greg_t)LWK_X86_EFLAGS_TF);
             lwk_debug_flags_set_tracer(&g_debug_flags, 0);
             trace_ignore_debug_snapshot(IGNDBG_ENTRY_POST, signal_number, info,
                                          raw, guest_tf_before, 0, guest_trap);
             fprintf(stderr, "[TRACE_IGNORE_ENTRY] rip=0x%016" PRIXPTR
-                            " source=TRAP_TRACE tf_before=1 tf_after=0 round=%" PRIu64 "\n",
+                            " source=TRAP_TRACE tf_before=1 tf_after=0"
+                            " round=%" PRIu64 "\n",
                     current.rip, g_trace_ignore_region.enter_count);
             return;
         }
@@ -5169,9 +5916,6 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
             tracer_trap && guest_trap ? "TRACER|GUEST" :
             tracer_trap ? "TRACER" : guest_trap ? "GUEST" : "NONE",
             guest_trap ? "yes" : "no");
-    g_guest_tf_before_instruction =
-        (lwk_debug_flags_guest_visible(&g_debug_flags) & LWK_X86_EFLAGS_TF) != 0;
-    g_guest_tf_before_valid = 1;
     if (guest_trap) {
         g_guest_db_pending = 1;
         ++g_guest_db_count;
@@ -5180,7 +5924,46 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                             " rip=0x%016" PRIXPTR
                             " tracer_owned=%d guest_owned=%d logical_dr6=0x%016" PRIX64 "\n",
                     g_guest_db_count, current.rip, tracer_trap, guest_trap, guest_dr6);
+        if (getenv("LWK_LEAK_TRACE") && g_image_base &&
+            current.rip >= g_image_base + UINT64_C(0x31B0000) &&
+            current.rip <= g_image_base + UINT64_C(0x31B0AA3)) {
+            fprintf(stderr,
+                    "[LEAK_DB_STATE] rip=0x%016" PRIXPTR
+                    " raw_flags=0x%016" PRIX64
+                    " guest_flags=0x%016" PRIX64
+                    " rcx=0x%016" PRIX64 " rdx=0x%016" PRIX64
+                    " r9=0x%016" PRIX64 " r15=0x%016" PRIX64
+                    " rsp=0x%016" PRIX64
+                    " stack0=0x%016" PRIX64 " stack8=0x%016" PRIX64
+                    " stack10=0x%016" PRIX64 " step=%" PRIu64 "\n",
+                    current.rip, (uint64_t)current.rflags,
+                    lwk_debug_flags_guest_visible(&g_debug_flags),
+                    (uint64_t)current.gpr[REG_RCX],
+                    (uint64_t)current.gpr[REG_RDX],
+                    (uint64_t)current.gpr[REG_R9],
+                    (uint64_t)current.gpr[REG_R15],
+                    (uint64_t)current.gpr[REG_RSP],
+                    load_memory_value((uintptr_t)current.gpr[REG_RSP], 8),
+                    load_memory_value((uintptr_t)current.gpr[REG_RSP] + 8, 8),
+                    load_memory_value((uintptr_t)current.gpr[REG_RSP] + 0x10, 8),
+                    g_p33_step);
+        }
     }
+    if (db_causal_diagnostics_enabled())
+        fprintf(stderr,
+                "[DB_CAUSAL] trap_rip=0x%016" PRIXPTR
+                " completed_rip=0x%016" PRIXPTR
+                " token_valid=%d completed_guest_tf=%d"
+                " logical_now=0x%016" PRIX64
+                " physical_now=0x%016" PRIX64
+                " tracer_mask=0x%016" PRIX64
+                " db_pending=%d guest_db_due=%d\n",
+                current.rip, g_prev_rip, guest_tf_token_valid,
+                guest_tf_before,
+                lwk_debug_flags_guest_visible(&g_debug_flags),
+                (uint64_t)current.rflags,
+                g_debug_flags.tracer_forced_mask,
+                g_guest_db_pending, guest_trap);
     trace_ignore_debug_snapshot(IGNDBG_TRAP_BEFORE_GUEST_DB, signal_number,
                                  info, raw, guest_tf_before, tracer_trap,
                                  guest_trap);
@@ -5188,30 +5971,66 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
     trace_local_rcx_chain(&current);
     trace_ignore_debug_snapshot(IGNDBG_TRAP_BEFORE_EMIT, signal_number, info,
                                  raw, guest_tf_before, tracer_trap, guest_trap);
-    if (guest_trap &&
-        deliver_guest_db_and_return(ctx, &current, tracer_trap))
-        return;
-    if (virtualize_pushfq(raw, &current)) {
-        audit.expected_stack_write = 1;
-        /* Returning directly to the next RIP would lose its PRE_STATE
-         * record: TF traps after that instruction executes. Emit that state
-         * now, then let the real trap record its successor normally. */
-        GPR_SNAPSHOT next;
-        snapshot_regs(raw, &next);
-        rktrace_emit_pre(&next);
-        g_prev_rip = next.rip;
-        g_prev_regs = next;
-        ++g_p33_step;
-        if (g_trace_max_steps != 0 && g_p33_step >= g_trace_max_steps) {
-            g_trace_done = 1;
-            g_trace_active = 0;
-            lwk_debug_flags_set_tracer(&g_debug_flags, 0);
-            raw[REG_EFL] &= ~((greg_t)0x100);
-            g_debug_flags_initialized = 0;
+    GUEST_DB_RESULT guest_db_result = GUEST_DB_NOT_APPLICABLE;
+    if (guest_trap) {
+        guest_db_result = deliver_guest_db_and_return(ctx, &current, tracer_trap);
+        if (db_causal_diagnostics_enabled())
+            fprintf(stderr,
+                    "[DB_RESUME] dispatch_result=%d resume_rip=0x%016" PRIXPTR
+                    " logical_resume=0x%016" PRIX64
+                    " physical_resume=0x%016" PRIX64
+                    " next_guest_tf_token=%d token_valid=%d\n",
+                    guest_db_result, (uintptr_t)raw[REG_RIP],
+                    lwk_debug_flags_guest_visible(&g_debug_flags),
+                    (uint64_t)raw[REG_EFL],
+                    (lwk_debug_flags_guest_visible(&g_debug_flags) &
+                     LWK_X86_EFLAGS_TF) != 0,
+                    g_guest_tf_before_valid);
+        if (guest_db_result == GUEST_DB_HANDLED) {
+            /* The guest #DB handler set the resume RIP.  If that instruction is
+             * a PUSHFQ, virtualize it before returning so tracer TF cannot leak
+             * into guest-visible stack data. */
+            if (virtualize_resume_sensitive_instruction(ctx))
+                audit.expected_stack_write = 1;
+            g_guest_tf_before_instruction =
+                (lwk_debug_flags_guest_visible(&g_debug_flags) &
+                 LWK_X86_EFLAGS_TF) != 0;
+            g_guest_tf_before_valid = 1;
             return;
         }
-    if (!g_trace_raw) prepare_current_instruction(next.rip, &next);
-        tracer_resume_flags(raw);
+        if (guest_db_result == GUEST_DB_UNHANDLED) {
+            /* The signal frame still carries the physical tracer TF that
+             * caused this delivery.  Preserve guest-visible RFLAGS in the
+             * model, but remove tracer ownership before returning; otherwise
+             * the same unhandled guest #DB feeds the generic trap loop. */
+            raw[REG_EFL] &= ~((greg_t)LWK_X86_EFLAGS_TF);
+            lwk_debug_flags_set_tracer(&g_debug_flags, 0);
+            g_guest_db_pending = 0;
+            g_guest_tf_before_valid = 0;
+            /* Diagnostic only: prove causality of a spurious guest TF that was
+             * promoted from the tracer's physical TF.  Never a final fix. */
+            if (getenv("LWK_DIAG_CLEAR_ESCAPED_GUEST_TF")) {
+                uint64_t guest = lwk_debug_flags_guest_visible(&g_debug_flags);
+                lwk_debug_flags_guest_restore(&g_debug_flags,
+                                              guest & ~LWK_X86_EFLAGS_TF);
+            }
+            fprintf(stderr,
+                    "[UNHANDLED_GUEST_DB_ESCAPE] rip=0x%016" PRIXPTR
+                    " raw=0x%016" PRIX64 " logical=0x%016" PRIX64
+                    " tracer_tf=0\n",
+                    (uintptr_t)raw[REG_RIP], (uint64_t)raw[REG_EFL],
+                    lwk_debug_flags_guest_visible(&g_debug_flags));
+            /* Do not enter the generic tracer path or rearm tracer TF for an
+             * unhandled guest-owned #DB.  The logical guest flags remain in
+             * g_debug_flags; only the physical tracer bit is removed. */
+            return;
+        }
+    }
+    g_guest_tf_before_instruction =
+        (lwk_debug_flags_guest_visible(&g_debug_flags) & LWK_X86_EFLAGS_TF) != 0;
+    g_guest_tf_before_valid = 1;
+    if (virtualize_resume_sensitive_instruction(ctx)) {
+        audit.expected_stack_write = 1;
         return;
     }
     if (current.rip >= g_image_base + UINT64_C(0x2D51F90) &&
@@ -5281,6 +6100,33 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                 current.gpr[14], current.gpr[15], current.rflags);
     }
     snapshot_regs(raw, &current);
+    if (getenv("LWK_ROUTE_TRACE") &&
+        current.rip >= g_image_base + UINT64_C(0x2E7D5F9) &&
+        current.rip <= g_image_base + UINT64_C(0x2E7D64D) &&
+        current.gpr[15] != g_prev_regs.gpr[15]) {
+        fprintf(stderr,
+                "[ROUTE_R15_CHANGE] step=%" PRIu64
+                " rip=0x%016" PRIXPTR " prev_rip=0x%016" PRIXPTR
+                " r15=0x%016" PRIX64 " prev_r15=0x%016" PRIX64
+                " bit54=%u prev_bit54=%u\n",
+                g_p33_step, current.rip, g_prev_rip,
+                current.gpr[15], g_prev_regs.gpr[15],
+                (unsigned)((current.gpr[15] >> 54) & 1u),
+                (unsigned)((g_prev_regs.gpr[15] >> 54) & 1u));
+    }
+    if (getenv("LWK_ROUTE_TRACE") &&
+        current.rip == g_image_base + (ROUTE_R15_BT_ABS - TARGET_PE_BASE)) {
+        fprintf(stderr,
+                "[ROUTE_R15_BT] step=%" PRIu64
+                " rip=0x%016" PRIXPTR " prev_rip=0x%016" PRIXPTR
+                " r15=0x%016" PRIX64 " prev_r15=0x%016" PRIX64
+                " bit54=%u prev_bit54=%u rflags=0x%016" PRIX64 "\n",
+                g_p33_step, current.rip, g_prev_rip,
+                current.gpr[15], g_prev_regs.gpr[15],
+                (unsigned)((current.gpr[15] >> 54) & 1u),
+                (unsigned)((g_prev_regs.gpr[15] >> 54) & 1u),
+                current.rflags);
+    }
     if (current.rip == g_image_base +
                        (CONTINUATION_WRITER_ABS - TARGET_PE_BASE))
         print_continuation_writer_enter(&current);
@@ -5350,6 +6196,32 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
     if (g_prev_rip == g_image_base + 0x2F7D7F7)
         fprintf(stderr, "[KUSER_VALUE] offset=0x004 value=0x%08" PRIX64 "\n",
                 current.gpr[9] & 0xFFFFFFFFu);
+    {
+        static int wv_init = 0;
+        static uint64_t wv_target = 0;
+        static int wv_logged = 0;
+        if (!wv_init) {
+            const char* wv = getenv("LWK_WATCH_VAL");
+            wv_target = wv ? strtoull(wv, NULL, 0) : 0;
+            wv_init = 1;
+        }
+        if (wv_target && wv_logged < 32) {
+            for (unsigned r = 0; r < 16; ++r) {
+                uint64_t now = (uint64_t)current.gpr[r];
+                uint64_t prev = (uint64_t)g_prev_regs.gpr[r];
+                if ((uint32_t)now == (uint32_t)wv_target &&
+                    (uint32_t)prev != (uint32_t)wv_target) {
+                    fprintf(stderr, "[WATCH_VAL] step=%" PRIu64
+                                    " rip=0x%016" PRIXPTR " reg=%s"
+                                    " value=0x%016" PRIX64
+                                    " prev_rip=0x%016" PRIXPTR "\n",
+                            g_p33_step, current.rip, g_reg_names[r], now,
+                            g_prev_rip);
+                    ++wv_logged;
+                }
+            }
+        }
+    }
     capture_kuser_step(&current);
     observe_entry_pointer_provenance(&current);
     if (g_host_image_base && current.rip >= g_host_image_base &&
@@ -5420,6 +6292,10 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         g_prev_rip == g_image_base + (CONTINUATION_READ_ABS - TARGET_PE_BASE)) {
         uintptr_t context = (uintptr_t)g_prev_regs.gpr[0];
         uint64_t base = current.gpr[0];
+        uint64_t offset = UINT64_C(0x4BE84);
+        ++g_continuation_base_reads;
+        g_continuation_base_last_read = base;
+        g_continuation_target_last = base + offset;
         fprintf(stderr, "[CONT_BASE_READ] rip=0x%016" PRIXPTR
                         " context=0x%016" PRIXPTR
                         " base=0x%016" PRIX64
@@ -5427,8 +6303,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                         " target=0x%016" PRIX64
                         " fields=%016" PRIX64 "/%016" PRIX64
                         "/%016" PRIX64 "/%016" PRIX64 "\n",
-                g_prev_rip, context, base, (uint64_t)0x4BE84,
-                base + UINT64_C(0x4BE84),
+                g_prev_rip, context, base, offset, g_continuation_target_last,
                 load_memory_value(context + 0x00, 8),
                 load_memory_value(context + 0x08, 8),
                 load_memory_value(context + 0x10, 8),
@@ -5564,20 +6439,52 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
     }
     ++g_p33_step;
     if (g_trace_max_steps != 0 && g_p33_step >= g_trace_max_steps) {
+        fprintf(stderr,
+                "[TRACE_MAX_STOP] step=%" PRIu64 " first_native_rip=0x%016" PRIXPTR
+                " prev_rip=0x%016" PRIXPTR " rsp=0x%016" PRIX64
+                " rbx=0x%016" PRIX64 " rax=0x%016" PRIX64 " rdx=0x%016" PRIX64 "\n",
+                g_p33_step, current.rip, g_prev_rip,
+                (uint64_t)raw[REG_RSP], (uint64_t)raw[REG_RBX],
+                (uint64_t)raw[REG_RAX], (uint64_t)raw[REG_RDX]);
         g_trace_done = 1;
         g_trace_active = 0;
         raw[REG_EFL] &= ~((greg_t)0x100);
         return;
     }
     if (!g_trace_raw) prepare_current_instruction(current.rip, &current);
-    raw[REG_EFL] |= 0x100;
+    pop_probe("PRE_RESUME", raw, g_prev_rip);
+    if (guest_db_result != GUEST_DB_NOT_APPLICABLE) {
+        fprintf(stderr, "[BUG] tracer resume reached non-applicable DB path\n");
+        return;
+    }
+    tracer_resume_flags(raw);
     trace_ignore_debug_snapshot(IGNDBG_TRAP_RESUME, signal_number, info, raw,
                                  guest_tf_before, tracer_trap, guest_trap);
 }
 
 static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) {
     ucontext_t* ctx = (ucontext_t*)context_ptr;
-    if (ctx) {
+    if (ctx) g_debug_flags_audit_rip = (uint64_t)(uintptr_t)ctx->uc_mcontext.gregs[REG_RIP];
+    if (getenv("LWK_PUSHFQ_FAULT_TRACE") && ctx) {
+        uintptr_t fr = (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP];
+        if ((fr >= g_image_base && fr < g_image_end) ||
+            (g_host_image_base && fr >= g_host_image_base &&
+             fr < g_host_image_base + (g_image_end - g_image_base))) {
+            const uint8_t* c = (const uint8_t*)fr;
+            if (c[0] == 0x9C || (c[0] == 0x66 && c[1] == 0x9C))
+                fprintf(stderr,
+                        "[PUSHFQ_FAULT] rip=0x%016" PRIXPTR
+                        " si_addr=0x%016" PRIXPTR " rsp=0x%016" PRIX64
+                        " raw=0x%016" PRIX64 " prev_rip=0x%016" PRIXPTR
+                        " step=%" PRIu64 "\n",
+                        fr, info ? (uintptr_t)info->si_addr : 0,
+                        (uint64_t)ctx->uc_mcontext.gregs[REG_RSP],
+                        (uint64_t)ctx->uc_mcontext.gregs[REG_EFL], g_prev_rip,
+                        g_p33_step);
+        }
+    }
+    int events_stopped = trace_events_budget_reached();
+    if (ctx && !events_stopped) {
         greg_t* regs = ctx->uc_mcontext.gregs;
         fprintf(stderr,
                 "[FAULT_ENTRY] signal=%d si_addr=%p rip=0x%016" PRIXPTR
@@ -5589,9 +6496,76 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                 (int)g_segv_handler_active, (int)g_trace_active,
                 (int)g_single_step_disabled);
         uintptr_t fault_rip = (uintptr_t)regs[REG_RIP];
+        if (getenv("LWK_FAULT_TRACE")) {
+            const LwkGuestRegion* fault_host_region =
+                lwk_address_space_lookup_host((const void*)fault_rip);
+            const LwkGuestRegion* fault_guest_region =
+                info ? lwk_address_space_lookup_guest((uint64_t)(uintptr_t)info->si_addr)
+                     : NULL;
+            fprintf(stderr,
+                    "[C0000005_FOCUS] rip=0x%016" PRIXPTR
+                    " si_addr=0x%016" PRIXPTR
+                    " raw_flags=0x%016" PRIX64
+                    " err=0x%016" PRIXPTR
+                    " host_region=%s host_guest_base=0x%016" PRIX64
+                    " host_offset=0x%016" PRIX64
+                    " ea_region=%s ea_guest_base=0x%016" PRIX64
+                    " prev_rip=0x%016" PRIXPTR "\n",
+                    fault_rip, info ? (uintptr_t)info->si_addr : 0,
+                    (uint64_t)regs[REG_EFL], (uintptr_t)regs[REG_ERR],
+                    fault_host_region ? "mapped" : "UNKNOWN",
+                    fault_host_region ? fault_host_region->guest_base : 0,
+                    fault_host_region
+                        ? fault_rip - (uintptr_t)fault_host_region->host_base : 0,
+                    fault_guest_region ? "mapped" : "UNKNOWN",
+                    fault_guest_region ? fault_guest_region->guest_base : 0,
+                    g_prev_rip);
+            fprintf(stderr,
+                    "[C0000005_REGS] rax=0x%016" PRIX64
+                    " rbx=0x%016" PRIX64 " rcx=0x%016" PRIX64
+                    " rdx=0x%016" PRIX64 " rsi=0x%016" PRIX64
+                    " rdi=0x%016" PRIX64 " rbp=0x%016" PRIX64
+                    " rsp=0x%016" PRIX64 " r8=0x%016" PRIX64
+                    " r9=0x%016" PRIX64 " r10=0x%016" PRIX64
+                    " r11=0x%016" PRIX64 " r12=0x%016" PRIX64
+                    " r13=0x%016" PRIX64 " r14=0x%016" PRIX64
+                    " r15=0x%016" PRIX64 "\n",
+                    (uint64_t)regs[REG_RAX], (uint64_t)regs[REG_RBX],
+                    (uint64_t)regs[REG_RCX], (uint64_t)regs[REG_RDX],
+                    (uint64_t)regs[REG_RSI], (uint64_t)regs[REG_RDI],
+                    (uint64_t)regs[REG_RBP], (uint64_t)regs[REG_RSP],
+                    (uint64_t)regs[REG_R8], (uint64_t)regs[REG_R9],
+                    (uint64_t)regs[REG_R10], (uint64_t)regs[REG_R11],
+                    (uint64_t)regs[REG_R12], (uint64_t)regs[REG_R13],
+                    (uint64_t)regs[REG_R14], (uint64_t)regs[REG_R15]);
+        }
+        if (g_image_base &&
+            ((fault_rip >= g_image_base + UINT64_C(0x2D1C9D0) &&
+              fault_rip <= g_image_base + UINT64_C(0x2D1CA00)) ||
+             (fault_rip >= g_image_base + UINT64_C(0x2D57FC8) &&
+              fault_rip <= g_image_base + UINT64_C(0x2D58030)))) {
+            uint64_t stack_flags = 0;
+            memcpy(&stack_flags, (const void*)(uintptr_t)regs[REG_RSP],
+                   sizeof(stack_flags));
+            fprintf(stderr,
+                    "[POPFQ_ORACLE_FAULT] rip=0x%016" PRIXPTR
+                    " raw_flags=0x%016" PRIX64
+                    " guest_flags=0x%016" PRIX64
+                    " rsp=0x%016" PRIX64 " stack_flags=0x%016" PRIX64
+                    " pending_width=%u pending_rsp=0x%016" PRIXPTR
+                    " trace_active=%d single_step_disabled=%d\n",
+                    fault_rip, (uint64_t)regs[REG_EFL],
+                    g_debug_flags_initialized
+                        ? lwk_debug_flags_guest_visible(&g_debug_flags)
+                        : (uint64_t)regs[REG_EFL] & ~LWK_X86_EFLAGS_TF,
+                    (uint64_t)regs[REG_RSP], stack_flags,
+                    g_pending_popfq_width, g_pending_popfq_rsp,
+                    (int)g_trace_active, (int)g_single_step_disabled);
+        }
         int guest_rip = (fault_rip >= g_image_base && fault_rip < g_image_end) ||
             (g_host_image_base && fault_rip >= g_host_image_base &&
              fault_rip < g_host_image_base + (g_image_end - g_image_base));
+        pop_probe("FAULT_ENTRY", regs, g_prev_rip);
         if (!guest_rip) {
             fprintf(stderr,
                     "[HOST_FAULT_CONTEXT] prev_rip=0x%016" PRIXPTR
@@ -5719,8 +6693,10 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                  PROT_READ | PROT_WRITE);
         g_stack_write_pending_event = event;
         g_stack_write_pending = 1;
-        if (!g_single_step_disabled)
+        if (!g_single_step_disabled) {
             ctx->uc_mcontext.gregs[REG_EFL] |= 0x100;
+            tracer_claim_tf();
+        }
         g_segv_handler_active = 0;
         return;
     }
@@ -5793,8 +6769,9 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                         " host_target=%p domain=HOST tf=OFF"
                         " hint=HOST_BINDING_ATOMIC\n",
                         (uintptr_t)info->si_addr, host_target);
-            } else if (!g_single_step_disabled) {
+            } else if (!g_single_step_disabled && g_trace_active && !g_trace_done) {
                 ctx->uc_mcontext.gregs[REG_EFL] |= (greg_t)0x100;
+                tracer_claim_tf();
                 fprintf(stderr,
                         "[GUEST_API_TRACE_MODE] guest_va=0x%016" PRIXPTR
                         " host_target=%p domain=GUEST tf=ON"
@@ -5822,18 +6799,46 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
             ? GUEST_ACCESS_WRITE : GUEST_ACCESS_READ;
         guest_ptr_result_t mapping = runtime_guest_to_host(
             fault_ea, 0, fault_access);
+        int fault_tx = fault_tx_begin(fault_rip);
+        if (fault_tx) {
+            fprintf(stderr,
+                    "[FAULT_TX_ENTER] rip=0x%016" PRIXPTR
+                    " fault_ea=0x%016" PRIXPTR " access=%s"
+                    " r8_arch_ea=0x%016" PRIX64
+                    " rax=0x%016" PRIX64 " rcx=0x%016" PRIX64
+                    " r8=0x%016" PRIX64 " rsp=0x%016" PRIX64
+                    " eflags=0x%016" PRIX64 " err=0x%llX\n",
+                    fault_rip, fault_ea,
+                    fault_access == GUEST_ACCESS_WRITE ? "WRITE" : "READ",
+                    (uint64_t)ctx->uc_mcontext.gregs[REG_R8] + 0x10,
+                    (uint64_t)ctx->uc_mcontext.gregs[REG_RAX],
+                    (uint64_t)ctx->uc_mcontext.gregs[REG_RCX],
+                    (uint64_t)ctx->uc_mcontext.gregs[REG_R8],
+                    (uint64_t)ctx->uc_mcontext.gregs[REG_RSP],
+                    (uint64_t)ctx->uc_mcontext.gregs[REG_EFL],
+                    (unsigned long long)ctx->uc_mcontext.gregs[REG_ERR]);
+            fault_tx_dump_code();
+            fault_tx_log_mapping("FAULT_TX_CAS_EA", UINT64_C(0xFFFFF80010100018),
+                                 4, GUEST_ACCESS_READ);
+            fault_tx_log_mapping("FAULT_TX_RAX68", (uint64_t)ctx->uc_mcontext.gregs[REG_RAX] + 0x68,
+                                 8, GUEST_ACCESS_READ);
+            fault_tx_log_mapping("FAULT_TX_R8_10", (uint64_t)ctx->uc_mcontext.gregs[REG_R8] + 0x10,
+                                 8, GUEST_ACCESS_READ);
+        }
         uint8_t bytes[16] = {0};
         memcpy(bytes, (const void*)fault_rip, sizeof(bytes));
-        if (diagnostic_trace_enabled()) fprintf(stderr,
-                "[GUEST_MEMORY_FAULT] rip=0x%016" PRIXPTR
-                " fault_ea=0x%016" PRIXPTR " bytes=",
-                fault_rip, fault_ea);
-        for (unsigned i = 0; i < sizeof(bytes); ++i)
-            fprintf(stderr, "%02X%s", bytes[i], i + 1 == sizeof(bytes) ? "" : " ");
-        fprintf(stderr, " access=%s region=%s host_ea=%p\n",
-                fault_access == GUEST_ACCESS_WRITE ? "WRITE" : "READ",
-                mapping.region_name ? mapping.region_name : "UNKNOWN",
-                mapping.host_ptr);
+        if (diagnostic_trace_enabled() && !g_trace_events_stopped) {
+            fprintf(stderr,
+                    "[GUEST_MEMORY_FAULT] rip=0x%016" PRIXPTR
+                    " fault_ea=0x%016" PRIXPTR " bytes=",
+                    fault_rip, fault_ea);
+            for (unsigned i = 0; i < sizeof(bytes); ++i)
+                fprintf(stderr, "%02X%s", bytes[i], i + 1 == sizeof(bytes) ? "" : " ");
+            fprintf(stderr, " access=%s region=%s host_ea=%p\n",
+                    fault_access == GUEST_ACCESS_WRITE ? "WRITE" : "READ",
+                    mapping.region_name ? mapping.region_name : "UNKNOWN",
+                    mapping.host_ptr);
+        }
         if (diagnostic_trace_enabled()) fprintf(stderr,
                 "[GUEST_MEMORY_FAULT_REGS] rax=0x%016" PRIX64
                 " rcx=0x%016" PRIX64 " rdx=0x%016" PRIX64
@@ -5862,8 +6867,10 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                 (g_host_image_base &&
                  fault_rip >= g_host_image_base &&
                  fault_rip < g_host_image_base + (g_image_end - g_image_base));
-            if (!g_single_step_disabled && g_trace_active && guest_instruction)
+            if (!g_single_step_disabled && g_trace_active && guest_instruction) {
                 ctx->uc_mcontext.gregs[REG_EFL] |= (greg_t)0x100;
+                tracer_claim_tf();
+            }
             if (g_trace_active && guest_instruction) {
                 /* A faulted guest instruction has no hardware PRE event. Emit
                  * the resumed instruction here, suppressing the duplicate PRE
@@ -5884,11 +6891,25 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                     (uint64_t)ctx->uc_mcontext.gregs[REG_RAX],
                     (uint64_t)ctx->uc_mcontext.gregs[REG_RCX],
                     (uint64_t)ctx->uc_mcontext.gregs[REG_RDX]);
+            if (fault_tx) {
+                fprintf(stderr,
+                        "[FAULT_TX_RETURN_TO_GUEST] rip_before=0x%016" PRIXPTR
+                        " rip_after=0x%016" PRIXPTR " rax=0x%016" PRIX64
+                        " rcx=0x%016" PRIX64 " r8=0x%016" PRIX64
+                        " eflags=0x%016" PRIX64 "\n",
+                        fault_rip, resume_rip,
+                        (uint64_t)ctx->uc_mcontext.gregs[REG_RAX],
+                        (uint64_t)ctx->uc_mcontext.gregs[REG_RCX],
+                        (uint64_t)ctx->uc_mcontext.gregs[REG_R8],
+                        (uint64_t)ctx->uc_mcontext.gregs[REG_EFL]);
+            }
+            g_fault_tx_active = 0;
             g_segv_handler_active = 0;
             return;
         }
         if (diagnostic_trace_enabled())
             fprintf(stderr, "[GUEST_MEMORY_RESUME] action=NOT_EMULATED\n");
+        g_fault_tx_active = 0;
     }
     if (lwk_address_mode_is_strict() && info && ctx &&
         (uintptr_t)info->si_addr != (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP] &&
@@ -5906,6 +6927,20 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         siglongjmp(g_crash_jump, 1);
     }
     if (redirect_guest_pointer_fault(info, ctx)) {
+        if (fault_tx_trace_enabled() && ctx &&
+            fault_tx_is_target_rip((uintptr_t)ctx->uc_mcontext.gregs[REG_RIP])) {
+            fprintf(stderr,
+                    "[FAULT_TX_RETURN_TO_GUEST] mode=POINTER_REDIRECT"
+                    " rip=0x%016" PRIX64 " rax=0x%016" PRIX64
+                    " rcx=0x%016" PRIX64 " r8=0x%016" PRIX64
+                    " eflags=0x%016" PRIX64 "\n",
+                    (uint64_t)ctx->uc_mcontext.gregs[REG_RIP],
+                    (uint64_t)ctx->uc_mcontext.gregs[REG_RAX],
+                    (uint64_t)ctx->uc_mcontext.gregs[REG_RCX],
+                    (uint64_t)ctx->uc_mcontext.gregs[REG_R8],
+                    (uint64_t)ctx->uc_mcontext.gregs[REG_EFL]);
+        }
+        g_fault_tx_active = 0;
         lwk_address_space_record_register_rewrite_fallback();
         g_segv_handler_active = 0;
         return;
@@ -6004,6 +7039,17 @@ static int install_signal_handlers(struct sigaction* old_segv,
     trace_ignore_signal.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
     sigemptyset(&trace_ignore_signal.sa_mask);
     if (sigaction(SIGRTMIN + 6, &trace_ignore_signal, NULL) != 0) {
+        sigaction(SIGTRAP, old_trap, NULL);
+        sigaction(SIGSEGV, old_segv, NULL);
+        (void)lwk_host_signal_stack_uninstall(&g_host_signal_stack);
+        return -1;
+    }
+    struct sigaction tf_slot_signal;
+    memset(&tf_slot_signal, 0, sizeof(tf_slot_signal));
+    tf_slot_signal.sa_sigaction = tf_slot_hwbp_handler;
+    tf_slot_signal.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
+    sigemptyset(&tf_slot_signal.sa_mask);
+    if (sigaction(SIGRTMIN + 7, &tf_slot_signal, NULL) != 0) {
         sigaction(SIGTRAP, old_trap, NULL);
         sigaction(SIGSEGV, old_segv, NULL);
         (void)lwk_host_signal_stack_uninstall(&g_host_signal_stack);
@@ -6299,8 +7345,10 @@ static int call_driver_entry_on_clean_stack(PDRIVER_INITIALIZE entry,
     g_stack_snapshot_size = g_guest_stack.size;
     /* The page provider is the lazy exception boundary; keep its stack window
      * synchronized with the address-space resource before DriverEntry. */
-    register_guest_stack_window(g_stack_snapshot_base + g_stack_snapshot_size -
-                                LWK_PAGE_SIZE);
+    register_guest_stack_window(
+        g_guest_stack.guest_base + g_guest_stack.size - LWK_PAGE_SIZE,
+        (uint64_t)(uintptr_t)g_guest_stack.host_base + g_guest_stack.size -
+            LWK_PAGE_SIZE);
     /* Stable offset of the candidate qword in the clean-stack layout. */
     g_critical_ea = g_stack_snapshot_base + UINT64_C(0x7EEF0);
     early_snapshot_capture(EARLY_SNAPSHOT_A0, "A0");
@@ -6567,6 +7615,10 @@ static void cleanup_runtime(struct sigaction* old_segv,
     if (g_gs_objectb_page) {
         munmap(g_gs_objectb_page, 0x1000);
         g_gs_objectb_page = NULL;
+    }
+    if (g_gs_nonpaged_lock_page) {
+        munmap(g_gs_nonpaged_lock_page, 0x1000);
+        g_gs_nonpaged_lock_page = NULL;
     }
     /* g_gs_prcb is an embedded KIPCR view, not independently allocated. */
     g_gs_prcb = NULL;
@@ -7383,15 +8435,34 @@ static int print_environment_milestones(void) {
     return all ? 0 : 4;
 }
 
+static int print_continuation_contract(void) {
+    int valid = g_continuation_base_reads == 0 ||
+        (g_continuation_base_last_read != 0 &&
+         lwk_guest_module_find_base(g_continuation_target_last) == g_image_base);
+    fprintf(stderr, "[CONTINUATION_CONTRACT] reads=%" PRIu64
+                    " writes=%" PRIu64
+                    " writer_rip=0x%016" PRIXPTR
+                    " write_value=0x%016" PRIX64
+                    " base=0x%016" PRIX64
+                    " target=0x%016" PRIX64
+                    " valid=%s\n",
+            g_continuation_base_reads, g_continuation_base_writes,
+            g_continuation_writer_last_rip, g_continuation_base_last_write,
+            g_continuation_base_last_read, g_continuation_target_last,
+            valid ? "YES" : "NO");
+    return valid ? 0 : 1;
+}
+
 int main(void) {
     int exit_code = 1;
     int crashed = 0;
     NTSTATUS status = STATUS_ACCESS_VIOLATION;
     PE_IMAGE image;
-    PE_IMAGE kernel_image;
+    LWK_KERNEL_RUNTIME kernel_runtime;
+    PE_IMAGE* kernel_image = NULL;
     DRIVER_OBJECT driver;
     memset(&image, 0, sizeof(image));
-    memset(&kernel_image, 0, sizeof(kernel_image));
+    memset(&kernel_runtime, 0, sizeof(kernel_runtime));
     memset(&driver, 0, sizeof(driver));
 
     struct sigaction old_segv;
@@ -7401,6 +8472,14 @@ int main(void) {
         return 1;
     }
 
+    lwk_debug_flags_set_tf_audit(guest_tf_transition_audit);
+    if (getenv("LWK_TF_SLOT_HWBP")) {
+        const char* ea_env = getenv("LWK_TF_SLOT_HWBP_EA");
+        const char* st_env = getenv("LWK_TF_SLOT_HWBP_STEP");
+        g_tf_slot_watch_ea = ea_env ? (uintptr_t)strtoull(ea_env, NULL, 0) : 0;
+        g_tf_slot_watch_arm_step = st_env ? strtoull(st_env, NULL, 0) : 0;
+        g_tf_slot_watch_armed = -1; /* pending arm */
+    }
     log_set_level(LOG_LEVEL_INFO);
     fprintf(stderr, "=== Clean D449 last-writer harness ===\n");
     fprintf(stderr, "target=%s\n", TARGET_DRIVER_PATH);
@@ -7584,41 +8663,72 @@ int main(void) {
             g_single_step_after_bp.address = 0;
         }
     }
+    lwk_guest_module_registry_reset();
     if (nt_image_mode) {
-        kernel_image = pe_load_at_guest_base(nt_path, g_nt_kernel_guest_base);
-        if (!kernel_image.base_address) {
+        LWK_KERNEL_PROFILE kernel_profile;
+        LWK_PHYSICAL_RUN physical_run = {0x100, 0x1000, 0, 0};
+        LWK_KERNEL_SYMBOL_TABLE kernel_symbols;
+        memset(&kernel_symbols, 0, sizeof(kernel_symbols));
+        lwk_kernel_profile_reset();
+        lwk_kernel_profile_set_load_context(LWK_LOAD_MODE_BOOT,
+                                            LWK_ORACLE_BOOT, "image-bootstrap");
+        if (lwk_kernel_profile_set_physical_memory(&physical_run, 1) != 0) {
+            fprintf(stderr, "[KERNEL_BOOT_PHYSICAL_MEMORY] physical profile failed\n");
+            goto cleanup;
+        }
+        const char* mm_rva_env = getenv("LWK_NT_MM_PHYSICAL_MEMORY_BLOCK_RVA");
+        uint64_t mm_rva = mm_rva_env && *mm_rva_env
+            ? strtoull(mm_rva_env, NULL, 0) : UINT64_C(0xFC0CB0);
+        kernel_symbols.mm_physical_memory_block_rva = mm_rva;
+        kernel_symbols.mm_physical_memory_block_valid = 1;
+        lwk_kernel_profile_set_mm_physical_memory_block_rva(mm_rva);
+        lwk_kernel_profile_get(&kernel_profile);
+        NTSTATUS kernel_status = lwk_kernel_runtime_bootstrap(
+            &kernel_runtime, nt_path, g_nt_kernel_guest_base,
+            &kernel_profile, &kernel_symbols);
+        if (!NT_SUCCESS(kernel_status)) {
+            fprintf(stderr, "[NT_KERNEL_PE] kernel bootstrap failed: 0x%08X\n",
+                    (uint32_t)kernel_status);
+            goto cleanup;
+        }
+        fprintf(stderr, "[KERNEL_BOOT_PHYSICAL_MEMORY] kernel_base=0x%016" PRIX64
+                        " symbol_rva=0x%llX symbol_va=0x%016" PRIX64
+                        " descriptor_va=0x%016" PRIX64 " runs=%u pages=%" PRIu64
+                        " validated=YES\n",
+                kernel_runtime.image.guest_base,
+                (unsigned long long)kernel_symbols.mm_physical_memory_block_rva,
+                kernel_runtime.boot_state.mm_physical_memory_block_symbol_guest,
+                kernel_runtime.boot_state.physical_memory_descriptor_guest,
+                kernel_runtime.boot_state.physical_memory.run_count,
+                kernel_runtime.boot_state.physical_memory.total_pages);
+        g_mm_physical_memory_block_slot =
+            kernel_runtime.boot_state.mm_physical_memory_block_symbol_guest;
+        kernel_image = &kernel_runtime.image;
+        if (!kernel_image->base_address) {
             fprintf(stderr, "[NT_KERNEL_PE] failed path=%s\n", nt_path);
         } else {
-            if (!kernel_image.fixed_base && pe_apply_relocations(&kernel_image) != 0) {
-                fprintf(stderr, "[NT_KERNEL_PE] relocations failed path=%s\n", nt_path);
-                goto cleanup;
-            }
-            g_nt_image_backing = kernel_image.host_backing;
-            g_nt_image_size = kernel_image.image_size;
             uint16_t backing_mz = 0;
             uint32_t backing_e_lfanew = 0;
-            memcpy(&backing_mz, kernel_image.host_backing, sizeof(backing_mz));
+            memcpy(&backing_mz, kernel_image->host_backing, sizeof(backing_mz));
             memcpy(&backing_e_lfanew,
-                   (uint8_t*)kernel_image.host_backing + 0x3C,
+                   (uint8_t*)kernel_image->host_backing + 0x3C,
                    sizeof(backing_e_lfanew));
             fprintf(stderr, "[NT_KERNEL_PE] source=%s guest=0x%016" PRIX64
                             " host=%p SizeOfImage=0x%zX mode=image"
                             " backing_mz=0x%04X backing_e_lfanew=0x%X\n",
-                    nt_path, kernel_image.guest_base,
-                    kernel_image.host_backing, kernel_image.image_size,
+                    nt_path, kernel_image->guest_base,
+                    kernel_image->host_backing, kernel_image->image_size,
                     backing_mz, backing_e_lfanew);
         }
     } else {
         fprintf(stderr, "[NT_KERNEL_PE] mode=synthetic\n");
     }
-    lwk_guest_module_registry_reset();
     int mock_kernel = nt_image_mode ? 0 : register_mock_nt_kernel();
-    if (!mock_kernel && !kernel_image.base_address)
+    if (!mock_kernel && (!kernel_image || !kernel_image->base_address))
         (void)lwk_guest_module_register("ntoskrnl.exe",
                                         g_nt_kernel_guest_base,
                                         g_nt_windows_guest_size);
-    else if (kernel_image.base_address) {
-        (void)lwk_guest_module_register_image("ntoskrnl.exe", &kernel_image);
+    else if (kernel_image && kernel_image->base_address) {
         (void)lwk_guest_module_register_image("vgk.sys", &image);
         const IMPORT_REGISTRY_ENTRY* rtl_pc = import_registry_lookup(
             "ntoskrnl.exe", "RtlPcToFileHeader");
@@ -7633,7 +8743,7 @@ int main(void) {
         {
             uint64_t rtl_guest = 0;
             PE_EXPORT_KIND rtl_kind = PE_EXPORT_NAMED;
-            (void)pe_find_export(&kernel_image, "RtlPcToFileHeader",
+            (void)pe_find_export(kernel_image, "RtlPcToFileHeader",
                                  &rtl_guest, &rtl_kind);
             uint64_t rtl_iat = 0;
             memcpy(&rtl_iat, (uint8_t*)image.base_address + 0xA3080,
@@ -7649,20 +8759,16 @@ int main(void) {
                                     image.image_size);
     uint64_t arena_lookup = lwk_guest_module_find_base(
         UINT64_C(0xFFFFF80000003008));
-    uint64_t data_lookup = lwk_guest_module_find_base(
-        g_nt_kernel_data_guest + 8);
     uint64_t guest_pc_lookup = lwk_guest_module_find_base(
         g_nt_kernel_guest_base + UINT64_C(0x00D23888));
     fprintf(stderr, "[GUEST_MODULE_LOOKUP] kipcr_arena=0x%016" PRIX64
-                    " nt_data=0x%016" PRIX64
                     " guest_pc=0x%016" PRIX64 "\n",
-            arena_lookup, data_lookup, guest_pc_lookup);
-    if (arena_lookup != 0 || data_lookup != g_nt_kernel_guest_base ||
-        guest_pc_lookup != g_nt_kernel_guest_base) {
+            arena_lookup, guest_pc_lookup);
+    if (arena_lookup != 0 || guest_pc_lookup != g_nt_kernel_guest_base) {
         fprintf(stderr, "guest module provenance probe failed\n");
         goto cleanup;
     }
-    if (kernel_image.base_address || g_nt_mock_backing) {
+    if ((kernel_image && kernel_image->base_address) || g_nt_mock_backing) {
         const uint16_t* mz = (const uint16_t*)lwk_address_space_translate_read(
             g_nt_kernel_guest_base, sizeof(uint16_t));
         const uint32_t* e_lfanew = (const uint32_t*)lwk_address_space_translate_read(
@@ -7980,10 +9086,27 @@ int main(void) {
         apply_gs_mutation();
         log_gs_backing_snapshot("POST_MUTATION");
         register_gs_guest_alias();
-        register_nt_kernel_data_alias();
-        register_gs_object28_alias();
+        {
+            /* Bind the GS field consumed as PcValue to a registered module
+             * (ntoskrnl.exe) at the observed RVA. See
+             * docs/d449_investigation.md, GS-derived PcValue contract. */
+            LWK_MODULE_RUNTIME_BINDING binding;
+            memset(&binding, 0, sizeof(binding));
+            binding.valid = 1;
+            snprintf(binding.module_name, sizeof(binding.module_name),
+                     "%s", "ntoskrnl.exe");
+            binding.field_rva = UINT64_C(0x00D23880);
+            binding.pc_value_delta = 8;
+            binding.writable_size = 0x1000;
+            /* A KSPIN_LOCK must start unlocked (0); preserving the mapped
+             * ntoskrnl bytes would leave it locked and the driver would spin. */
+            binding.initial_source = LWK_MODULE_RUNTIME_INITIAL_ZERO;
+            if (lwk_kernel_profile_set_module_runtime(&binding) != 0)
+                fprintf(stderr, "[MODULE_RUNTIME] profile binding rejected\n");
+        }
+        materialize_gs_nonpaged_lock_object();
+        materialize_gs_lock_queue();
         register_gs_objectb_alias();
-        register_gs_nonpaged_lock_alias();
         audit_guest_host_leaks();
     }
 
@@ -8079,11 +9202,14 @@ int main(void) {
     print_import_pointer_uses();
     print_iat_access_report();
     int milestone_exit = print_environment_milestones();
+    int continuation_exit = print_continuation_contract();
     fprintf(stderr, "[STUB_CALL_COUNTS] total=%" PRIu64 " unique=%" PRIu64 "\n",
             runtime_trace_stub_call_count(), runtime_trace_stub_unique_count());
     if (milestone_exit != 0) exit_code = milestone_exit;
     if (exit_code != 3 && exit_code != 4)
         exit_code = g_candidate.captured ? 0 : 2;
+    if (getenv("LWK_REQUIRE_CONTINUATION_CONTRACT") && continuation_exit != 0)
+        exit_code = 5;
 
 cleanup:
     /* The trace may leave TF set in the caller context.  Let the trap handler

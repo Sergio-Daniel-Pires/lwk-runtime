@@ -6,6 +6,7 @@
 #include "driver/driver_entry_env.h"
 #include "nt/kernel_profile.h"
 #include "nt/kernel_execution_context.h"
+#include "nt/kernel_runtime.h"
 #include "runtime/guest_resources.h"
 #include "runtime/native_stack.h"
 #include "runtime/host_stacks.h"
@@ -36,6 +37,9 @@ typedef struct _DRIVER_RUNTIME {
 } DRIVER_RUNTIME;
 
 NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath);
+NTSTATUS driver_runtime_load_with_kernel(DRIVER_RUNTIME* Runtime,
+                                          const char* DriverPath,
+                                          const LWK_KERNEL_RUNTIME* Kernel);
 
 NTSTATUS driver_runtime_device_io_control(
     DRIVER_RUNTIME* Runtime,

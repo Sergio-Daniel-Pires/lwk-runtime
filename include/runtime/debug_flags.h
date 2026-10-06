@@ -28,4 +28,14 @@ uint64_t lwk_debug_flags_note_trap(LWK_DEBUG_FLAGS_STATE* state,
                                    int* tracer_owned,
                                    int* guest_owned);
 
+/* Central audit for a guest_rflags TF 0->1 transition.  Fires from the few
+ * writers that can make the guest own TF; used to locate who promoted the
+ * tracer's physical TF into guest ownership. */
+typedef void (*LWK_DEBUG_FLAGS_TF_AUDIT)(const char* reason,
+                                         uint64_t old_guest,
+                                         uint64_t new_guest,
+                                         uint64_t physical,
+                                         uint64_t tracer_mask);
+void lwk_debug_flags_set_tf_audit(LWK_DEBUG_FLAGS_TF_AUDIT audit);
+
 #endif

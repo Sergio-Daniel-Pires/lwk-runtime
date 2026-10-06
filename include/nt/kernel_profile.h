@@ -2,11 +2,30 @@
 #define LWK_KERNEL_PROFILE_H
 
 #include "nt/ntdef.h"
+#include "runtime/physical_memory.h"
 #include <stddef.h>
 #include <stdint.h>
 
 #define LWK_KERNEL_PROFILE_VERSION 1
 #define LWK_PROFILE_MAX_MSR 32
+#define LWK_MODULE_RUNTIME_INITIAL_MAX 64
+
+typedef enum _LWK_MODULE_RUNTIME_INITIAL_SOURCE {
+    LWK_MODULE_RUNTIME_INITIAL_NONE = 0,
+    LWK_MODULE_RUNTIME_INITIAL_ZERO,
+    LWK_MODULE_RUNTIME_INITIAL_PROFILE_BYTES,
+} LWK_MODULE_RUNTIME_INITIAL_SOURCE;
+
+typedef struct _LWK_MODULE_RUNTIME_BINDING {
+    uint8_t valid;
+    char module_name[64];
+    uint64_t field_rva;
+    uint64_t pc_value_delta;
+    uint32_t writable_size;
+    LWK_MODULE_RUNTIME_INITIAL_SOURCE initial_source;
+    uint32_t initial_size;
+    uint8_t initial_bytes[LWK_MODULE_RUNTIME_INITIAL_MAX];
+} LWK_MODULE_RUNTIME_BINDING;
 
 typedef enum _LWK_ORACLE_SOURCE {
     LWK_ORACLE_STRUCTURAL = 0,
@@ -77,6 +96,12 @@ typedef struct _LWK_KERNEL_PROFILE {
     uint8_t entry_tf;
     uint8_t entry_tf_valid;
     LWK_ORACLE_SOURCE entry_tf_source;
+    uint8_t physical_memory_valid;
+    uint32_t physical_run_count;
+    LWK_PHYSICAL_RUN physical_runs[LWK_PHYS_MAX_RUNS];
+    uint64_t mm_physical_memory_block_rva;
+    uint8_t mm_physical_memory_block_rva_valid;
+    LWK_MODULE_RUNTIME_BINDING module_runtime;
 } LWK_KERNEL_PROFILE;
 
 void lwk_kernel_profile_reset(void);
@@ -94,6 +119,10 @@ int lwk_kernel_profile_set_image_contract(uint64_t entry_rva,
 int lwk_kernel_profile_set_driver_flags(uint32_t flags,
                                         LWK_ORACLE_SOURCE source);
 int lwk_kernel_profile_set_entry_tf(uint8_t tf,
-                                    LWK_ORACLE_SOURCE source);
+                                     LWK_ORACLE_SOURCE source);
+int lwk_kernel_profile_set_physical_memory(const LWK_PHYSICAL_RUN* runs,
+                                           uint32_t count);
+int lwk_kernel_profile_set_mm_physical_memory_block_rva(uint64_t rva);
+int lwk_kernel_profile_set_module_runtime(const LWK_MODULE_RUNTIME_BINDING* binding);
 
 #endif

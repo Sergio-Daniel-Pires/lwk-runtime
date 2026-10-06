@@ -35,8 +35,15 @@ int main(void) {
     {
         LARGE_INTEGER sys = { .QuadPart = 123456789LL };
         LARGE_INTEGER local;
+        runtime_set_timezone_bias_minutes(0);
         ExSystemTimeToLocalTime(&sys, &local);
         check(local.QuadPart == sys.QuadPart, "ExSystemTimeToLocalTime copies");
+
+        runtime_set_timezone_bias_minutes(180);
+        ExSystemTimeToLocalTime(&sys, &local);
+        check(local.QuadPart == sys.QuadPart - 180LL * 60 * 10000000,
+              "ExSystemTimeToLocalTime UTC-3 bias");
+        runtime_set_timezone_bias_minutes(0);
 
         ExSystemTimeToLocalTime(NULL, &local);
         ExSystemTimeToLocalTime(&sys, NULL);
@@ -56,6 +63,24 @@ int main(void) {
         check(tf.Hour == 0, "RtlTimeToTimeFields Hour");
         check(tf.Minute == 0, "RtlTimeToTimeFields Minute");
         check(tf.Second == 0, "RtlTimeToTimeFields Second");
+        check(tf.Milliseconds == 0, "RtlTimeToTimeFields Milliseconds");
+        check(tf.Weekday == 4, "RtlTimeToTimeFields Weekday Sunday-zero");
+    }
+    {
+        LARGE_INTEGER li = { .QuadPart = 116444736000000000LL + 123LL * 10000LL };
+        TIME_FIELDS tf;
+        lwk_stub_RtlTimeToTimeFields(&li, &tf);
+        check(tf.Year == 1970 && tf.Month == 1 && tf.Day == 1,
+              "RtlTimeToTimeFields 1970 date");
+        check(tf.Milliseconds == 123, "RtlTimeToTimeFields nonzero milliseconds");
+    }
+    {
+        LARGE_INTEGER li = { .QuadPart = 0 };
+        TIME_FIELDS tf;
+        lwk_stub_RtlTimeToTimeFields(&li, &tf);
+        check(tf.Year == 1601 && tf.Month == 1 && tf.Day == 1,
+              "RtlTimeToTimeFields NT epoch date");
+        check(tf.Weekday == 1, "RtlTimeToTimeFields NT epoch weekday");
     }
     {
         lwk_stub_RtlTimeToTimeFields(NULL, NULL);

@@ -1,6 +1,7 @@
 #include "pe/pe_loader.h"
 #include "pe/pe_format.h"
 #include "runtime/address_space.h"
+#include "nt/page_provider.h"
 #include "driver/log.h"
 #include "nt/runtime_event_trace.h" // g_bp_image_base/end for crash classification
 #include <stdio.h>
@@ -142,6 +143,14 @@ static void register_guest_image(const PE_IMAGE* image, const NT_HEADERS64* nt,
             LOG_WARN("guest IMAGE region overlap at RVA 0x%X",
                      sections[i].VirtualAddress);
         }
+    }
+    for (size_t offset = 0; offset < image->image_size; offset += LWK_PAGE_SIZE) {
+        LWK_PAGE_INFO page = {
+            image->guest_base + offset, image->guest_base + offset,
+            LWK_PAGE_PRESENT | LWK_PAGE_WRITE, LWK_PAGE_IMAGE,
+            (uint8_t*)image->host_backing + offset
+        };
+        (void)lwk_page_provider_register(&page);
     }
 }
 

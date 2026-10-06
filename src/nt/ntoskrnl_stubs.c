@@ -14,6 +14,7 @@
 #include "driver/log.h"
 #include "nt/guest_module_registry.h"
 #include "nt/guest_ptr.h"
+#include "nt/pool_stubs.h"
 #include "nt/sync_stubs.h"
 #include "nt/thread_environment.h"
 #include "nt/trap_stubs.h"
@@ -370,12 +371,20 @@ NTSTATUS lwk_stub_RtlAppendUnicodeStringToString(PUNICODE_STRING dest, const UNI
 __attribute__((ms_abi))
 void lwk_stub_RtlFreeUnicodeString(PUNICODE_STRING us) {
     if (!us) return;
-    if (us->Buffer) {
-        free(us->Buffer);
-        us->Buffer = NULL;
+    guest_ptr_result_t us_translation = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)us, sizeof(*us), GUEST_ACCESS_WRITE);
+    if (!us_translation.host_ptr) return;
+    PUNICODE_STRING host_us = (PUNICODE_STRING)us_translation.host_ptr;
+    if (host_us->Buffer) {
+        guest_ptr_result_t buffer_translation = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)host_us->Buffer, host_us->MaximumLength,
+            GUEST_ACCESS_FREE);
+        if (buffer_translation.host_ptr || buffer_translation.exact)
+            ExFreePoolWithTag(host_us->Buffer, 0);
+        host_us->Buffer = NULL;
     }
-    us->Length = 0;
-    us->MaximumLength = 0;
+    host_us->Length = 0;
+    host_us->MaximumLength = 0;
 }
 
 #ifndef _WIN32
@@ -424,22 +433,12 @@ void* RtlPcToFileHeader(void* PcValue, void** BaseOfImage) {
         guest_ptr_result_t mapped = runtime_guest_to_host(
             out, sizeof(base), GUEST_ACCESS_WRITE);
         if (!mapped.host_ptr || !mapped.exact || mapped.available_bytes < sizeof(base)) {
-            /* The experimental harness uses the native host stack as the
-             * shared guest stack.  Accept that ABI output pointer when it is
-             * clearly a canonical user-space host address. */
-            if (out >= UINT64_C(0x0000700000000000) &&
-                out < UINT64_C(0x0000800000000000)) {
-                memcpy((void*)out, &base, sizeof(base));
-                fprintf(stderr, "[RTLPC_STUB_HOST_STACK_OUT] out=%p\n",
-                        (void*)out);
-            } else {
             runtime_pointer_translation_fault(out, sizeof(base), GUEST_ACCESS_WRITE,
                                               mapped.fail_reason ? 1 : 0);
             fprintf(stderr, "[RTLPC_STUB_FAULT] invalid guest BaseOfImage=0x%016" PRIXPTR
                             " reason=%s\n", out,
                     mapped.fail_reason ? mapped.fail_reason : "bounds");
             return NULL;
-            }
         }
         if (mapped.host_ptr)
             memcpy(mapped.host_ptr, &base, sizeof(base));
