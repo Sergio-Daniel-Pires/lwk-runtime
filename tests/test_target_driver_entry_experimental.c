@@ -51,6 +51,7 @@
 #ifndef _WIN32
 #include <signal.h>
 #include <setjmp.h>
+#include <time.h>
 #include <ucontext.h>
 #include "runtime/debug_flags.h"
 #include <unistd.h>
@@ -731,6 +732,9 @@ static uint64_t g_zf_write_count = 0;
 static unsigned g_gate_count = 0;
 static uint64_t g_sequence = 0;
 static uint64_t g_p33_step = 0;
+static int g_trace_count_only = 0;
+static uint64_t g_trace_count_progress_every = 0;
+static uint64_t g_trace_count_progress_next = 0;
 static LWK_DEBUG_FLAGS_STATE g_debug_flags;
 static int g_debug_flags_initialized = 0;
 static uint64_t g_debug_flags_audit_rip = 0;
@@ -828,6 +832,91 @@ static uintptr_t g_tf_slot_watch_ea = 0;
 static uint64_t g_tf_slot_watch_arm_step = 0;
 static int g_tf_slot_watch_armed = 0;
 static int g_tf_slot_watch_done = 0;
+
+/* Generic hardware WRITE watchpoint (perf_event HW_BREAKPOINT_W) that fires
+ * even while the target executes natively, i.e. outside tracer single-step.
+ * Unlike the TF-slot watcher above it has NO TF gate: it reports every store
+ * to the watched absolute guest address.  Used to walk the producer of a
+ * value backward through guest stack slots.
+ *
+ * Env:
+ *   LWK_HWWRITE_EA=<addr>        target absolute EA (required to arm)
+ *   LWK_HWWRITE_STEP=<n>         arm only once g_p33_step >= n (traced run)
+ *   LWK_HWWRITE_DUMP_ALL=1       keep the watch armed and log every hit
+ *                                (default: one-shot, disarms after 1st hit)
+ *
+ * The signal is delivered asynchronously and therefore ALSO fires in native
+ * (non-single-stepped) regions where the software stack_store_probe is blind.
+ * The handler only reads guest state; it never mutates architectural state. */
+#define HWWRITE_SIGNAL (SIGRTMIN + 5)
+#define HWWRITE_MAX_LINES 4096
+static int g_hwwrite_fd = -1;
+static uintptr_t g_hwwrite_ea = 0;
+static uint64_t g_hwwrite_arm_step = 0;
+static int g_hwwrite_armed = 0;   /* 0 no, 1 armed, -1 pending arm */
+static int g_hwwrite_done = 0;
+static int g_hwwrite_dump_all = 0;
+static uint64_t g_hwwrite_hits = 0;
+static uint64_t g_hwwrite_logged = 0;
+static int g_hwwrite_filter_enable = 0;
+static uint64_t g_hwwrite_filter_value = 0;
+/* Relative watch (design §6/§16 patch 06): instead of a literal EA, derive it
+ * at runtime as rsp + offset when the target RIP is reached. */
+static uint64_t g_hwwrite_slot_offset = 0;
+static int g_hwwrite_slot_off_enable = 0;
+static uintptr_t g_hwwrite_at_rip = 0;
+
+/* BreakpointManager (design §7 patch 04): the 4 x86 debug slots are a shared
+ * resource across exec and write breakpoints.  Accounting is advisory for the
+ * existing breakpoints and enforced for the semi-automatic allow path. */
+#define BP_SLOT_TOTAL 4
+#define BP_SLOT_MAX_OWNERS 16
+typedef struct _BP_SLOT_OWNER {
+    const char* owner;
+    int kind; /* 0 = exec, 1 = write */
+    int in_use;
+} BP_SLOT_OWNER;
+static BP_SLOT_OWNER g_bp_slots[BP_SLOT_MAX_OWNERS];
+static int g_bp_slot_used = 0;
+
+static int bp_slot_acquire(const char* owner, int kind) {
+    for (int i = 0; i < BP_SLOT_MAX_OWNERS; ++i)
+        if (g_bp_slots[i].in_use && strcmp(g_bp_slots[i].owner, owner) == 0)
+            return 0; /* idempotent */
+    if (g_bp_slot_used >= BP_SLOT_TOTAL) {
+        fprintf(stderr, "[BP_SLOTS] DENY owner=%s kind=%d used=%d free=0\n",
+                owner, kind, g_bp_slot_used);
+        return -1;
+    }
+    for (int i = 0; i < BP_SLOT_MAX_OWNERS; ++i)
+        if (!g_bp_slots[i].in_use) {
+            g_bp_slots[i].owner = owner;
+            g_bp_slots[i].kind = kind;
+            g_bp_slots[i].in_use = 1;
+            break;
+        }
+    ++g_bp_slot_used;
+    fprintf(stderr, "[BP_SLOTS] acquire owner=%s kind=%d used=%d free=%d\n",
+            owner, kind, g_bp_slot_used, BP_SLOT_TOTAL - g_bp_slot_used);
+    return 0;
+}
+
+static void bp_slot_release(const char* owner) {
+    for (int i = 0; i < BP_SLOT_MAX_OWNERS; ++i)
+        if (g_bp_slots[i].in_use && strcmp(g_bp_slots[i].owner, owner) == 0) {
+            g_bp_slots[i].in_use = 0;
+            if (g_bp_slot_used > 0) --g_bp_slot_used;
+            fprintf(stderr, "[BP_SLOTS] release owner=%s used=%d free=%d\n",
+                    owner, g_bp_slot_used, BP_SLOT_TOTAL - g_bp_slot_used);
+            return;
+        }
+}
+
+static int bp_slot_free(void) { return BP_SLOT_TOTAL - g_bp_slot_used; }
+/* Perf sampling ring must be drained or the kernel throttles the event after
+ * the buffer fills (which silently stops the notifications). */
+static void* g_hwwrite_mmap = MAP_FAILED;
+static size_t g_hwwrite_mmap_len = 0;
 
 typedef struct _FRAME_RETURN_BREAKPOINT {
     int fd;
@@ -943,6 +1032,7 @@ static CMOV_SINK_PROBE g_cmov_sink_probes[4];
 static unsigned g_cmov_sink_probe_count = 0;
 static unsigned g_cmov_sink_probe_next = 0;
 static int g_trace_ignore_fd = -1;
+static int g_trace_ignore_active_pair = -1;
 static pid_t g_trace_ignore_setup_tid = -1;
 static struct perf_event_attr g_trace_ignore_attr;
 static int g_trace_ignore_signal = 0;
@@ -966,7 +1056,7 @@ static unsigned g_local_sink_c0_occurrences = 0;
  * LWK_TRACE_IGNORE_START_RIP/EXIT_RIP is accepted as one pair.  The trace
  * ignore machinery is only active when at least one pair is configured.
  */
-#define TRACE_IGNORE_MAX_PAIRS 4
+#define TRACE_IGNORE_MAX_PAIRS 32
 typedef struct _TRACE_IGNORE_PAIR {
     uintptr_t start_rip;
     uintptr_t end_rip;
@@ -975,6 +1065,32 @@ typedef struct _TRACE_IGNORE_PAIR {
 static TRACE_IGNORE_PAIR g_trace_ignore_pairs[TRACE_IGNORE_MAX_PAIRS];
 static unsigned g_trace_ignore_pair_count = 0;
 static volatile sig_atomic_t g_trace_ignore_configured = 0;
+
+/*
+ * Multi allow-pairs (TF-in by region), the inverse of LWK_TRACE_IGNORE_PAIRS.
+ * LWK_TRACE_ALLOW_PAIRS="0xSTART:0xEXIT[,...]": the default becomes no-step
+ * (native, fast); when a region start executes the tracer enables single-step
+ * until the matching exit, then returns to native.  Entry is inclusive and the
+ * exit instruction is excluded (design §4/§11).  Only active when at least one
+ * pair is configured, so the default run is unaffected.
+ */
+#define TRACE_ALLOW_MAX_REGIONS 4
+typedef struct _TRACE_ALLOW_REGION {
+    uintptr_t start_rip;
+    uintptr_t exit_rip;
+    int fd; /* execute HWBP at start_rip, armed while native */
+} TRACE_ALLOW_REGION;
+static TRACE_ALLOW_REGION g_trace_allow_regions[TRACE_ALLOW_MAX_REGIONS];
+static unsigned g_trace_allow_count = 0;
+static volatile sig_atomic_t g_trace_allow_configured = 0;
+static volatile int g_trace_allow_active = -1;
+static volatile sig_atomic_t g_trace_allow_entered = 0;
+static volatile sig_atomic_t g_trace_allow_exited = 0;
+static volatile sig_atomic_t g_trace_allow_saved_trace_active = 0;
+static volatile sig_atomic_t g_trace_allow_suppress_emit = 0;
+static volatile sig_atomic_t g_trace_allow_abort = 0;
+static uint64_t g_trace_allow_max = 100000;
+static uint64_t g_trace_allow_region_steps = 0;
 
 static FRAME_RETURN_BREAKPOINT g_frame_return_bps[5] = {
     {-1, 5, 0, 0}, {-1, 4, 0, 0}, {-1, 3, 0, 0},
@@ -1008,6 +1124,10 @@ static uintptr_t g_image_end = 0;
 static unsigned g_db_oracle_count = 0;
 static void clear_trace_flag(void);
 static void trace_ignore_abort_fast_path(uintptr_t rip);
+static int configure_trace_allow_pairs(void);
+static int install_trace_allow_regions(void);
+static void disarm_trace_allow_regions(void);
+static int trace_allow_exit_check(uintptr_t rip);
 
 static uint64_t guest_visible_rflags(const GPR_SNAPSHOT* current) {
     if (g_debug_flags_initialized)
@@ -1432,11 +1552,14 @@ static int virtualize_pushfq(greg_t* raw, const GPR_SNAPSHOT* current) {
         memcpy((void*)new_rsp, &flags, sizeof(flags));
     }
     raw[REG_RSP] = (greg_t)new_rsp;
-    raw[REG_RIP] += (greg_t)(width == 2 ? 2 : 1);
-    fprintf(stderr, "[PUSHFQ_VIRTUALIZE] rip=0x%016" PRIX64
-                    " width=%u rsp=0x%016" PRIXPTR
-                    " materialized=0x%016" PRIX64 "\n",
-            (uint64_t)current->rip, width, new_rsp, flags);
+    uint64_t from_rip = (uint64_t)current->rip;
+    uint64_t to_rip = from_rip + (width == 2 ? 2 : 1);
+    raw[REG_RIP] = (greg_t)to_rip;
+    if (!g_trace_count_only)
+        fprintf(stderr, "[VIRTUALIZE] kind=PUSHFQ from=0x%016" PRIX64
+                        " to=0x%016" PRIX64 " actual=1 width=%u"
+                        " rsp=0x%016" PRIXPTR " materialized=0x%016" PRIX64 "\n",
+                from_rip, to_rip, width, new_rsp, flags);
     return 1;
 }
 
@@ -1468,18 +1591,21 @@ static int virtualize_popfq(greg_t* raw, const GPR_SNAPSHOT* current) {
     uint64_t tracer_mask = g_debug_flags.tracer_forced_mask;
     uint64_t applied = lwk_debug_flags_apply_guest_flags(&g_debug_flags, popped);
     raw[REG_RSP] = (greg_t)(rsp + width);
-    raw[REG_RIP] += (greg_t)(width == 2 ? 2 : 1);
+    uint64_t from_rip = (uint64_t)current->rip;
+    uint64_t to_rip = from_rip + (width == 2 ? 2 : 1);
+    raw[REG_RIP] = (greg_t)to_rip;
     /* The observe path may already have queued this POPFQ.  Consume it here so
      * the following trap does not apply the same value a second time. */
     g_pending_popfq_width = 0;
     g_pending_popfq_rsp = 0;
-    if ((popped & LWK_X86_EFLAGS_TF) || ((popped ^ applied) & LWK_X86_EFLAGS_TF))
-        fprintf(stderr, "[POPFQ_VIRTUALIZE] rip=0x%016" PRIX64
-                        " width=%u rsp=0x%016" PRIXPTR
+    if (!g_trace_count_only)
+        fprintf(stderr, "[VIRTUALIZE] kind=POPFQ from=0x%016" PRIX64
+                        " to=0x%016" PRIX64 " actual=1 width=%u"
+                        " rsp=0x%016" PRIXPTR
                         " popped=0x%016" PRIX64 " applied=0x%016" PRIX64
                         " old_guest=0x%016" PRIX64 " tracer_mask=0x%016" PRIX64
                         " stripped_tf=%d\n",
-                (uint64_t)current->rip, width, rsp, popped, applied,
+                from_rip, to_rip, width, rsp, popped, applied,
                 old_guest, tracer_mask,
                 (int)((popped ^ applied) & LWK_X86_EFLAGS_TF));
     return 1;
@@ -1619,7 +1745,7 @@ static void rktrace_observe_frame14(const GPR_SNAPSHOT* regs) {
 }
 
 static void rktrace_emit_pre(const GPR_SNAPSHOT* regs) {
-    if (g_rktrace_fd < 0 || !regs ||
+    if (g_trace_count_only || g_rktrace_fd < 0 || !regs ||
         regs->rip < g_image_base || regs->rip >= g_image_end)
         return;
     rktrace_observe_frame14(regs);
@@ -1728,6 +1854,10 @@ static int rktrace_fill_sha256(uint8_t digest[32]) {
 }
 
 static void rktrace_open(const PE_IMAGE* image) {
+    if (g_trace_count_only) {
+        fprintf(stderr, "[TRACE_COUNT_ONLY] RKTRACE output disabled\n");
+        return;
+    }
     const char* path = getenv("LWK_RKTRACE");
     if (!path || !*path || !image) return;
     g_rktrace_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -1825,6 +1955,20 @@ static uint64_t g_trace_max_steps = 0;
 static uint64_t g_trace_event_count = 0;
 static volatile sig_atomic_t g_trace_events_stopped = 0;
 static int g_trace_raw = 0;
+
+static void trace_count_progress_maybe(uintptr_t rip) {
+    uint64_t every = g_trace_count_progress_every;
+    if (!g_trace_count_only || every == 0 ||
+        g_p33_step < g_trace_count_progress_next)
+        return;
+    while (g_trace_count_progress_next <= g_p33_step &&
+           UINT64_MAX - g_trace_count_progress_next >= every)
+        g_trace_count_progress_next += every;
+    fprintf(stderr,
+            "[TRACE_COUNT_PROGRESS] steps=%" PRIu64 " rip=0x%016" PRIXPTR "\n",
+            g_p33_step, rip);
+}
+
 static int g_force_zero_predicates = 0;
 static int g_force_one_predicates = 0;
 static unsigned g_forced_zero_predicate_count = 0;
@@ -1964,6 +2108,14 @@ static int register_mock_nt_kernel(void) {
     const char* enabled = getenv("LWK_MOCK_NTOSKRNL");
     if (!enabled || !*enabled) return 0;
     const size_t image_size = (size_t)g_nt_kernel_guest_size;
+    /* The modeled GS lock field lives at the observed ntoskrnl RVA; the
+     * synthetic module must logically cover it even though only image_size
+     * bytes are backed, otherwise the module-provenance probe fails. */
+    size_t module_size = image_size;
+    {
+        uint64_t gs_field_end = g_nt_gs_lock_field_rva + 0x1000;
+        if (module_size < gs_field_end) module_size = (size_t)gs_field_end;
+    }
     g_nt_mock_backing = mmap(NULL, image_size, PROT_READ | PROT_WRITE,
                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (g_nt_mock_backing == MAP_FAILED) {
@@ -1988,7 +2140,7 @@ static int register_mock_nt_kernel(void) {
     nt->OptionalHeader.FileAlignment = 0x200;
     nt->OptionalHeader.NumberOfRvaAndSizes = 16;
     nt->OptionalHeader.DataDirectory[0].VirtualAddress = 0x134000;
-    nt->OptionalHeader.SizeOfImage = (uint32_t)image_size;
+    nt->OptionalHeader.SizeOfImage = (uint32_t)module_size;
     nt->OptionalHeader.SizeOfHeaders = 0x400;
     nt->OptionalHeader.Subsystem = 1;
     /* The first consumers of the observed export directory read these two
@@ -2027,10 +2179,10 @@ static int register_mock_nt_kernel(void) {
     }
     g_nt_kernel_guest_size = image_size;
     (void)lwk_guest_module_register("ntoskrnl.exe", g_nt_kernel_guest_base,
-                                    g_nt_kernel_guest_size);
+                                    module_size);
     fprintf(stderr, "[NT_KERNEL_MOCK] guest=0x%016" PRIX64
                     " host=%p SizeOfImage=0x%zX SizeOfHeaders=0x400\n",
-            g_nt_kernel_guest_base, g_nt_mock_backing, image_size);
+            g_nt_kernel_guest_base, g_nt_mock_backing, module_size);
     return 1;
 }
 
@@ -4131,6 +4283,7 @@ static int install_state_watchpoint(uintptr_t ea) {
         g_state_watch_ea = 0;
         return -1;
     }
+    (void)bp_slot_acquire("state", 1);
     return 0;
 }
 
@@ -4174,6 +4327,7 @@ static int install_tf_slot_watchpoint(uintptr_t ea) {
     fprintf(stderr, "[TF_SLOT_HWBP_SETUP] ea=0x%016" PRIXPTR
                     " step=%" PRIu64 " fd=%d sig=%d\n",
             ea, g_p33_step, g_tf_slot_watch_fd, SIGRTMIN + 7);
+    (void)bp_slot_acquire("tf_slot", 1);
     return 0;
 }
 
@@ -4182,6 +4336,286 @@ static void disable_tf_slot_watchpoint(void) {
     (void)ioctl(g_tf_slot_watch_fd, PERF_EVENT_IOC_DISABLE, 0);
     close(g_tf_slot_watch_fd);
     g_tf_slot_watch_fd = -1;
+    bp_slot_release("tf_slot");
+}
+
+static int install_hwwrite_watchpoint(uintptr_t ea) {
+    struct perf_event_attr attr;
+    if (!ea) return -1;
+    memset(&attr, 0, sizeof(attr));
+    attr.type = PERF_TYPE_BREAKPOINT;
+    attr.size = sizeof(attr);
+    attr.bp_type = HW_BREAKPOINT_W;
+    attr.bp_addr = ea;
+    attr.bp_len = HW_BREAKPOINT_LEN_8;
+    attr.sample_period = 1;
+    attr.wakeup_events = 1;
+    attr.disabled = 1;
+    attr.exclude_kernel = 1;
+    attr.exclude_hv = 1;
+    g_hwwrite_fd = (int)syscall(__NR_perf_event_open, &attr, gettid(), -1, -1,
+                                PERF_FLAG_FD_CLOEXEC);
+    if (g_hwwrite_fd < 0) {
+        fprintf(stderr, "[HWWRITE_SETUP] perf_event_open failed ea=0x%016"
+                        PRIXPTR " errno=%d\n", ea, errno);
+        return -1;
+    }
+    g_hwwrite_ea = ea;
+    struct f_owner_ex owner = {
+        .type = F_OWNER_TID,
+        .pid = gettid(),
+    };
+    /* Map the sampling ring and drain it from the handler.  Without this the
+     * kernel throttles the breakpoint once its ring buffer fills. */
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    g_hwwrite_mmap_len = page * (1 + 8);
+    g_hwwrite_mmap = mmap(NULL, g_hwwrite_mmap_len, PROT_READ | PROT_WRITE,
+                          MAP_SHARED, g_hwwrite_fd, 0);
+    if (g_hwwrite_mmap == MAP_FAILED) {
+        fprintf(stderr, "[HWWRITE_SETUP] mmap failed ea=0x%016" PRIXPTR
+                        " errno=%d\n", ea, errno);
+        close(g_hwwrite_fd);
+        g_hwwrite_fd = -1;
+        g_hwwrite_mmap_len = 0;
+        return -1;
+    }
+    int flags = fcntl(g_hwwrite_fd, F_GETFL);
+    if (flags < 0 || fcntl(g_hwwrite_fd, F_SETOWN_EX, &owner) != 0 ||
+        fcntl(g_hwwrite_fd, F_SETSIG, HWWRITE_SIGNAL) != 0 ||
+        fcntl(g_hwwrite_fd, F_SETFL, flags | O_ASYNC | O_NONBLOCK) != 0 ||
+        ioctl(g_hwwrite_fd, PERF_EVENT_IOC_RESET, 0) != 0 ||
+        ioctl(g_hwwrite_fd, PERF_EVENT_IOC_ENABLE, 0) != 0) {
+        fprintf(stderr, "[HWWRITE_SETUP] fcntl/ioctl failed ea=0x%016"
+                        PRIXPTR " errno=%d\n", ea, errno);
+        if (g_hwwrite_mmap != MAP_FAILED) {
+            munmap(g_hwwrite_mmap, g_hwwrite_mmap_len);
+            g_hwwrite_mmap = MAP_FAILED;
+            g_hwwrite_mmap_len = 0;
+        }
+        close(g_hwwrite_fd);
+        g_hwwrite_fd = -1;
+        return -1;
+    }
+    fprintf(stderr, "[HWWRITE_SETUP] ea=0x%016" PRIXPTR " step=%" PRIu64
+                    " fd=%d sig=%d dump_all=%d\n",
+            ea, g_p33_step, g_hwwrite_fd, HWWRITE_SIGNAL, g_hwwrite_dump_all);
+    (void)bp_slot_acquire("hwwrite", 1);
+    return 0;
+}
+
+static void disable_hwwrite_watchpoint(void) {
+    if (g_hwwrite_mmap != MAP_FAILED) {
+        munmap(g_hwwrite_mmap, g_hwwrite_mmap_len);
+        g_hwwrite_mmap = MAP_FAILED;
+        g_hwwrite_mmap_len = 0;
+    }
+    if (g_hwwrite_fd < 0) return;
+    (void)ioctl(g_hwwrite_fd, PERF_EVENT_IOC_DISABLE, 0);
+    close(g_hwwrite_fd);
+    g_hwwrite_fd = -1;
+    bp_slot_release("hwwrite");
+}
+
+/* Opt-in native execute HWBP sequence (perf_event, no code patching). Exactly
+ * one address is armed at a time; each hit disables/closes that HWBP and arms
+ * the next address, preserving the requested sequence with one debug slot.
+ * Example: LWK_EXEC_PROBE_RIP=0x14069D466,0x14069D47A,0x14069D48E */
+#define EXEC_PROBE_MAX_RIPS 32
+typedef struct {
+    uintptr_t rip;
+    int fd;
+} EXEC_PROBE_ENTRY;
+static EXEC_PROBE_ENTRY g_exec_probe_entries[EXEC_PROBE_MAX_RIPS];
+static unsigned g_exec_probe_count = 0;
+static volatile sig_atomic_t g_exec_probe_next = 0;
+static uint64_t g_exec_probe_hits = 0;
+static struct sigaction g_exec_probe_old_action;
+static int g_exec_probe_action_installed = 0;
+
+static int exec_probe_open_disabled(uintptr_t address) {
+    struct perf_event_attr attr;
+    if (!address) return -1;
+    memset(&attr, 0, sizeof(attr));
+    attr.type = PERF_TYPE_BREAKPOINT;
+    attr.size = sizeof(attr);
+    attr.bp_type = HW_BREAKPOINT_X;
+    attr.bp_addr = address;
+    attr.bp_len = sizeof(long);
+    attr.sample_period = 1;
+    attr.wakeup_events = 1;
+    attr.disabled = 1;
+    attr.exclude_kernel = 1;
+    attr.exclude_hv = 1;
+    int fd = (int)syscall(__NR_perf_event_open, &attr, gettid(),
+                          -1, -1, PERF_FLAG_FD_CLOEXEC);
+    if (fd < 0) {
+        fprintf(stderr, "[EXEC_PROBE] perf_event_open failed errno=%d\n", errno);
+        return -1;
+    }
+    struct f_owner_ex owner = { .type = F_OWNER_TID, .pid = gettid() };
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETOWN_EX, &owner) != 0 ||
+        fcntl(fd, F_SETSIG, SIGRTMIN + 8) != 0 ||
+        fcntl(fd, F_SETFL, flags | O_ASYNC | O_NONBLOCK) != 0 ||
+        ioctl(fd, PERF_EVENT_IOC_RESET, 0) != 0) {
+        fprintf(stderr, "[EXEC_PROBE] configure failed errno=%d\n", errno);
+        close(fd);
+        return -1;
+    }
+    (void)bp_slot_acquire("exec_probe", 0);
+    return fd;
+}
+
+static void exec_probe_handler(int sig, siginfo_t* info, void* ctx) {
+    (void)sig;
+    unsigned index = (unsigned)g_exec_probe_next;
+    if (index >= g_exec_probe_count || !info ||
+        info->si_fd != g_exec_probe_entries[index].fd)
+        return;
+
+    ++g_exec_probe_hits;
+    ucontext_t* uc = (ucontext_t*)ctx;
+    if (uc) {
+        greg_t* r = uc->uc_mcontext.gregs;
+        fprintf(stderr, "[EXEC_PROBE] index=%u hit=%" PRIu64
+                        " rip=0x%016" PRIXPTR " rax=0x%016" PRIX64
+                        " rcx=0x%016" PRIX64 " rdx=0x%016" PRIX64
+                        " r8=0x%016" PRIX64 " r9=0x%016" PRIX64
+                            " r11=0x%016" PRIX64 " r12=0x%016" PRIX64
+                            " r13=0x%016" PRIX64 " r15=0x%016" PRIX64
+                            " rsp=0x%016" PRIX64 " eflags=0x%016" PRIX64
+                            " step=%" PRIu64 " trace_active=%d"
+                            " guest_flags=0x%016" PRIX64
+                            " tracer_mask=0x%016" PRIX64
+                            " guest_db=%" PRIu64 " delivered_db=%" PRIu64 "\n",
+                    index, g_exec_probe_hits, g_exec_probe_entries[index].rip,
+                    (uint64_t)r[REG_RAX], (uint64_t)r[REG_RCX],
+                    (uint64_t)r[REG_RDX], (uint64_t)r[REG_R8],
+                    (uint64_t)r[REG_R9], (uint64_t)r[REG_R11],
+                    (uint64_t)r[REG_R12], (uint64_t)r[REG_R13],
+                    (uint64_t)r[REG_R15], (uint64_t)r[REG_RSP],
+                    (uint64_t)r[REG_EFL], g_p33_step, (int)g_trace_active,
+                    g_debug_flags_initialized
+                        ? lwk_debug_flags_guest_visible(&g_debug_flags) : 0,
+                    g_debug_flags_initialized
+                        ? g_debug_flags.tracer_forced_mask : 0,
+                    g_guest_db_count, g_guest_db_delivered_count);
+    }
+
+    (void)ioctl(g_exec_probe_entries[index].fd, PERF_EVENT_IOC_DISABLE, 0);
+    close(g_exec_probe_entries[index].fd);
+    g_exec_probe_entries[index].fd = -1;
+    bp_slot_release("exec_probe");
+    ++g_exec_probe_next;
+    if ((unsigned)g_exec_probe_next < g_exec_probe_count) {
+        unsigned next = (unsigned)g_exec_probe_next;
+        g_exec_probe_entries[next].fd = exec_probe_open_disabled(
+            g_exec_probe_entries[next].rip);
+        if (g_exec_probe_entries[next].fd < 0 ||
+            ioctl(g_exec_probe_entries[next].fd, PERF_EVENT_IOC_ENABLE, 0) != 0)
+            fprintf(stderr, "[EXEC_PROBE] enable index=%u failed errno=%d\n",
+                    next, errno);
+        else
+            fprintf(stderr, "[EXEC_PROBE_ARMED] index=%u rip=0x%016" PRIXPTR "\n",
+                    next, g_exec_probe_entries[next].rip);
+    } else {
+        fprintf(stderr, "[EXEC_PROBE_DONE] hits=%" PRIu64 "\n",
+                g_exec_probe_hits);
+    }
+}
+
+static int install_exec_probe_list(const char* list) {
+    if (!list || !*list) return -1;
+    const char* cursor = list;
+    while (*cursor && g_exec_probe_count < EXEC_PROBE_MAX_RIPS) {
+        while (*cursor == ',' || *cursor == ';' || *cursor == ' ' ||
+               *cursor == '\t' || *cursor == '\n')
+            ++cursor;
+        if (!*cursor) break;
+        errno = 0;
+        char* end = NULL;
+        unsigned long long value = strtoull(cursor, &end, 0);
+        if (end == cursor || errno != 0 || value == 0) {
+            fprintf(stderr, "[EXEC_PROBE] invalid RIP list near '%s'\n", cursor);
+            return -1;
+        }
+        EXEC_PROBE_ENTRY* entry = &g_exec_probe_entries[g_exec_probe_count++];
+        entry->rip = (uintptr_t)value;
+        entry->fd = -1;
+        cursor = end;
+        if (*cursor && *cursor != ',' && *cursor != ';' &&
+            *cursor != ' ' && *cursor != '\t' && *cursor != '\n') {
+            fprintf(stderr, "[EXEC_PROBE] invalid separator near '%s'\n", cursor);
+            return -1;
+        }
+    }
+    if (*cursor) {
+        fprintf(stderr, "[EXEC_PROBE] too many RIPs (max=%u)\n",
+                EXEC_PROBE_MAX_RIPS);
+        return -1;
+    }
+    if (!g_exec_probe_count) return -1;
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = exec_probe_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGRTMIN + 8, &sa, &g_exec_probe_old_action) != 0) {
+        fprintf(stderr, "[EXEC_PROBE] sigaction failed errno=%d\n", errno);
+        goto fail;
+    }
+    g_exec_probe_action_installed = 1;
+    g_exec_probe_next = 0;
+    g_exec_probe_entries[0].fd = exec_probe_open_disabled(
+        g_exec_probe_entries[0].rip);
+    if (g_exec_probe_entries[0].fd < 0) {
+        (void)sigaction(SIGRTMIN + 8, &g_exec_probe_old_action, NULL);
+        g_exec_probe_action_installed = 0;
+        goto fail;
+    }
+    if (ioctl(g_exec_probe_entries[0].fd, PERF_EVENT_IOC_ENABLE, 0) != 0) {
+        fprintf(stderr, "[EXEC_PROBE] initial enable failed errno=%d\n", errno);
+        (void)sigaction(SIGRTMIN + 8, &g_exec_probe_old_action, NULL);
+        g_exec_probe_action_installed = 0;
+        goto fail;
+    }
+    fprintf(stderr, "[EXEC_PROBE_SETUP] count=%u sig=%d\n",
+            g_exec_probe_count, SIGRTMIN + 8);
+    for (unsigned i = 0; i < g_exec_probe_count; ++i)
+        fprintf(stderr, "[EXEC_PROBE_RIP] index=%u rip=0x%016" PRIXPTR
+                        " state=%s\n", i, g_exec_probe_entries[i].rip,
+                i == 0 ? "ARMED" : "queued");
+    return 0;
+
+fail:
+    for (unsigned i = 0; i < g_exec_probe_count; ++i) {
+        if (g_exec_probe_entries[i].fd >= 0) {
+            close(g_exec_probe_entries[i].fd);
+            g_exec_probe_entries[i].fd = -1;
+        }
+    }
+    g_exec_probe_count = 0;
+    return -1;
+}
+
+static void disable_exec_probe(void) {
+    for (unsigned i = 0; i < g_exec_probe_count; ++i) {
+        if (g_exec_probe_entries[i].fd >= 0) {
+            (void)ioctl(g_exec_probe_entries[i].fd, PERF_EVENT_IOC_DISABLE, 0);
+            close(g_exec_probe_entries[i].fd);
+            g_exec_probe_entries[i].fd = -1;
+        }
+    }
+    if (g_exec_probe_action_installed) {
+        (void)sigaction(SIGRTMIN + 8, &g_exec_probe_old_action, NULL);
+        g_exec_probe_action_installed = 0;
+    }
+    if (g_exec_probe_count)
+        fprintf(stderr, "[EXEC_PROBE_TOTAL] hits=%" PRIu64
+                        " completed=%u count=%u\n", g_exec_probe_hits,
+                (unsigned)g_exec_probe_next, g_exec_probe_count);
+    g_exec_probe_count = 0;
 }
 
 static int install_frame_return_breakpoint(FRAME_RETURN_BREAKPOINT* bp,
@@ -4212,6 +4646,7 @@ static int install_frame_return_breakpoint(FRAME_RETURN_BREAKPOINT* bp,
         bp->fd = -1;
         return -1;
     }
+    (void)bp_slot_acquire("frame_return", 0);
     return 0;
 }
 
@@ -4338,6 +4773,59 @@ static int configure_trace_ignore_pairs(void) {
     return (int)g_trace_ignore_pair_count;
 }
 
+static int configure_trace_allow_pairs(void) {
+    g_trace_allow_count = 0;
+    const char* list = getenv("LWK_TRACE_ALLOW_PAIRS");
+    if (list && *list) {
+        const char* cursor = list;
+        while (*cursor && g_trace_allow_count < TRACE_ALLOW_MAX_REGIONS) {
+            while (*cursor == ',' || *cursor == ';' || *cursor == ' ' ||
+                   *cursor == '\t' || *cursor == '\n')
+                ++cursor;
+            if (!*cursor) break;
+            const char* sep = cursor;
+            while (*sep && *sep != ':') ++sep;
+            if (*sep != ':') break;
+            char start_buf[32];
+            size_t start_len = (size_t)(sep - cursor);
+            if (start_len == 0 || start_len >= sizeof(start_buf)) break;
+            memcpy(start_buf, cursor, start_len);
+            start_buf[start_len] = '\0';
+            const char* exit_begin = sep + 1;
+            const char* exit_end = exit_begin;
+            while (*exit_end && *exit_end != ',' && *exit_end != ';')
+                ++exit_end;
+            char exit_buf[32];
+            size_t exit_len = (size_t)(exit_end - exit_begin);
+            if (exit_len == 0 || exit_len >= sizeof(exit_buf)) break;
+            memcpy(exit_buf, exit_begin, exit_len);
+            exit_buf[exit_len] = '\0';
+            uintptr_t start = 0, exit_rip = 0;
+            if (trace_ignore_parse_u64(start_buf, &start) &&
+                trace_ignore_parse_u64(exit_buf, &exit_rip) && start && exit_rip) {
+                TRACE_ALLOW_REGION* region = &g_trace_allow_regions[g_trace_allow_count++];
+                region->start_rip = start;
+                region->exit_rip = exit_rip;
+                region->fd = -1;
+            }
+            cursor = exit_end;
+        }
+    }
+    const char* max_env = getenv("LWK_TRACE_ALLOW_MAX");
+    if (max_env && *max_env) {
+        char* end = NULL;
+        unsigned long long value = strtoull(max_env, &end, 0);
+        if (end != max_env && value > 0) g_trace_allow_max = value;
+    }
+    for (unsigned i = 0; i < g_trace_allow_count; ++i)
+        fprintf(stderr, "[TRACE_ALLOW_PAIR] #%u start=0x%016" PRIXPTR
+                        " exit=0x%016" PRIXPTR "\n",
+                i, g_trace_allow_regions[i].start_rip,
+                g_trace_allow_regions[i].exit_rip);
+    g_trace_allow_configured = g_trace_allow_count > 0;
+    return (int)g_trace_allow_count;
+}
+
 static void trace_ignore_async_handler(int signal_number, siginfo_t* info,
                                        void* context_ptr) {
     ++g_trace_ignore_signal_hits;
@@ -4359,10 +4847,22 @@ static void trace_ignore_async_handler(int signal_number, siginfo_t* info,
                                  (raw[REG_EFL] & LWK_X86_EFLAGS_TF) != 0, 0);
     g_trace_ignore_region.active = 0;
     ++g_trace_ignore_region.exit_count;
+    fprintf(stderr, "[VIRTUALIZE] kind=IGNORE_EXIT from=0x%016" PRIXPTR
+                    " to=0x%016" PRIXPTR " actual=1 round=%" PRIu64 "\n",
+            g_trace_ignore_region.start_rip, g_trace_ignore_signal_rip,
+            g_trace_ignore_region.exit_count);
     /* Native step-out must use the same fault path as the no-step run. */
     g_trace_active = g_trace_ignore_async.trace_active_before;
-    /* Disarm the exit breakpoint; it is re-armed on the next matching start. */
+    /* Disarm and release the exit breakpoint; it is opened again on the next
+     * matching start so only one slot is held at a time. */
     (void)ioctl(info->si_fd, PERF_EVENT_IOC_DISABLE, 0);
+    close(info->si_fd);
+    bp_slot_release("ignore_exit");
+    if (g_trace_ignore_active_pair >= 0 &&
+        g_trace_ignore_active_pair < (int)g_trace_ignore_pair_count)
+        g_trace_ignore_pairs[g_trace_ignore_active_pair].fd = -1;
+    g_trace_ignore_active_pair = -1;
+    g_trace_ignore_fd = -1;
     g_trace_ignore_signal_valid = 1;
     trace_ignore_set_state(TRACE_IGNORE_REARM_PENDING,
                            IGNORE_WRITE_SIGRT_EXIT,
@@ -4416,6 +4916,79 @@ static void tf_slot_hwbp_handler(int signal_number, siginfo_t* info,
                 (uint64_t)ctx->uc_mcontext.gregs[g_ucontext_regs[i]]);
     (void)ioctl(g_tf_slot_watch_fd, PERF_EVENT_IOC_DISABLE, 0);
     disable_tf_slot_watchpoint();
+}
+
+/* Generic HW write watch handler.  No TF gate: reports the store even while
+ * the target is executing natively.  Read-only w.r.t. guest state. */
+static void drain_hwwrite_ring(void) {
+    if (g_hwwrite_mmap == MAP_FAILED) return;
+    struct perf_event_mmap_page* meta =
+        (struct perf_event_mmap_page*)g_hwwrite_mmap;
+    __u64 head = meta->data_head;
+    /* Pair the head load with the sample data written by the kernel. */
+    __sync_synchronize();
+    /* We do not need the samples themselves; advancing the tail discards them
+     * and keeps the event from being throttled. */
+    meta->data_tail = head;
+}
+
+static void hwwrite_hwbp_handler(int signal_number, siginfo_t* info,
+                                 void* context_ptr) {
+    (void)signal_number;
+    if (g_hwwrite_done) return;
+    /* Same si_fd guard as the TF-slot handler: ignore stray/NULL/mismatched. */
+    if (!context_ptr || !info || g_hwwrite_fd < 0 ||
+        info->si_fd != g_hwwrite_fd)
+        return;
+    drain_hwwrite_ring();
+    /* A throttled sampling event is re-armed through REFRESH; combined with
+     * draining this keeps notifications flowing during dense store bursts. */
+    (void)ioctl(g_hwwrite_fd, PERF_EVENT_IOC_REFRESH, 1);
+    ucontext_t* ctx = (ucontext_t*)context_ptr;
+    greg_t* raw = ctx->uc_mcontext.gregs;
+    uint64_t value = load_memory_value(g_hwwrite_ea, 8);
+    ++g_hwwrite_hits;
+    /* Optional value filter: on a hot slot, log only the write whose stored
+     * value matches, so the one-shot/DUMP_ALL cap is not consumed by churn. */
+    if (g_hwwrite_filter_enable && value != g_hwwrite_filter_value)
+        return;
+    ++g_hwwrite_logged;
+    /* One buffered write per hit: the unbuffered multi-fprintf form issues ~20
+     * write() syscalls per hit, which is slow enough to let the kernel throttle
+     * a dense burst of stores. */
+    char line[2048];
+    int n = snprintf(line, sizeof(line),
+            "[HWWRITE] ea=0x%016" PRIXPTR " value=0x%016" PRIX64
+            " rip_writer=0x%016" PRIXPTR " rsp=0x%016" PRIX64
+            " prev_rip=0x%016" PRIXPTR " step=%" PRIu64 " tid=%d"
+            " hit=%" PRIu64 " dump_all=%d\n",
+            g_hwwrite_ea, value, (uintptr_t)raw[REG_RIP],
+            (uint64_t)raw[REG_RSP], g_prev_rip, g_p33_step, gettid(),
+            g_hwwrite_hits, g_hwwrite_dump_all);
+    uintptr_t post_rip = (uintptr_t)raw[REG_RIP];
+    n += snprintf(line + n, sizeof(line) - (size_t)n,
+                  "[HWWRITE_CODE] post_rip=0x%016" PRIXPTR " bytes=",
+                  post_rip);
+    for (int i = -16; i < 16 && n < (int)sizeof(line) - 3; ++i)
+        n += snprintf(line + n, sizeof(line) - (size_t)n, "%02X",
+                      ((const uint8_t*)post_rip)[i]);
+    n += snprintf(line + n, sizeof(line) - (size_t)n, "\n");
+    for (unsigned i = 0; i < 16 && n < (int)sizeof(line) - 32; ++i)
+        n += snprintf(line + n, sizeof(line) - (size_t)n,
+                      " %s=0x%016" PRIX64, g_reg_names[i],
+                      (uint64_t)ctx->uc_mcontext.gregs[g_ucontext_regs[i]]);
+    n += snprintf(line + n, sizeof(line) - (size_t)n, "\n");
+    if (n > 0) {
+        ssize_t unused = write(STDERR_FILENO, line, (size_t)n);
+        (void)unused;
+    }
+    if (!g_hwwrite_dump_all || g_hwwrite_logged >= HWWRITE_MAX_LINES) {
+        g_hwwrite_done = 1;
+        (void)ioctl(g_hwwrite_fd, PERF_EVENT_IOC_DISABLE, 0);
+        disable_hwwrite_watchpoint();
+        fprintf(stderr, "[HWWRITE_DONE] hits=%" PRIu64 " logged=%" PRIu64
+                        " final=1\n", g_hwwrite_hits, g_hwwrite_logged);
+    }
 }
 
 static int open_execute_hwbp(uintptr_t address, pid_t tid) {
@@ -4472,7 +5045,174 @@ static int open_execute_hwbp(uintptr_t address, pid_t tid) {
     fprintf(stderr, "[TRACE_IGNORE_HWBP_SETUP] target=0x%016" PRIXPTR
                     " slot=DR%d tid=%d fd=%d\n", address,
             g_trace_ignore_region.entry_dr, (int)tid, fd);
+    (void)bp_slot_acquire("ignore_exit", 0);
     return fd;
+}
+
+/* Execute HWBP at an allow-region start, delivered asynchronously on
+ * SIGRTMIN+4 while the process runs native. */
+static int open_allow_hwbp(uintptr_t address, pid_t tid) {
+    struct perf_event_attr attr;
+    if (!address) return -1;
+    memset(&attr, 0, sizeof(attr));
+    attr.type = PERF_TYPE_BREAKPOINT;
+    attr.size = sizeof(attr);
+    attr.bp_type = HW_BREAKPOINT_X;
+    attr.bp_addr = address;
+    attr.bp_len = sizeof(long);
+    attr.sample_period = 1;
+    attr.sample_type = PERF_SAMPLE_IP;
+    attr.wakeup_events = 1;
+    attr.disabled = 1;
+    attr.exclude_kernel = 1;
+    attr.exclude_hv = 1;
+    int fd = (int)syscall(SYS_perf_event_open, &attr, tid, -1, -1,
+                          PERF_FLAG_FD_CLOEXEC);
+    if (fd < 0) {
+        fprintf(stderr, "[ALLOW_HWBP_SETUP] perf_event_open failed"
+                        " rip=0x%016" PRIXPTR " errno=%d\n", address, errno);
+        return -1;
+    }
+    struct f_owner_ex owner = { .type = F_OWNER_TID, .pid = tid };
+    int file_flags = fcntl(fd, F_GETFL);
+    if (file_flags < 0 || fcntl(fd, F_SETFL, file_flags | O_ASYNC | O_NONBLOCK) != 0 ||
+        fcntl(fd, F_SETOWN_EX, &owner) != 0 ||
+        fcntl(fd, F_SETSIG, SIGRTMIN + 4) != 0 ||
+        ioctl(fd, PERF_EVENT_IOC_RESET, 0) != 0) {
+        fprintf(stderr, "[ALLOW_HWBP_SETUP] configure failed errno=%d\n", errno);
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void trace_allow_async_handler(int signal_number, siginfo_t* info,
+                                      void* context_ptr) {
+    (void)signal_number;
+    if (!context_ptr || !info) return;
+    int index = -1;
+    for (unsigned i = 0; i < g_trace_allow_count; ++i) {
+        if (g_trace_allow_regions[i].fd >= 0 && info->si_fd == g_trace_allow_regions[i].fd) {
+            index = (int)i;
+            break;
+        }
+    }
+    if (index < 0) return;
+    if (g_trace_allow_active >= 0) return; /* already inside a region */
+    if (g_trace_allow_abort) return;
+    ucontext_t* ctx = (ucontext_t*)context_ptr;
+    greg_t* raw = ctx->uc_mcontext.gregs;
+    GPR_SNAPSHOT current;
+    snapshot_regs(raw, &current);
+    g_trace_allow_saved_trace_active = g_trace_active;
+    g_trace_allow_active = index;
+    g_trace_allow_region_steps = 0;
+    g_trace_allow_suppress_emit = 0;
+    g_single_step_disabled = 0;
+    g_trace_active = 1;
+    if (!g_debug_flags_initialized) {
+        lwk_debug_flags_init(&g_debug_flags, current.rflags);
+        g_debug_flags_initialized = 1;
+    }
+    lwk_debug_flags_set_tracer(&g_debug_flags, 1);
+    g_guest_tf_before_instruction =
+        (lwk_debug_flags_guest_visible(&g_debug_flags) & LWK_X86_EFLAGS_TF) != 0;
+    g_guest_tf_before_valid = 1;
+    g_prev_rip = (uintptr_t)raw[REG_RIP];
+    g_prev_regs = current;
+    raw[REG_EFL] |= (greg_t)LWK_X86_EFLAGS_TF;
+    tracer_claim_tf();
+    /* Entry inclusive: record the pre-state of the region-start instruction
+     * itself, which the following single-step trap would otherwise skip. */
+    rktrace_emit_pre(&current);
+    ++g_trace_allow_entered;
+    fprintf(stderr, "[ALLOW_ENTRY] rip=0x%016" PRIXPTR " to=0x%016" PRIXPTR
+                    " tf_after=1 round=%d\n",
+            (uintptr_t)raw[REG_RIP], g_trace_allow_regions[index].exit_rip,
+            (int)g_trace_allow_entered);
+}
+
+static int install_trace_allow_regions(void) {
+    if (!g_trace_allow_configured) return -1;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = trace_allow_async_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGRTMIN + 4, &sa, NULL) != 0) {
+        fprintf(stderr, "[ALLOW_ARM] sigaction failed errno=%d\n", errno);
+        return -1;
+    }
+    pid_t tid = (pid_t)syscall(SYS_gettid);
+    unsigned armed = 0;
+    for (unsigned i = 0; i < g_trace_allow_count; ++i) {
+        if (bp_slot_free() <= 0) {
+            fprintf(stderr, "[BP_SLOTS] DENY owner=allow_exec region=%u free=0\n", i);
+            break;
+        }
+        g_trace_allow_regions[i].fd = open_allow_hwbp(g_trace_allow_regions[i].start_rip, tid);
+        if (g_trace_allow_regions[i].fd < 0) continue;
+        if (ioctl(g_trace_allow_regions[i].fd, PERF_EVENT_IOC_ENABLE, 0) != 0) {
+            close(g_trace_allow_regions[i].fd);
+            g_trace_allow_regions[i].fd = -1;
+            continue;
+        }
+        (void)bp_slot_acquire("allow_exec", 0);
+        ++armed;
+    }
+    g_trace_allow_active = -1;
+    g_trace_allow_abort = 0;
+    fprintf(stderr, "[ALLOW_ARM_MODE] regions=%u armed=%u max_steps=%" PRIu64
+                    " signal=%d\n", g_trace_allow_count, armed,
+            g_trace_allow_max, SIGRTMIN + 4);
+    return (int)armed;
+}
+
+static void disarm_trace_allow_regions(void) {
+    if (!g_trace_allow_configured) return;
+    g_trace_allow_abort = 1;
+    for (unsigned i = 0; i < g_trace_allow_count; ++i) {
+        if (g_trace_allow_regions[i].fd >= 0) {
+            (void)ioctl(g_trace_allow_regions[i].fd, PERF_EVENT_IOC_DISABLE, 0);
+            close(g_trace_allow_regions[i].fd);
+            g_trace_allow_regions[i].fd = -1;
+        }
+    }
+    bp_slot_release("allow_exec");
+    fprintf(stderr, "[ALLOW_COUNTERS] entered=%d exited=%d active=%d abort=%d\n",
+            (int)g_trace_allow_entered, (int)g_trace_allow_exited,
+            g_trace_allow_active, (int)g_trace_allow_abort);
+}
+
+/* Called from the single-step trap.  Returns 1 when this trap is the region
+ * exit (so the caller can exclude the exit instruction from the trace). */
+static int trace_allow_exit_check(uintptr_t rip) {
+    int index = g_trace_allow_active;
+    if (index < 0 || index >= (int)g_trace_allow_count) return 0;
+    if (rip != g_trace_allow_regions[index].exit_rip) {
+        ++g_trace_allow_region_steps;
+        if (g_trace_allow_max && g_trace_allow_region_steps >= g_trace_allow_max) {
+            fprintf(stderr, "[ALLOW_MAX_STOP] region=%d rip=0x%016" PRIXPTR
+                            " steps=%" PRIu64 "\n",
+                    index, rip, g_trace_allow_region_steps);
+            g_trace_allow_active = -1;
+            g_single_step_disabled = 1;
+            g_trace_active = g_trace_allow_saved_trace_active;
+            lwk_debug_flags_set_tracer(&g_debug_flags, 0);
+            return 1;
+        }
+        return 0;
+    }
+    /* Exit: back to native.  Exclude the exit instruction from the trace. */
+    g_trace_allow_active = -1;
+    g_single_step_disabled = 1;
+    g_trace_active = g_trace_allow_saved_trace_active;
+    lwk_debug_flags_set_tracer(&g_debug_flags, 0);
+    ++g_trace_allow_exited;
+    fprintf(stderr, "[ALLOW_EXIT] rip=0x%016" PRIXPTR " tf_after=0 round=%d"
+                    " steps=%" PRIu64 "\n",
+            rip, (int)g_trace_allow_exited, g_trace_allow_region_steps);
+    return 1;
 }
 
 static void disable_frame_return_breakpoints(void) {
@@ -4483,6 +5223,7 @@ static void disable_frame_return_breakpoints(void) {
             g_frame_return_bps[i].fd = -1;
         }
     }
+    if (g_frame_return_bp_count) bp_slot_release("frame_return");
     g_frame_return_bp_count = 0;
 }
 
@@ -4518,6 +5259,7 @@ static void disable_state_watchpoint(void) {
     (void)ioctl(g_state_watch_fd, PERF_EVENT_IOC_DISABLE, 0);
     close(g_state_watch_fd);
     g_state_watch_fd = -1;
+    bp_slot_release("state");
 }
 
 static void record_state_watchpoint_hit(const GPR_SNAPSHOT* current) {
@@ -5292,7 +6034,28 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
                 (uintptr_t)regs[REG_RIP], (uint64_t)ea,
                 (uint64_t)(ea - g_nt_kernel_guest_base), width, value);
     }
-    regs[REG_RIP] += off;
+    if (translation.region == GUEST_REGION_KUSER && is_load) {
+        fprintf(stderr, "[KUSER_EMU_RESULT] rip=0x%016" PRIX64
+                        " guest_ea=0x%016" PRIX64 " width=%u"
+                        " value=0x%016" PRIX64 " dst_reg=%s"
+                        " dst_after=0x%016" PRIX64 "\n",
+                (uint64_t)regs[REG_RIP], (uint64_t)ea, width, value,
+                g_reg_names[reg & 15], fault_reg_value(regs, reg));
+    }
+    uintptr_t emulated_from = (uintptr_t)regs[REG_RIP];
+    uintptr_t emulated_to = emulated_from + off;
+    if (getenv("LWK_VIRTUAL_RETIRE_TRACE"))
+        fprintf(stderr, "[VIRTUAL_RETIRE] kind=EMULATED_FAULT"
+                        " from=0x%016" PRIXPTR " to=0x%016" PRIXPTR
+                        " region=%s width=%u access=%s guest_tf_token=%d"
+                        " tracer_step=%d\n",
+                emulated_from, emulated_to,
+                translation.region_name ? translation.region_name : "UNKNOWN",
+                width, is_store ? "WRITE" : "READ",
+                g_guest_tf_before_valid ? g_guest_tf_before_instruction : -1,
+                g_debug_flags_initialized
+                    ? g_debug_flags.tracer_step_enabled : 0);
+    regs[REG_RIP] = (greg_t)emulated_to;
     return 1;
 }
 
@@ -5303,6 +6066,44 @@ typedef struct _GUEST_REGISTER_RESTORE {
 
 static GUEST_REGISTER_RESTORE g_guest_register_restores[16];
 static volatile sig_atomic_t g_guest_register_restore_count = 0;
+static volatile uintptr_t g_guest_register_restore_origin_rip = 0;
+static volatile sig_atomic_t g_guest_register_restore_generation = 0;
+
+static void restore_redirected_guest_registers(greg_t* raw,
+                                               uintptr_t resume_rip,
+                                               const char* reason) {
+    if (!raw || g_guest_register_restore_count <= 0) return;
+    unsigned count = (unsigned)g_guest_register_restore_count;
+    if (count > sizeof(g_guest_register_restores) /
+                sizeof(g_guest_register_restores[0]))
+        count = sizeof(g_guest_register_restores) /
+                sizeof(g_guest_register_restores[0]);
+    int diagnostic = getenv("LWK_POINTER_REDIRECT_TRACE") != NULL;
+    if (diagnostic)
+        fprintf(stderr, "[REG_REDIRECT_RESTORE_BEGIN] generation=%d"
+                        " reason=%s origin_rip=0x%016" PRIXPTR
+                        " resume_rip=0x%016" PRIXPTR " count=%u\n",
+                (int)g_guest_register_restore_generation,
+                reason ? reason : "UNKNOWN",
+                (uintptr_t)g_guest_register_restore_origin_rip,
+                resume_rip, count);
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned index = g_guest_register_restores[i].index;
+        int host_reg = g_ucontext_regs[index];
+        uintptr_t host_value = (uintptr_t)raw[host_reg];
+        uintptr_t guest_value =
+            (uintptr_t)g_guest_register_restores[i].value;
+        raw[host_reg] = g_guest_register_restores[i].value;
+        if (diagnostic)
+            fprintf(stderr, "[REG_REDIRECT_RESTORE] generation=%d"
+                            " reg=%s host=0x%016" PRIXPTR
+                            " guest=0x%016" PRIXPTR "\n",
+                    (int)g_guest_register_restore_generation,
+                    g_reg_names[index], host_value, guest_value);
+    }
+    g_guest_register_restore_count = 0;
+    g_guest_register_restore_origin_rip = 0;
+}
 
 static int redirect_guest_pointer_fault(siginfo_t* info, ucontext_t* ctx) {
     if (!info || !ctx) return 0;
@@ -5334,6 +6135,7 @@ static int redirect_guest_pointer_fault(siginfo_t* info, ucontext_t* ctx) {
         if (mapping.host_ptr && mapping.exact &&
             mapping.host_ptr != (void*)value &&
             mapping.region != GUEST_REGION_STACK) {
+            int saved = 0;
             if (guest_image_instruction &&
                 restore_count < sizeof(g_guest_register_restores) /
                                 sizeof(g_guest_register_restores[0])) {
@@ -5341,12 +6143,22 @@ static int redirect_guest_pointer_fault(siginfo_t* info, ucontext_t* ctx) {
                 g_guest_register_restores[restore_count].value =
                     regs[g_ucontext_regs[i]];
                 ++restore_count;
+                saved = 1;
             }
             regs[g_ucontext_regs[i]] = (greg_t)(uintptr_t)mapping.host_ptr;
             ++changed;
+            if (getenv("LWK_POINTER_REDIRECT_TRACE"))
+                fprintf(stderr, "[REG_REDIRECT_BEGIN] fault_rip=0x%016" PRIXPTR
+                                " reg=%s guest=0x%016" PRIXPTR
+                                " host=%p saved=%d region=%s\n",
+                        fault_rip, g_reg_names[i], value, mapping.host_ptr,
+                        saved,
+                        mapping.region_name ? mapping.region_name : "UNKNOWN");
         }
     }
     if (restore_count) {
+        ++g_guest_register_restore_generation;
+        g_guest_register_restore_origin_rip = fault_rip;
         g_guest_register_restore_count = (sig_atomic_t)restore_count;
         regs[REG_EFL] |= (greg_t)0x100;
         tracer_claim_tf();
@@ -5563,7 +6375,18 @@ static GUEST_DB_RESULT deliver_guest_db_and_return(ucontext_t* ctx,
                     " guest_owned=1 tracer_owned=%d dr6_bs=1\n",
             resume_rip, tracer_owned);
 
-    /* Do NOT mutate the guest context (TF/RIP) until a handler is found.
+    /* Windows/ReactOS #DB entry semantics (KiTrap01Handler): the exception
+     * context starts with TF cleared.  Consume the completed guest-TF token
+     * here so a guest single-step cannot re-fire forever once the tracer
+     * re-arms, and so the guest TF no longer disables the tracer.
+     * LWK_GUEST_DB_CONSUME_TF=0 keeps the guest TF for A/B comparison. */
+    const char* consume_tf = getenv("LWK_GUEST_DB_CONSUME_TF");
+    if (!consume_tf || strcmp(consume_tf, "0") != 0)
+        lwk_debug_flags_guest_restore(
+            &g_debug_flags,
+            lwk_debug_flags_guest_visible(&g_debug_flags) & ~LWK_X86_EFLAGS_TF);
+
+    /* Do NOT mutate the guest context (RIP) until a handler is found.
      * UNHANDLED must not be turned into a fabricated successful resume. */
     LWK_AMD64_CONTEXT logical;
     LWK_AMD64_CONTEXT unwound;
@@ -5588,14 +6411,14 @@ static GUEST_DB_RESULT deliver_guest_db_and_return(ucontext_t* ctx,
                         " result=%d establisher=0x%016" PRIX64 "\n",
                 resume_rip, dispatch_result, establisher);
         if (dispatch_result == LWK_EXCEPTION_DISPATCH_CONTINUE_EXECUTION) {
-            /* The guest unwinder accepted the #DB: consume guest TF and apply
-             * the unwound context. */
-            raw[REG_EFL] &= ~((greg_t)LWK_X86_EFLAGS_TF);
-            lwk_debug_flags_guest_restore(
-                &g_debug_flags,
-                lwk_debug_flags_guest_visible(&g_debug_flags) &
-                ~LWK_X86_EFLAGS_TF);
+            /* The guest unwinder accepted the #DB and produced a new guest
+             * context.  That context is authoritative architectural state and
+             * may set TF again (the handler re-arming the guest's own
+             * single-step); record it as guest TF, independently of the
+             * tracer. */
             (void)lwk_amd64_context_to_ucontext(&unwound, ctx);
+            lwk_debug_flags_guest_restore(&g_debug_flags, unwound.rflags);
+            raw[REG_EFL] &= ~((greg_t)LWK_X86_EFLAGS_TF);
             handled = 1;
         }
     }
@@ -5623,9 +6446,15 @@ static GUEST_DB_RESULT deliver_guest_db_and_return(ucontext_t* ctx,
     g_guest_db_pending = 0;
     ++g_guest_db_delivered_count;
     lwk_debug_flags_set_tracer(&g_debug_flags, 1);
+    /* Guest #DB does not stop the tracer: re-arm the physical single-step so
+     * the continuation is observed instead of running natively. */
+    tracer_resume_flags(raw);
 
     fprintf(stderr, "[GUEST_DB_RETURN] rip=0x%016" PRIX64
-                    " guest_tf=0 tracer_tf=1 physical_tf=1\n", resume_rip);
+                    " guest_tf=%d tracer_tf=1 physical_tf=%d\n", resume_rip,
+            (lwk_debug_flags_guest_visible(&g_debug_flags) &
+             LWK_X86_EFLAGS_TF) != 0,
+            (raw[REG_EFL] & LWK_X86_EFLAGS_TF) != 0);
     return GUEST_DB_HANDLED;
 }
 
@@ -5649,6 +6478,7 @@ static int virtualize_resume_sensitive_instruction(ucontext_t* ctx) {
     g_prev_rip = next.rip;
     g_prev_regs = next;
     ++g_p33_step;
+    trace_count_progress_maybe(next.rip);
     if (g_trace_max_steps != 0 && g_p33_step >= g_trace_max_steps) {
         g_trace_done = 1;
         g_trace_active = 0;
@@ -5689,6 +6519,989 @@ static int trace_events_budget_reached(void) {
     return 1;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Deep Frame Search (docs/deep_frame_search.md)                             */
+/*                                                                           */
+/* Gated by LWK_DEEPSEARCH=1.  Discovers the frame tree in STEP (TF on) and  */
+/* elides opaque subtrees/loops in RUN (TF off, HWBP wake).  All telemetry   */
+/* is [DEEP_*] on stderr; no RKTRACE is required.                            */
+/* ------------------------------------------------------------------------- */
+
+#define DF_MAX_STATIC 4096
+#define DF_MAX_DEPTH 96
+#define DF_MAX_LOOPS 16
+#define DF_MAX_PROBES 8
+#define DF_EVENT_RING 8192
+#define DF_SIGNAL (SIGRTMIN + 9)
+
+enum {
+    DF_MODE_STEP = 0,
+    DF_MODE_RUN_RETURN,
+    DF_MODE_RUN_LOOP
+};
+
+enum {
+    DF_XFER_IGNORE = 0,
+    DF_XFER_CALL,
+    DF_XFER_BACKEDGE,
+    DF_XFER_OTHER
+};
+
+enum {
+    DF_ROLE_NONE = 0,
+    DF_ROLE_RETURN,
+    DF_ROLE_LOOP_HEAD,
+    DF_ROLE_LOOP_EXIT
+};
+
+enum {
+    DF_STATUS_OPEN = 0,
+    DF_STATUS_RETURNED,
+    DF_STATUS_ELIDED,
+    DF_STATUS_GUARDRAIL,
+    DF_STATUS_UNKNOWN
+};
+
+enum {
+    DF_CONF_UNKNOWN = 0,
+    DF_CONF_STEP_DISCOVERED,
+    DF_CONF_RUN_ENTRY_CONFIRMED,
+    DF_CONF_RUN_RETURN_CONFIRMED,
+    DF_CONF_NATIVE_CONFIRMED,
+    DF_CONF_STEP_ONLY
+};
+
+typedef struct {
+    uintptr_t head;
+    uintptr_t exit;
+    uint64_t stepped_hits;
+    uint64_t hw_hits;
+    int have;
+} DF_LOOP_RECORD;
+
+typedef struct {
+    uint32_t sid;
+    uint32_t parent_sid;
+    uint32_t depth;
+    uintptr_t callsite;
+    uintptr_t entry;
+    uintptr_t return_rip;
+    uint64_t visits;
+    uint64_t returns;
+    uint64_t stepped;
+    uint64_t rsp_mismatches;
+    uint32_t status;
+    uint32_t confidence;
+    uint32_t loop_count;
+    DF_LOOP_RECORD loops[DF_MAX_LOOPS];
+} DF_STATIC_FRAME;
+
+typedef struct {
+    uintptr_t latch;
+    uintptr_t head;
+    uint32_t seen;
+    int classified;
+} DF_LOOP_RT;
+
+typedef struct {
+    uint32_t sid;
+    uintptr_t entry;
+    uintptr_t callsite;
+    uintptr_t return_rip;
+    uint64_t expected_return_rsp;
+    uint32_t tid;
+    uint64_t generation;
+    int mode;
+    uint32_t loop_count;
+    DF_LOOP_RT loops[DF_MAX_LOOPS];
+} DF_OPEN_FRAME;
+
+typedef struct {
+    int fd;
+    int role;
+    uint32_t sid;
+    int loop_slot;
+    uintptr_t target;
+    uint64_t generation;
+} DF_PROBE;
+
+typedef struct {
+    int fd;
+    int role;
+    int unexpected;
+    int loop_slot;
+    uint32_t sid;
+    uintptr_t rip;
+    uintptr_t rsp;
+    int tid;
+    uint64_t counter;
+} DF_ASYNC_EVENT;
+
+typedef struct {
+    int kind;
+    uintptr_t fallthrough;
+    int conditional;
+} DF_XFER;
+
+static NTSTATUS g_driver_status; /* tentative; defined with initializer later */
+
+static int g_df_enabled = 0;
+static int g_df_step_depth = 2;
+static uint64_t g_df_max_steps = 5000000;
+static uint64_t g_df_loop_cap = 64;
+static uint64_t g_df_loop_max_run_ms = 5000;
+static uint32_t g_df_max_nodes = DF_MAX_STATIC;
+static uintptr_t g_df_root_entry = 0;
+static uintptr_t g_df_root_return = 0;
+
+static DF_STATIC_FRAME g_df_static[DF_MAX_STATIC];
+static uint32_t g_df_static_count = 0;
+static DF_OPEN_FRAME g_df_stack[DF_MAX_DEPTH];
+static uint32_t g_df_sp = 0;
+static DF_PROBE g_df_probes[DF_MAX_PROBES];
+static int g_df_loop_head_fd[DF_MAX_STATIC];
+static uint64_t g_df_generation = 1;
+static uint64_t g_df_steps_stepped = 0;
+static volatile sig_atomic_t g_df_pending_mode = DF_MODE_STEP;
+static volatile sig_atomic_t g_df_reenter = 0;
+static volatile sig_atomic_t g_df_done = 0;
+static volatile sig_atomic_t g_df_events_lost = 0;
+static volatile sig_atomic_t g_df_unexpected = 0;
+static volatile sig_atomic_t g_df_in_host = 0;
+static uint64_t g_df_host_transitions = 0;
+static uint64_t g_df_host_retires = 0;
+static uint64_t g_df_wall_start_ms = 0;
+static uint32_t g_df_max_depth_seen = 0;
+static uint64_t g_df_loops_counted = 0;
+static uint64_t g_df_loop_iterations_total = 0;
+static uint64_t g_df_nodes_created = 0;
+
+static int g_df_expand_valid = 0;
+static uint32_t g_df_expand_depth = 0;
+static int g_df_expand_have_callsite = 0;
+static uintptr_t g_df_expand_callsite = 0;
+static uintptr_t g_df_expand_entry = 0;
+static int g_df_expand_have_return = 0;
+static uintptr_t g_df_expand_return = 0;
+static uint32_t g_df_expand_occurrence = 0;
+
+static volatile DF_ASYNC_EVENT g_df_events[DF_EVENT_RING];
+static volatile sig_atomic_t g_df_ev_head = 0;
+static volatile sig_atomic_t g_df_ev_tail = 0;
+
+static const char* df_confidence_name(uint32_t confidence) {
+    switch (confidence) {
+        case DF_CONF_STEP_DISCOVERED: return "STEP_DISCOVERED";
+        case DF_CONF_RUN_ENTRY_CONFIRMED: return "RUN_ENTRY_CONFIRMED";
+        case DF_CONF_RUN_RETURN_CONFIRMED: return "RUN_RETURN_CONFIRMED";
+        case DF_CONF_NATIVE_CONFIRMED: return "NATIVE_CONFIRMED";
+        case DF_CONF_STEP_ONLY: return "STEP_ONLY";
+        default: return "UNKNOWN";
+    }
+}
+
+static const char* df_status_name(uint32_t status) {
+    switch (status) {
+        case DF_STATUS_RETURNED: return "RETURNED";
+        case DF_STATUS_ELIDED: return "ELIDED";
+        case DF_STATUS_GUARDRAIL: return "GUARDRAIL";
+        case DF_STATUS_UNKNOWN: return "UNKNOWN";
+        default: return "OPEN";
+    }
+}
+
+static uint64_t df_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
+}
+
+static uint64_t df_perf_read_count(int fd) {
+    uint64_t value = 0;
+    if (fd < 0) return 0;
+    if (read(fd, &value, sizeof(value)) != (ssize_t)sizeof(value)) return 0;
+    return value;
+}
+
+static void df_push_event(const DF_ASYNC_EVENT* event) {
+    sig_atomic_t head = g_df_ev_head;
+    sig_atomic_t next = (sig_atomic_t)((head + 1) % DF_EVENT_RING);
+    if (next == g_df_ev_tail) {
+        ++g_df_events_lost;
+        return;
+    }
+    g_df_events[head] = *event;
+    g_df_ev_head = next;
+}
+
+static int df_open_exec_hwbp(uintptr_t address, int counting_only,
+                             int signal_number) {
+    struct perf_event_attr attr;
+    if (!address) return -1;
+    memset(&attr, 0, sizeof(attr));
+    attr.type = PERF_TYPE_BREAKPOINT;
+    attr.size = sizeof(attr);
+    attr.bp_type = HW_BREAKPOINT_X;
+    attr.bp_addr = address;
+    attr.bp_len = sizeof(long);
+    attr.disabled = 1;
+    attr.exclude_kernel = 1;
+    attr.exclude_hv = 1;
+    if (counting_only) {
+        attr.sample_period = 0; /* silent hardware counter, no signal */
+    } else {
+        attr.sample_period = 1;
+        attr.wakeup_events = 1;
+        attr.sample_type = PERF_SAMPLE_IP;
+    }
+    int fd = (int)syscall(SYS_perf_event_open, &attr, gettid(), -1, -1,
+                          PERF_FLAG_FD_CLOEXEC);
+    if (fd < 0) return -1;
+    if (!counting_only) {
+        struct f_owner_ex owner = { .type = F_OWNER_TID, .pid = gettid() };
+        int flags = fcntl(fd, F_GETFL);
+        if (flags < 0 || fcntl(fd, F_SETOWN_EX, &owner) != 0 ||
+            fcntl(fd, F_SETSIG, signal_number) != 0 ||
+            fcntl(fd, F_SETFL, flags | O_ASYNC | O_NONBLOCK) != 0) {
+            close(fd);
+            return -1;
+        }
+    }
+    if (ioctl(fd, PERF_EVENT_IOC_RESET, 0) != 0 ||
+        ioctl(fd, PERF_EVENT_IOC_ENABLE, 0) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int df_probe_alloc(int role, uintptr_t target, uint32_t sid,
+                          int loop_slot, uint64_t generation,
+                          int counting_only) {
+    int slot = -1;
+    for (unsigned i = 0; i < DF_MAX_PROBES; ++i)
+        if (g_df_probes[i].fd < 0) { slot = (int)i; break; }
+    if (slot < 0) return -1;
+    int fd = df_open_exec_hwbp(target, counting_only, DF_SIGNAL);
+    if (fd < 0) {
+        fprintf(stderr, "[DEEP_GUARD] sid=%u reason=probe_open_failed"
+                        " target=0x%016" PRIXPTR " role=%d errno=%d\n",
+                sid, target, role, errno);
+        return -1;
+    }
+    g_df_probes[slot].fd = fd;
+    g_df_probes[slot].role = role;
+    g_df_probes[slot].sid = sid;
+    g_df_probes[slot].loop_slot = loop_slot;
+    g_df_probes[slot].target = target;
+    g_df_probes[slot].generation = generation;
+    return fd;
+}
+
+static void df_release_probe_fd(int fd) {
+    for (unsigned i = 0; i < DF_MAX_PROBES; ++i) {
+        if (g_df_probes[i].fd == fd) {
+            g_df_probes[i].fd = -1;
+            break;
+        }
+    }
+    if (fd >= 0) close(fd);
+}
+
+static void df_release_sid_probes(uint32_t sid) {
+    for (unsigned i = 0; i < DF_MAX_PROBES; ++i) {
+        if (g_df_probes[i].fd >= 0 && g_df_probes[i].sid == sid) {
+            (void)ioctl(g_df_probes[i].fd, PERF_EVENT_IOC_DISABLE, 0);
+            close(g_df_probes[i].fd);
+            g_df_probes[i].fd = -1;
+        }
+    }
+    if (sid < DF_MAX_STATIC && g_df_loop_head_fd[sid] >= 0) {
+        (void)ioctl(g_df_loop_head_fd[sid], PERF_EVENT_IOC_DISABLE, 0);
+        close(g_df_loop_head_fd[sid]);
+        g_df_loop_head_fd[sid] = -1;
+    }
+}
+
+static void df_disable_all_probes(void) {
+    for (unsigned i = 0; i < DF_MAX_PROBES; ++i) {
+        if (g_df_probes[i].fd >= 0) {
+            (void)ioctl(g_df_probes[i].fd, PERF_EVENT_IOC_DISABLE, 0);
+            close(g_df_probes[i].fd);
+            g_df_probes[i].fd = -1;
+        }
+    }
+    for (uint32_t sid = 0; sid < DF_MAX_STATIC; ++sid) {
+        if (g_df_loop_head_fd[sid] >= 0) {
+            (void)ioctl(g_df_loop_head_fd[sid], PERF_EVENT_IOC_DISABLE, 0);
+            close(g_df_loop_head_fd[sid]);
+            g_df_loop_head_fd[sid] = -1;
+        }
+    }
+}
+
+static void deep_search_async_handler(int signal_number, siginfo_t* info,
+                                      void* context_ptr) {
+    (void)signal_number;
+    DF_ASYNC_EVENT event;
+    memset(&event, 0, sizeof(event));
+    ucontext_t* uc = (ucontext_t*)context_ptr;
+    event.rip = uc ? (uintptr_t)uc->uc_mcontext.gregs[REG_RIP] : 0;
+    event.rsp = uc ? (uintptr_t)uc->uc_mcontext.gregs[REG_RSP] : 0;
+    event.tid = (int)syscall(SYS_gettid);
+    event.fd = info ? info->si_fd : -1;
+    event.role = -1;
+    event.sid = 0;
+    event.loop_slot = -1;
+    for (unsigned i = 0; i < DF_MAX_PROBES; ++i) {
+        if (g_df_probes[i].fd >= 0 && g_df_probes[i].fd == event.fd) {
+            event.role = g_df_probes[i].role;
+            event.sid = g_df_probes[i].sid;
+            event.loop_slot = g_df_probes[i].loop_slot;
+            break;
+        }
+    }
+    if (event.role < 0) {
+        event.unexpected = 1;
+        df_push_event(&event);
+        ++g_df_unexpected;
+        return;
+    }
+    if (event.role == DF_ROLE_LOOP_EXIT && event.sid < DF_MAX_STATIC) {
+        int head_fd = g_df_loop_head_fd[event.sid];
+        if (head_fd >= 0) {
+            (void)ioctl(head_fd, PERF_EVENT_IOC_DISABLE, 0);
+            event.counter = df_perf_read_count(head_fd);
+        }
+    }
+    df_push_event(&event);
+    df_release_probe_fd(event.fd);
+    g_df_reenter = 1;
+    g_trace_active = 1;
+    lwk_debug_flags_set_tracer(&g_debug_flags, 1);
+    if (uc)
+        uc->uc_mcontext.gregs[REG_EFL] |=
+            (greg_t)(X86_EFLAGS_RF | LWK_X86_EFLAGS_TF);
+}
+
+static int df_static_find(uint32_t parent_sid, uint32_t depth,
+                          uintptr_t callsite, uintptr_t entry,
+                          uintptr_t return_rip) {
+    for (uint32_t i = 0; i < g_df_static_count; ++i) {
+        DF_STATIC_FRAME* frame = &g_df_static[i];
+        if (frame->parent_sid == parent_sid && frame->depth == depth &&
+            frame->callsite == callsite && frame->entry == entry &&
+            frame->return_rip == return_rip)
+            return (int)i;
+    }
+    return -1;
+}
+
+static int df_static_ensure(uint32_t parent_sid, uint32_t depth,
+                            uintptr_t callsite, uintptr_t entry,
+                            uintptr_t return_rip, int* created) {
+    *created = 0;
+    int index = df_static_find(parent_sid, depth, callsite, entry, return_rip);
+    if (index >= 0) return index;
+    if (g_df_static_count >= g_df_max_nodes ||
+        g_df_static_count >= DF_MAX_STATIC) {
+        fprintf(stderr, "[DEEP_GUARD] sid=nodes reason=max_nodes"
+                        " value=%u\n", g_df_static_count);
+        return -1;
+    }
+    index = (int)g_df_static_count++;
+    DF_STATIC_FRAME* frame = &g_df_static[index];
+    memset(frame, 0, sizeof(*frame));
+    frame->sid = (uint32_t)(index + 1);
+    frame->parent_sid = parent_sid;
+    frame->depth = depth;
+    frame->callsite = callsite;
+    frame->entry = entry;
+    frame->return_rip = return_rip;
+    frame->status = DF_STATUS_OPEN;
+    frame->confidence = DF_CONF_UNKNOWN;
+    *created = 1;
+    ++g_df_nodes_created;
+    if (depth > g_df_max_depth_seen) g_df_max_depth_seen = depth;
+    return index;
+}
+
+static int df_expand_matches(uint32_t depth, uintptr_t callsite,
+                             uintptr_t entry) {
+    if (!g_df_expand_valid) return 0;
+    if (depth != g_df_expand_depth) return 0;
+    if (g_df_expand_have_callsite && callsite != g_df_expand_callsite)
+        return 0;
+    if (entry != g_df_expand_entry) return 0;
+    return 1;
+}
+
+static int df_find_open_sid(uint32_t sid) {
+    for (uint32_t i = g_df_sp; i-- > 0;)
+        if (g_df_stack[i].sid == sid) return (int)i;
+    return -1;
+}
+
+/* Guest-executable address: the target image, the modeled NT kernel range, or
+ * any address the guest address space registered.  Used to detect the return
+ * from the guest root into the host harness, so Deep Search stops instead of
+ * classifying host runtime calls as guest frames. */
+static int df_is_guest_code(uintptr_t address) {
+    if (g_image_base && address >= g_image_base && address < g_image_end)
+        return 1;
+    if (g_nt_kernel_guest_base && g_nt_kernel_guest_size &&
+        address >= g_nt_kernel_guest_base &&
+        address < g_nt_kernel_guest_base + g_nt_kernel_guest_size)
+        return 1;
+    if (lwk_address_space_lookup_guest((uint64_t)address)) return 1;
+    return 0;
+}
+
+static void df_close_frame(int index, const char* reason) {
+    if (index < 0 || index >= (int)g_df_sp) return;
+    DF_OPEN_FRAME* frame = &g_df_stack[index];
+    DF_STATIC_FRAME* stat = &g_df_static[frame->sid - 1];
+    stat->returns++;
+    if (frame->mode == DF_MODE_RUN_RETURN &&
+        stat->confidence < DF_CONF_RUN_RETURN_CONFIRMED)
+        stat->confidence = DF_CONF_RUN_RETURN_CONFIRMED;
+    if (stat->status == DF_STATUS_OPEN) {
+        stat->status = DF_STATUS_RETURNED;
+        fprintf(stderr, "[DEEP_CLOSE] sid=%u status=RETURNED returns=%" PRIu64
+                        " stepped=%" PRIu64 " reason=%s\n",
+                frame->sid, stat->returns, stat->stepped, reason);
+    } else if (stat->status == DF_STATUS_ELIDED) {
+        stat->status = DF_STATUS_RETURNED;
+    }
+    df_release_sid_probes(frame->sid);
+    g_df_sp = (uint32_t)index;
+    if (g_df_sp == 0) {
+        g_df_done = 1;
+        return;
+    }
+    DF_OPEN_FRAME* parent = &g_df_stack[g_df_sp - 1];
+    if (parent->mode == DF_MODE_STEP) {
+        g_df_pending_mode = DF_MODE_STEP;
+    } else if (parent->return_rip) {
+        if (df_probe_alloc(DF_ROLE_RETURN, parent->return_rip, parent->sid,
+                           -1, parent->generation, 0) >= 0)
+            g_df_pending_mode = DF_MODE_RUN_RETURN;
+        else
+            g_df_pending_mode = DF_MODE_STEP;
+    } else {
+        g_df_pending_mode = DF_MODE_STEP;
+    }
+}
+
+static void df_classify(uintptr_t from, uintptr_t to, DF_XFER* out) {
+    uint8_t bytes[BYTE_SNAPSHOT];
+    memset(out, 0, sizeof(*out));
+    out->kind = DF_XFER_IGNORE;
+    copy_instruction_bytes(from, bytes);
+    PREFIX_INFO prefix = parse_prefixes(bytes);
+    size_t op = prefix.length;
+    uint8_t opcode = bytes[op];
+    if (opcode == 0xE8) {
+        out->kind = DF_XFER_CALL;
+        out->fallthrough = from + prefix.length + 5;
+    } else if (opcode == 0xFF) {
+        uint8_t modrm = bytes[op + 1];
+        unsigned ext = (modrm >> 3) & 7u;
+        if (ext == 2u) out->kind = DF_XFER_CALL;
+        else out->kind = DF_XFER_IGNORE;
+    } else if (opcode >= 0x70 && opcode <= 0x7F) {
+        out->conditional = 1;
+        out->fallthrough = from + prefix.length + 2;
+        out->kind = (to < from) ? DF_XFER_BACKEDGE : DF_XFER_OTHER;
+    } else if (opcode == 0x0F && bytes[op + 1] >= 0x80 &&
+               bytes[op + 1] <= 0x8F) {
+        out->conditional = 1;
+        out->fallthrough = from + prefix.length + 6;
+        out->kind = (to < from) ? DF_XFER_BACKEDGE : DF_XFER_OTHER;
+    } else if (opcode == 0xE9 || opcode == 0xEB || opcode == 0xC3 ||
+               opcode == 0xC2 || opcode == 0xCB || opcode == 0xCA) {
+        out->kind = DF_XFER_IGNORE;
+    } else {
+        out->kind = DF_XFER_OTHER;
+    }
+}
+
+static void df_note_backedge(DF_OPEN_FRAME* frame, uintptr_t from,
+                             uintptr_t to, const DF_XFER* xfer) {
+    if (!xfer->conditional) {
+        fprintf(stderr, "[DEEP_GUARD] sid=%u reason=loop_complex"
+                        " latch=0x%016" PRIXPTR " head=0x%016" PRIXPTR "\n",
+                frame->sid, from, to);
+        return;
+    }
+    DF_LOOP_RT* rt = NULL;
+    for (uint32_t i = 0; i < frame->loop_count; ++i) {
+        if (frame->loops[i].latch == from && frame->loops[i].head == to) {
+            rt = &frame->loops[i];
+            break;
+        }
+    }
+    if (!rt) {
+        if (frame->loop_count >= DF_MAX_LOOPS) return;
+        rt = &frame->loops[frame->loop_count++];
+        memset(rt, 0, sizeof(*rt));
+        rt->latch = from;
+        rt->head = to;
+    }
+    if (rt->classified) return;
+    ++rt->seen;
+    if (rt->seen < g_df_loop_cap) return;
+
+    rt->classified = 1;
+    DF_STATIC_FRAME* stat = &g_df_static[frame->sid - 1];
+    DF_LOOP_RECORD* record = NULL;
+    for (uint32_t i = 0; i < stat->loop_count; ++i) {
+        if (stat->loops[i].head == to && stat->loops[i].exit == xfer->fallthrough) {
+            record = &stat->loops[i];
+            break;
+        }
+    }
+    if (!record) {
+        if (stat->loop_count >= DF_MAX_LOOPS) return;
+        record = &stat->loops[stat->loop_count++];
+        memset(record, 0, sizeof(*record));
+        record->head = to;
+        record->exit = xfer->fallthrough;
+        record->have = 1;
+    }
+    record->stepped_hits += rt->seen;
+    frame->mode = DF_MODE_RUN_LOOP;
+    int head_fd = df_open_exec_hwbp(to, 1, DF_SIGNAL);
+    if (head_fd < 0) {
+        fprintf(stderr, "[DEEP_GUARD] sid=%u reason=loop_head_probe"
+                        " head=0x%016" PRIXPTR " errno=%d\n",
+                frame->sid, to, errno);
+        g_df_pending_mode = DF_MODE_STEP;
+        frame->mode = DF_MODE_STEP;
+        return;
+    }
+    g_df_loop_head_fd[frame->sid] = head_fd;
+    int exit_slot = (int)(stat->loop_count - 1);
+    if (df_probe_alloc(DF_ROLE_LOOP_EXIT, xfer->fallthrough, frame->sid,
+                       exit_slot, frame->generation, 0) < 0) {
+        (void)ioctl(head_fd, PERF_EVENT_IOC_DISABLE, 0);
+        close(head_fd);
+        g_df_loop_head_fd[frame->sid] = -1;
+        frame->mode = DF_MODE_STEP;
+        g_df_pending_mode = DF_MODE_STEP;
+        return;
+    }
+    (void)head_fd;
+    fprintf(stderr, "[DEEP_LOOP_ARM] sid=%u head=0x%016" PRIXPTR
+                    " exit=0x%016" PRIXPTR " stepped=%" PRIu64 "\n",
+            frame->sid, to, xfer->fallthrough, (uint64_t)rt->seen);
+    g_df_pending_mode = DF_MODE_RUN_LOOP;
+}
+
+static void df_open_child(DF_OPEN_FRAME* parent, uintptr_t from, uintptr_t to,
+                          const GPR_SNAPSHOT* pre) {
+    uintptr_t pre_rsp = (uintptr_t)pre->gpr[4];
+    uintptr_t return_rip = (uintptr_t)load_memory_value(pre_rsp - 8, 8);
+    uint32_t depth = g_df_sp;
+    if (g_df_sp >= DF_MAX_DEPTH) {
+        fprintf(stderr, "[DEEP_GUARD] sid=%u reason=max_depth depth=%u\n",
+                parent->sid, depth);
+        g_df_done = 1;
+        return;
+    }
+    int created = 0;
+    int index = df_static_ensure(parent->sid, depth, from, to, return_rip,
+                                 &created);
+    if (index < 0) { g_df_done = 1; return; }
+    DF_STATIC_FRAME* stat = &g_df_static[index];
+    stat->visits++;
+    DF_OPEN_FRAME* child = &g_df_stack[g_df_sp++];
+    memset(child, 0, sizeof(*child));
+    child->sid = stat->sid;
+    child->entry = to;
+    child->callsite = from;
+    child->return_rip = return_rip;
+    child->expected_return_rsp = pre_rsp;
+    child->tid = (uint32_t)syscall(SYS_gettid);
+    child->generation = g_df_generation;
+    child->mode = DF_MODE_STEP;
+
+    int step = (depth <= (uint32_t)g_df_step_depth) ||
+               df_expand_matches(depth, from, to);
+    if (created) {
+        stat->confidence = step ? DF_CONF_STEP_DISCOVERED
+                                : DF_CONF_RUN_ENTRY_CONFIRMED;
+        fprintf(stderr, "[DEEP_OPEN] sid=%u parent=%u depth=%u"
+                        " callsite=0x%016" PRIXPTR " entry=0x%016" PRIXPTR
+                        " return=0x%016" PRIXPTR " mode=%s confidence=%s\n",
+                stat->sid, parent->sid, depth, from, to, return_rip,
+                step ? "STEP" : "RUN",
+                df_confidence_name(stat->confidence));
+    }
+    if (step || return_rip == 0) {
+        if (return_rip == 0) {
+            stat->status = DF_STATUS_OPEN;
+            fprintf(stderr, "[DEEP_UNKWN] sid=%u rip=0x%016" PRIXPTR
+                            " kind=RETURN_ADDRESS_UNAVAILABLE\n",
+                    stat->sid, to);
+        }
+        child->mode = DF_MODE_STEP;
+        return;
+    }
+    child->mode = DF_MODE_RUN_RETURN;
+    stat->status = DF_STATUS_ELIDED;
+    if (df_probe_alloc(DF_ROLE_RETURN, return_rip, stat->sid, -1,
+                       child->generation, 0) >= 0) {
+        g_df_pending_mode = DF_MODE_RUN_RETURN;
+        fprintf(stderr, "[DEEP_ELIDE] sid=%u parent=%u depth=%u exit=0x%016"
+                        PRIXPTR " reason=depth\n", stat->sid, parent->sid,
+                depth, return_rip);
+    } else {
+        child->mode = DF_MODE_STEP;
+        g_df_pending_mode = DF_MODE_STEP;
+    }
+}
+
+static void df_handle_return_event(const DF_ASYNC_EVENT* event) {
+    int index = df_find_open_sid(event->sid);
+    if (index < 0) {
+        ++g_df_unexpected;
+        return;
+    }
+    DF_OPEN_FRAME* frame = &g_df_stack[index];
+    DF_STATIC_FRAME* stat = &g_df_static[event->sid - 1];
+    if (frame->expected_return_rsp &&
+        event->rsp != frame->expected_return_rsp) {
+        stat->rsp_mismatches++;
+        if (stat->rsp_mismatches == 1) {
+            fprintf(stderr, "[DEEP_GUARD] sid=%u reason=return_rsp_mismatch"
+                            " expected=0x%016" PRIX64
+                            " observed=0x%016" PRIX64 " (further occurrences"
+                            " counted, not logged)\n",
+                    event->sid, frame->expected_return_rsp, event->rsp);
+        }
+    }
+    df_close_frame(index, "return");
+}
+
+static void df_handle_loop_exit_event(const DF_ASYNC_EVENT* event) {
+    int index = df_find_open_sid(event->sid);
+    if (index < 0) {
+        ++g_df_unexpected;
+        return;
+    }
+    DF_OPEN_FRAME* frame = &g_df_stack[index];
+    DF_STATIC_FRAME* stat = &g_df_static[event->sid - 1];
+    int slot = event->loop_slot;
+    if (slot < 0 || slot >= (int)stat->loop_count) slot = 0;
+    DF_LOOP_RECORD* record = &stat->loops[slot];
+    record->hw_hits += event->counter;
+    uint64_t total = record->stepped_hits + record->hw_hits;
+    ++g_df_loops_counted;
+    g_df_loop_iterations_total += total;
+    fprintf(stderr, "[DEEP_LOOP] sid=%u head=0x%016" PRIXPTR
+                    " exit=0x%016" PRIXPTR " stepped=%" PRIu64
+                    " hardware=%" PRIu64 " total=%" PRIu64 " source=HWBP\n",
+            event->sid, record->head, record->exit, record->stepped_hits,
+            record->hw_hits, total);
+    frame->mode = DF_MODE_STEP;
+    g_df_pending_mode = DF_MODE_STEP;
+}
+
+static void df_drain_events(void) {
+    while (g_df_ev_tail != g_df_ev_head) {
+        DF_ASYNC_EVENT event = g_df_events[g_df_ev_tail];
+        g_df_ev_tail = (sig_atomic_t)((g_df_ev_tail + 1) % DF_EVENT_RING);
+        if (event.unexpected) {
+            fprintf(stderr, "[DEEP_UNEXPECTED] fd=%d rip=0x%016" PRIXPTR
+                            " role=%d\n", event.fd, event.rip, event.role);
+            continue;
+        }
+        if (event.role == DF_ROLE_RETURN)
+            df_handle_return_event(&event);
+        else if (event.role == DF_ROLE_LOOP_EXIT)
+            df_handle_loop_exit_event(&event);
+    }
+}
+
+static void deep_search_root_start(uintptr_t entry, greg_t* raw) {
+    (void)raw;
+    if (!g_df_enabled || g_df_done || g_df_sp != 0) return;
+    int created = 0;
+    int index = df_static_ensure(0, 0, 0, entry, g_df_root_return, &created);
+    if (index < 0) { g_df_done = 1; return; }
+    DF_STATIC_FRAME* stat = &g_df_static[index];
+    stat->visits++;
+    stat->confidence = DF_CONF_STEP_DISCOVERED;
+    DF_OPEN_FRAME* frame = &g_df_stack[g_df_sp++];
+    memset(frame, 0, sizeof(*frame));
+    frame->sid = stat->sid;
+    frame->entry = entry;
+    frame->return_rip = g_df_root_return;
+    frame->tid = (uint32_t)syscall(SYS_gettid);
+    frame->generation = g_df_generation;
+    frame->mode = DF_MODE_STEP;
+    g_df_wall_start_ms = df_now_ms();
+    fprintf(stderr, "[DEEP_OPEN] sid=%u parent=0 depth=0 callsite=0x0"
+                    " entry=0x%016" PRIXPTR " return=0x%016" PRIXPTR
+                    " mode=STEP confidence=STEP_DISCOVERED\n",
+            stat->sid, entry, g_df_root_return);
+    ++g_df_nodes_created;
+}
+
+static void deep_search_on_retired(uintptr_t from, const GPR_SNAPSHOT* pre,
+                                   uintptr_t to, const GPR_SNAPSHOT* post,
+                                   greg_t* raw) {
+    (void)raw;
+    if (!g_df_enabled) return;
+    df_drain_events();
+    if (g_df_done) return;
+    if (g_df_reenter) {
+        g_df_reenter = 0;
+        return;
+    }
+    if (g_df_sp == 0) return;
+
+    /* Host-executed import bindings run outside modeled guest code.  The
+     * runtime dispatches them with the tracer TF managed by the fault path
+     * (`GUEST_API_TRACE_MODE ... domain=HOST tf=OFF`).  Treat host execution as
+     * transparent: do not classify host retires and do not count them as guest
+     * steps; resync and continue when control returns to guest code.  This is
+     * what lets STEP cross a stub and keep deepening the guest tree. */
+    int from_guest = df_is_guest_code(from);
+    int to_guest = df_is_guest_code(to);
+    if (!from_guest && !to_guest) {
+        if (!g_df_in_host) {
+            g_df_in_host = 1;
+            ++g_df_host_transitions;
+        }
+        ++g_df_host_retires;
+        return;
+    }
+    if (g_df_in_host && to_guest) {
+        /* Returned from host to guest: resync, skip the stale transition. */
+        g_df_in_host = 0;
+        return;
+    }
+    if (!to_guest) {
+        /* Guest -> host.  At root depth this is the guest entry returning into
+         * the host harness: terminate.  Deeper down it is a stub body entering
+         * host code; keep the frame open and wait for the guest return. */
+        if (from_guest && g_df_sp == 1) {
+            fprintf(stderr, "[DEEP_GUARD] reason=root_returned_to_host"
+                            " from=0x%016" PRIXPTR " to=0x%016" PRIXPTR
+                            " depth=%u\n", from, to, g_df_sp);
+            g_df_done = 1;
+            return;
+        }
+        if (!g_df_in_host) {
+            g_df_in_host = 1;
+            ++g_df_host_transitions;
+        }
+        return;
+    }
+
+    DF_OPEN_FRAME* top = &g_df_stack[g_df_sp - 1];
+    DF_STATIC_FRAME* stat = &g_df_static[top->sid - 1];
+    stat->stepped++;
+
+    if (top->mode != DF_MODE_STEP) return;
+
+    if (top->return_rip && to == top->return_rip &&
+        (top->expected_return_rsp == 0 ||
+         (uint64_t)post->gpr[4] == top->expected_return_rsp)) {
+        df_close_frame((int)(g_df_sp - 1), "return");
+        return;
+    }
+
+    DF_XFER xfer;
+    df_classify(from, to, &xfer);
+    if (xfer.kind == DF_XFER_CALL) {
+        df_open_child(top, from, to, pre);
+        return;
+    }
+    if (xfer.kind == DF_XFER_BACKEDGE) {
+        df_note_backedge(top, from, to, &xfer);
+        return;
+    }
+    if (++g_df_steps_stepped >= g_df_max_steps) {
+        fprintf(stderr, "[DEEP_GUARD] sid=%u reason=max_steps steps=%" PRIu64
+                        "\n", top->sid, g_df_steps_stepped);
+        g_df_done = 1;
+    }
+}
+
+static void deep_search_after_resume(greg_t* raw) {
+    if (!g_df_enabled || !raw) return;
+    if (g_df_done) {
+        raw[REG_EFL] &= ~((greg_t)LWK_X86_EFLAGS_TF);
+        g_trace_active = 0;
+        if (g_debug_flags_initialized)
+            lwk_debug_flags_set_tracer(&g_debug_flags, 0);
+        g_df_reenter = 0;
+        g_df_pending_mode = DF_MODE_STEP;
+        return;
+    }
+    if (g_df_pending_mode == DF_MODE_STEP) {
+        g_trace_active = 1;
+        if (g_debug_flags_initialized)
+            lwk_debug_flags_set_tracer(&g_debug_flags, 1);
+        tracer_resume_flags(raw);
+        return;
+    }
+    raw[REG_EFL] &= ~((greg_t)LWK_X86_EFLAGS_TF);
+    g_trace_active = 0;
+    if (g_debug_flags_initialized)
+        lwk_debug_flags_set_tracer(&g_debug_flags, 0);
+    g_df_reenter = 0;
+    g_df_pending_mode = DF_MODE_STEP;
+}
+
+static void deep_search_finish(void) {
+    if (!g_df_enabled) return;
+    df_disable_all_probes();
+    for (uint32_t i = 0; i < g_df_static_count; ++i) {
+        DF_STATIC_FRAME* frame = &g_df_static[i];
+        fprintf(stderr, "[DEEP_NODE] sid=%u parent=%u depth=%u"
+                        " callsite=0x%016" PRIXPTR " entry=0x%016" PRIXPTR
+                        " return=0x%016" PRIXPTR " visits=%" PRIu64
+                        " returns=%" PRIu64 " stepped=%" PRIu64
+                        " rsp_mismatches=%" PRIu64
+                        " status=%s confidence=%s\n",
+                frame->sid, frame->parent_sid, frame->depth, frame->callsite,
+                frame->entry, frame->return_rip, frame->visits, frame->returns,
+                frame->stepped, frame->rsp_mismatches,
+                df_status_name(frame->status),
+                df_confidence_name(frame->confidence));
+    }
+    uint64_t wall_ms = g_df_wall_start_ms
+        ? df_now_ms() - g_df_wall_start_ms : 0;
+    uint32_t returned = 0, elided = 0, guardrail = 0;
+    for (uint32_t i = 0; i < g_df_static_count; ++i) {
+        if (g_df_static[i].status == DF_STATUS_RETURNED) ++returned;
+        else if (g_df_static[i].status == DF_STATUS_ELIDED) ++elided;
+        else if (g_df_static[i].status == DF_STATUS_GUARDRAIL) ++guardrail;
+    }
+    fprintf(stderr, "[DEEP_SUMMARY] nodes=%u max_depth=%u returned=%u"
+                    " elided=%u guardrail=%u steps_stepped=%" PRIu64
+                    " loops_counted=%" PRIu64 " loop_iterations_total=%" PRIu64
+                    " wall_ms=%" PRIu64 " trace_records=0 events_lost=%d"
+                    " unexpected=%d done=%d sp=%u\n",
+            g_df_static_count, g_df_max_depth_seen, returned, elided, guardrail,
+            g_df_steps_stepped, g_df_loops_counted, g_df_loop_iterations_total,
+            wall_ms, (int)g_df_events_lost, (int)g_df_unexpected, (int)g_df_done,
+            g_df_sp);
+    if (g_df_static_count) {
+        uint64_t hash = 1469598103934665603ull;
+        const uint64_t* words = (const uint64_t*)&g_df_static;
+        size_t count = g_df_static_count * (sizeof(DF_STATIC_FRAME) / 8);
+        for (size_t i = 0; i < count; ++i) {
+            hash ^= words[i];
+            hash *= 1099511628211ull;
+        }
+        fprintf(stderr, "[DEEP_FIDELITY] status=0x%08X terminal_rip=0x%016"
+                        PRIXPTR " rax=0x%016" PRIX64 " rsp=0x%016" PRIX64
+                        " guest_rflags=0x%016" PRIX64 " state_hash=0x%016"
+                        PRIX64 "\n",
+                (uint32_t)g_driver_status, g_prev_rip,
+                (uint64_t)g_prev_regs.gpr[0], (uint64_t)g_prev_regs.gpr[4],
+                g_debug_flags_initialized
+                    ? lwk_debug_flags_guest_visible(&g_debug_flags) : 0,
+                hash);
+    }
+}
+
+static uintptr_t df_parse_ulong(const char* text) {
+    if (!text || !*text) return 0;
+    return (uintptr_t)strtoull(text, NULL, 0);
+}
+
+static void deep_search_setup(void) {
+    const char* enable = getenv("LWK_DEEPSEARCH");
+    if (!enable || !*enable || strcmp(enable, "0") == 0) return;
+
+    g_df_step_depth = 2;
+    if (getenv("LWK_DEEPSEARCH_STEP_DEPTH"))
+        g_df_step_depth = atoi(getenv("LWK_DEEPSEARCH_STEP_DEPTH"));
+    if (getenv("LWK_DEEPSEARCH_MAX_STEPS"))
+        g_df_max_steps = strtoull(getenv("LWK_DEEPSEARCH_MAX_STEPS"), NULL, 0);
+    if (getenv("LWK_DEEPSEARCH_LOOP_CAP"))
+        g_df_loop_cap = strtoull(getenv("LWK_DEEPSEARCH_LOOP_CAP"), NULL, 0);
+    if (getenv("LWK_DEEPSEARCH_LOOP_MAX_RUN_MS"))
+        g_df_loop_max_run_ms = strtoull(
+            getenv("LWK_DEEPSEARCH_LOOP_MAX_RUN_MS"), NULL, 0);
+    if (getenv("LWK_DEEPSEARCH_MAX_NODES"))
+        g_df_max_nodes = (uint32_t)strtoul(
+            getenv("LWK_DEEPSEARCH_MAX_NODES"), NULL, 0);
+
+    const char* root = getenv("LWK_DEEPSEARCH_ROOT");
+    if (root && *root) {
+        const char* colon = strchr(root, ':');
+        if (colon) {
+            g_df_root_entry = df_parse_ulong(root);
+            g_df_root_return = df_parse_ulong(colon + 1);
+        } else {
+            g_df_root_entry = df_parse_ulong(root);
+        }
+    }
+
+    const char* expand = getenv("LWK_DEEPSEARCH_EXPAND");
+    if (expand && *expand) {
+        const char* colon = strchr(expand, ':');
+        if (colon && strchr(expand, '=') == NULL) {
+            g_df_expand_valid = 1;
+            g_df_expand_depth = (uint32_t)strtoul(expand, NULL, 0);
+            g_df_expand_entry = df_parse_ulong(colon + 1);
+        } else {
+            char buffer[512];
+            snprintf(buffer, sizeof(buffer), "%s", expand);
+            char* save = NULL;
+            for (char* token = strtok_r(buffer, ",", &save); token;
+                 token = strtok_r(NULL, ",", &save)) {
+                char* equals = strchr(token, '=');
+                if (!equals) continue;
+                *equals = '\0';
+                const char* key = token;
+                const char* value = equals + 1;
+                if (strcmp(key, "depth") == 0)
+                    g_df_expand_depth = (uint32_t)strtoul(value, NULL, 0);
+                else if (strcmp(key, "callsite") == 0) {
+                    g_df_expand_callsite = df_parse_ulong(value);
+                    g_df_expand_have_callsite = 1;
+                } else if (strcmp(key, "entry") == 0)
+                    g_df_expand_entry = df_parse_ulong(value);
+                else if (strcmp(key, "return") == 0) {
+                    g_df_expand_return = df_parse_ulong(value);
+                    g_df_expand_have_return = 1;
+                } else if (strcmp(key, "occurrence") == 0)
+                    g_df_expand_occurrence = (uint32_t)strtoul(value, NULL, 0);
+            }
+            g_df_expand_valid = g_df_expand_entry != 0;
+        }
+    }
+
+    for (unsigned i = 0; i < DF_MAX_PROBES; ++i) g_df_probes[i].fd = -1;
+    for (uint32_t i = 0; i < DF_MAX_STATIC; ++i) g_df_loop_head_fd[i] = -1;
+
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_sigaction = deep_search_async_handler;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(DF_SIGNAL, &action, NULL) != 0) {
+        fprintf(stderr, "[DEEP_SETUP] sigaction failed errno=%d\n", errno);
+        return;
+    }
+    g_df_enabled = 1;
+    g_df_wall_start_ms = df_now_ms();
+    fprintf(stderr, "[DEEP_SETUP] step_depth=%d max_steps=%" PRIu64
+                    " loop_cap=%" PRIu64 " max_nodes=%u signal=%d"
+                    " root_entry=0x%016" PRIXPTR " root_return=0x%016"
+                    PRIXPTR " expand=%d\n",
+            g_df_step_depth, g_df_max_steps, g_df_loop_cap, g_df_max_nodes,
+            DF_SIGNAL, g_df_root_entry, g_df_root_return, g_df_expand_valid);
+}
+
 static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) {
     (void)signal_number;
     if (!context_ptr) return;
@@ -5701,6 +7514,25 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         g_p33_step >= g_tf_slot_watch_arm_step) {
         g_tf_slot_watch_armed =
             install_tf_slot_watchpoint(g_tf_slot_watch_ea) == 0 ? 1 : 0;
+    }
+    if (g_hwwrite_armed == -1 && g_hwwrite_slot_off_enable) {
+        uintptr_t rip_now = (uintptr_t)raw[REG_RIP];
+        if (g_hwwrite_at_rip == 0 || rip_now == g_hwwrite_at_rip) {
+            uint64_t rsp_now = (uint64_t)raw[REG_RSP];
+            uintptr_t rel_ea = (uintptr_t)(rsp_now + g_hwwrite_slot_offset);
+            fprintf(stderr, "[HWWRITE_REL] at_rip=0x%016" PRIXPTR
+                            " rsp=0x%016" PRIX64 " offset=0x%" PRIX64
+                            " ea=0x%016" PRIXPTR "\n",
+                    rip_now, rsp_now, g_hwwrite_slot_offset, rel_ea);
+            g_hwwrite_ea = rel_ea;
+            g_hwwrite_armed =
+                install_hwwrite_watchpoint(rel_ea) == 0 ? 1 : 0;
+        }
+    }
+    if (g_hwwrite_armed == -1 && g_hwwrite_ea &&
+        g_p33_step >= g_hwwrite_arm_step) {
+        g_hwwrite_armed =
+            install_hwwrite_watchpoint(g_hwwrite_ea) == 0 ? 1 : 0;
     }
     if (getenv("LWK_WATCH_R15")) {
         static int r15_init;
@@ -5728,6 +7560,12 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
             r15_init = 1;
         }
     }
+    /* redirect_guest_pointer_fault() temporarily substitutes host backing
+     * pointers and requests one tracer TF. Restore them before any early exit
+     * (notably TRACE_EVENT_LIMIT) can return to guest execution. */
+    if (trap_code == TRAP_TRACE && g_guest_register_restore_count)
+        restore_redirected_guest_registers(raw, (uintptr_t)raw[REG_RIP],
+                                           "TRAP_TRACE");
     if (trace_events_budget_reached()) {
         raw[REG_EFL] &= ~((greg_t)LWK_X86_EFLAGS_TF);
         return;
@@ -5770,7 +7608,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         }
     }
     TRAP_AUDIT audit __attribute__((cleanup(trap_audit_cleanup))) = {0};
-    if (trap_code == TRAP_TRACE && g_trace_active &&
+    if (!g_trace_count_only && trap_code == TRAP_TRACE && g_trace_active &&
         !g_guest_tf_before_instruction &&
         (uintptr_t)raw[REG_RIP] >= g_image_base &&
         (uintptr_t)raw[REG_RIP] < g_image_end) {
@@ -5832,28 +7670,6 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                 " host_target=%p\n",
                 (uintptr_t)raw[REG_RIP], slot, slot_value,
                 lwk_import_host_target((uintptr_t)slot_value));
-    }
-
-    if (g_guest_register_restore_count && trap_code == TRAP_TRACE) {
-        if (raw[REG_RIP] >= (greg_t)(g_image_base + UINT64_C(0x2D51F80)) &&
-            raw[REG_RIP] <= (greg_t)(g_image_base + UINT64_C(0x2D51FC0))) {
-            fprintf(stderr,
-                    "[REGISTER_RESTORE_DEBUG] rip=0x%016" PRIX64
-                    " count=%d rax_before=0x%016" PRIX64
-                    " rcx_before=0x%016" PRIX64 "\n",
-                    (uint64_t)raw[REG_RIP],
-                    (int)g_guest_register_restore_count,
-                    (uint64_t)raw[REG_RAX], (uint64_t)raw[REG_RCX]);
-        }
-        unsigned count = (unsigned)g_guest_register_restore_count;
-        if (count > sizeof(g_guest_register_restores) /
-                    sizeof(g_guest_register_restores[0]))
-            count = sizeof(g_guest_register_restores) /
-                    sizeof(g_guest_register_restores[0]);
-        for (unsigned i = 0; i < count; ++i)
-            raw[g_ucontext_regs[g_guest_register_restores[i].index]] =
-                g_guest_register_restores[i].value;
-        g_guest_register_restore_count = 0;
     }
 
     if (g_stack_write_pending) {
@@ -6004,6 +7820,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
             }
             if (!g_trace_raw) prepare_current_instruction(bp_address, &current);
             tracer_resume_flags(raw);
+            if (g_df_enabled) deep_search_root_start(bp_address, raw);
             return;
         }
 
@@ -6113,56 +7930,79 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                                  raw, guest_tf_before, tracer_trap, guest_trap);
     trace_ignore_debug_snapshot(IGNDBG_TRAP_POST_NOTE_TRAP, signal_number, info,
                                  raw, guest_tf_before, tracer_trap, guest_trap);
-    const TRACE_IGNORE_PAIR* ignore_pair = NULL;
+    int allow_exit_now = 0;
+    if (trap_code == TRAP_TRACE && !guest_trap && g_trace_allow_active >= 0)
+        allow_exit_now = trace_allow_exit_check((uintptr_t)raw[REG_RIP]);
+    int ignore_pair_index = -1;
     if (trap_code == TRAP_TRACE && !guest_trap &&
         g_trace_ignore_configured &&
         g_trace_ignore_async.state == TRACE_IGNORE_IDLE) {
         for (unsigned i = 0; i < g_trace_ignore_pair_count; ++i) {
-            if (g_trace_ignore_pairs[i].fd >= 0 &&
-                g_trace_ignore_pairs[i].start_rip == current.rip) {
-                ignore_pair = &g_trace_ignore_pairs[i];
+            if (g_trace_ignore_pairs[i].start_rip == current.rip) {
+                ignore_pair_index = (int)i;
                 break;
             }
         }
     }
-    if (ignore_pair) {
-        g_trace_ignore_region.start_rip = ignore_pair->start_rip;
-        g_trace_ignore_region.end_rip = ignore_pair->end_rip;
-        g_trace_ignore_fd = ignore_pair->fd;
-        /* Arm the exit HWBP now that the matching start retires. */
-        (void)ioctl(ignore_pair->fd, PERF_EVENT_IOC_ENABLE, 0);
-        g_trace_ignore_debug_capture =
-            getenv("LWK_TRACE_IGNORE_TRANSPARENT") == NULL;
-        trace_ignore_debug_snapshot(IGNDBG_ENTRY_PRE, signal_number, info,
-                                     raw, guest_tf_before, tracer_trap,
-                                     guest_trap);
-        rktrace_observe_frame14(&current);
-        g_prev_rip = current.rip;
-        g_prev_regs = current;
-        ++g_trace_ignore_async.epoch;
-        trace_ignore_set_state(TRACE_IGNORE_IN_REGION,
-                               IGNORE_WRITE_HEAD_A_ENTER, current.rip);
-        g_trace_ignore_async.entry_hits++;
-        g_trace_ignore_region.active = 1;
-        ++g_trace_ignore_region.enter_count;
-        g_trace_ignore_async.trace_active_before = g_trace_active;
-        g_trace_active = 0;
-        if (getenv("LWK_TRACE_IGNORE_TRANSPARENT") == NULL) {
-            raw[REG_EFL] &= ~((greg_t)LWK_X86_EFLAGS_TF);
-            lwk_debug_flags_set_tracer(&g_debug_flags, 0);
-            trace_ignore_debug_snapshot(IGNDBG_ENTRY_POST, signal_number, info,
-                                         raw, guest_tf_before, 0, guest_trap);
-            fprintf(stderr, "[TRACE_IGNORE_ENTRY] rip=0x%016" PRIXPTR
-                            " source=TRAP_TRACE tf_before=1 tf_after=0"
-                            " round=%" PRIu64 "\n",
-                    current.rip, g_trace_ignore_region.enter_count);
-            return;
+    if (ignore_pair_index >= 0) {
+        TRACE_IGNORE_PAIR* ignore_pair = &g_trace_ignore_pairs[ignore_pair_index];
+        /* Open the exit HWBP on demand: only one debug slot is held at a time,
+         * so any number of start->exit pairs can be configured. */
+        int exit_fd = ignore_pair->fd;
+        if (exit_fd < 0) {
+            exit_fd = open_execute_hwbp(ignore_pair->end_rip,
+                                        (pid_t)syscall(SYS_gettid));
+            ignore_pair->fd = exit_fd;
         }
-        trace_ignore_debug_snapshot(IGNDBG_ENTRY_POST, signal_number, info,
-                                     raw, guest_tf_before, tracer_trap, guest_trap);
-        fprintf(stderr, "[TRACE_IGNORE_ENTRY] rip=0x%016" PRIXPTR
-                        " source=TRAP_TRACE transparent=1 round=%" PRIu64 "\n",
-                current.rip, g_trace_ignore_region.enter_count);
+        if (exit_fd >= 0 &&
+            ioctl(exit_fd, PERF_EVENT_IOC_ENABLE, 0) == 0) {
+            g_trace_ignore_region.start_rip = ignore_pair->start_rip;
+            g_trace_ignore_region.end_rip = ignore_pair->end_rip;
+            g_trace_ignore_fd = exit_fd;
+            g_trace_ignore_active_pair = ignore_pair_index;
+            g_trace_ignore_debug_capture =
+                getenv("LWK_TRACE_IGNORE_TRANSPARENT") == NULL;
+            trace_ignore_debug_snapshot(IGNDBG_ENTRY_PRE, signal_number, info,
+                                         raw, guest_tf_before, tracer_trap,
+                                         guest_trap);
+            rktrace_observe_frame14(&current);
+            g_prev_rip = current.rip;
+            g_prev_regs = current;
+            ++g_trace_ignore_async.epoch;
+            trace_ignore_set_state(TRACE_IGNORE_IN_REGION,
+                                   IGNORE_WRITE_HEAD_A_ENTER, current.rip);
+            g_trace_ignore_async.entry_hits++;
+            g_trace_ignore_region.active = 1;
+            ++g_trace_ignore_region.enter_count;
+            g_trace_ignore_async.trace_active_before = g_trace_active;
+            g_trace_active = 0;
+            if (getenv("LWK_TRACE_IGNORE_TRANSPARENT") == NULL) {
+                raw[REG_EFL] &= ~((greg_t)LWK_X86_EFLAGS_TF);
+                lwk_debug_flags_set_tracer(&g_debug_flags, 0);
+                trace_ignore_debug_snapshot(IGNDBG_ENTRY_POST, signal_number, info,
+                                             raw, guest_tf_before, 0, guest_trap);
+                fprintf(stderr, "[TRACE_IGNORE_ENTRY] rip=0x%016" PRIXPTR
+                                " to=0x%016" PRIXPTR
+                                " source=TRAP_TRACE tf_before=1 tf_after=0"
+                                " round=%" PRIu64 "\n",
+                        current.rip, g_trace_ignore_region.end_rip,
+                        g_trace_ignore_region.enter_count);
+                return;
+            }
+            trace_ignore_debug_snapshot(IGNDBG_ENTRY_POST, signal_number, info,
+                                         raw, guest_tf_before, tracer_trap, guest_trap);
+            fprintf(stderr, "[TRACE_IGNORE_ENTRY] rip=0x%016" PRIXPTR
+                            " to=0x%016" PRIXPTR
+                            " source=TRAP_TRACE transparent=1 round=%" PRIu64 "\n",
+                    current.rip, g_trace_ignore_region.end_rip,
+                    g_trace_ignore_region.enter_count);
+        } else {
+            if (exit_fd >= 0)
+                (void)ioctl(exit_fd, PERF_EVENT_IOC_DISABLE, 0);
+            fprintf(stderr, "[TRACE_IGNORE_ARM_FAIL] start=0x%016" PRIXPTR
+                            " exit=0x%016" PRIXPTR " errno=%d\n",
+                    ignore_pair->start_rip, ignore_pair->end_rip, errno);
+        }
     }
     if (diagnostic_trace_enabled()) fprintf(stderr, "[TF_DB_CLASSIFY] trap_rip=0x%016" PRIXPTR
                     " instruction_rip=0x%016" PRIXPTR
@@ -6224,11 +8064,12 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
     trace_ignore_debug_snapshot(IGNDBG_TRAP_BEFORE_GUEST_DB, signal_number,
                                  info, raw, guest_tf_before, tracer_trap,
                                  guest_trap);
-    rktrace_emit_pre(&current);
+    if (!allow_exit_now) rktrace_emit_pre(&current);
     trace_local_rcx_chain(&current);
     trace_ignore_debug_snapshot(IGNDBG_TRAP_BEFORE_EMIT, signal_number, info,
                                  raw, guest_tf_before, tracer_trap, guest_trap);
     GUEST_DB_RESULT guest_db_result = GUEST_DB_NOT_APPLICABLE;
+    int model_gap_consumed = 0;
     if (guest_trap) {
         guest_db_result = deliver_guest_db_and_return(ctx, &current, tracer_trap);
         if (db_causal_diagnostics_enabled())
@@ -6256,34 +8097,29 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
             return;
         }
         if (guest_db_result == GUEST_DB_UNHANDLED) {
-            /* The signal frame still carries the physical tracer TF that
-             * caused this delivery.  Preserve guest-visible RFLAGS in the
-             * model, but remove tracer ownership before returning; otherwise
-             * the same unhandled guest #DB feeds the generic trap loop. */
-            raw[REG_EFL] &= ~((greg_t)LWK_X86_EFLAGS_TF);
-            lwk_debug_flags_set_tracer(&g_debug_flags, 0);
+            /* The dispatcher returned LWK_EXCEPTION_DISPATCH_UNSUPPORTED: our
+             * runtime cannot model the guest #DB handler.  That is a MODEL GAP,
+             * not an architecturally unhandled exception.  Guest TF was already
+             * consumed at #DB entry, so the tracer can keep single-stepping the
+             * continuation instead of letting it run natively and disappear
+             * from the trace.  Fall through to the normal resume path. */
             g_guest_db_pending = 0;
             g_guest_tf_before_valid = 0;
-            /* Diagnostic only: prove causality of a spurious guest TF that was
-             * promoted from the tracer's physical TF.  Never a final fix. */
-            if (getenv("LWK_DIAG_CLEAR_ESCAPED_GUEST_TF")) {
-                uint64_t guest = lwk_debug_flags_guest_visible(&g_debug_flags);
-                lwk_debug_flags_guest_restore(&g_debug_flags,
-                                              guest & ~LWK_X86_EFLAGS_TF);
-            }
+            model_gap_consumed = 1;
             fprintf(stderr,
-                    "[UNHANDLED_GUEST_DB_ESCAPE] rip=0x%016" PRIXPTR
+                    "[GUEST_DB_MODEL_GAP_CONTINUE] rip=0x%016" PRIXPTR
                     " raw=0x%016" PRIX64 " logical=0x%016" PRIX64
-                    " tracer_tf=0\n",
+                    " tracer_tf=1 consume=%d\n",
                     (uintptr_t)raw[REG_RIP], (uint64_t)raw[REG_EFL],
-                    lwk_debug_flags_guest_visible(&g_debug_flags));
-            /* Do not enter the generic tracer path or rearm tracer TF for an
-             * unhandled guest-owned #DB.  The logical guest flags remain in
-             * g_debug_flags; only the physical tracer bit is removed. */
-            return;
+                    lwk_debug_flags_guest_visible(&g_debug_flags),
+                    model_gap_consumed);
         }
     }
-    g_guest_tf_before_instruction =
+    /* The unmodeled guest #DB is consumed once: do not re-classify the guest's
+     * own TF as a fresh guest #DB on every following instruction.  Keep the
+     * guest's architectural TF untouched and let the tracer step transparently;
+     * LWK_GUEST_DB_CONSUME_TF controls whether the logical TF is cleared. */
+    g_guest_tf_before_instruction = model_gap_consumed ? 0 :
         (lwk_debug_flags_guest_visible(&g_debug_flags) & LWK_X86_EFLAGS_TF) != 0;
     g_guest_tf_before_valid = 1;
     if (virtualize_resume_sensitive_instruction(ctx)) {
@@ -6660,11 +8496,12 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                         " r9=0x%016" PRIX64 "\n",
                 g_prev_rip, current.rip, current.gpr[4], current.gpr[0],
                 current.gpr[9]);
-        fprintf(stderr, "[TRACE_RIP_ESCAPE_ANALYSIS] kind=%s target=0x%016" PRIX64
+        fprintf(stderr, "[TRACE_RIP_ESCAPE_ANALYSIS] kind=%s predicted=0x%016" PRIX64
+                        " actual=0x%016" PRIXPTR
                         " source=%s pre_rax=0x%016" PRIX64
                         " pre_rbx=0x%016" PRIX64 " pre_rcx=0x%016" PRIX64
                         " pre_rdx=0x%016" PRIX64 "\n",
-                branch_kind, branch_target, target_source,
+                branch_kind, branch_target, current.rip, target_source,
                 g_prev_regs.gpr[0], g_prev_regs.gpr[3],
                 g_prev_regs.gpr[1], g_prev_regs.gpr[2]);
         if (branch_target < g_nt_kernel_guest_size) {
@@ -6678,6 +8515,9 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                     g_nt_kernel_guest_base + branch_target);
         }
     }
+    if (g_df_enabled)
+        deep_search_on_retired(g_prev_rip, &g_prev_regs, current.rip, &current,
+                               raw);
     g_prev_rip = current.rip;
     g_prev_regs = current;
     if (g_trace_raw && g_raw_step_count < sizeof(g_raw_steps) / sizeof(g_raw_steps[0]))
@@ -6696,6 +8536,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         g_raw_after_predicates[g_raw_after_predicate_count++] = current;
     }
     ++g_p33_step;
+    trace_count_progress_maybe(current.rip);
     if (g_trace_max_steps != 0 && g_p33_step >= g_trace_max_steps) {
         fprintf(stderr,
                 "[TRACE_MAX_STOP] step=%" PRIu64 " first_native_rip=0x%016" PRIXPTR
@@ -6711,11 +8552,12 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
     }
     if (!g_trace_raw) prepare_current_instruction(current.rip, &current);
     pop_probe("PRE_RESUME", raw, g_prev_rip);
-    if (guest_db_result != GUEST_DB_NOT_APPLICABLE) {
-        fprintf(stderr, "[BUG] tracer resume reached non-applicable DB path\n");
+    if (guest_db_result == GUEST_DB_HANDLED) {
+        fprintf(stderr, "[BUG] tracer resume reached handled DB path\n");
         return;
     }
     tracer_resume_flags(raw);
+    deep_search_after_resume(raw);
     trace_ignore_debug_snapshot(IGNDBG_TRAP_RESUME, signal_number, info, raw,
                                  guest_tf_before, tracer_trap, guest_trap);
 }
@@ -7315,6 +9157,17 @@ static int install_signal_handlers(struct sigaction* old_segv,
         (void)lwk_host_signal_stack_uninstall(&g_host_signal_stack);
         return -1;
     }
+    struct sigaction hwwrite_signal;
+    memset(&hwwrite_signal, 0, sizeof(hwwrite_signal));
+    hwwrite_signal.sa_sigaction = hwwrite_hwbp_handler;
+    hwwrite_signal.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
+    sigemptyset(&hwwrite_signal.sa_mask);
+    if (sigaction(HWWRITE_SIGNAL, &hwwrite_signal, NULL) != 0) {
+        sigaction(SIGTRAP, old_trap, NULL);
+        sigaction(SIGSEGV, old_segv, NULL);
+        (void)lwk_host_signal_stack_uninstall(&g_host_signal_stack);
+        return -1;
+    }
     fprintf(stderr, "[SIGNAL_STACK_CONFIG] base=0x%016" PRIXPTR
                     " end=0x%016" PRIXPTR " size=0x%X guard=0x%zX\n",
             (uintptr_t)g_host_signal_stack.base,
@@ -7819,6 +9672,11 @@ static void cleanup_runtime(struct sigaction* old_segv,
 
     cleanup_phase("watch_disarm");
     disable_state_watchpoint();
+
+    cleanup_phase("allow_disarm");
+    disarm_trace_allow_regions();
+    fprintf(stderr, "[BP_SLOTS] summary used=%d free=%d\n",
+            g_bp_slot_used, bp_slot_free());
 
     cleanup_phase("breakpoint_disarm");
     restore_breakpoint(&g_start_bp);
@@ -8719,6 +10577,49 @@ int main(void) {
         g_tf_slot_watch_arm_step = st_env ? strtoull(st_env, NULL, 0) : 0;
         g_tf_slot_watch_armed = -1; /* pending arm */
     }
+    if (getenv("LWK_HWWRITE_EA")) {
+        const char* ea_env = getenv("LWK_HWWRITE_EA");
+        const char* st_env = getenv("LWK_HWWRITE_STEP");
+        const char* dump_env = getenv("LWK_HWWRITE_DUMP_ALL");
+        const char* val_env = getenv("LWK_HWWRITE_VALUE");
+        g_hwwrite_ea = ea_env ? (uintptr_t)strtoull(ea_env, NULL, 0) : 0;
+        g_hwwrite_arm_step = st_env ? strtoull(st_env, NULL, 0) : 0;
+        g_hwwrite_dump_all = dump_env && dump_env[0] == '1';
+        if (val_env && *val_env) {
+            g_hwwrite_filter_value = strtoull(val_env, NULL, 0);
+            g_hwwrite_filter_enable = 1;
+        }
+        fprintf(stderr, "[HWWRITE_REQUEST] ea=0x%016" PRIXPTR " arm_step=%"
+                        PRIu64 " dump_all=%d filter=%d value=0x%016" PRIX64 "\n",
+                g_hwwrite_ea, g_hwwrite_arm_step, g_hwwrite_dump_all,
+                g_hwwrite_filter_enable, g_hwwrite_filter_value);
+        if (g_hwwrite_ea && g_hwwrite_arm_step == 0) {
+            /* Arm immediately: works even for LWK_NO_SINGLE_STEP runs. */
+            g_hwwrite_armed =
+                install_hwwrite_watchpoint(g_hwwrite_ea) == 0 ? 1 : 0;
+        } else {
+            g_hwwrite_armed = -1; /* pending arm from trap_handler */
+        }
+    }
+    if (getenv("LWK_HWWRITE_SLOT_OFFSET")) {
+        const char* off_env = getenv("LWK_HWWRITE_SLOT_OFFSET");
+        const char* at_env = getenv("LWK_HWWRITE_AT_RIP");
+        const char* val_env = getenv("LWK_HWWRITE_VALUE");
+        const char* dump_env = getenv("LWK_HWWRITE_DUMP_ALL");
+        g_hwwrite_slot_offset = strtoull(off_env, NULL, 0);
+        g_hwwrite_slot_off_enable = 1;
+        g_hwwrite_at_rip = at_env ? (uintptr_t)strtoull(at_env, NULL, 0) : 0;
+        g_hwwrite_dump_all = dump_env && dump_env[0] == '1';
+        if (val_env && *val_env) {
+            g_hwwrite_filter_value = strtoull(val_env, NULL, 0);
+            g_hwwrite_filter_enable = 1;
+        }
+        g_hwwrite_armed = -1; /* pending relative arm from trap_handler */
+        fprintf(stderr, "[HWWRITE_REL_REQUEST] at_rip=0x%016" PRIXPTR
+                        " offset=0x%" PRIX64 " filter=%d value=0x%016" PRIX64 "\n",
+                g_hwwrite_at_rip, g_hwwrite_slot_offset,
+                g_hwwrite_filter_enable, g_hwwrite_filter_value);
+    }
     log_set_level(LOG_LEVEL_INFO);
     fprintf(stderr, "=== Clean D449 last-writer harness ===\n");
     fprintf(stderr, "target=%s\n", TARGET_DRIVER_PATH);
@@ -8728,6 +10629,8 @@ int main(void) {
     fprintf(stderr, "runs=1 clean_driver_stack=1\n");
     const char* trace_from_entry_env = getenv("LWK_TRACE_FROM_ENTRY");
     const char* trace_max_steps_env = getenv("LWK_TRACE_MAX_STEPS");
+    const char* trace_count_only_env = getenv("LWK_TRACE_COUNT_ONLY");
+    const char* trace_count_progress_env = getenv("LWK_TRACE_COUNT_PROGRESS_EVERY");
     const char* trace_entry_offset_env = getenv("LWK_TRACE_ENTRY_OFFSET");
     const char* trace_raw_env = getenv("LWK_TRACE_RAW");
     const char* no_single_step_env = getenv("LWK_NO_SINGLE_STEP");
@@ -8750,6 +10653,11 @@ int main(void) {
     int no_single_step = no_single_step_env && strcmp(no_single_step_env, "1") == 0;
     if (single_step_env && strcmp(single_step_env, "0") == 0)
         no_single_step = 1;
+    /* allow-pairs default to native execution and enable TF only inside the
+     * configured regions, so they force no-step globally. */
+    const char* allow_pairs_env = getenv("LWK_TRACE_ALLOW_PAIRS");
+    int allow_pairs_configured = allow_pairs_env && *allow_pairs_env;
+    if (allow_pairs_configured) no_single_step = 1;
     g_single_step_disabled = no_single_step;
     if (no_single_step) clear_trace_flag();
     g_force_zero_predicates = force_predicates_env && force_predicates_env[0] != '\0';
@@ -8807,6 +10715,14 @@ int main(void) {
     uint64_t trace_entry_offset = 0;
     if (trace_max_steps_env && trace_max_steps_env[0] != '\0')
         g_trace_max_steps = strtoull(trace_max_steps_env, NULL, 0);
+    g_trace_count_only = trace_count_only_env &&
+                         strcmp(trace_count_only_env, "1") == 0;
+    if (trace_count_progress_env && trace_count_progress_env[0] != '\0')
+        g_trace_count_progress_every = strtoull(trace_count_progress_env,
+                                                NULL, 0);
+    else if (g_trace_count_only)
+        g_trace_count_progress_every = UINT64_C(1000000);
+    g_trace_count_progress_next = g_trace_count_progress_every;
     if (trace_entry_offset_env && trace_entry_offset_env[0] != '\0')
         trace_entry_offset = strtoull(trace_entry_offset_env, NULL, 0);
     if (jump_log_path && jump_log_path[0]) {
@@ -8816,8 +10732,12 @@ int main(void) {
         else setvbuf(g_jump_log, NULL, _IOFBF, 1 << 20);
     }
     fprintf(stderr, "trace_from_entry=%d trace_entry_offset=%" PRIu64
-                    " trace_max_steps=%" PRIu64 " trace_raw=%d debug_flags_virtualized=1 no_single_step=%d force_zero_predicates=%d force_one_predicates=%d\n",
+                    " trace_max_steps=%" PRIu64 " trace_raw=%d count_only=%d"
+                    " count_progress_every=%" PRIu64
+                    " debug_flags_virtualized=1 no_single_step=%d"
+                    " force_zero_predicates=%d force_one_predicates=%d\n",
             trace_from_entry, trace_entry_offset, g_trace_max_steps, g_trace_raw,
+            g_trace_count_only, g_trace_count_progress_every,
             no_single_step, g_force_zero_predicates, g_force_one_predicates);
     fprintf(stderr, "sgm_mutation_r8=%d sgm_mutation_rax=%d occurrence=%u "
                     "sgm1_r8=%d sgm1_rax=%d sgm2_r8=%d sgm2_rax=%d\n",
@@ -9130,6 +11050,14 @@ int main(void) {
         : g_image_base + TRACE_START_RVA;
     if (!no_single_step)
         install_breakpoint(&g_start_bp, g_trace_start_address);
+    {
+        const char* exec_probe = getenv("LWK_EXEC_PROBE_RIP");
+        if (exec_probe && *exec_probe)
+            (void)install_exec_probe_list(exec_probe);
+    }
+    deep_search_setup();
+    if (g_df_enabled)
+        fprintf(stderr, "[DEEP_MODE] trace_ignore_disabled=1\n");
     const int disable_trace_ignore_hwbp =
         getenv("LWK_DISABLE_TRACE_IGNORE_HWBP") != NULL;
     /*
@@ -9141,7 +11069,8 @@ int main(void) {
      * is configured; the default stays faithful single-step.
      */
     const int configured_pairs = configure_trace_ignore_pairs();
-    if (!no_single_step && configured_pairs > 0 && !disable_trace_ignore_hwbp) {
+    if (!no_single_step && configured_pairs > 0 && !disable_trace_ignore_hwbp &&
+        !g_df_enabled) {
         g_trace_ignore_signal_hits = 0;
         g_trace_ignore_signal_valid = 0;
         g_trace_ignore_signal_active = 0;
@@ -9150,27 +11079,30 @@ int main(void) {
         memset((void*)&g_trace_ignore_async, 0, sizeof(g_trace_ignore_async));
         g_ignore_dbg_count = 0;
         g_trace_ignore_debug_capture = 0;
-        for (unsigned i = 0; i < g_trace_ignore_pair_count; ++i) {
-            int fd = open_execute_hwbp(g_trace_ignore_pairs[i].end_rip,
-                                       (pid_t)syscall(SYS_gettid));
-            if (fd < 0) {
-                fprintf(stderr, "[TRACE_IGNORE_HWBP_SETUP] unavailable pair=%u"
-                                " errno=%d\n", i, errno);
-                break;
-            }
-            g_trace_ignore_pairs[i].fd = fd;
-            fprintf(stderr, "[TRACE_IGNORE_HWBP_ENABLE] pair=%u entry=0x%016"
-                            PRIXPTR " exit=0x%016" PRIXPTR " fd=%d signal=%d"
-                            " enabled=0 arm_on_start=1\n",
-                    i, g_trace_ignore_pairs[i].start_rip,
-                    g_trace_ignore_pairs[i].end_rip, fd, g_trace_ignore_signal);
-        }
+        g_trace_ignore_fd = -1;
+        g_trace_ignore_active_pair = -1;
+        for (unsigned i = 0; i < g_trace_ignore_pair_count; ++i)
+            g_trace_ignore_pairs[i].fd = -1;
         g_trace_ignore_configured = g_trace_ignore_pair_count > 0;
+        fprintf(stderr, "[TRACE_IGNORE_ARM_MODE] on_demand=1 pairs=%u signal=%d\n",
+                g_trace_ignore_pair_count, SIGRTMIN + 6);
     } else if (!no_single_step) {
         fprintf(stderr, "[TRACE_IGNORE_HWBP_DISABLED] enabled=0 reason=%s pairs=%d\n",
                 getenv("LWK_CMOV_PROBE") ? "CMOV_PROBE" :
                 (configured_pairs == 0 ? "NO_PAIRS" : "EXPLICIT"),
                 configured_pairs);
+    }
+    /*
+     * allow-pairs: TF-in by region (design §4).  Only active when
+     * LWK_TRACE_ALLOW_PAIRS is set; the default run is unaffected.
+     */
+    if (allow_pairs_configured) {
+        const int allow_regions = configure_trace_allow_pairs();
+        if (allow_regions > 0) {
+            (void)install_trace_allow_regions();
+        } else {
+            fprintf(stderr, "[ALLOW_ARM_MODE] regions=0 (parse failed)\n");
+        }
     }
     if (getenv("LWK_CMOV_PROBE")) {
         static const uintptr_t probe_offsets[4] = {
@@ -9486,6 +11418,9 @@ cleanup:
     /* The trace may leave TF set in the caller context.  Let the trap handler
      * clear it before entering ordinary libc/syscall cleanup code. */
     g_trace_active = 0;
+    deep_search_finish();
+    disable_exec_probe();
+    disable_hwwrite_watchpoint();
     disable_cmov_sink_probes();
     disable_frame_return_breakpoints();
     if (g_jump_log) {
