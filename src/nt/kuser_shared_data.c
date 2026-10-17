@@ -119,6 +119,13 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
         uptime_ms = snapshot.uptime_ms;
     }
 
+    if (getenv("LWK_KUSER_DIAG"))
+        fprintf(stderr, "[KUSER_TIME] system_time=0x%016llX"
+                        " interrupt_time=0x%016llX fixed=%d fast=%d\n",
+                (unsigned long long)(uint64_t)system_time,
+                (unsigned long long)(uint64_t)interrupt_time,
+                fixed_time, g_kuser_env.tick_fast);
+
     /* Escreve um KSYSTEM_TIME como 3x ULONG (LowPart, High1Time, High2Time)
        com High1Time == High2Time (invariante anti-tearing do Windows). */
     #define WRITE_KSYSTEM_TIME(p, off, val) do { \

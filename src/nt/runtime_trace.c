@@ -44,3 +44,7 @@ uint64_t runtime_trace_stub_call_count(void) {
 uint64_t runtime_trace_stub_unique_count(void) {
     return (uint64_t)g_unique_stub_count;
 }
+
+const char* runtime_trace_stub_name_at(size_t index) {
+    return index < g_unique_stub_count ? g_unique_stubs[index] : NULL;
+}

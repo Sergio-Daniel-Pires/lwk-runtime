@@ -100,10 +100,13 @@ if(NOT WIN32)
     add_executable(test_rktrace_tf tests/test_rktrace_tf.c)
     add_executable(test_guest_db_roundtrip tests/test_guest_db_roundtrip.c)
     add_executable(test_perf_hwbp_stepout tests/test_perf_hwbp_stepout.c)
+    add_executable(test_deep_probe_engine tests/test_deep_probe_engine.c)
+    add_test(NAME deep_probe_engine COMMAND test_deep_probe_engine)
 endif()
 
 add_executable(test_debug_flags tests/test_debug_flags.c)
 target_link_libraries(test_debug_flags runtime m)
+add_test(NAME debug_flags COMMAND test_debug_flags)
 
 add_executable(test_driver_runtime tests/test_driver_runtime.c)
 target_link_libraries(test_driver_runtime runtime m)

@@ -11,6 +11,7 @@
 #include "nt/backends/native_nt.h"
 #include <unistd.h>
 #include "nt/platform/platform.h"
+#include "runtime/address_space.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -26,6 +27,14 @@ static uintptr_t g_vgk_bootstatus_handle = 0;
 static int scenario_fixture_enabled(void) {
     const char* value = getenv("LWK_SCENARIO_VGK_FIXTURE");
     return value && atoi(value) != 0;
+}
+
+/* Opt-in, log_mute-immune file-stub trace. Writes directly to stderr so the
+ * caller/arguments/status are observable during the muted DriverEntry run. */
+static int file_stub_diag_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) enabled = getenv("LWK_FILE_STUB_DIAG") ? 1 : 0;
+    return enabled;
 }
 
 static void dump_buffer_to_tmp(const char* path, const void* data, size_t size) {
@@ -118,28 +127,51 @@ static void fs_close_handle(uint64_t hid) {
     }
 }
 
-static void fs_write_data(FS_FILE* file, const uint8_t* buf, size_t len) {
-    if (!file || !buf || len == 0) return;
-    size_t needed = file->size + len;
-    if (needed > file->capacity) {
-        size_t new_cap = needed + 4096;
+/* Append (has_offset=0) or write at an explicit byte offset (has_offset=1).
+ * Windows honors ByteOffset on ZwWriteFile; the old model always appended,
+ * which broke write/read round-trips for files written at an offset.
+ * NOTE(model): does not model section objects, cached writes, or EOF semantics. */
+static size_t fs_write_data(FS_FILE* file, const uint8_t* buf, size_t len,
+                            int64_t byte_offset, int has_offset) {
+    if (!file || !buf || len == 0) return 0;
+    size_t at = (has_offset && byte_offset >= 0) ? (size_t)byte_offset : file->size;
+    size_t end = at + len;
+    if (end > file->capacity) {
+        size_t new_cap = end + 4096;
         uint8_t* nd = realloc(file->data, new_cap);
-        if (!nd) return;
+        if (!nd) return 0;
+        if (at > file->size) memset(nd + file->size, 0, at - file->size);
         file->data = nd;
         file->capacity = new_cap;
     }
-    memcpy(file->data + file->size, buf, len);
-    file->size += len;
+    memcpy(file->data + at, buf, len);
+    if (end > file->size) file->size = end;
+    return len;
 }
 
-static size_t fs_read_data(FS_FILE* file, FS_HANDLE* h, uint8_t* buf, size_t len) {
+/* Read at an explicit byte offset (has_offset=1, Windows ByteOffset) or from the
+ * handle cursor (has_offset=0, which advances).  Reads past EOF return 0. */
+static size_t fs_read_data(FS_FILE* file, FS_HANDLE* h, uint8_t* buf, size_t len,
+                           int64_t byte_offset, int has_offset) {
     if (!file || !h || !buf) return 0;
-    if (h->offset >= file->size) return 0;
-    size_t avail = file->size - h->offset;
+    size_t at = (has_offset && byte_offset >= 0) ? (size_t)byte_offset : h->offset;
+    if (at >= file->size) { h->offset = at; return 0; }
+    size_t avail = file->size - at;
     size_t to_read = len < avail ? len : avail;
-    memcpy(buf, file->data + h->offset, to_read);
-    h->offset += to_read;
+    memcpy(buf, file->data + at, to_read);
+    h->offset = at + to_read;
     return to_read;
+}
+
+/* Resolve the optional LARGE_INTEGER ByteOffset argument (a guest pointer) into
+ * a host int64. Returns 1 when a usable offset was obtained. NOTE(model): if the
+ * pointer is inaccessible, callers fall back to the sequential handle cursor. */
+static int fs_resolve_byte_offset(void* byte_offset, int64_t* out) {
+    if (!byte_offset) return 0;
+    guest_ptr_result_t r = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)byte_offset, sizeof(int64_t), GUEST_ACCESS_READ);
+    if (r.host_ptr && r.exact) { *out = *(int64_t*)r.host_ptr; return 1; }
+    return 0;
 }
 
 // === STUBS ===
@@ -153,6 +185,9 @@ NTSTATUS ZwClose(void* Handle) {
     runtime_trace_stub_call("ZwClose");
     runtime_trace_event("ZwClose", (uintptr_t)Handle, 0, 0, 0, 0, 0, NULL);
     TRACE_STUB_ENTER(STUB_ZWCLOSE, (uint64_t)(uintptr_t)Handle, 0);
+    if (file_stub_diag_enabled())
+        fprintf(stderr, "[FILE_STUB_DIAG] ZwClose handle=0x%lx\n",
+                (unsigned long)(uintptr_t)Handle);
 
     if (!Handle) {
         runtime_trace_stub_failure("ZwClose", STATUS_INVALID_PARAMETER);
@@ -227,7 +262,7 @@ NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
     }
     runtime_trace_event("ZwReadFile", (uintptr_t)Handle, (uintptr_t)Buffer, Length, 0, 0, 0, NULL);
     (void)Event; (void)ApcRoutine;
-    (void)ApcContext; (void)ByteOffset; (void)Key;
+    (void)ApcContext; (void)Key;
 
     // Translate guest Buffer to host pointer before writing to it
     uint8_t* host_buf = NULL;
@@ -245,43 +280,22 @@ NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
 
     unsigned long actual = 0;
 
-    // FS-based read
+    // FS-based read. Honors Windows ByteOffset; no cross-file "persistence
+    // bridge". NOTE(model): the previous code echoed the log file (0x1004) as
+    // the bootstatus content and fabricated 52 bytes of 0x2c for unknown
+    // handles; both were hacks and are removed here.
     FS_HANDLE* fh = fs_lookup_handle((uintptr_t)Handle);
-    // PERSISTENCE BRIDGE: if reading vgkbootstatus.dat (0x1008), echo content
-    // from the log file (0x1004) to simulate previous-boot state
-    if (scenario_fixture_enabled() && (uintptr_t)Handle == 0x1008) {
-        FS_HANDLE* log_fh = fs_lookup_handle(0x1004);
-        if (log_fh && log_fh->file && log_fh->file->size > 0) {
-            fh = log_fh;
-            // Save read buffer for payload tracking
-            extern void trace_ring_set_read_track(uint64_t guest_ea, size_t len);
-            trace_ring_set_read_track((uint64_t)(uintptr_t)Buffer, Length);
-            if (log_dev_enabled()) {
-                fprintf(stderr, "[FS:BOOTSTATUS] echoing log file content (%zu bytes)\n", log_fh->file->size);
-                fprintf(stderr, "[BOOTSTATUS_DUMP] size=%zu sha256=", log_fh->file->size);
-                for (size_t i = 0; i < log_fh->file->size && i < 128; i++)
-                    fprintf(stderr, "%02x", log_fh->file->data[i]);
-                fprintf(stderr, "\n");
-            }
-        }
-    }
     if (fh && fh->file && fh->file->exists && fh->file->size > 0) {
         unsigned long req_len = Length & 0xFFFFFFFF;
         if (req_len > 0 && host_buf) {
-            actual = fs_read_data(fh->file, fh, host_buf, req_len);
+            int64_t byteoff = 0;
+            int has_off = fs_resolve_byte_offset(ByteOffset, &byteoff);
+            actual = fs_read_data(fh->file, fh, host_buf, req_len, byteoff, has_off);
         }
     } else if (fh && fh->file && fh->file->size == 0) {
-        actual = 0;
+        actual = 0;   /* empty file: read returns 0 bytes, like Windows EOF */
     } else {
-        unsigned long req_len = Length & 0xFFFFFFFF;
-        actual = 52;
-        if (host_buf && req_len >= 52) {
-            memset(host_buf, 0, actual);
-            host_buf[0] = 0x2c;
-        } else if (host_buf && req_len > 0) {
-            actual = req_len < 64 ? req_len : 64;
-            memset(host_buf, 0, actual);
-        }
+        actual = 0;   /* unknown handle: no fabricated buffer */
     }
 
     // Dump bootstatus read data for analysis
@@ -330,6 +344,17 @@ NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
             fprintf(stderr, "[DUMP_READ] saved /tmp/vgkbootstatus_file.bin size=%zu\n", fh->file->size);
     }
 
+    if (file_stub_diag_enabled()) {
+        fprintf(stderr, "[FILE_STUB_DIAG] ZwReadFile handle=0x%lx len=%lu"
+                        " actual=%lu fh=%p file_sz=%zu status=0x%08x hex=",
+                (unsigned long)(uintptr_t)Handle, (unsigned long)(Length & 0xFFFFFFFF),
+                actual, (void*)fh, fh && fh->file ? fh->file->size : 0UL,
+                (unsigned)STATUS_SUCCESS);
+        for (size_t i = 0; i < actual && i < 16; i++)
+            fprintf(stderr, "%02x", host_buf ? host_buf[i] : 0);
+        fprintf(stderr, "\n");
+    }
+
     TRACE_STUB_EXIT(STUB_ZWREADFILE, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
@@ -371,7 +396,6 @@ NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
     (void)Event;
     (void)ApcRoutine;
     (void)ApcContext;
-    (void)ByteOffset;
     (void)Key;
 
     unsigned long actual_len = Length & 0xFFFFFFFF;
@@ -396,7 +420,9 @@ NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
     }
 
     if (fh && fh->file && host_buf && actual_len > 0) {
-        fs_write_data(fh->file, host_buf, actual_len);
+        int64_t byteoff = 0;
+        int has_off = fs_resolve_byte_offset(ByteOffset, &byteoff);
+        fs_write_data(fh->file, host_buf, actual_len, byteoff, has_off);
 
         // Dump data written to log file (bootstatus tracing)
         if (scenario_fixture_enabled() && (uintptr_t)Handle == g_vgk_log_handle && getenv("LWK_DUMP_SWPRINTF")) {
@@ -468,7 +494,29 @@ NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
         iob[1] = actual_len;
     }
 
+    if (file_stub_diag_enabled()) {
+        fprintf(stderr, "[FILE_STUB_DIAG] ZwWriteFile handle=0x%lx len=%lu"
+                        " status=0x%08x\n",
+                (unsigned long)(uintptr_t)Handle, actual_len,
+                (unsigned)STATUS_SUCCESS);
+    }
+
     TRACE_STUB_EXIT(STUB_ZWWRITEFILE, STATUS_SUCCESS);
+
+    /* Opt-in diagnostic (default OFF, no behaviour change): pin a
+     * caller-visible value in the volatile guest r9 across the ms_abi return.
+     * This is the same register file the driver runs on, so a native
+     * (no-single-step) run can show whether the caller consumes r9 after this
+     * call.  LWK_MUT_ZWWRITE_R9=<hex>; documented probe default is the
+     * little-endian ASCII "fuck" = 0x6B637566. */
+    {
+        const char* mut = getenv("LWK_MUT_ZWWRITE_R9");
+        if (mut && *mut) {
+            register uint64_t lwk_force_r9 __asm__("r9") =
+                (uint64_t)strtoull(mut, NULL, 0);
+            __asm__ __volatile__("" : "+r"(lwk_force_r9));
+        }
+    }
     return STATUS_SUCCESS;
 }
 
@@ -525,7 +573,14 @@ NTSTATUS IoCreateFileEx(
         uint64_t oa_guest = (uint64_t)(uintptr_t)ObjectAttributes;
         guest_ptr_result_t oa_r;
         uint8_t* oa = guest_ptr_read(oa_guest, 0x18, &oa_r);
-        if (!oa) goto skip_objattr;
+        if (!oa) {
+            if (file_stub_diag_enabled())
+                fprintf(stderr, "[FILE_STUB_DIAG] IoCreateFileEx OA=0x%lx"
+                                " oa_read_fail=%s\n",
+                        (unsigned long)oa_guest,
+                        oa_r.fail_reason ? oa_r.fail_reason : "?");
+            goto skip_objattr;
+        }
 
         void* object_name = *(void**)(oa + 0x10);
 
@@ -533,16 +588,50 @@ NTSTATUS IoCreateFileEx(
             uint64_t us_guest = (uint64_t)(uintptr_t)object_name;
             guest_ptr_result_t us_r;
             uint8_t* us = guest_ptr_read(us_guest, 0x10, &us_r);
-            if (!us) goto skip_objname;
+            if (!us) {
+                if (file_stub_diag_enabled())
+                    fprintf(stderr, "[FILE_STUB_DIAG] IoCreateFileEx OA=0x%lx"
+                                    " name=0x%lx us_read_fail=%s\n",
+                            (unsigned long)oa_guest,
+                            (unsigned long)us_guest,
+                            us_r.fail_reason ? us_r.fail_reason : "?");
+                goto skip_objname;
+            }
 
             uint16_t us_len = *(uint16_t*)(us + 0);
             void* us_buf = *(void**)(us + 8);
+
+            if (file_stub_diag_enabled())
+                fprintf(stderr, "[FILE_STUB_DIAG] IoCreateFileEx OA=0x%lx"
+                                " name=0x%lx us_len=%u us_buf=0x%lx\n",
+                        (unsigned long)oa_guest, (unsigned long)us_guest,
+                        (unsigned)us_len, (unsigned long)(uintptr_t)us_buf);
 
             if (us_buf && us_len > 0 && us_len < 512) {
                 uint64_t buf_guest = (uint64_t)(uintptr_t)us_buf;
                 guest_ptr_result_t buf_r;
                 const uint16_t* wbuf = guest_ptr_wstring(buf_guest, &buf_r);
-                if (!wbuf) goto skip_objname;
+                if (!wbuf) {
+                    if (file_stub_diag_enabled()) {
+                        const uint16_t* raw =
+                            (const uint16_t*)lwk_address_space_translate_read(
+                                buf_guest, us_len);
+                        int pi = 0;
+                        for (int i = 0; raw && i < (int)(us_len / 2) &&
+                                        pi < (int)sizeof(path) - 1; i++) {
+                            uint16_t wc = raw[i];
+                            path[pi++] = (wc >= 32 && wc < 127) ? (char)wc : '?';
+                        }
+                        if (raw) path[pi] = 0;
+                        fprintf(stderr, "[FILE_STUB_DIAG] IoCreateFileEx"
+                                        " us_buf=0x%lx wstring_fail=%s"
+                                        " raw_path='%s'\n",
+                                (unsigned long)buf_guest,
+                                buf_r.fail_reason ? buf_r.fail_reason : "?",
+                                raw ? path : "<raw-null>");
+                    }
+                    goto skip_objname;
+                }
 
                 int pi = 0;
                 for (int i = 0; i < (int)(us_len / 2) && pi < (int)sizeof(path) - 1; i++) {
@@ -564,6 +653,39 @@ NTSTATUS IoCreateFileEx(
 
         LOG_DEBUG("[IoCreateFileEx #%d] caller=image+0x%lx FileHandle=%p",
              if_create_count, (unsigned long)caller_off, (void*)FileHandle);
+
+    /* Causal experiment: the Windows reference fails the Riot Vanguard\Logs
+     * directory create with STATUS_OBJECT_PATH_NOT_FOUND because the parent
+     * path is absent. Gate behind an env var to measure the terminal effect. */
+    if (getenv("LWK_FILE_STUB_BOOTSTATUS_ENOENT") && path[0] &&
+        strstr(path, "vgkbootstatus")) {
+        if (FileHandle) *FileHandle = NULL;
+        if (IoStatusBlock) {
+            uintptr_t* iob = (uintptr_t*)IoStatusBlock;
+            iob[0] = 0xC0000034;  /* STATUS_OBJECT_NAME_NOT_FOUND */
+            iob[1] = 0;
+        }
+        if (file_stub_diag_enabled())
+            fprintf(stderr, "[FILE_STUB_DIAG] IoCreateFileEx path='%s'"
+                            " -> forced 0xC0000034\n", path);
+        TRACE_STUB_EXIT(STUB_IOCREATEFILE, (NTSTATUS)0xC0000034);
+        return (NTSTATUS)0xC0000034;
+    }
+
+    if (getenv("LWK_FILE_STUB_LOGS_ENOENT") && path[0] &&
+        strstr(path, "Logs")) {
+        if (FileHandle) *FileHandle = NULL;
+        if (IoStatusBlock) {
+            uintptr_t* iob = (uintptr_t*)IoStatusBlock;
+            iob[0] = 0xC000003A;
+            iob[1] = 0;
+        }
+        if (file_stub_diag_enabled())
+            fprintf(stderr, "[FILE_STUB_DIAG] IoCreateFileEx path='%s'"
+                            " -> forced 0xC000003A\n", path);
+        TRACE_STUB_EXIT(STUB_IOCREATEFILE, (NTSTATUS)0xC000003A);
+        return (NTSTATUS)0xC000003A;
+    }
 
     FILE_OBJECT* file = calloc(1, sizeof(FILE_OBJECT));
     if (!file) {
@@ -587,10 +709,63 @@ NTSTATUS IoCreateFileEx(
         fs_register_handle(handle_val, ff, path);
     }
 
+    /* Model the boot-companion driver vgk_boot.sys, which writes the healthy
+     * vgkbootstatus.dat signature before vgk.sys loads. LWK does not run that
+     * companion, so pre-seed the observed healthy content on first create so
+     * the later read round-trips instead of hitting a fabricated default.
+     * NOTE(model): only the leading "pvpv" signature is modeled; vgk_boot.sys
+     * also writes a structured record beyond it (archive/docs/re_code_analysis.md
+     * 4.3). Override for experiments with LWK_BOOTSTATUS_HEX below. */
+    if (ff && path[0] && strstr(path, "vgkbootstatus") && created && ff->size == 0) {
+        static const uint8_t bootstatus_signature[] = { 'p', 'v', 'p', 'v' };
+        fs_write_data(ff, bootstatus_signature, sizeof(bootstatus_signature), 0, 1);
+        if (file_stub_diag_enabled())
+            fprintf(stderr, "[FILE_STUB_DIAG] bootstatus pre-seeded healthy"
+                            " signature 'pvpv' (%zu bytes)\n", sizeof(bootstatus_signature));
+    }
+
+    /* Causal experiment: seed the bootstatus file content so the driver's
+     * bootstatus probe can be exercised with known bytes. */
+    if (ff && path[0] && strstr(path, "vgkbootstatus") &&
+        getenv("LWK_BOOTSTATUS_HEX")) {
+        const char* hx = getenv("LWK_BOOTSTATUS_HEX");
+        size_t n = strlen(hx) / 2;
+        uint8_t* d = realloc(ff->data, n ? n : 1);
+        if (d) {
+            for (size_t i = 0; i < n; i++) {
+                unsigned b = 0;
+                sscanf(hx + 2 * i, "%2x", &b);
+                d[i] = (uint8_t)b;
+            }
+            ff->data = d;
+            ff->size = n;
+            ff->capacity = n;
+            if (file_stub_diag_enabled())
+                fprintf(stderr, "[FILE_STUB_DIAG] bootstatus seeded"
+                                " bytes=%zu from '%s'\n", n, hx);
+        }
+    }
+
     LOG_DEBUG("[FS] open path='%s' handle=0x%lx created=%d",
             path, handle_val, created);
 
-    if (scenario_fixture_enabled() && path[0] && strstr(path, "Logs") && strstr(path, "vgk_")) {
+    if (file_stub_diag_enabled()) {
+        fprintf(stderr, "[FILE_STUB_DIAG] IoCreateFileEx caller=image+0x%lx"
+                        " path='%s' access=0x%lx disp=%lu opt=0x%lx"
+                        " handle=0x%lx created=%d status=0x%08x\n",
+                (unsigned long)caller_off, path,
+                (unsigned long)DesiredAccess, (unsigned long)Disposition,
+                (unsigned long)CreateOptions, (unsigned long)handle_val,
+                created, (unsigned)STATUS_SUCCESS);
+    }
+
+    /* The guest UNICODE_STRING for this path is only partially readable in the
+     * stub (the "vgk_" component comes back as <bad-str>), so the historical
+     * "Logs"+"vgk_" match never fired and the log was never persisted. Match the
+     * log *file* open instead of the "\Logs\" directory: the directory sets
+     * FILE_DIRECTORY_FILE (0x1), the file clears it. */
+    if (scenario_fixture_enabled() && path[0] && strstr(path, "Logs") &&
+        (CreateOptions & 0x1) == 0) {
         g_vgk_log_handle = handle_val;
         // PERSISTENCE BRIDGE: preload from previous run
         {
@@ -762,12 +937,15 @@ NTSTATUS ZwQueryInformationFile(
             if (Length >= 56 && FileInformation) memset(FileInformation, 0, 56);
             info_sz = 56; cn = "NetOpen"; break;
         default:
-            LOG_DEBUG("[ZwQueryInformationFile] UNKNOWN class=%lu  caller_detect=active", FileInformationClass);
-            if (IoStatusBlock) { uintptr_t* iob = (uintptr_t*)IoStatusBlock; iob[0] = 0xC0000365; iob[1] = 0; }
-            LOG_DEBUG("[C0000365_SOURCE] ZwQueryInformationFile class=%lu FileHandle=%p FileInformation=%p Length=%lu",
-                      FileInformationClass, FileHandle, FileInformation, Length);
-            TRACE_STUB_EXIT(STUB_ZWQUERYINFO, 0xC0000365);
-            return 0xC0000365;
+            /* An unknown FileInformationClass is STATUS_INVALID_INFO_CLASS, not
+             * STATUS_FAILED_DRIVER_ENTRY (0xC0000365). The previous value was a
+             * code smell: it fabricated a DriverEntry-failure status for an
+             * unrelated file query, which could masquerade as the terminal C365. */
+            LOG_DEBUG("[ZwQueryInformationFile] UNKNOWN class=%lu -> STATUS_INVALID_INFO_CLASS",
+                      FileInformationClass);
+            if (IoStatusBlock) { uintptr_t* iob = (uintptr_t*)IoStatusBlock; iob[0] = STATUS_INVALID_INFO_CLASS; iob[1] = 0; }
+            TRACE_STUB_EXIT(STUB_ZWQUERYINFO, STATUS_INVALID_INFO_CLASS);
+            return STATUS_INVALID_INFO_CLASS;
     }
 
     if (IoStatusBlock) { uintptr_t* iob = (uintptr_t*)IoStatusBlock; iob[0] = 0; iob[1] = info_sz; }
