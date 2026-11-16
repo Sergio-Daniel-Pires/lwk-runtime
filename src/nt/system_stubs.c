@@ -1,5 +1,6 @@
 #include "nt/system_stubs.h"
 #include "nt/guest_module_registry.h"
+#include "nt/determinism.h"
 #include "runtime/scheduler.h"
 #include "nt/runtime_trace.h"
 #include "nt/runtime_event_trace.h"
@@ -29,6 +30,8 @@ static int g_zqsi_call_count = 0;
 static int64_t g_boot_time;
 
 static ULONG profile_build_number(void) {
+    if (lwk_determinism_enabled())
+        return (ULONG)lwk_det_build_number();
     const char* value = getenv("LWK_BUILD_NUMBER");
     return value && *value ? (ULONG)strtoul(value, NULL, 0) : LWK_NT_BUILD_NUMBER;
 }
@@ -138,15 +141,28 @@ void lwk_set_process_debug_port(void* port) {
     g_system_environment.ProcessDebugPort = port;
 }
 
+static uint32_t active_processor_count(void) {
+    if (lwk_determinism_enabled()) {
+        uint32_t count = lwk_det_processor_count();
+        if (count) return count;
+    }
+    return LWK_PROCESSOR_COUNT;
+}
+
+static uint32_t active_processor_affinity(uint32_t count) {
+    return count >= 32 ? 0xFFFFFFFFu : ((1u << count) - 1u);
+}
+
 static void fill_system_basic_information(SYSTEM_BASIC_INFORMATION_LWK* info) {
     memset(info, 0, sizeof(*info));
+    const uint32_t processors = active_processor_count();
     info->PageSize = LWK_PAGE_SIZE;
     info->NumberOfPhysicalPages = 1024 * 1024;
     info->AllocationGranularity = 65536;
     info->MinimumUserModeAddress = 0x10000;
     info->MaximumUserModeAddress = 0x00007FFFFFFEFFFF;
-    info->ActiveProcessorsAffinityMask = 0xF;
-    info->NumberOfProcessors = LWK_PROCESSOR_COUNT;
+    info->ActiveProcessorsAffinityMask = active_processor_affinity(processors);
+    info->NumberOfProcessors = processors;
 }
 
 static void fill_system_processor_information(SYSTEM_PROCESSOR_INFORMATION_LWK* info) {
@@ -154,12 +170,28 @@ static void fill_system_processor_information(SYSTEM_PROCESSOR_INFORMATION_LWK* 
     info->ProcessorArchitecture = 9;
     info->ProcessorLevel = 6;
     info->ProcessorRevision = 0;
-    info->MaximumProcessors = LWK_PROCESSOR_COUNT;
+    info->MaximumProcessors = active_processor_count();
     info->ProcessorFeatureBits = 0;
 }
 
 static void fill_system_time_of_day_information(SYSTEM_TIME_OF_DAY_INFORMATION_LWK* info) {
     memset(info, 0, sizeof(*info));
+
+    int64_t deterministic_time;
+    if (lwk_det_try_system_time_100ns(&deterministic_time)) {
+        lwk_det_mock_log("SystemTimeOfDayInformation",
+                         (uint64_t)deterministic_time);
+        info->CurrentTime.QuadPart = deterministic_time;
+        info->BootTime.QuadPart = lwk_det_boot_time_100ns();
+        int64_t deterministic_bias;
+        if (lwk_det_try_timezone_bias_100ns(&deterministic_bias))
+            info->TimeZoneBias.QuadPart = deterministic_bias;
+        g_boot_time = info->BootTime.QuadPart;
+        info->TimeZoneId = 0;
+        info->BootTimeBias = 0;
+        info->SleepTimeBias = 0;
+        return;
+    }
 
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);

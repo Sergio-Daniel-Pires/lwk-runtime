@@ -193,6 +193,17 @@ static PE_IMAGE pe_load_internal(const char* file_path,
 
     // Test mode deliberately separates guest identity from executable backing.
     int force_divergent_base = getenv("LWK_FORCE_IMAGE_DIVERGENT_BASE") != NULL;
+    /* LWK_IMAGE_BASE=<va>: load and identify the image at an explicit base,
+     * i.e. reproduce a relocated kernel module (delta != 0). */
+    uint64_t requested_image_base = 0;
+    {
+        const char* image_base_env = getenv("LWK_IMAGE_BASE");
+        if (image_base_env && *image_base_env)
+            requested_image_base = strtoull(image_base_env, NULL, 0);
+        if (requested_image_base && requested_image_base == preferred_base)
+            requested_image_base = 0;
+    }
+    int forced_image_base = 0;
     int executable_alias = getenv("LWK_IMAGE_EXEC_ALIAS") != NULL &&
                            (lwk_address_mode_is_hybrid() || lwk_address_mode_is_strict());
     void* base = NULL;
@@ -228,9 +239,30 @@ static PE_IMAGE pe_load_internal(const char* file_path,
     }
 #endif
 
+    /* LWK_IMAGE_BASE: map the image at an explicit address so a relocated
+     * module can be reproduced (relocations then see delta != 0). */
+    if (requested_image_base && !executable_alias && !has_guest_base) {
+        base = lwk_vm_map((void*)(uintptr_t)requested_image_base, img_size,
+                          LWK_VM_PROT_RWX,
+                          LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_FIXED_NOREPLACE);
+        if (!base || (uintptr_t)base != requested_image_base) {
+            LOG_ERROR("LWK_IMAGE_BASE=0x%llx unavailable (base=%p)",
+                      (unsigned long long)requested_image_base, base);
+            if (base) lwk_vm_unmap(base, img_size);
+            fclose(file);
+            return image;
+        }
+        forced_image_base = 1;
+        LOG_INFO("[IMAGE_BASE] preferred=0x%llx requested=0x%llx delta=0x%llx",
+                 (unsigned long long)preferred_base,
+                 (unsigned long long)requested_image_base,
+                 (unsigned long long)(requested_image_base - preferred_base));
+    }
+
     /* A guest-backed image must never claim its preferred host VA: that VA
      * may already be occupied by another loaded image. */
-    if (!has_guest_base && !executable_alias && !force_divergent_base) {
+    if (!has_guest_base && !executable_alias && !force_divergent_base &&
+        !forced_image_base) {
         base = lwk_vm_map((void*)(uintptr_t)preferred_base, img_size,
                           LWK_VM_PROT_RWX,
                           LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_FIXED_NOREPLACE);
@@ -242,6 +274,11 @@ static PE_IMAGE pe_load_internal(const char* file_path,
     } else if (base && (uintptr_t)base == preferred_base) {
         LOG_INFO("Loaded at preferred ImageBase 0x%lx (delta=0)", (unsigned long)preferred_base);
         image.fixed_base = 1;
+    } else if (forced_image_base) {
+        image.fixed_base = 0;
+        LOG_INFO("Loaded at LWK_IMAGE_BASE 0x%llx (delta=0x%llx)",
+                 (unsigned long long)requested_image_base,
+                 (unsigned long long)(requested_image_base - preferred_base));
     } else {
         if (base) lwk_vm_unmap(base, img_size);
         LOG_INFO("Preferred base 0x%lx unavailable, loading at random address", (unsigned long)preferred_base);
@@ -302,6 +339,10 @@ static PE_IMAGE pe_load_internal(const char* file_path,
     image.preferred_base = preferred_base;
     image.guest_base = (lwk_address_mode_is_hybrid() || lwk_address_mode_is_strict())
         ? preferred_base : (uintptr_t)base;
+    /* A forced base is the guest base too: the module really is relocated,
+     * so its identity and its code must agree (relocations add delta). */
+    if (forced_image_base)
+        image.guest_base = (uintptr_t)base;
     if (has_guest_base) {
         image.guest_base = requested_guest_base;
     } else if (lwk_address_mode_is_windows_profile()) {

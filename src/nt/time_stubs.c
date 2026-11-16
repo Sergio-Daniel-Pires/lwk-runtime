@@ -1,4 +1,5 @@
 #include "nt/time_stubs.h"
+#include "nt/determinism.h"
 #include "driver/log.h"
 #include <time.h>
 #include <string.h>
@@ -19,6 +20,14 @@ int64_t runtime_get_timezone_bias_100ns(void) {
 
 __attribute__((ms_abi))
 void KeQuerySystemTimePrecise(PLARGE_INTEGER CurrentTime) {
+    int64_t deterministic_time;
+    if (lwk_det_try_system_time_100ns(&deterministic_time)) {
+        lwk_det_mock_log("KeQuerySystemTimePrecise",
+                         (uint64_t)deterministic_time);
+        if (CurrentTime) CurrentTime->QuadPart = deterministic_time;
+        return;
+    }
+
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
 
@@ -32,6 +41,18 @@ void KeQuerySystemTimePrecise(PLARGE_INTEGER CurrentTime) {
 
 __attribute__((ms_abi))
 LARGE_INTEGER KeQueryPerformanceCounter(PLARGE_INTEGER PerformanceFrequency) {
+    uint64_t deterministic_frequency;
+    uint64_t deterministic_counter;
+    if (lwk_det_try_perf_counter(&deterministic_frequency,
+                                 &deterministic_counter)) {
+        lwk_det_mock_log("KeQueryPerformanceCounter", deterministic_counter);
+        if (PerformanceFrequency)
+            PerformanceFrequency->QuadPart = (int64_t)deterministic_frequency;
+        LARGE_INTEGER result;
+        result.QuadPart = (int64_t)deterministic_counter;
+        return result;
+    }
+
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
 
@@ -52,7 +73,15 @@ void ExSystemTimeToLocalTime(
     LARGE_INTEGER* LocalTime
 ) {
     if (!SystemTime || !LocalTime) return;
-    LocalTime->QuadPart = SystemTime->QuadPart - g_timezone_bias_100ns;
+    int64_t deterministic_bias;
+    int determinism_active =
+        lwk_det_try_timezone_bias_100ns(&deterministic_bias);
+    int64_t bias = determinism_active ? deterministic_bias
+                                      : g_timezone_bias_100ns;
+    if (determinism_active)
+        lwk_det_mock_log("ExSystemTimeToLocalTime",
+                         (uint64_t)deterministic_bias);
+    LocalTime->QuadPart = SystemTime->QuadPart - bias;
 }
 
 __attribute__((ms_abi))

@@ -170,6 +170,243 @@ Sinais de saúde esperados no run canônico: `[NT_KERNEL_PE] ... mode=image`,
 `[MODULE_IDENTITY]`, `[GS_GUEST_ALIAS]`, `[HOST_LEAK_AUDIT] ... leaks=0`,
 `[STUB_CALL_COUNTS] total=<n> unique=<n>`, `driver_status=0x...`, `crashed=0`.
 
+### Estado desta rodada (2026-11-16)
+
+- **Cookie: bug do Kernemul, LWK certo.** O loader do KE rebaseava o
+  `__security_cookie` MSVC (`cookie + delta`), um valor opaco; removido →
+  **chunk 154 alinhou**. O cookie é `rdtsc ^ (image_base + 0xAF238)`
+  (base/tempo-dependente por construção).
+- **`LWK_RDTSC_PIN=<v>`** (e `LWK_STUB_OVERRIDE="rdtsc:0x..."`, que vence):
+  reescreve `RAX/RDX` depois de cada `0F 31` traçado; deixa o trace LWK
+  reproduzível. **Não** resolve o chunk 165 (hipótese do TSC refutada).
+- **`LWK_STUB_OVERRIDE`** (tabela genérica, `src/nt/stub_override.c`,
+  `docs/stub_overrides.md`): `Nome:valor;...`, aplicada por
+  `lwk_stub_override_status()`. Primeiro adotante `BCryptVerifySignature`;
+  `rdtsc` também é atendido pela tabela.
+- **`LWK_IMAGE_BASE` / `KERNEMUL_IMAGE_BASE`** (teste de base) e **fix de
+  fidelidade**: ao relocalizar, o LWK agora reescreve o `ImageBase` no header
+  mapeado (Windows/KE fazem). Diagnóstico:
+  `[IMAGE_RELOCATION_IDENTITY] ... applied=1 header_image_base=...`.
+- **Custo por step** (medido): piso ~30 µs (trap); chunk +1,7 µs; rktrace
+  +3,7 µs; auditoria D449 só 7%. O subagent de perf reduziu o handler de
+  46.630 → 13.280 ciclos/step (~1,7x wall) com mudanças neutras.
+- **Chunk verifier: domínio CTRL_TARGETS** (`docs/chunk_domains.md` §4).
+  `ctargets64`/`ctlog`/`ct_skipped` saem dos dois emissores
+  (`LWK_CHUNK_CTRL`, `KERNEMUL_CHUNK_CTRL`, `*_CTRL_LOG`, `*_CTRL_STACK/THUNK/POOL`)
+  e registram os alvos de transferências **indiretas** como
+  `(ordinal, classe, alvo)`, com alvo em RVA quando cai na imagem. O comparador
+  tem `CTRL=MATCH/MISMATCH/UNKNOWN`, `--ctrl-only`, `--ctrl-ignore-region`
+  (por lado) e `--normalize-ctrl-rva` (padrão), e classifica a primeira
+  transferência divergente em `CODE_TARGET_DIVERGENCE` / `ENVIRONMENT_TARGET` /
+  `UNREAD_TARGET`. FATO (700k steps LWK × KE, `lwk-ctrl700.lchunk` vs
+  `km-ctrl.kchunk`): a comparação crua para no chunk 0 (`CPU_RAW`, stack/pool),
+  `FLOW` e `CTRL` casam; `--ctrl-only` reporta a primeira divergência
+  **comportamental** no chunk 155 (`jmp` em RVA `0x32C2EF0`, alvo pool/kernel,
+  `ENVIRONMENT_TARGET`) e, com as regiões de placement ignoradas, alinha
+  171/171 chunks (`LEFT_EXHAUSTED`). Paridade C↔Python: 45 testes, incluindo um
+  chunk sintético.
+- **Chunk verifier: domínios MEMORY e WRITES** (`docs/chunk_domains.md`).
+  `watch` e `writes64`/`wlog` agora saem dos dois emissores
+  (`LWK_CHUNK_WRITES`, `KERNEMUL_CHUNK_WRITES`, `*_WRITE_LOG`) e o comparador
+  compara MATCH/MISMATCH/UNKNOWN, localiza o primeiro byte do `watch` e a
+  primeira escrita divergente, aceita `--normalize-memory-rva`,
+  `--writes-only` e `--writes-ignore-region`. FLOW permaneceu idêntico
+  (12M: `2929/2928/LEFT_EXHAUSTED`). FATO: `MEMORY MATCH` entre LWK e
+  Kernemul no header MZ; a primeira escrita divergente é stack
+  (`ENVIRONMENT_ADDRESS_DEPENDENT`). Paridade C↔Python: 5 chunks / 1.704
+  escritas, 0 divergências; o teste pegou um bug real (`1ULL << 64` no mask
+  de 64 bits, corrigido nos dois emissores).
+
+---
+
+## 0.1 PROBLEMA ABERTO — chunk 165: a VM escolhe outro handler (`jmp rax`)
+
+**Sintoma.** Comparação F4-skip LWK × Kernemul (`--flow-only`): 165 chunks
+alinhados, 164 byte-idênticos; divergência no **chunk 165**, step **3595**
+dentro do chunk (step global 679.435 do stream traçado).
+
+**A instrução.** `FF E0` (`jmp rax`) em **RVA `0x165933C`** (base LWK
+`0x140000000`). Tudo até ali é byte-idêntico, inclusive todas as branches
+condicionais — não houve divergência de fluxo antes; só o **valor** de `rax`.
+
+```text
+LWK : rax = 0x140D59863       -> salta para RVA 0xD59863 (prologo 41 57 41 56 ...)
+KM  : rax = 0xFFFFF80001CD246F -> salta para RVA 0x30046F (thunk E9 5E 91 56 01)
+                                  que vai para 0x18695D2 (prologo ... 48 81 EC D0 06)
+```
+
+Os dois alvos são handlers válidos; a VM escolheu continuações diferentes.
+
+**Como o valor é construído (dump do KE vs trace do LWK).** No step 915 os
+**dois** lados têm a mesma entrada de tabela `rax = 0x14030046F` (ponteiro de
+*preferred base*). O lookup `mov rax,[rsp+rax+0x4A0]` (índice `0xB0` nos dois)
+devolve a primeira divergência de **valor**, no step 917:
+
+```text
+LWK : 0x2ABA93E073ED4779
+KM  : 0x7FACBBE173ED4679
+```
+
+Esse valor vai para `[rsp+0x280]` e depois compõe o `rax` do `jmp`. É tabela
+construída em runtime, não conteúdo do arquivo.
+
+**De onde o valor vem (2026-11-16, rastreado).** A cadeia recua até uma
+**leitura de slot de stack** no step 247 do mesmo chunk:
+
+```text
+idx 245-247  mov rax,[rsp+0x268]
+  LWK rsp=0x6000007FD120 -> slot 0x6000007FD388
+  KM  rsp=0xFFFFF80004CD6040 -> slot 0xFFFFF80004CD62A8
+  LWK rax=0x12000017F88A8   KM rax=0xFFFFE8000E683608
+idx 248      ... rax = 0x2ABA93E073ED4779 (LWK) | 0x7FACBBE173ED4679 (KM)
+```
+
+E **não existe writer no trecho traçado**:
+
+- scan do stream inteiro (7.621.156 steps traçados): só 8 stores no slot
+  `0x6000007FD388`, todas em kept index `6,33M..7,57M` (reutilizações
+  **posteriores** à leitura em 679.435);
+- scan de `push`/`push imm`/`call` nos chunks 120..166: nenhum hit.
+
+Conclusão: o slot foi escrito **dentro do callee do F4** (~181M steps com TF
+desligado, fora do RKTRACE), ou no setup pré-trace. É por isso que o fluxo dos
+chunks 0..164 é idêntico e só o *valor* chega diferente. O alvo da investigação
+passa a ser o estado herdado do callee, não o `jmp` nem a tabela.
+
+Tentativa de furar a invisibilidade com watch de escrita:
+
+- LWK `LWK_HWWRITE_EA=0x6000007FD388` — com `arm_step=0` falha
+  (`[HWWRITE_SETUP] ... stack=[0x0,+0x0)`), porque arma antes da guest stack
+  existir; precisa de `LWK_HWWRITE_STEP=1` (arma no primeiro trap).
+- KE `KERNEMUL_MEM_WRITE_WATCH=0xFFFFF80004CD62A8` — arma
+  (`[MEM_WATCH_ARM] hook=...`) mas **zero acessos**, e o log mostra
+  `physical_alias=unavailable_or_identical` (a página ainda não existia no
+  momento do arm); falta armar tardiamente (gatilho por RVA) para o hook valer.
+
+**Achieving writer dentro do callee (LWK, 2026-11-16).** Com
+`LWK_HWWRITE_STEP=1` o HWBP de escrita pegou o callee inteiro
+(`prev_rip=0x142D3A8FB`, `step=591300`): **4096 hits** (cap do log) no slot
+`0x6000007FD388`, com writers em RVAs do `.riot1`, por exemplo:
+
+```text
+0x2FBA38C  and rdx,[rsp+0x618]; mov [rsp+0x2E0],rdx   (rsp=0x6000007FD0A8)
+0x2FBB2DB  48 F7 94 24 E8 02 00 00 (not qword [rsp+0x2E8]) ...
+0x2FBC7D0  ... mov [rsp+0x2E0],r10
+0x2FBD826  ...
+0x2FBEE31  ...
+0x2DBE89D  mov [rsp+0x108],0        (zera o slot nas últimas iterações)
+```
+
+Valores gravados são hashes MBA derivados de endereços
+(`0xFFFF89ACEF00258F`, `0x765310FFDA70`, `0xFFAAF44BC81AFF80`,
+`0xFFD9344C1DFE8980`, `0x40000076DAB8`, ...), e o slot é reescrito muitas
+vezes. O cap de 4096 hits do log impede ver a última escrita; usar
+`LWK_HWWRITE_VALUE=<valor>` (o filtro roda **antes** do cap) para pegar
+exatamente o writer do valor final `0x2ABA93E073ED4779`.
+
+Classificação preliminar: **`STACK_ADDRESS` misturado por MBA** — o callee
+constrói a entrada da tabela a partir de hashes de `rsp` (e o teste de mover o
+stack confirma a sensibilidade), não de um bit alto de endereço.
+
+**Trace completo de escritas do slot (279.331 hits, sem cap).** Distribuição:
+
+```text
+279.275 escritas do próprio callee (guest, .riot1/MBA), step congelado 591300
+     56 escritas de um STUB DE HOST, step 667432
+        writer host 0x55D4...  prev_rip/modeled 0xFFFFF80010564300
+        valores tipo 0x1CF66D4068323025, 0x30252D7568323025, ...
+```
+
+A chamada ao endereço modelado `0xFFFFF80010564300` gera
+`[FAULT_ENTRY] si_addr=0xfffff80010564300 err=0x5` — o harness captura o exec
+fault e despacha o stub de host, que então **escreve 56 vezes no slot**.
+
+Nenhum dos valores observados é o que o trace lê depois
+(`0x2ABA93E073ED4779`), o que indica que a **última** escrita foi por um
+caminho de **alias/backing** (host escrevendo via ponteiro de host), invisível
+ao HWBP armado no VA guest. Próximo passo: resolver qual import/export é
+`0xFFFFF80010564300` e inspecionar as escritas desse stub em memória guest —
+a divergência pode estar na API, não no packer.
+
+**Descartado (com artefato):**
+
+| hipótese | teste | resultado |
+|---|---|---|
+| breakpoint `0xCC` do harness em `0x2E7E50A` | BP removido (`docs/d449_investigation.md`) | chunk 153 passou; não é |
+| KE rebaseando `__security_cookie` | rebase removido | chunk 154 passou; não é |
+| RDTSC como semente | `LWK_RDTSC_PIN=0x186529B8A004E0` | **mesma** divergência, mesmo alvo; não é |
+| image base / delta (KE) | KE em `0x140000000` vs `0xFFFFF800019D2000` | **47.604/47.604 chunks com `flow64` idêntico** |
+| delta ≠ 0 igual nos dois | LWK `LWK_IMAGE_BASE=0x200000000` (delta `0xC0000000`, reloc `applied=1`, header reescrito) | **muda** o caminho (`0xD5A0F9` → `0xD59ACA`) mas **não converge** com o KE |
+| HTRACE do Windows tem o slot | `real-800k.htrace` | 800k records, RVA `0x2CB1FEF..0x32C2EF0`, **100% `.riot1`**, nunca chega em `0x1658F17` |
+
+**O que já se sabe que importa:**
+
+- **Stack é um input do packer (confirmado nos DOIS lados), mas não é o único.**
+  LWK com `LWK_STACK_BASE=0x500000000000` muda o caminho do próprio LWK no
+  chunk 175 (LWK×LWK). No KE, o knob novo `KERNEMUL_STACK_BASE=0x600000000000`
+  mantém chunks 0..164 idênticos e muda o despacho **dentro** do chunk 165: o
+  `jmp rax` cai no seq `181.738.365` (baseline: `181.740.419`) e vai para
+  **RVA `0x165833B`**, contra `0x30046F` (KE default) e `0xD59863` (LWK).
+  Três ambientes → três handlers ⇒ o despacho depende de mais de um input.
+  Alinhar exatamente é inviável por construção: LWK usa stack de 8 MB
+  (`rsp = topo - 0x28`, `0x6000007FFFD8`), o KE usa 64 KB (máx 1 MB,
+  `topo = base + size - 0x100`) e o packer faz hash do `rsp` **completo**.
+  Knobs novos no KE: `KERNEMUL_STACK_BASE` e
+  `KERNEMUL_CHUNK_STOP_AFTER_DUMP` (para no fim da janela de dump; o teste
+  ficou em ~4,5 min em vez de 9).
+- **KUSER.** O packer lê KUSER em VA de kernel (`0xFFFFF78000000320`,
+  `0xFFFFF78000000004`) e o LWK **já emula isso no fault**
+  (`[KUSER_FAULT]` → `[KUSER_EMU_RESULT]`), com guest VA
+  `0xFFFFF78000000000` e host em user space. É o único caso hoje de região com
+  VA de kernel desacoplado do host.
+- **Censo de `shr r64,47` (execução no F4-skip): 566 no total.** O site
+  dominante, `0x296AB2F` (456×), opera sobre valores tipo
+  `0x8801090283C41245` (parte alta fixa, nibbles baixos variando) — são
+  **escalares ofuscados**, não ponteiros; ali o `shr 47` faz parte da
+  aritmética MBA, não é teste kernel-vs-user. O segundo site, `0x214C5B9`
+  (64×), vê `bit47=1` (valores `0xFFFF9...`). Estático: 358 sites no `.grfn1`.
+  Conclusão: **não** há evidência de que o packer decida por "endereço de
+  kernel" nos caminhos dominantes.
+
+**A restrição física.** O guest executa nativamente; o CPU usa o VA calculado
+direto nas page tables do processo. Em Linux x86-64 `TASK_SIZE_MAX =
+0x7ffffffff000`, então `0xFFFFF800...` não é mapeável (`mmap` → `ENOMEM`;
+`LWK_IMAGE_BASE`/`LWK_STACK_BASE` nesse VA falham com `ENOMEM`). Só dá para
+apresentar VA de kernel ao guest onde o acesso é **emulado** (KUSER); imagem e
+stack são dereferenciadas nativamente o tempo todo.
+
+**Pergunta para outros agentes.** Como alinhar um runtime nativo com um mundo
+de kernel quando: (a) `rsp` é registrador real e o packer faz hash dele;
+(b) a imagem é executada nativamente; (c) o estado da VM é construído em
+runtime a partir de hashes desse ambiente (a tabela do step 917)? Procurar
+prior art de "address-space illusion" para valores **reportados** (vs.
+dereferenciados) e formas de o estado derivado de `rsp` coincidir. Ideia em
+avaliação: layout de kernel modelado (`KERNEL_BASE + offset`, como o KUSER)
+com fault tratado como erro recuperável — serve para o que só é lido, não para
+o que é dereferenciado.
+
+**Reprodução rápida (10 s; não precisa tracejar 7,8M steps):**
+
+```text
+GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image \
+LWK_TRACE_FROM_ENTRY=1 LWK_TRACE_MAX_STEPS=679600 \
+LWK_TRACE_IGNORE_PAIRS=0x142D3A8FB:0x142D3A900,0x142D4AFA9:0x142CCBBDA,\
+0x142D40488:0x142D1A7DE,0x142DBE18D:0x142CC3D7B \
+LWK_STUB_OVERRIDE=rdtsc:0x186529B8A004E0 \
+LWK_CHUNK_OUT=/tmp/opencode/cmp/probe.lchunk LWK_CHUNK_KIND=insn \
+LWK_CHUNK_EVERY=4096 LWK_CHUNK_IGNORE_OPCODES=9C,9D \
+./build-opt/test_target_driver_entry_experimental
+```
+
+Comparar `chunk 165.last_rva` (referência base preferida: `0xD5A0F9`). Para a
+instrução exata, `LWK_CHUNK_EVERY=64` +
+`lwk-tools/chunk_divergence_dump.py --plan --chunk 165`.
+
+**Artefatos.** `f4fix.rktrace`/`f4fix.lchunk` (LWK base preferida),
+`pin.lchunk` (LWK com RDTSC pin), `mutfast*.lchunk` (LWK em `0x200000000`),
+`km-f4skip-f.kchunk` (KE em `0xFFFFF800019D2000`), `km-base0.kchunk` (KE em
+`0x140000000`), `km-165b.err` (dump step-a-step do chunk 165 do KE).
+
 ---
 
 ## 1. Onde está cada coisa (índice canônico)

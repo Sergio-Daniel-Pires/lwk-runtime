@@ -75,6 +75,18 @@ int main() {
     assert(target_complement == ~TARGET_DEFAULT_COOKIE);
     printf("[OK] Load Config SecurityCookie is resolved without mutation\n");
 
+    /* The real target has 500 DIR64 fixups. Relocation must be validated,
+     * applied once, and be idempotent for the same guest base. */
+    PE_IMAGE target_rebased = pe_load_at_guest_base(
+        TARGET_DRIVER_PATH, UINT64_C(0xFFFFF80020000000));
+    assert(target_rebased.base_address != NULL);
+    assert(pe_apply_relocations(&target_rebased) == 0);
+    assert(target_rebased.relocations_applied == 1);
+    assert(target_rebased.relocation_delta ==
+           UINT64_C(0xFFFFF80020000000) - target_rebased.preferred_base);
+    assert(pe_apply_relocations(&target_rebased) == 0);
+    printf("[OK] target relocation table validates and applies once\n");
+
     printf("=== test_pe_loader PASSED ===\n\n");
     return 0;
 }

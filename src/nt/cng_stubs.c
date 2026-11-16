@@ -1,6 +1,7 @@
 #include "nt/cng_stubs.h"
 #include "nt/runtime_trace.h"
 #include "nt/runtime_event_trace.h"
+#include "nt/stub_override.h"
 #include "driver/log.h"
 #include "nt/trace_ring.h"
 #include <stdlib.h>
@@ -446,22 +447,26 @@ NTSTATUS BCryptVerifySignature(
     (void)dwFlags;
 
     cng_init_verify_mode_from_environment();
-    if (g_lwk_cng_assume_valid_signature)
-        return STATUS_NOT_SUPPORTED;
-    if (!hKey || !pbHash || !pbSignature || cbHash == 0 || cbSignature == 0)
-        return STATUS_INVALID_PARAMETER;
-
-    if (g_lwk_cng_verify_mode == LWK_CNG_VERIFY_VALID)
-        return STATUS_NOT_SUPPORTED;
-    if (g_lwk_cng_verify_mode == LWK_CNG_VERIFY_INVALID)
-        return STATUS_UNSUCCESSFUL;
-
-    if (g_lwk_cng_verify_mode == LWK_CNG_VERIFY_CONFIGURED)
-        return g_lwk_cng_verify_status;
-
-    LOG_WARN("[CNG] BCryptVerifySignature: not supported"
-             " (set LWK_CNG_ASSUME_VALID_SIGNATURE=1 to bypass)");
-    return STATUS_NOT_SUPPORTED;
+    NTSTATUS status;
+    if (g_lwk_cng_assume_valid_signature) {
+        status = STATUS_NOT_SUPPORTED;
+    } else if (!hKey || !pbHash || !pbSignature || cbHash == 0 ||
+               cbSignature == 0) {
+        status = STATUS_INVALID_PARAMETER;
+    } else if (g_lwk_cng_verify_mode == LWK_CNG_VERIFY_VALID) {
+        status = STATUS_NOT_SUPPORTED;
+    } else if (g_lwk_cng_verify_mode == LWK_CNG_VERIFY_INVALID) {
+        status = STATUS_UNSUCCESSFUL;
+    } else if (g_lwk_cng_verify_mode == LWK_CNG_VERIFY_CONFIGURED) {
+        status = g_lwk_cng_verify_status;
+    } else {
+        LOG_WARN("[CNG] BCryptVerifySignature: not supported"
+                 " (set LWK_CNG_ASSUME_VALID_SIGNATURE=1 to bypass)");
+        status = STATUS_NOT_SUPPORTED;
+    }
+    /* LWK_STUB_OVERRIDE=BCryptVerifySignature:<value> wins over the
+     * per-stub LWK_CNG_* knobs above. */
+    return lwk_stub_override_status("BCryptVerifySignature", status);
 }
 
 void lwk_cng_set_verify_mode(LWK_CNG_VERIFY_MODE mode, NTSTATUS configured_status) {

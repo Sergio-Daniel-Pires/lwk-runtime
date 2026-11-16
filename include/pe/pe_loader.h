@@ -19,6 +19,8 @@ typedef struct _PE_IMAGE {
     int fixed_base;
     int executable_alias;
     int executable;
+    int relocations_applied;
+    uint64_t relocation_delta;
 } PE_IMAGE;
 
 typedef enum {

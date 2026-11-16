@@ -104,27 +104,27 @@ disassembly/stack e 30% para registradores/backtrace):
 
 ::
 
-    ./tools/pwndbg-tmux.sh ./build/meu_programa
+    ./lwk-tools/pwndbg-tmux.sh ./build/meu_programa
 
 As panes mostram disassembly, registradores, stack e backtrace. Para iniciar
 um programa com argumentos, use a sintaxe do GDB:
 
 ::
 
-    ./tools/pwndbg-tmux.sh --args ./build/meu_programa argumento
+    ./lwk-tools/pwndbg-tmux.sh --args ./build/meu_programa argumento
 
 Para iniciar o programa automaticamente desde a primeira instrucao:
 
 ::
 
-    ./tools/pwndbg-tmux.sh --starti ./build/meu_programa
+    ./lwk-tools/pwndbg-tmux.sh --starti ./build/meu_programa
 
 Para parar automaticamente na entrada real do driver, depois que o wrapper
 preencher ``g_driver_entry``:
 
 ::
 
-    ./tools/pwndbg-tmux.sh --starti --driver-entry ./build/meu_programa
+    ./lwk-tools/pwndbg-tmux.sh --starti --driver-entry ./build/meu_programa
 
 O mesmo fluxo pode ser ativado manualmente dentro do GDB com o comando curto
 ``drentry``.

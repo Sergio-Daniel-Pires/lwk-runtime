@@ -5,9 +5,11 @@
 #include "pe/import_address_space.h"
 #include "pe/import_registry.h"
 #include "nt/guest_module_registry.h"
+#include "nt/stub_override.h"
 #include "driver/driver_runtime.h"
 #include "driver/dispatch.h"
 #include "driver/log.h"
+#include "trace/lwk_chunk.h"
 #include "runtime/memory_region.h"
 #include "runtime/host_stacks.h"
 #include "runtime/guest_resources.h"
@@ -443,6 +445,121 @@ static int load_target_profile(const PE_IMAGE* image) {
 }
 
 /* ------------------------------------------------------------------------- */
+/* Opt-in per-step cost attribution                                          */
+/* ------------------------------------------------------------------------- */
+
+/* LWK_PROFILE_STEPS=1 accumulates TSC cycles around the handler's per-step
+ * blocks and prints a single [STEP_PROFILE] summary at exit.  With the
+ * variable unset every instrumented site costs one static int test and no
+ * clock read.  `rktrace_emit.chunk` is a subset of `rktrace_emit`; all other
+ * buckets plus `handler_rest` partition `handler_total`. */
+typedef enum {
+    STEP_PROFILE_HANDLER_ENTRY = 0,
+    STEP_PROFILE_TRAP_AUDIT_INIT,
+    STEP_PROFILE_DISPATCH,
+    STEP_PROFILE_CLASSIFY,
+    STEP_PROFILE_TRAP_BOOKKEEPING,
+    STEP_PROFILE_RKTRACE_EMIT,
+    STEP_PROFILE_LOCAL_CHAIN,
+    STEP_PROFILE_GUEST_DB,
+    STEP_PROFILE_FIXED_RIP_DIAG,
+    STEP_PROFILE_SNAPSHOT_MUTATE,
+    STEP_PROFILE_LEAK_AUDIT,
+    STEP_PROFILE_AUDIT_SUITE,
+    STEP_PROFILE_STEP_BOOKKEEPING,
+    STEP_PROFILE_HANDLER_REST,
+    STEP_PROFILE_HANDLER_TOTAL,
+    STEP_PROFILE_RKTRACE_CHUNK_PART,
+    STEP_PROFILE_MATERIALIZE_PART,
+    STEP_PROFILE_ENTRY_AUX,
+    STEP_PROFILE_PROVENANCE,
+    STEP_PROFILE_COUNT
+} STEP_PROFILE_SLOT;
+
+static const char* const g_step_profile_names[STEP_PROFILE_COUNT] = {
+    "handler_entry", "trap_audit_init", "dispatch", "classify",
+    "trap_bookkeeping", "rktrace_emit", "local_chain", "guest_db",
+    "fixed_rip_diag", "snapshot_mutate", "leak_audit", "audit_suite",
+    "step_bookkeeping", "handler_rest", "handler_total",
+    "rktrace_emit.chunk", "leak_audit.materialize", "entry_aux",
+    "capture_provenance"
+};
+
+typedef struct _STEP_PROFILE_SCOPE {
+    uint64_t start;
+    uint64_t mark;
+} STEP_PROFILE_SCOPE;
+
+static int g_step_profile_enabled = 0;
+static uint64_t g_step_profile_cycles[STEP_PROFILE_COUNT];
+static uint64_t g_step_profile_calls[STEP_PROFILE_COUNT];
+static uint64_t g_step_profile_samples = 0;
+static uint64_t g_step_profile_steps = 0;
+
+static void step_profile_init(void) {
+    g_step_profile_enabled = getenv("LWK_PROFILE_STEPS") != NULL;
+}
+
+static inline uint64_t step_profile_rdtsc(void) {
+    uint32_t low = 0;
+    uint32_t high = 0;
+    __asm__ __volatile__("rdtsc" : "=a"(low), "=d"(high));
+    return ((uint64_t)high << 32) | low;
+}
+
+/* Runs on every trap_handler exit, including the early-return paths. */
+static void step_profile_scope_end(STEP_PROFILE_SCOPE* scope) {
+    if (!g_step_profile_enabled) return;
+    uint64_t now = step_profile_rdtsc();
+    g_step_profile_cycles[STEP_PROFILE_HANDLER_REST] += now - scope->mark;
+    g_step_profile_cycles[STEP_PROFILE_HANDLER_TOTAL] += now - scope->start;
+    ++g_step_profile_samples;
+}
+
+/* Charge the segment that just finished to `slot` and open a new segment. */
+#define STEP_PROFILE_MARK(slot)                                                \
+    do {                                                                       \
+        if (g_step_profile_enabled) {                                          \
+            uint64_t now_ = step_profile_rdtsc();                              \
+            g_step_profile_cycles[(slot)] += now_ - step_profile.mark;         \
+            ++g_step_profile_calls[(slot)];                                    \
+            step_profile.mark = now_;                                          \
+        }                                                                      \
+    } while (0)
+
+/* Independent (possibly nested) measurement of one statement sequence. */
+#define STEP_PROFILE_BEGIN() (g_step_profile_enabled ? step_profile_rdtsc() : 0)
+#define STEP_PROFILE_END(slot, begin)                                          \
+    do {                                                                       \
+        if (g_step_profile_enabled) {                                          \
+            g_step_profile_cycles[(slot)] += step_profile_rdtsc() - (begin);   \
+            ++g_step_profile_calls[(slot)];                                    \
+        }                                                                      \
+    } while (0)
+
+static void step_profile_report(void) {
+    if (!g_step_profile_enabled) return;
+    uint64_t samples = g_step_profile_samples;
+    uint64_t total = g_step_profile_cycles[STEP_PROFILE_HANDLER_TOTAL];
+    if (!samples || !total) return;
+    fprintf(stderr, "\n[STEP_PROFILE] samples=%" PRIu64 " handler_steps=%" PRIu64
+                    " handler_cycles=%" PRIu64 " handler_cycles_per_step=%.1f"
+                    " note=rdtsc_pairs_included\n",
+            samples, g_step_profile_steps, total,
+            (double)total / (double)samples);
+    for (int i = 0; i < STEP_PROFILE_COUNT; ++i) {
+        if (i == STEP_PROFILE_HANDLER_TOTAL) continue;
+        uint64_t cycles = g_step_profile_cycles[i];
+        fprintf(stderr, "[STEP_PROFILE] name=%-20s cycles=%" PRIu64
+                        " share=%6.2f%% calls=%" PRIu64
+                        " cycles_per_step=%.2f\n",
+                g_step_profile_names[i], cycles,
+                100.0 * (double)cycles / (double)total,
+                g_step_profile_calls[i], (double)cycles / (double)samples);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
 /* Register snapshots                                                        */
 /* ------------------------------------------------------------------------- */
 
@@ -733,6 +850,33 @@ static unsigned g_gate_count = 0;
 static uint64_t g_sequence = 0;
 static uint64_t g_p33_step = 0;
 static int g_trace_count_only = 0;
+static int g_env_watch_r15 = 0;
+static int g_env_signal_stack_trace = 0;
+static int g_env_stack_write_target_only = 0;
+static int g_env_trace_ignore_transparent = 0;
+static int g_env_leak_trace = 0;
+static int g_env_local_sink_trace = 0;
+static int g_env_route_trace = 0;
+static int g_env_force_reducer_inputs = 0;
+static int g_trap_audit_enabled = 0;
+static int g_hot_env_initialized = 0;
+
+static void cache_hot_env_flags(void) {
+    if (g_hot_env_initialized) return;
+    g_hot_env_initialized = 1;
+    g_env_watch_r15 = getenv("LWK_WATCH_R15") != NULL;
+    g_env_signal_stack_trace = getenv("LWK_SIGNAL_STACK_TRACE") != NULL;
+    g_env_stack_write_target_only =
+        getenv("LWK_STACK_WRITE_TARGET_ONLY") != NULL;
+    g_env_trace_ignore_transparent =
+        getenv("LWK_TRACE_IGNORE_TRANSPARENT") != NULL;
+    g_env_leak_trace = getenv("LWK_LEAK_TRACE") != NULL;
+    g_env_local_sink_trace = getenv("LWK_LOCAL_SINK_TRACE") != NULL;
+    g_env_route_trace = getenv("LWK_ROUTE_TRACE") != NULL;
+    g_env_force_reducer_inputs = getenv("LWK_FORCE_REDUCER_INPUTS") != NULL;
+    const char* audit = getenv("LWK_TRAP_AUDIT");
+    g_trap_audit_enabled = audit && *audit && strcmp(audit, "0") != 0;
+}
 static uint64_t g_trace_count_progress_every = 0;
 static uint64_t g_trace_count_progress_next = 0;
 static LWK_DEBUG_FLAGS_STATE g_debug_flags;
@@ -850,6 +994,9 @@ static int g_tf_slot_watch_done = 0;
  * The handler only reads guest state; it never mutates architectural state. */
 #define HWWRITE_SIGNAL (SIGRTMIN + 5)
 #define HWWRITE_MAX_LINES 4096
+/* LWK_HWWRITE_MAX overrides the log cap so a whole hot-slot write trace can be
+ * captured (the default stops the watch after 4096 lines). */
+static uint64_t g_hwwrite_max_lines = HWWRITE_MAX_LINES;
 static int g_hwwrite_fd = -1;
 static uintptr_t g_hwwrite_ea = 0;
 static uint64_t g_hwwrite_arm_step = 0;
@@ -857,6 +1004,10 @@ static int g_hwwrite_armed = 0;   /* 0 no, 1 armed, -1 pending arm */
 static int g_hwwrite_done = 0;
 static int g_hwwrite_dump_all = 0;
 static uint64_t g_hwwrite_hits = 0;
+/* How many hits the store decoder could attribute (vs. the memory-read
+ * fallback).  Tells "value never stored" apart from "decoder missed the
+ * store form" when the value filter logs nothing. */
+static uint64_t g_hwwrite_decoded = 0;
 static uint64_t g_hwwrite_logged = 0;
 static int g_hwwrite_filter_enable = 0;
 static uint64_t g_hwwrite_filter_value = 0;
@@ -1146,7 +1297,10 @@ static uint64_t guest_visible_rflags(const GPR_SNAPSHOT* current) {
 }
 
 static int db_oracle_enabled(void) {
-    return getenv("LWK_DB_ORACLE_TRACE") != NULL;
+    /* Read on every retired instruction; latch once. */
+    static int enabled = -1;
+    if (enabled < 0) enabled = getenv("LWK_DB_ORACLE_TRACE") != NULL;
+    return enabled;
 }
 
 static void db_oracle_log(const char* phase, int signal_number,
@@ -1526,8 +1680,13 @@ static int virtualize_pushfq(greg_t* raw, const GPR_SNAPSHOT* current) {
                 o[0], o[1]);
     }
     if (!raw || !current || !g_debug_flags_initialized) return 0;
-    const char* hide_tf = getenv("LWK_TRACE_HIDE_TF_PUSHFQ");
-    if (hide_tf && strcmp(hide_tf, "0") == 0) return 0;
+    /* Latched: this path runs on every single-step resume. */
+    static int hide_tf_disabled = -1;
+    if (hide_tf_disabled < 0) {
+        const char* hide_tf = getenv("LWK_TRACE_HIDE_TF_PUSHFQ");
+        hide_tf_disabled = hide_tf && strcmp(hide_tf, "0") == 0;
+    }
+    if (hide_tf_disabled) return 0;
     const uint8_t* op = (const uint8_t*)(uintptr_t)current->rip;
     unsigned width = 0;
     if (op[0] == 0x9C) width = 8;
@@ -1755,6 +1914,15 @@ static void rktrace_observe_frame14(const GPR_SNAPSHOT* regs) {
 }
 
 static void rktrace_emit_pre(const GPR_SNAPSHOT* regs) {
+    if (regs && g_image_base &&
+        regs->rip >= g_image_base && regs->rip < g_image_end) {
+        uint64_t prof_chunk = STEP_PROFILE_BEGIN();
+        uint8_t opcode[15];
+        memcpy(opcode, (const void*)(uintptr_t)regs->rip, sizeof(opcode));
+        lwk_chunk_observe(regs->rip, regs->rflags,
+                          (const uint64_t*)regs->gpr, opcode, g_image_base);
+        STEP_PROFILE_END(STEP_PROFILE_RKTRACE_CHUNK_PART, prof_chunk);
+    }
     if (g_trace_count_only || g_rktrace_fd < 0 || !regs ||
         regs->rip < g_image_base || regs->rip >= g_image_end)
         return;
@@ -1965,6 +2133,15 @@ static uint64_t g_trace_max_steps = 0;
 static uint64_t g_trace_event_count = 0;
 static volatile sig_atomic_t g_trace_events_stopped = 0;
 static int g_trace_raw = 0;
+/* LWK_RDTSC_PIN=<value>: rewrite EDX:EAX after every traced `0F 31` so the
+ * guest sees a fixed timestamp counter.  Off by default.  Kernel image loaders
+ * and packers use RDTSC as key entropy; pinning both runtimes to the same value
+ * keeps LWK traces reproducible and comparable with Kernemul's
+ * KERNEMUL_RDTSC_VALUE.  Only traced instructions are pinned: an RDTSC inside
+ * a TF-off ignore region still reads the host counter. */
+static int g_rdtsc_pin_enabled = 0;
+static uint64_t g_rdtsc_pin_value = 0;
+static uint64_t g_rdtsc_pin_hits = 0;
 
 static void trace_count_progress_maybe(uintptr_t rip) {
     uint64_t every = g_trace_count_progress_every;
@@ -2774,7 +2951,20 @@ typedef struct _REG_WRITE_DECODE {
     uint64_t source_value;
 } REG_WRITE_DECODE;
 
+/* Scope for the retired-instruction decode: set for the duration of the
+ * per-step audit block, NULL everywhere else. */
+static const uint8_t* g_step_instruction_bytes = NULL;
+static uintptr_t g_step_instruction_rip = 0;
+
 static void copy_instruction_bytes(uintptr_t rip, uint8_t out[BYTE_SNAPSHOT]) {
+    /* The per-step audit helpers all decode the same retired instruction.  The
+     * caller may publish that decode once for the duration of one step; the
+     * scope is explicit (see the retired-instruction audit block) and no code
+     * path inside it rewrites image bytes. */
+    if (g_step_instruction_bytes && rip == g_step_instruction_rip) {
+        memcpy(out, g_step_instruction_bytes, BYTE_SNAPSHOT);
+        return;
+    }
     if (!trace_rip_is_plausible(rip)) {
         fprintf(stderr, "[INVALID_TRACE_RIP] rip=0x%016" PRIXPTR
                         " prev_rip=0x%016" PRIXPTR
@@ -3065,8 +3255,13 @@ static void audit_single_step_memory_operand(const GPR_SNAPSHOT* regs) {
 }
 
 static int d49_rip_log_enabled(void) {
-    const char* value = getenv("LWK_D49_RIP_LOG");
-    return value && value[0] && strcmp(value, "0") != 0;
+    /* Consulted once per retired instruction; latch the env result. */
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* value = getenv("LWK_D49_RIP_LOG");
+        enabled = value && value[0] && strcmp(value, "0") != 0;
+    }
+    return enabled;
 }
 
 static uint64_t g_stack_write_sequence;
@@ -3926,10 +4121,12 @@ static void observe_entry_memory_access(const GPR_SNAPSHOT* regs) {
 }
 
 static int instruction_materializes_pointer(uintptr_t rip) {
+    uint64_t prof = STEP_PROFILE_BEGIN();
     uint8_t bytes[BYTE_SNAPSHOT];
     copy_instruction_bytes(rip, bytes);
     PREFIX_INFO prefix = parse_prefixes(bytes);
     uint8_t opcode = bytes[prefix.length];
+    STEP_PROFILE_END(STEP_PROFILE_MATERIALIZE_PART, prof);
     return opcode == 0x8D || opcode == 0x8A || opcode == 0x8B ||
            opcode == 0xFF || opcode == 0xE8;
 }
@@ -4514,10 +4711,12 @@ static void anchor_hwbp_handler(int signal_number, siginfo_t* info,
     uintptr_t rel_ea = (uintptr_t)(rsp_now + g_hwwrite_slot_offset);
     disable_anchor_exec_watchpoint();
     g_hwwrite_ea = rel_ea;
+    uint64_t value_before_watch = load_memory_value(rel_ea, 8);
     fprintf(stderr, "[HWWRITE_ANCHOR] at_rip=0x%016" PRIXPTR
                     " rsp=0x%016" PRIX64 " offset=0x%" PRIX64
-                    " ea=0x%016" PRIXPTR "\n",
-            (uintptr_t)raw[REG_RIP], rsp_now, g_hwwrite_slot_offset, rel_ea);
+                    " ea=0x%016" PRIXPTR " value_before_watch=0x%016" PRIX64 "\n",
+            (uintptr_t)raw[REG_RIP], rsp_now, g_hwwrite_slot_offset, rel_ea,
+            value_before_watch);
     g_hwwrite_armed = install_hwwrite_watchpoint(rel_ea) == 0 ? 1 : 0;
 }
 
@@ -4658,6 +4857,8 @@ static void exec_probe_handler(int sig, siginfo_t* info, void* ctx) {
                         " r8=0x%016" PRIX64 " r9=0x%016" PRIX64
                             " r11=0x%016" PRIX64 " r12=0x%016" PRIX64
                             " r13=0x%016" PRIX64 " r15=0x%016" PRIX64
+                            " r14=0x%016" PRIX64 " rsi=0x%016" PRIX64
+                            " rdi=0x%016" PRIX64
                             " rsp=0x%016" PRIX64 " eflags=0x%016" PRIX64
                             " step=%" PRIu64 " trace_active=%d"
                             " guest_flags=0x%016" PRIX64
@@ -4668,7 +4869,9 @@ static void exec_probe_handler(int sig, siginfo_t* info, void* ctx) {
                     (uint64_t)r[REG_RDX], (uint64_t)r[REG_R8],
                     (uint64_t)r[REG_R9], (uint64_t)r[REG_R11],
                     (uint64_t)r[REG_R12], (uint64_t)r[REG_R13],
-                    (uint64_t)r[REG_R15], (uint64_t)r[REG_RSP],
+                    (uint64_t)r[REG_R15], (uint64_t)r[REG_R14],
+                    (uint64_t)r[REG_RSI], (uint64_t)r[REG_RDI],
+                    (uint64_t)r[REG_RSP],
                     (uint64_t)r[REG_EFL], g_p33_step, (int)g_trace_active,
                     g_debug_flags_initialized
                         ? lwk_debug_flags_guest_visible(&g_debug_flags) : 0,
@@ -4691,6 +4894,31 @@ static void exec_probe_handler(int sig, siginfo_t* info, void* ctx) {
             if (end == c) break;
             uint64_t v = load_memory_value(srsp + (uintptr_t)off, 8);
             fprintf(stderr, " [rsp+0x%llX]=0x%016" PRIX64, off, v);
+            c = end;
+            while (*c == ',' || *c == ' ' || *c == '\t') ++c;
+        }
+        fprintf(stderr, "\n");
+    }
+
+    const char* ea_env = getenv("LWK_EXEC_PROBE_DUMP_EA");
+    if (ea_env && *ea_env && uc) {
+        /* Dump absolute guest EAs at a probe hit and classify the qword: a host
+         * address in an IAT slot is exactly the contract violation we track, so
+         * report both the raw value and its classification. */
+        extern bool runtime_host_to_guest(const void* host, uint64_t* guest_out);
+        fprintf(stderr, "[EXEC_PROBE_EA] rip=0x%016" PRIXPTR,
+                (uintptr_t)uc->uc_mcontext.gregs[REG_RIP]);
+        const char* c = ea_env;
+        while (*c) {
+            char* end = NULL;
+            uint64_t ea = strtoull(c, &end, 0);
+            if (end == c) break;
+            uint64_t v = load_memory_value((uintptr_t)ea, 8);
+            uint64_t g = 0;
+            int host_maps = runtime_host_to_guest((const void*)(uintptr_t)v, &g);
+            fprintf(stderr, " [0x%llX]=0x%016" PRIX64 "(%s)",
+                    (unsigned long long)ea, v,
+                    host_maps ? "HOST-maps-to-guest" : "not-a-known-host-backing");
             c = end;
             while (*c == ',' || *c == ' ' || *c == '\t') ++c;
         }
@@ -4754,6 +4982,24 @@ static void exec_probe_handler(int sig, siginfo_t* info, void* ctx) {
             spec = end;
             while (*spec == ';' || *spec == ' ' || *spec == '\t') ++spec;
         }
+    }
+
+    /* Focused counterfactual for the load at 0x2ADE37B: increment only the
+     * low byte at its effective source address before the instruction runs.
+     * This does not alter registers, flags, or control flow directly. */
+    const char* inc_load_byte_env = getenv("LWK_EXEC_PROBE_INC_LOAD_BYTE_RIP");
+    if (inc_load_byte_env && *inc_load_byte_env && uc &&
+        strtoull(inc_load_byte_env, NULL, 0) ==
+            g_exec_probe_entries[index].rip) {
+        greg_t* mr = uc->uc_mcontext.gregs;
+        uintptr_t ea = (uintptr_t)((uint64_t)mr[REG_RAX] +
+                                   (uint64_t)mr[REG_RDX] * 2 + 1);
+        volatile uint8_t* source = (volatile uint8_t*)ea;
+        uint8_t before = *source;
+        *source = (uint8_t)(before + 1);
+        fprintf(stderr, "[EXEC_PROBE_INC_LOAD_BYTE] rip=0x%016" PRIXPTR
+                        " ea=0x%016" PRIXPTR " before=0x%02X after=0x%02X\n",
+                (uintptr_t)mr[REG_RIP], ea, before, *source);
     }
 
     if (g_hwwrite_ea && g_hwwrite_armed != 1 && getenv("LWK_HWWRITE_ARM_AT_PROBE")) {
@@ -5195,6 +5441,119 @@ static void drain_hwwrite_ring(void) {
     meta->data_tail = head;
 }
 
+/* Store decoder for the HWWRITE value filter.
+ *
+ * The data breakpoint traps after the store, so reading memory at the watched
+ * address can return the previous value (or a half-updated one when the store
+ * is narrower than the read).  Decode the retired instruction and return the
+ * value it actually stored when its effective address is `ea`.
+ *
+ * Covered forms (enough for a hot stack slot): mov r/m,r (88/89),
+ * mov r/m,imm (C6/C7), push r64 / push imm, call rel32.  Returns 0 when the
+ * instruction cannot be attributed to `ea`, leaving the memory read as-is. */
+static int hwwrite_store_value(uintptr_t post_rip, const greg_t* raw,
+                               uintptr_t ea, uint64_t* out, int* out_width) {
+    const uint8_t* code = (const uint8_t*)post_rip;
+    if (!code || !out || !out_width) return 0;
+    for (int back = 1; back <= 15; ++back) {
+        const uint8_t* p = code - back;
+        int rex = 0;
+        while (*p == 0x66 || *p == 0x67 || *p == 0xF2 || *p == 0xF3 ||
+               *p == 0x2E || *p == 0x36 || *p == 0x3E || *p == 0x26 ||
+               *p == 0x64 || *p == 0x65 ||
+               (*p >= 0x40 && *p <= 0x4F)) {
+            if (*p >= 0x40 && *p <= 0x4F) rex = *p;
+            ++p;
+        }
+        const uint8_t op = *p++;
+        if (op >= 0x50 && op <= 0x57) {
+            if (p != code) continue;              /* no immediate/prefix tail */
+            if ((uintptr_t)raw[REG_RSP] != ea) continue;
+            int reg = (op - 0x50) | ((rex & 1) ? 8 : 0);
+            *out = (uint64_t)raw[g_ucontext_regs[reg]];
+            *out_width = 8;
+            return 1;
+        }
+        if (op == 0xE8) {
+            if (p + 4 != code) continue;
+            if ((uintptr_t)raw[REG_RSP] != ea) continue;
+            *out = (uint64_t)post_rip;            /* pushed return address */
+            *out_width = 8;
+            return 1;
+        }
+        if (op == 0x6A || op == 0x68) {
+            const int imm_len = (op == 0x6A) ? 1 : 4;
+            if (p + imm_len != code) continue;
+            if ((uintptr_t)raw[REG_RSP] != ea) continue;
+            *out = (op == 0x6A)
+                ? (uint64_t)(int64_t)(int8_t)p[0]
+                : (uint64_t)(int64_t)(int32_t)((uint32_t)p[0] |
+                                               ((uint32_t)p[1] << 8) |
+                                               ((uint32_t)p[2] << 16) |
+                                               ((uint32_t)p[3] << 24));
+            *out_width = 8;
+            return 1;
+        }
+        if (op != 0x88 && op != 0x89 && op != 0xC6 && op != 0xC7) continue;
+        const uint8_t modrm = *p++;
+        const int mod = modrm >> 6;
+        const int rm = modrm & 7;
+        if (mod == 3) continue;
+        int base_reg = rm;
+        int index_reg = -1;
+        int scale = 1;
+        int32_t disp = 0;
+        int rip_relative = 0;
+        if (rm == 4) {
+            const uint8_t sib = *p++;
+            base_reg = sib & 7;
+            index_reg = ((sib >> 3) & 7) | ((rex & 2) ? 8 : 0);
+            scale = 1 << (sib >> 6);
+            if (base_reg == 5 && mod == 0) {
+                base_reg = -1;                     /* disp32 only */
+            }
+        } else if (rm == 5 && mod == 0) {
+            rip_relative = 1;
+        }
+        if (mod == 1) {
+            disp = (int8_t)*p++;
+        } else if (mod == 2 || (rip_relative && mod == 0)) {
+            int32_t d = 0;
+            memcpy(&d, p, sizeof(d));
+            p += 4;
+            disp = d;
+        }
+        const size_t imm_len = (op == 0xC6) ? 1u : (op == 0xC7) ? 4u : 0u;
+        if (p + imm_len != code) continue;
+        uint64_t addr;
+        if (rip_relative) {
+            addr = (uint64_t)(uintptr_t)(p + imm_len) + (int64_t)disp;
+        } else {
+            const uint64_t base_val =
+                (base_reg >= 0) ? (uint64_t)raw[g_ucontext_regs[base_reg]] : 0;
+            const uint64_t idx_val =
+                (index_reg >= 0) ? (uint64_t)raw[g_ucontext_regs[index_reg]] : 0;
+            addr = base_val + idx_val * (uint64_t)scale + (int64_t)disp;
+        }
+        if ((uintptr_t)addr != ea) continue;
+        if (op == 0x88 || op == 0x89) {
+            const int reg = ((modrm >> 3) & 7) | ((rex & 4) ? 8 : 0);
+            *out = (uint64_t)raw[g_ucontext_regs[reg]];
+            *out_width = (op == 0x88) ? 1 : ((rex & 8) ? 8 : 4);
+        } else {
+            *out = (op == 0xC6)
+                ? (uint64_t)p[0]
+                : (uint64_t)(uint32_t)((uint32_t)p[0] |
+                                       ((uint32_t)p[1] << 8) |
+                                       ((uint32_t)p[2] << 16) |
+                                       ((uint32_t)p[3] << 24));
+            *out_width = (op == 0xC6) ? 1 : ((rex & 8) ? 8 : 4);
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static void hwwrite_hwbp_handler(int signal_number, siginfo_t* info,
                                  void* context_ptr) {
     (void)signal_number;
@@ -5210,6 +5569,21 @@ static void hwwrite_hwbp_handler(int signal_number, siginfo_t* info,
     ucontext_t* ctx = (ucontext_t*)context_ptr;
     greg_t* raw = ctx->uc_mcontext.gregs;
     uint64_t value = load_memory_value(g_hwwrite_ea, 8);
+    int store_width = 8;
+    {
+        /* Prefer the value the instruction actually stored: the memory read
+         * above can return the previous value (or a partial one for narrow
+         * stores), which made the value filter miss the write it was looking
+         * for. */
+        uint64_t stored = 0;
+        int stored_width = 0;
+        if (hwwrite_store_value((uintptr_t)raw[REG_RIP], raw, g_hwwrite_ea,
+                                &stored, &stored_width)) {
+            value = stored;
+            store_width = stored_width;
+            ++g_hwwrite_decoded;
+        }
+    }
     ++g_hwwrite_hits;
     /* Optional value filter: on a hot slot, log only the write whose stored
      * value matches, so the one-shot/DUMP_ALL cap is not consumed by churn. */
@@ -5245,12 +5619,13 @@ static void hwwrite_hwbp_handler(int signal_number, siginfo_t* info,
         ssize_t unused = write(STDERR_FILENO, line, (size_t)n);
         (void)unused;
     }
-    if (!g_hwwrite_dump_all || g_hwwrite_logged >= HWWRITE_MAX_LINES) {
+    if (!g_hwwrite_dump_all || g_hwwrite_logged >= g_hwwrite_max_lines) {
         g_hwwrite_done = 1;
         (void)ioctl(g_hwwrite_fd, PERF_EVENT_IOC_DISABLE, 0);
         disable_hwwrite_watchpoint();
         fprintf(stderr, "[HWWRITE_DONE] hits=%" PRIu64 " logged=%" PRIu64
-                        " final=1\n", g_hwwrite_hits, g_hwwrite_logged);
+                        " decoded=%" PRIu64 " final=1\n",
+                        g_hwwrite_hits, g_hwwrite_logged, g_hwwrite_decoded);
     }
 }
 
@@ -5664,6 +6039,10 @@ static int install_breakpoint(BREAKPOINT* bp, uintptr_t address) {
     bp->original = *(volatile uint8_t*)address;
     *(volatile uint8_t*)address = 0xCC;
     __builtin___clear_cache((char*)address, (char*)address + 1);
+    fprintf(stderr, "[SW_BP] install addr=0x%016" PRIXPTR
+                    " orig=0x%02x caller=0x%016" PRIXPTR "\n",
+            (uintptr_t)address, bp->original,
+            (uintptr_t)__builtin_return_address(0));
     bp->installed = 1;
     return 0;
 }
@@ -5738,7 +6117,9 @@ static uint64_t pop_probe_read(uint64_t guest_ea) {
 }
 
 static void pop_probe(const char* phase, greg_t* raw, uintptr_t prev_rip) {
-    if (!raw || !g_image_base || !getenv("LWK_POP_PROBE")) return;
+    static int enabled = -1;
+    if (enabled < 0) enabled = getenv("LWK_POP_PROBE") != NULL;
+    if (!raw || !g_image_base || !enabled) return;
     const uintptr_t pop_rip = g_image_base + (uintptr_t)UINT64_C(0x315A7CD);
     const uintptr_t next_rip = g_image_base + (uintptr_t)UINT64_C(0x315A7CE);
     uintptr_t rip = (uintptr_t)raw[REG_RIP];
@@ -5932,7 +6313,9 @@ static void apply_cookie_jcc_mutation(greg_t* raw, uintptr_t rip) {
 }
 
 static void trace_local_rcx_chain(const GPR_SNAPSHOT* current) {
-    if (!getenv("LWK_LOCAL_CHAIN_TRACE") || !current) return;
+    static int enabled = -1;
+    if (enabled < 0) enabled = getenv("LWK_LOCAL_CHAIN_TRACE") != NULL;
+    if (!enabled || !current) return;
     uintptr_t off = current->rip - g_image_base;
     if (off == UINT64_C(0x25BCD09)) {
         fprintf(stderr, "[LOCAL_CHAIN] rip=0x%016" PRIXPTR
@@ -6571,15 +6954,26 @@ static int exercise_guest_pool_memory(void) {
 static void record_guest_register_escapes(const greg_t* regs) {
     const LwkGuestPointerEvent* events = NULL;
     size_t count = lwk_address_space_pointer_events(&events);
+    if (!count) return;
+    const LwkGuestPointerLifecycle* lifecycles = NULL;
+    if (lwk_address_space_pointer_lifecycles(&lifecycles) != count)
+        lifecycles = NULL;
+    /* Read the 16 registers once instead of once per (event, register) pair. */
+    uint64_t values[16];
+    for (unsigned r = 0; r < 16; ++r)
+        values[r] = (uint64_t)regs[g_ucontext_regs[r]];
+    uint64_t rip = (uint64_t)regs[REG_RIP];
     for (size_t i = 0; i < count; ++i) {
         if (!events[i].active) continue;
+        /* record_escape() only acts on a PRODUCED lifecycle, so an event that
+         * already escaped or was consumed cannot change here. */
+        if (lifecycles && lifecycles[i].state != LWK_POINTER_PRODUCED) continue;
         for (unsigned r = 0; r < 16; ++r) {
-            uint64_t value = (uint64_t)regs[g_ucontext_regs[r]];
+            uint64_t value = values[r];
             if (value < events[i].guest_address ||
                 value - events[i].guest_address >= events[i].size)
                 continue;
-            (void)lwk_address_space_record_escape(
-                value, (uint64_t)regs[REG_RIP], g_reg_names[r]);
+            (void)lwk_address_space_record_escape(value, rip, g_reg_names[r]);
         }
     }
 }
@@ -6599,6 +6993,13 @@ static sigjmp_buf g_crash_jump;
 static CRASH_RESULT g_crash = {0};
 static LWK_HOST_SIGNAL_STACK g_host_signal_stack;
 static volatile sig_atomic_t g_segv_handler_active = 0;
+/* Guest faults classified by kind: a #PF (SEGV_MAPERR) on a canonical
+ * kernel-half address is an access the model must answer (no PTE can exist
+ * above TASK_SIZE_MAX in a user process); si_code == SI_KERNEL marks a
+ * non-canonical #GP, i.e. a genuine guest bug.  See
+ * docs/guest_va_host_va_design.md. */
+static uint64_t g_kernel_va_faults = 0;
+static uint64_t g_noncanonical_faults = 0;
 
 typedef struct _STACK_WRITE_EVENT {
     uintptr_t rip;
@@ -6688,8 +7089,12 @@ static int guest_db_return_enabled(void) {
 }
 
 static int db_causal_diagnostics_enabled(void) {
-    const char* value = getenv("LWK_DB_CAUSAL_DIAGNOSTICS");
-    return value && strcmp(value, "0") != 0;
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* value = getenv("LWK_DB_CAUSAL_DIAGNOSTICS");
+        enabled = value && strcmp(value, "0") != 0;
+    }
+    return enabled;
 }
 
 static int db_loop_rip(uintptr_t rip) {
@@ -7888,6 +8293,12 @@ static void deep_search_setup(void) {
 static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) {
     (void)signal_number;
     if (!context_ptr) return;
+    STEP_PROFILE_SCOPE step_profile
+        __attribute__((cleanup(step_profile_scope_end))) = {0, 0};
+    if (g_step_profile_enabled) {
+        step_profile.start = step_profile.mark = step_profile_rdtsc();
+        ++g_step_profile_steps;
+    }
 
     ucontext_t* ctx = (ucontext_t*)context_ptr;
     greg_t* raw = ctx->uc_mcontext.gregs;
@@ -7917,7 +8328,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         g_hwwrite_armed =
             install_hwwrite_watchpoint(g_hwwrite_ea) == 0 ? 1 : 0;
     }
-    if (getenv("LWK_WATCH_R15")) {
+    if (g_env_watch_r15) {
         static int r15_init;
         static uint64_t r15_prev;
         uint64_t r15_now = (uint64_t)raw[REG_R15];
@@ -7967,6 +8378,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                 (uintptr_t)raw[REG_RIP], (uint64_t)raw[REG_EFL]);
     }
     pop_probe("DB_ENTRY", raw, g_prev_rip);
+    STEP_PROFILE_MARK(STEP_PROFILE_HANDLER_ENTRY);
     if (trap_code == TRAP_TRACE &&
         g_trace_ignore_async.rearm_pending) {
         trace_ignore_debug_snapshot(IGNDBG_TRAP_RAW, signal_number, info, raw,
@@ -7991,7 +8403,8 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         }
     }
     TRAP_AUDIT audit __attribute__((cleanup(trap_audit_cleanup))) = {0};
-    if (!g_trace_count_only && trap_code == TRAP_TRACE && g_trace_active &&
+    if (g_trap_audit_enabled && !g_trace_count_only &&
+        trap_code == TRAP_TRACE && g_trace_active &&
         !g_guest_tf_before_instruction &&
         (uintptr_t)raw[REG_RIP] >= g_image_base &&
         (uintptr_t)raw[REG_RIP] < g_image_end) {
@@ -8016,6 +8429,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
             audit.enabled = 0;
         }
     }
+    STEP_PROFILE_MARK(STEP_PROFILE_TRAP_AUDIT_INIT);
 
     uintptr_t signal_rsp = 0;
     __asm__ volatile("mov %%rsp, %0" : "=r"(signal_rsp));
@@ -8027,7 +8441,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                 signal_rsp);
         abort();
     }
-    if (getenv("LWK_SIGNAL_STACK_TRACE")) {
+    if (g_env_signal_stack_trace) {
         fprintf(stderr, "[SIGNAL_STACK] signal=%d code=%d signal_rsp=0x%016"
                         PRIXPTR " interrupted_rsp=0x%016" PRIXPTR
                         " alt_base=0x%016" PRIXPTR " alt_end=0x%016" PRIXPTR
@@ -8066,7 +8480,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
             event.access_kind = 2; /* RMW or instruction not decoded as a store */
         }
         memcpy(&event.new_value, (const void*)event.ea, sizeof(event.new_value));
-        int target_only = getenv("LWK_STACK_WRITE_TARGET_ONLY") != NULL;
+        int target_only = g_env_stack_write_target_only;
         uintptr_t target_ea = g_tracked_cell_ea ? g_tracked_cell_ea : g_critical_ea;
         int overlaps_target = event.ea < target_ea + sizeof(uint64_t) &&
                               event.ea + event.width > target_ea;
@@ -8105,6 +8519,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
     }
 
     record_guest_register_escapes(raw);
+    STEP_PROFILE_MARK(STEP_PROFILE_ENTRY_AUX);
     uintptr_t rip = (uintptr_t)raw[REG_RIP];
     /* On this kernel, user-mode int3 (0xCC) delivers SIGTRAP with
      * si_code == SI_KERNEL (128) instead of TRAP_BRKPT (1).  Accept both. */
@@ -8261,12 +8676,34 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                       g_guest_tf_before_instruction, 0, 0);
         return;
     }
+    STEP_PROFILE_MARK(STEP_PROFILE_DISPATCH);
 
     GPR_SNAPSHOT current;
     snapshot_regs(raw, &current);
+    /* LWK_RDTSC_PIN: the instruction that just retired is g_prev_rip.  When it
+     * was `0F 31` (rdtsc), replace the EDX:EAX result before the guest resumes,
+     * so every traced read returns the same counter value. */
+    if (g_rdtsc_pin_enabled && g_prev_rip &&
+        g_prev_rip >= g_image_base &&
+        g_prev_rip + 2 <= g_image_end) {
+        const uint8_t* retired = (const uint8_t*)g_prev_rip;
+        if (retired[0] == 0x0F && retired[1] == 0x31) {
+            const uint64_t pin = g_rdtsc_pin_value;
+            raw[REG_RAX] = (greg_t)(uint32_t)pin;
+            raw[REG_RDX] = (greg_t)(uint32_t)(pin >> 32);
+            current.gpr[REG_RAX] = (uint64_t)(uint32_t)pin;
+            current.gpr[REG_RDX] = (uint64_t)(uint32_t)(pin >> 32);
+            ++g_rdtsc_pin_hits;
+            if (g_rdtsc_pin_hits <= 8)
+                fprintf(stderr, "[RDTSC_PIN] at_rip=0x%016" PRIXPTR
+                                " value=0x%016" PRIX64 " hit=%llu\n",
+                        g_prev_rip, pin,
+                        (unsigned long long)g_rdtsc_pin_hits);
+        }
+    }
     db_loop_log(&current);
     if (g_trace_ignore_async.state == TRACE_IGNORE_IN_REGION &&
-        getenv("LWK_TRACE_IGNORE_TRANSPARENT") == NULL) {
+        !g_env_trace_ignore_transparent) {
         /* A guest-owned #DB is virtualized while the HWBP owns this epoch. */
         ++g_trace_ignore_in_region_trap_trace;
         ++g_trace_ignore_in_region_guest_db;
@@ -8297,6 +8734,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         g_guest_tf_before_valid = 1;
         return;
     }
+    STEP_PROFILE_MARK(STEP_PROFILE_CLASSIFY);
     int tracer_trap = 0;
     int guest_trap = 0;
     uint64_t guest_dr6 = lwk_debug_flags_note_trap(
@@ -8377,7 +8815,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
             g_trace_ignore_fd = exit_fd;
             g_trace_ignore_active_pair = ignore_pair_index;
             g_trace_ignore_debug_capture =
-                getenv("LWK_TRACE_IGNORE_TRANSPARENT") == NULL;
+                !g_env_trace_ignore_transparent;
             trace_ignore_debug_snapshot(IGNDBG_ENTRY_PRE, signal_number, info,
                                          raw, guest_tf_before, tracer_trap,
                                          guest_trap);
@@ -8392,7 +8830,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
             ++g_trace_ignore_region.enter_count;
             g_trace_ignore_async.trace_active_before = g_trace_active;
             g_trace_active = 0;
-            if (getenv("LWK_TRACE_IGNORE_TRANSPARENT") == NULL) {
+            if (!g_env_trace_ignore_transparent) {
                 raw[REG_EFL] &= ~((greg_t)LWK_X86_EFLAGS_TF);
                 lwk_debug_flags_set_tracer(&g_debug_flags, 0);
                 trace_ignore_debug_snapshot(IGNDBG_ENTRY_POST, signal_number, info,
@@ -8437,7 +8875,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                             " rip=0x%016" PRIXPTR
                             " tracer_owned=%d guest_owned=%d logical_dr6=0x%016" PRIX64 "\n",
                     g_guest_db_count, current.rip, tracer_trap, guest_trap, guest_dr6);
-        if (getenv("LWK_LEAK_TRACE") && g_image_base &&
+        if (g_env_leak_trace && g_image_base &&
             current.rip >= g_image_base + UINT64_C(0x31B0000) &&
             current.rip <= g_image_base + UINT64_C(0x31B0AA3)) {
             fprintf(stderr,
@@ -8493,9 +8931,12 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                     (uint32_t)current.gpr[1], (uint32_t)current.gpr[2]);
         }
     }
+    STEP_PROFILE_MARK(STEP_PROFILE_TRAP_BOOKKEEPING);
     if (!allow_exit_now) rktrace_emit_pre(&current);
+    STEP_PROFILE_MARK(STEP_PROFILE_RKTRACE_EMIT);
     trace_local_rcx_chain(&current);    trace_ignore_debug_snapshot(IGNDBG_TRAP_BEFORE_EMIT, signal_number, info,
                                  raw, guest_tf_before, tracer_trap, guest_trap);
+    STEP_PROFILE_MARK(STEP_PROFILE_LOCAL_CHAIN);
     GUEST_DB_RESULT guest_db_result = GUEST_DB_NOT_APPLICABLE;
     int model_gap_consumed = 0;
     if (guest_trap) {
@@ -8554,6 +8995,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         audit.expected_stack_write = 1;
         return;
     }
+    STEP_PROFILE_MARK(STEP_PROFILE_GUEST_DB);
     if (current.rip >= g_image_base + UINT64_C(0x2D51F90) &&
         current.rip <= g_image_base + UINT64_C(0x2D51FC0)) {
         fprintf(stderr, "[P0_WINDOW] rip=0x%016" PRIXPTR
@@ -8582,7 +9024,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                 load_memory_value(rsp + 0x70, 8),
                 load_memory_value(rsp + 0x78, 8));
     }
-    if (getenv("LWK_LOCAL_SINK_TRACE") &&
+    if (g_env_local_sink_trace &&
         current.rip == g_image_base + UINT64_C(0x25BC0C0)) {
         uintptr_t rsp = (uintptr_t)current.gpr[4];
         ++g_local_sink_c0_occurrences;
@@ -8620,8 +9062,9 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                 current.gpr[10], current.gpr[11], current.gpr[12], current.gpr[13],
                 current.gpr[14], current.gpr[15], current.rflags);
     }
+    STEP_PROFILE_MARK(STEP_PROFILE_FIXED_RIP_DIAG);
     snapshot_regs(raw, &current);
-    if (getenv("LWK_ROUTE_TRACE") &&
+    if (g_env_route_trace &&
         current.rip >= g_image_base + UINT64_C(0x2E7D5F9) &&
         current.rip <= g_image_base + UINT64_C(0x2E7D64D) &&
         current.gpr[15] != g_prev_regs.gpr[15]) {
@@ -8635,7 +9078,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                 (unsigned)((current.gpr[15] >> 54) & 1u),
                 (unsigned)((g_prev_regs.gpr[15] >> 54) & 1u));
     }
-    if (getenv("LWK_ROUTE_TRACE") &&
+    if (g_env_route_trace &&
         current.rip == TARGET_VA(route_r15_bt_rva)) {
         fprintf(stderr,
                 "[ROUTE_R15_BT] step=%" PRIu64
@@ -8655,7 +9098,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
     apply_bcd_source_mutation(raw, current.rip);
     apply_cookie_jcc_mutation(raw, current.rip);
     force_one_predicate(raw, current.rip);
-    if (getenv("LWK_FORCE_REDUCER_INPUTS") &&
+    if (g_env_force_reducer_inputs &&
         current.rip == g_image_base + UINT64_C(0x2F606DF)) {
         raw[REG_RDI] = (raw[REG_RDI] & ~((greg_t)0xFF)) | 1;
         fprintf(stderr, "[REDUCER_INPUT_INTERVENTION] dil=1\n");
@@ -8671,6 +9114,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
     snapshot_regs(raw, &current);
     intervene_state_bit62(&current);
     intervene_reducer_inputs(&current);
+    STEP_PROFILE_MARK(STEP_PROFILE_SNAPSHOT_MUTATE);
     if (current.rip == g_image_base + UINT64_C(0x2F606B2)) {
         uint8_t slots[4] = {0};
         slots[0] = *(const uint8_t*)(current.gpr[4] + 0x08);
@@ -8743,8 +9187,10 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
             }
         }
     }
+    STEP_PROFILE_MARK(STEP_PROFILE_FIXED_RIP_DIAG);
     capture_kuser_step(&current);
     observe_entry_pointer_provenance(&current);
+    STEP_PROFILE_MARK(STEP_PROFILE_PROVENANCE);
     if (g_host_image_base && current.rip >= g_host_image_base &&
         current.rip < g_host_image_base + (g_image_end - g_image_base))
         ++g_executed_host_image_rips;
@@ -8754,34 +9200,38 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         uintptr_t host_end = g_host_image_base + (g_image_end - g_image_base);
         for (unsigned r = 0; r < 16; ++r) {
             uintptr_t value = (uintptr_t)current.gpr[r];
-            if (value >= g_host_image_base && value < host_end &&
-                g_prev_rip && value != (uintptr_t)g_prev_regs.gpr[r] &&
-                instruction_materializes_pointer(g_prev_rip) &&
-                !lwk_address_space_lookup_guest((uint64_t)value)) {
-                ++g_host_image_pointer_leaks;
-                if (g_host_image_pointer_leak_log_count < 16) {
-                    fprintf(stderr, "[HOST_IMAGE_POINTER] rip=0x%016" PRIXPTR
-                                    " reg=%s value=0x%016" PRIXPTR "\n",
-                            current.rip, g_reg_names[r], value);
-                    ++g_host_image_pointer_leak_log_count;
-                }
-            }
-            const LwkGuestRegion* host_region =
-                lwk_address_space_lookup_host((const void*)value);
-            const LwkGuestRegion* guest_region =
-                lwk_address_space_lookup_guest((uint64_t)value);
-            /* Hybrid image mappings may have identical guest/host numerics. */
+            /* Region lookups are pure and only consumed by the two leak
+             * checks below, so they run only for a register the previous
+             * instruction actually rewrote into a pointer-sized value.  The
+             * region table is large (hundreds of entries late in the run), so
+             * scanning it for all 16 registers dominates the per-step cost. */
             if (g_prev_rip && value != (uintptr_t)g_prev_regs.gpr[r] &&
-                instruction_materializes_pointer(g_prev_rip) && host_region &&
-                !guest_region) {
-                ++g_host_backing_leaks_total;
-                if (g_host_backing_leak_log_count < 16) {
-                    fprintf(stderr, "[HOST_BACKING_POINTER] rip=0x%016" PRIXPTR
-                                    " reg=%s value=0x%016" PRIXPTR
-                                    " guest_base=0x%016" PRIX64 " class=%d\n",
-                            current.rip, g_reg_names[r], value,
-                            host_region->guest_base, host_region->region_class);
-                    ++g_host_backing_leak_log_count;
+                instruction_materializes_pointer(g_prev_rip)) {
+                const LwkGuestRegion* host_region =
+                    lwk_address_space_lookup_host((const void*)value);
+                const LwkGuestRegion* guest_region =
+                    lwk_address_space_lookup_guest((uint64_t)value);
+                if (value >= g_host_image_base && value < host_end &&
+                    !guest_region) {
+                    ++g_host_image_pointer_leaks;
+                    if (g_host_image_pointer_leak_log_count < 16) {
+                        fprintf(stderr, "[HOST_IMAGE_POINTER] rip=0x%016" PRIXPTR
+                                        " reg=%s value=0x%016" PRIXPTR "\n",
+                                current.rip, g_reg_names[r], value);
+                        ++g_host_image_pointer_leak_log_count;
+                    }
+                }
+                /* Hybrid image mappings may have identical guest/host numerics. */
+                if (host_region && !guest_region) {
+                    ++g_host_backing_leaks_total;
+                    if (g_host_backing_leak_log_count < 16) {
+                        fprintf(stderr, "[HOST_BACKING_POINTER] rip=0x%016" PRIXPTR
+                                        " reg=%s value=0x%016" PRIXPTR
+                                        " guest_base=0x%016" PRIX64 " class=%d\n",
+                                current.rip, g_reg_names[r], value,
+                                host_region->guest_base, host_region->region_class);
+                        ++g_host_backing_leak_log_count;
+                    }
                 }
             }
             if (g_driver_object_host && value >= g_driver_object_host &&
@@ -8795,6 +9245,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                 ++g_host_buffer_pointer_leaks;
         }
     }
+    STEP_PROFILE_MARK(STEP_PROFILE_LEAK_AUDIT);
 
     uintptr_t rax_window_start = g_image_base + (uintptr_t)0x304BE00;
     uintptr_t rax_window_end = g_image_base + (uintptr_t)0x304BF20;
@@ -8832,6 +9283,12 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
     }
 
     if (!g_trace_raw && g_prev_rip) {
+        /* Decode the retired instruction once; every audit below inspects the
+         * same bytes and none of them rewrites the image. */
+        uint8_t retired_bytes[BYTE_SNAPSHOT];
+        copy_instruction_bytes(g_prev_rip, retired_bytes);
+        g_step_instruction_rip = g_prev_rip;
+        g_step_instruction_bytes = retired_bytes;
         audit_single_step_memory_operand(&g_prev_regs);
         record_gs_access(&g_prev_regs);
         record_gs_derived_access(&g_prev_regs, &current);
@@ -8841,6 +9298,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         record_zf_writer(g_prev_rip, &g_prev_regs, &current);
         record_register_changes(g_prev_rip, &g_prev_regs, &current);
         record_control_transfer(g_prev_rip, current.rip, &g_prev_regs);
+        g_step_instruction_bytes = NULL;
     }
     if (!g_trace_raw &&
         g_prev_rip == g_image_base + UINT64_C(0x2D57031) &&
@@ -8899,6 +9357,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
             fprintf(stderr, "DR0 watchpoint unavailable: %s\n", strerror(errno));
         }
     }
+    STEP_PROFILE_MARK(STEP_PROFILE_AUDIT_SUITE);
 
     if (!trace_rip_is_plausible(current.rip)) {
         uint8_t branch_bytes[BYTE_SNAPSHOT] = {0};
@@ -8988,6 +9447,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
     deep_search_after_resume(raw);
     trace_ignore_debug_snapshot(IGNDBG_TRAP_RESUME, signal_number, info, raw,
                                  guest_tf_before, tracer_trap, guest_trap);
+    STEP_PROFILE_MARK(STEP_PROFILE_STEP_BOOKKEEPING);
 }
 
 static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) {
@@ -9024,6 +9484,28 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                 (int)g_segv_handler_active, (int)g_trace_active,
                 (int)g_single_step_disabled);
         uintptr_t fault_rip = (uintptr_t)regs[REG_RIP];
+        if (info) {
+            uintptr_t fault_ea = (uintptr_t)info->si_addr;
+            int kernel_half = (fault_ea >> 47) == (uintptr_t)0x1FFFF;
+            if (info->si_code == SEGV_MAPERR && kernel_half) {
+                ++g_kernel_va_faults;
+                if (g_kernel_va_faults <= 16)
+                    fprintf(stderr,
+                            "[KERNEL_VA_FAULT] #%llu si_addr=0x%016" PRIXPTR
+                            " rip=0x%016" PRIXPTR " prev_rip=0x%016" PRIXPTR
+                            " step=%" PRIu64 "\n",
+                            (unsigned long long)g_kernel_va_faults, fault_ea,
+                            fault_rip, g_prev_rip, g_p33_step);
+            } else if (info->si_code == SI_KERNEL) {
+                ++g_noncanonical_faults;
+                if (g_noncanonical_faults <= 16)
+                    fprintf(stderr,
+                            "[NONCANONICAL_FAULT] #%llu rip=0x%016" PRIXPTR
+                            " prev_rip=0x%016" PRIXPTR " step=%" PRIu64 "\n",
+                            (unsigned long long)g_noncanonical_faults,
+                            fault_rip, g_prev_rip, g_p33_step);
+            }
+        }
         if (getenv("LWK_FAULT_TRACE")) {
             const LwkGuestRegion* fault_host_region =
                 lwk_address_space_lookup_host((const void*)fault_rip);
@@ -9712,7 +10194,12 @@ static void intervene_gap_load(const GPR_SNAPSHOT* regs) {
 }
 
 static void intervene_state_bit62(const GPR_SNAPSHOT* regs) {
-    const char* forced = getenv("LWK_FORCE_STATE_BIT62");
+    static const char* forced = NULL;
+    static int latched = 0;
+    if (!latched) {
+        forced = getenv("LWK_FORCE_STATE_BIT62");
+        latched = 1;
+    }
     if (!regs || !forced || !*forced ||
         g_prev_rip != g_image_base + UINT64_C(0x2D782C6)) return;
     unsigned bit = (unsigned)strtoul(forced, NULL, 0);
@@ -9729,7 +10216,7 @@ static void intervene_state_bit62(const GPR_SNAPSHOT* regs) {
 }
 
 static void intervene_reducer_inputs(const GPR_SNAPSHOT* regs) {
-    if (!regs || !getenv("LWK_FORCE_REDUCER_INPUTS") ||
+    if (!regs || !g_env_force_reducer_inputs ||
         regs->rip != g_image_base + UINT64_C(0x2F606B2)) return;
     *(uint8_t*)(regs->gpr[4] + 0x08) = 1;
     *(uint8_t*)(regs->gpr[4] + 0x28) = 1;
@@ -10711,6 +11198,8 @@ static void print_report(NTSTATUS status, int crashed) {
                     "steps_captured=%" PRIu64 "\n",
             crashed, (int)g_trace_active, (int)g_trace_done, (int)g_trace_lost,
             g_p33_step);
+    fprintf(stderr, "faults: kernel_va=%" PRIu64 " noncanonical=%" PRIu64 "\n",
+            g_kernel_va_faults, g_noncanonical_faults);
     fprintf(stderr, "events: writes=%" PRIu64 " reg_changes=%" PRIu64
                      " branches=%" PRIu64 " zf_writes=%" PRIu64
                      " cmov_gates=%u\n",
@@ -11032,6 +11521,10 @@ static int print_continuation_contract(void) {
 }
 
 int main(void) {
+    cache_hot_env_flags();
+    step_profile_init();
+    fprintf(stderr, "[TRAP_AUDIT] enabled=%d (set LWK_TRAP_AUDIT=1 to restore)\n",
+            g_trap_audit_enabled);
     int exit_code = 1;
     int crashed = 0;
     NTSTATUS status = STATUS_ACCESS_VIOLATION;
@@ -11064,6 +11557,9 @@ int main(void) {
         const char* st_env = getenv("LWK_HWWRITE_STEP");
         const char* dump_env = getenv("LWK_HWWRITE_DUMP_ALL");
         const char* val_env = getenv("LWK_HWWRITE_VALUE");
+        const char* max_env = getenv("LWK_HWWRITE_MAX");
+        if (max_env && *max_env)
+            g_hwwrite_max_lines = strtoull(max_env, NULL, 0);
         g_hwwrite_ea = ea_env ? (uintptr_t)strtoull(ea_env, NULL, 0) : 0;
         g_hwwrite_arm_step = st_env ? strtoull(st_env, NULL, 0) : 0;
         g_hwwrite_dump_all = dump_env && dump_env[0] == '1';
@@ -11135,6 +11631,7 @@ int main(void) {
     const char* trace_count_progress_env = getenv("LWK_TRACE_COUNT_PROGRESS_EVERY");
     const char* trace_entry_offset_env = getenv("LWK_TRACE_ENTRY_OFFSET");
     const char* trace_raw_env = getenv("LWK_TRACE_RAW");
+    const char* rdtsc_pin_env = getenv("LWK_RDTSC_PIN");
     const char* no_single_step_env = getenv("LWK_NO_SINGLE_STEP");
     const char* single_step_env = getenv("LWK_SINGLE_STEP");
     const char* force_predicates_env = getenv("LWK_FORCE_ZERO_PREDICATES");
@@ -11152,6 +11649,27 @@ int main(void) {
     const char* single_step_after_env = getenv("LWK_SINGLE_STEP_AFTER_RIP");
     int trace_from_entry = trace_from_entry_env && trace_from_entry_env[0] != '\0';
     g_trace_raw = trace_raw_env && trace_raw_env[0] != '\0';
+    g_rdtsc_pin_enabled = rdtsc_pin_env && rdtsc_pin_env[0] != '\0';
+    if (g_rdtsc_pin_enabled) {
+        g_rdtsc_pin_value = strtoull(rdtsc_pin_env, NULL, 0);
+        fprintf(stderr, "[RDTSC_PIN_CONFIG] source=LWK_RDTSC_PIN"
+                        " value=0x%016" PRIX64 "\n",
+                g_rdtsc_pin_value);
+    }
+    /* The stub table also covers instruction-level "stubs" the driver calls
+     * and receives a value from, e.g. `rdtsc:0x...`.  It wins over the
+     * dedicated variable. */
+    {
+        uint64_t table_rdtsc = 0;
+        if (lwk_stub_override_u64("rdtsc", &table_rdtsc) ||
+            lwk_stub_override_u64("RDTSC", &table_rdtsc)) {
+            g_rdtsc_pin_enabled = 1;
+            g_rdtsc_pin_value = table_rdtsc;
+            fprintf(stderr, "[RDTSC_PIN_CONFIG] source=LWK_STUB_OVERRIDE"
+                            " value=0x%016" PRIX64 "\n",
+                    g_rdtsc_pin_value);
+        }
+    }
     int no_single_step = no_single_step_env && strcmp(no_single_step_env, "1") == 0;
     if (single_step_env && strcmp(single_step_env, "0") == 0)
         no_single_step = 1;
@@ -11493,10 +12011,24 @@ int main(void) {
             image.guest_base != (uint64_t)g_host_image_base);
     fprintf(stderr, "[IMAGE_EXECUTION_BASE] executable=%p entry=%p alias=%d\n",
             image.executable_base, image.entry_point, image.executable_alias);
-    fprintf(stderr, "[IMAGE_RELOCATION_IDENTITY] guest=0x%016" PRIX64
-                    " preferred=0x%016" PRIX64 " delta=%" PRId64 "\n",
-            image.guest_base, image.preferred_base,
-            (int64_t)(image.guest_base - image.preferred_base));
+    {
+        uint64_t header_image_base = 0;
+        if (image.base_address) {
+            const DOS_HEADER* hdos = (const DOS_HEADER*)image.base_address;
+            if (hdos->e_magic == IMAGE_DOS_SIGNATURE) {
+                const NT_HEADERS64* hnt =
+                    (const NT_HEADERS64*)((const uint8_t*)image.base_address +
+                                          hdos->e_lfanew);
+                header_image_base = hnt->OptionalHeader.ImageBase;
+            }
+        }
+        fprintf(stderr, "[IMAGE_RELOCATION_IDENTITY] guest=0x%016" PRIX64
+                        " preferred=0x%016" PRIX64 " delta=%" PRId64
+                        " applied=%d header_image_base=0x%016" PRIX64 "\n",
+                image.guest_base, image.preferred_base,
+                (int64_t)(image.guest_base - image.preferred_base),
+                (int)image.relocations_applied, header_image_base);
+    }
     rktrace_open(&image);
     print_import_seed_snapshot(&image);
 
@@ -11634,9 +12166,13 @@ int main(void) {
     }
     /* Keep the logical address available even when start and candidate share
      * one breakpoint; the single-step trace still sees later occurrences. */
+    /* Removed 2026-11-16: the candidate-read software breakpoint patched the
+     * guest byte with 0xCC and stayed armed for millions of steps, so the byte
+     * leaked into chunk FLOW windows (chunk 153 false mismatch).  Its only job
+     * was the D449 [CANDIDATE] capture, which already happens on the trace path
+     * below (`current.rip == g_candidate_bp.address`).  The address is kept so
+     * the report still knows the site. */
     g_candidate_bp.address = g_image_base + CANDIDATE_READ_RVA;
-    if (!no_single_step && TRACE_START_RVA != CANDIDATE_READ_RVA)
-        install_breakpoint(&g_candidate_bp, g_candidate_bp.address);
     const char* sink_rip_env = getenv("LWK_SINK_RIP");
     if (sink_rip_env && *sink_rip_env) {
         uintptr_t sink_rip = (uintptr_t)strtoull(sink_rip_env, NULL, 0);
@@ -11912,8 +12448,9 @@ int main(void) {
             runtime_trace_stub_call_count(), runtime_trace_stub_unique_count());
     if (g_hwwrite_ea)
         fprintf(stderr, "[HWWRITE_SUMMARY] ea=0x%016" PRIXPTR " armed=%d hits=%" PRIu64
-                        " logged=%" PRIu64 " done=%d\n",
+                        " logged=%" PRIu64 " decoded=%" PRIu64 " done=%d\n",
                 g_hwwrite_ea, g_hwwrite_armed, g_hwwrite_hits, g_hwwrite_logged,
+                g_hwwrite_decoded,
                 g_hwwrite_done);
     {
         uint64_t unique = runtime_trace_stub_unique_count();
@@ -11924,6 +12461,7 @@ int main(void) {
         }
         fprintf(stderr, "\n");
     }
+    step_profile_report();
     if (milestone_exit != 0) exit_code = milestone_exit;
     if (exit_code != 3 && exit_code != 4)
         exit_code = g_candidate.captured ? 0 : 2;

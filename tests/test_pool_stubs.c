@@ -3,9 +3,14 @@
 #include "runtime/address_space.h"
 #include "driver/log.h"
 #include <stdio.h>
+#include <stdlib.h>
 
 int main(void) {
     log_set_level(LOG_LEVEL_WARN);
+
+    /* The stub-return probe is strictly opt-in (no asm on the default path), so
+     * the regression test enables it explicitly. */
+    setenv("LWK_TRACE_FREE_RAX", "1", 1);
 
     /* Initialize pointer provenance so pool addresses are classified correctly */
     ptr_classify_init(0, 0, 0x700000000000ULL, 0x708000000000ULL, 0, 0);
@@ -26,6 +31,32 @@ int main(void) {
         printf("FAIL: freed pool allocation still registered\n"); return 1;
     }
     ExFreePoolWithTag(NULL, pool_tag);
+
+    /* Diagnostic contract probe: a valid free must record the register state the
+     * void stub leaves for the caller, and the probe must be observation-only
+     * (the counter advances exactly once per non-NULL free). */
+    uint64_t probes_before = lwk_free_rax_probe_count();
+    void* q = ExAllocatePoolWithTag(0, 64, pool_tag);
+    if (!q) { printf("FAIL: second allocation\n"); return 1; }
+    ExFreePoolWithTag(q, pool_tag);
+    uint64_t probes_after = lwk_free_rax_probe_count();
+    if (probes_after != probes_before + 1) {
+        printf("FAIL: probe not recorded on valid free (%llu -> %llu)\n",
+               (unsigned long long)probes_before,
+               (unsigned long long)probes_after);
+        return 1;
+    }
+    if (lwk_free_rax_last() == 0) {
+        printf("FAIL: void-stub return register not observable\n");
+        return 1;
+    }
+    /* NULL free is a silent no-op and must not be probed */
+    uint64_t probes_null = lwk_free_rax_probe_count();
+    ExFreePoolWithTag(NULL, 0);
+    if (lwk_free_rax_probe_count() != probes_null) {
+        printf("FAIL: NULL free must not record a stub return\n");
+        return 1;
+    }
 
     /* Allocate and free multiple */
     void* a = ExAllocatePoolWithTag(0, 32, 0xAAAAAAAA);

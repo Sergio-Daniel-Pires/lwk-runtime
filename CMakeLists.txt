@@ -74,6 +74,14 @@ target_link_libraries(run_driver runtime m)
 add_executable(test_pe_loader tests/test_pe_loader.c)
 target_link_libraries(test_pe_loader runtime m)
 
+add_executable(test_translated_exec tests/test_translated_exec.c)
+target_link_libraries(test_translated_exec m)
+
+add_executable(test_translated_context tests/test_translated_context.c)
+target_link_libraries(test_translated_context m)
+target_compile_definitions(test_translated_context PRIVATE
+    TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+
 add_executable(test_nt_image_fetch tests/test_nt_image_fetch.c)
 target_link_libraries(test_nt_image_fetch runtime m)
 
@@ -95,6 +103,8 @@ target_link_libraries(test_execution_trace runtime m)
 add_executable(test_amd64_unwind tests/test_amd64_unwind.c)
 target_link_libraries(test_amd64_unwind runtime m)
 add_test(NAME amd64_unwind COMMAND test_amd64_unwind)
+add_test(NAME translated_exec COMMAND test_translated_exec)
+add_test(NAME translated_context COMMAND test_translated_context)
 
 if(NOT WIN32)
     add_executable(test_rktrace_tf tests/test_rktrace_tf.c)
@@ -221,6 +231,10 @@ target_link_libraries(test_file_stubs runtime m)
 add_executable(test_time_stubs tests/test_time_stubs.c)
 target_link_libraries(test_time_stubs runtime m)
 
+add_executable(test_determinism tests/test_determinism.c)
+target_link_libraries(test_determinism runtime m)
+add_test(NAME determinism COMMAND test_determinism)
+
 add_executable(test_trap_stubs tests/test_trap_stubs.c)
 target_link_libraries(test_trap_stubs runtime m)
 
@@ -269,6 +283,10 @@ target_link_libraries(test_process_registry runtime m)
 
 add_executable(test_cng_verify_modes tests/test_cng_verify_modes.c)
 target_link_libraries(test_cng_verify_modes runtime m)
+
+add_executable(test_stub_override tests/test_stub_override.c)
+target_link_libraries(test_stub_override runtime m)
+add_test(NAME stub_override COMMAND test_stub_override)
 
 add_executable(test_cpu_callbacks tests/test_cpu_callbacks.c)
 target_link_libraries(test_cpu_callbacks runtime m)
@@ -328,4 +346,28 @@ if(EXISTS "${TARGET_DRIVER_PATH}")
     endif()
 else()
     message(STATUS "target_driver.sys not found; skipping target driver tests")
+endif()
+
+
+# ========================
+# Python differential verifier
+# ========================
+set(LWK_CHUNK_PYTHON "/root/.pyenv/versions/3.10.14/bin/python3.10")
+if(NOT EXISTS "${LWK_CHUNK_PYTHON}")
+    find_package(Python3 3.10 COMPONENTS Interpreter QUIET)
+    set(LWK_CHUNK_PYTHON "${Python3_EXECUTABLE}")
+endif()
+if(EXISTS "${LWK_CHUNK_PYTHON}")
+    add_test(NAME chunk_verifier_python
+        COMMAND ${LWK_CHUNK_PYTHON} -m unittest discover
+                -s ${CMAKE_SOURCE_DIR}/lwk-tools/tests
+                -p test_chunk_verify.py -q)
+    add_test(NAME chunk_domains_python
+        COMMAND ${LWK_CHUNK_PYTHON} -m unittest discover
+                -s ${CMAKE_SOURCE_DIR}/lwk-tools/tests
+                -p test_chunk_domains.py -q)
+    add_test(NAME chunk_ctrl_python
+        COMMAND ${LWK_CHUNK_PYTHON} -m unittest discover
+                -s ${CMAKE_SOURCE_DIR}/lwk-tools/tests
+                -p test_chunk_ctrl.py -q)
 endif()

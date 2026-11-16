@@ -325,9 +325,56 @@ void* ExAllocatePool(int PoolType, size_t NumberOfBytes) {
     return ExAllocatePoolWithTag(PoolType, NumberOfBytes, 0);
 }
 
+// Diagnostic contract probe (LWK_TRACE_FREE_RAX=1).
+//
+// ExFreePoolWithTag is declared void, so its return register is architecturally
+// undefined.  The target driver's obfuscated code nonetheless propagates rax
+// after the call, so what the harness happens to leave there becomes
+// guest-visible state.  This probe captures rax at the last statement of the
+// stub and restores it, so the observation does not itself perturb the caller.
+static uint64_t g_free_rax_last = 0;
+static uint64_t g_free_rax_probe_count = 0;
+
+uint64_t lwk_free_rax_last(void) { return g_free_rax_last; }
+uint64_t lwk_free_rax_probe_count(void) { return g_free_rax_probe_count; }
+
+static int free_rax_probe_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* env = getenv("LWK_TRACE_FREE_RAX");
+        enabled = (env && atoi(env)) ? 1 : 0;
+    }
+    return enabled;
+}
+
+static void free_rax_probe(uint64_t rax_now, uint64_t host, uint64_t guest,
+                           const char* path) {
+    g_free_rax_last = rax_now;
+    ++g_free_rax_probe_count;
+    /* Direct stderr, not LOG_WARN: the target harness mutes the log during
+     * driver execution (log_mute(1) around exercise_target_guest_code_cpu), so
+     * LOG_* diagnostics would be silently dropped exactly when they matter. */
+    fprintf(stderr, "[FREE_RAX] path=%s rax=0x%lx host=0x%lx guest=0x%lx\n",
+            path, (unsigned long)rax_now, (unsigned long)host,
+            (unsigned long)guest);
+}
+
+#ifndef _WIN32
+#define FREE_RAX_CAPTURE(var) \
+    __asm__ volatile("movq %%rax, %0" : "=m"(var))
+#define FREE_RAX_RESTORE(var) \
+    __asm__ volatile("movq %0, %%rax" : : "m"(var))
+#else
+#define FREE_RAX_CAPTURE(var) ((var) = 0)
+#define FREE_RAX_RESTORE(var) ((void)(var))
+#endif
+
 __attribute__((ms_abi))
-void ExFreePoolWithTag(void* P, ULONG Tag) {
+void lwk_exfree_body(void* P, ULONG Tag) {
     (void)Tag;
+    if (free_rax_probe_enabled())
+        fprintf(stderr, "[FREE_ENTRY] P=0x%lx Tag=0x%lX\n",
+                (unsigned long)(uintptr_t)P, (unsigned long)Tag);
     if (!P) return;
     ASSERT_ARG_GUEST(P, "ExFreePoolWithTag", "P");
     TRACE_STUB_ENTER(STUB_EXFREE, (uint64_t)(uintptr_t)P, (uint64_t)Tag);
@@ -336,6 +383,11 @@ void ExFreePoolWithTag(void* P, ULONG Tag) {
     if (!allocation || !allocation->alive) {
         LOG_ERROR("[POOL_FREE_INVALID] guest=0x%lx", (unsigned long)(uintptr_t)P);
         TRACE_STUB_EXIT(STUB_EXFREE, 0);
+        if (free_rax_probe_enabled()) {
+            uint64_t rax_now;
+            FREE_RAX_CAPTURE(rax_now);
+            free_rax_probe(rax_now, 0, (uint64_t)(uintptr_t)P, "invalid");
+        }
         return;
     }
     // Double-free detection
@@ -358,6 +410,57 @@ void ExFreePoolWithTag(void* P, ULONG Tag) {
         memset(host, 0xDD, allocation->rounded_size);
     (void)lwk_address_space_unregister(gp);
     TRACE_STUB_EXIT(STUB_EXFREE, 0);
+
+    if (free_rax_probe_enabled()) {
+        uint64_t rax_now;
+        FREE_RAX_CAPTURE(rax_now);
+        free_rax_probe(rax_now, (uint64_t)(uintptr_t)host, gp, "valid");
+    }
+}
+
+/* ABI call gate for VOID stubs (isolation, P1/P3).
+ *
+ * ExFreePoolWithTag is VOID: it contracts no return value and rax/rcx/rdx/r8-r11
+ * are volatile. The reference oracle (Kernemul) nevertheless preserves the whole
+ * GPR file across this call -- measured A==D at 0x6932/0x6938 for all 12 GPRs --
+ * and the target driver's obfuscated code consumes those registers afterwards.
+ *
+ * A C body cannot do this: with -fstack-protector the canary check loads the
+ * canary into %rax and xors it with %fs:0x28 immediately before `ret`, destroying
+ * any restore performed in C (verified in the object code at 4fac8/4facf).
+ * Hence a naked gate: push every GPR, run the C body, pop them back.
+ *
+ * Stack alignment: at entry rsp%16==8; pushing 11 GPRs (88 bytes) leaves rsp%16==0,
+ * which is the alignment `call` requires.
+ */
+__attribute__((ms_abi, naked))
+void ExFreePoolWithTag(void* P, ULONG Tag) {
+    (void)P; (void)Tag;
+    __asm__ volatile(
+        "push %rax\n\t"
+        "push %rbx\n\t"
+        "push %rcx\n\t"
+        "push %rdx\n\t"
+        "push %rsi\n\t"
+        "push %rdi\n\t"
+        "push %rbp\n\t"
+        "push %r8\n\t"
+        "push %r9\n\t"
+        "push %r10\n\t"
+        "push %r11\n\t"
+        "call lwk_exfree_body\n\t"
+        "pop %r11\n\t"
+        "pop %r10\n\t"
+        "pop %r9\n\t"
+        "pop %r8\n\t"
+        "pop %rbp\n\t"
+        "pop %rdi\n\t"
+        "pop %rsi\n\t"
+        "pop %rdx\n\t"
+        "pop %rcx\n\t"
+        "pop %rbx\n\t"
+        "pop %rax\n\t"
+        "ret\n\t");
 }
 
 __attribute__((ms_abi))

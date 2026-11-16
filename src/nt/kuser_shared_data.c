@@ -1,6 +1,7 @@
 
 #include "nt/kuser_shared_data.h"
 #include "nt/system_stubs.h"
+#include "nt/determinism.h"
 #include "runtime/address_space.h"
 #include "driver/log.h"
 
@@ -92,6 +93,7 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
     runtime_init_kuser_env_config();
     int fixed_cookie = g_kuser_env.fixed_cookie;
     int fixed_time = g_kuser_env.fixed_time;
+    const int determinism = lwk_determinism_enabled();
 
     // Windows FILETIME: 100ns intervals since 1601-01-01
     #define EPOCH_OFFSET_SEC 11644473600ULL
@@ -100,9 +102,18 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
     int64_t system_time, interrupt_time;
     uint64_t uptime_ms;
 
-    const uint32_t tick_count_multiplier = 0x0FA00000u;
+    uint32_t tick_count_multiplier = determinism
+        ? lwk_det_tick_multiplier() : 0x0FA00000u;
+    if (tick_count_multiplier == 0) tick_count_multiplier = 0x0FA00000u;
 
-    if (fixed_time) {
+    if (determinism) {
+        // The profile is the single source of truth for a differential run.
+        system_time = lwk_det_kuser_system_time_100ns();
+        int64_t boot_time = lwk_det_boot_time_100ns();
+        interrupt_time = system_time - boot_time;
+        if (interrupt_time < 0) interrupt_time = 0;
+        uptime_ms = (uint64_t)(interrupt_time / 10000);
+    } else if (fixed_time) {
         // Fixed Windows 10 era timestamp: 2026-01-01 00:00:00 UTC
         system_time = ((int64_t)(1973289600 + EPOCH_OFFSET_SEC)) * NS100_PER_SEC;
         interrupt_time = (int64_t)3600 * NS100_PER_SEC; // 1 hour uptime
@@ -155,7 +166,11 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
     WRITE_KSYSTEM_TIME(page, 0x014, (uint64_t)system_time);
 
     // 0x020: TimeZoneBias (KSYSTEM_TIME)
-    WRITE_KSYSTEM_TIME(page, 0x020, 0);
+    {
+        int64_t bias = 0;
+        if (determinism) lwk_det_try_timezone_bias_100ns(&bias);
+        WRITE_KSYSTEM_TIME(page, 0x020, (uint64_t)bias);
+    }
 
     // 0x030: NtSystemRoot[260] (guest UTF-16)
     {
@@ -166,7 +181,8 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
     }
 
     // 0x260: NtBuildNumber (Win10 22H2 = 19045)
-    *(uint32_t*)(page + 0x260) = 19045;
+    *(uint32_t*)(page + 0x260) = determinism
+        ? lwk_det_build_number() : 19045;
     // 0x264: NtProductType (WinNt = 1)
     *(uint32_t*)(page + 0x264) = 1;
     // 0x268: ProductTypeIsValid = 1
@@ -187,29 +203,34 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
     *(uint64_t*)(page + 0x2F8) = 0xC300000000000000ULL;
 
     // 0x300: QpcFrequency — typically 10000000 (10 MHz)
-    *(uint64_t*)(page + 0x300) = 10000000;
+    *(uint64_t*)(page + 0x300) = determinism
+        ? lwk_det_perf_frequency() : 10000000;
 
     // 0x320: TickCount (KSYSTEM_TIME) / TickCountQuad
     WRITE_KSYSTEM_TIME(page, 0x320, tick_count_quad);
 
     // 0x330: Cookie (security cookie)
-    if (fixed_cookie) {
+    if (determinism) {
+        *(uint32_t*)(page + 0x330) = lwk_det_security_cookie();
+    } else if (fixed_cookie) {
         *(uint32_t*)(page + 0x330) = 0x12345678;
     } else {
         *(uint32_t*)(page + 0x330) = (uint32_t)(system_time ^ 0x01234567);
     }
 
     // 0x3C0: ActiveProcessorCount
-    *(uint32_t*)(page + 0x3C0) = 4;
+    *(uint32_t*)(page + 0x3C0) = determinism
+        ? lwk_det_processor_count() : 4;
     // 0x3C4: ActiveGroupCount
     page[0x3C4] = 1;
 
-    LOG_INFO("KUSER fill: SysTime=%016lx Interrupt=%016lx TickCount=%016lx Mult=%08lx Build=%u",
+    LOG_INFO("KUSER fill: SysTime=%016lx Interrupt=%016lx TickCount=%016lx Mult=%08lx Build=%u det=%d",
              (unsigned long)(system_time),
              (unsigned long)interrupt_time,
              (unsigned long)*(uint64_t*)(page + 0x320),
              (unsigned long)*(uint32_t*)(page + 0x004),
-             *(uint32_t*)(page + 0x260));
+             *(uint32_t*)(page + 0x260),
+             determinism);
 }
 
 int runtime_map_kuser_shared_data(void) {

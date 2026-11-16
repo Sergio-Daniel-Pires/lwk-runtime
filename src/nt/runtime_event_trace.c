@@ -115,8 +115,9 @@ void runtime_bp_install_at_return(void) {
     *(uint8_t*)addr = 0xCC;
     g_bp_installed = 1;
 
-    LOG_INFO("[BP] installed at driver image+0x%lx (original=0x%02x)",
-             (unsigned long)(addr - g_bp_image_base), g_bp_original_byte);
+    LOG_INFO("[BP] installed at driver image+0x%lx (original=0x%02x) caller=0x%lx",
+             (unsigned long)(addr - g_bp_image_base), g_bp_original_byte,
+             (unsigned long)(uintptr_t)__builtin_return_address(0));
 }
 
 void runtime_bp_install_at_image_offset(uintptr_t rva) {

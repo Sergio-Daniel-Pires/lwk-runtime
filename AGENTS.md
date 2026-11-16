@@ -11,7 +11,8 @@
   the input, parameters, or implementation changed, and record the reason.
 - Keep the project tree clean: do not leave one-off scripts, generated traces,
   reports, scratch files, or versioned tool variants in the root. Put reusable
-  tools in `tools/`, tool tests in `tools/tests/`, LWK runtime tests in
+  reusable investigation tools in `lwk-tools/`, tool tests in
+  `lwk-tools/tests/`, LWK runtime tests in
   `tests/`, and historical material in `archive/`.
 - Before creating a new analysis script or test, check whether an existing
   canonical tool or test already covers the input and behavior. Extend it when
@@ -21,7 +22,13 @@
   searches, or a filtered Python 3.10 query that prints only matching records.
 - Treat claims as proven facts, observations, or hypotheses; do not promote
   `OBSOLETE` or `INFERENCE` claims in `docs/d449_investigation.md`.
-- Use new tmux session for heavy commands such as semantics jsonl.
+- Run heavy commands in tmux **and** wait for completion from a background
+  shell:
+  `tmux new-session -d -s NAME "CMD; tmux wait-for -S NAME"`, then
+  `tmux wait-for NAME`. The session stays observable with
+  `tmux capture-pane -pt NAME` or `tmux attach -t NAME`, closes by default when
+  the command exits, and the waiting shell returns a completion callback. Do
+  not leave a detached tmux session without a waiter.
 - Always run the target both with single-step (`LWK_TRACE_FROM_ENTRY=1`) and
   without (`LWK_NO_SINGLE_STEP=1`) to check for native-execution leaks. The
   no-single-step run is the reference and must not fault; if it faults while
@@ -120,8 +127,8 @@ LWK_TRACE_IGNORE_PAIRS=0x142D4AFA9:0x142CCBBDA,0x142D40488:0x142D1A7DE
 ```
 
 - `0x142D4AFA9:0x142CCBBDA` — **frame 14** A/B loop (HEAD_A `0x142D4AFA9`,
-  back-edge `0x142CC30B8`). Confirmed in
-  `lwk-tools/out/lwk-16mi-new.events_calltree.txt` as
+  back-edge `0x142CC30B8`). Pattern and historical counts are recorded in
+  `docs/skipped_loops.md` (the older 16M capture output was pruned) as
   `[REPEAT x201] sequence len=5 idx=759974..819786`; the alternation is
   `0x142D4AFA9 -> 0x142CB66EA` (A) / `0x142D4AFF2 -> 0x142D0AD98` (B).
 - `0x142D40488:0x142D1A7DE` — **frame 5** companion loop documented in
@@ -205,25 +212,95 @@ to `710206` events; these are different counts.
   canonical value comparison.
 - `docs/trace_htrace_rktrace_comparison.md`: Windows/LWK trace alignment findings.
 - `docs/named_blocks.md`: editable manual labels for the target trace.
-- `proxy.md`: latest mock-run and reducer artifacts.
+- `docs/c365_investigation.md §11.1`: SOP for REA/Ghidra mapping of frames into
+  `docs/frame_full_analysis.md` (static frame findings, Evidence IDs).
+- `proxy.md`: short current-state index (status, canonical-doc map, reference
+  runs/artifacts). The full chronological log lives in git and
+  `/tmp/opencode/proxy-full-backup-*.md`.
 
 ## Tools
 
-- `tools/collapse_jumps_callstack.py`: `.trace64`, `.htrace`, `.rktrace` callstack reduction.
-- `tools/semantic_block_reducer.py`: semantic block reduction and MemorySSA.
-- `tools/trace_provenance.py`: register/memory provenance and
+- `lwk-tools/collapse_jumps_callstack.py`: `.trace64`, `.htrace`, `.rktrace` callstack reduction.
+- `lwk-tools/semantic_block_reducer.py`: semantic block reduction and MemorySSA.
+- `lwk-tools/trace_provenance.py`: register/memory provenance and
   reaching-writer explanations for `semantic_events.jsonl`; use
   `--at-rip ... --explain-reg ...` or `--explain-slot ...`.
 - `archive/tools/trace_provenance_v5_trace64.py`: V5 provenance pipeline for
   `.trace64` semantic events, including register and stack-slot writers.
-- `tools/apply_pe_patches.py`: semantic facts and indirect-target support used by the reducer.
-- `tools/semantic_fact_engine.py`: proof-aware semantic fact library used by the patcher/reducer.
-- `tools/rktrace.py`: RKTRACE reader/validation.
-- `tools/validate_htrace.py`: Windows HTRACE V1 validation.
-- `tools/compare_traces.py`: normalized execution-trace comparison.
+- `lwk-tools/apply_pe_patches.py`: semantic facts and indirect-target support used by the reducer.
+- `lwk-tools/semantic_fact_engine.py`: proof-aware semantic fact library used by the patcher/reducer.
+- `lwk-tools/griffin_memory_model.py`: versioned byte-addressable memory,
+  SemIR→Z3 translation, alias/DIV queries and local-memory audit.
+- `lwk-tools/griffin_golden_path_smt.py`: focal Golden Path SMT audit and
+  non-empty SMT-LIB emission.
+- `lwk-tools/griffin_depgraph_fixture.py`: P0.5 Miasm `DependencyGraph` fixtures.
+- `lwk-tools/griffin_region_metrics.py`: per-region memory/expression metrics.
+- `lwk-tools/griffin_slot_expansion.py`: targeted S/Q/L/U backward expansion.
+- `lwk-tools/griffin_semantic_triage.py`: simplification/MUST_HOLD/boundary/caps
+  triage and frontier-consumer ranking.
+- `lwk-tools/griffin_region_composition.py`: explicit symbolic path composition
+  and before/after pseudocode.
+- `lwk-tools/griffin_expand_regions.py`: B1/B2/connector summary generation from
+  existing CFG JSONs.
+- `lwk-tools/griffin_global_baseline.py`: per-RVA structural/SemIR/memory/
+  composition/validation baseline.
+- `lwk-tools/griffin_stress_census.py`: `.grfn1` section census and
+  family-stratified candidate entries from existing maps/RKTRACE.
+- `lwk-tools/griffin_stress_run.py`: deterministic 1k/5k/10k CFG stress rounds.
+- `lwk-tools/griffin_stress_metrics.py`: round coverage/connectivity/stage
+  metrics and per-block index.
+- `lwk-tools/griffin_stress_summarize_sample.py`: resumed canonical lowering of
+  selected stress blocks.
+- `lwk-tools/griffin_stress_summary_aggregate.py`: summary-level branch/call/
+  memory/root aggregation.
+- `lwk-tools/griffin_stress_regions.py`: per-region pseudocode packaging.
+- `lwk-tools/griffin_stress_trace_path.py`: observed RKTRACE block-path
+  extraction for the entry transition.
+- `lwk-tools/griffin_edge_recovery.py`: joins already-proven summary roots
+  (`jump(0x...)`) into derived CFG edges without new discovery.
+- `lwk-tools/griffin_long_block_chunks.py`: checkpointed lowering of long
+  observed blocks in canonical 1024-instruction chunks.
+- `lwk-tools/griffin_chunk_state_bridge.py`: bridges adjacent long-block chunk
+  summaries by register and frame-local slot, producing a symbolic DAG.
+- `lwk-tools/griffin_predicate_provenance.py`: expands a predicate root from a
+  summary and reports exact symbolic leaves; no runtime values injected.
+- `lwk-tools/griffin_semantic_reduce.py`: proof-checked width/alias/MBA
+  reductions over canonical pseudocode; no unproven rewrite is materialized.
+- `lwk-tools/griffin_macro_census.py`: structural census of byte-fold chains
+  (macro shape only; semantic proof remains separate).
+- `lwk-tools/griffin_semantic_dag.py`: typed SemIR DAG -> single semantic C
+  view with explicit inputs, def-use, topological order and materialization.
+- `lwk-tools/requirements-griffin.txt`: Z3/Miasm/pytest versions for
+  `.venv-griffin` (Python 3.10.14).
+- `lwk-tools/rktrace.py`: RKTRACE reader/validation.
+- `lwk-tools/validate_htrace.py`: Windows HTRACE V1 validation.
+- `lwk-tools/compare_traces.py`: normalized execution-trace comparison.
+- `lwk-tools/rktrace_flag_oracle.py`: flag oracle (`<rva> <occurrence> <mask>
+  <value>`) generated from an LWK RKTRACE for
+  `KERNEMUL_FLAG_ORACLE`; use when `.riot1` hashes environment addresses into
+  VM flags.
+- `lwk-tools/rktrace_branch_index.py`: one-pass index of the flags observed at
+  every executed conditional branch (`<rva> <count> <base64 uint16 flags>`).
+- `lwk-tools/branch_index_to_oracle.py`: emit a `KERNEMUL_FLAG_ORACLE` table for
+  selected RVAs from the branch index, without rescanning the trace.
+- `lwk-tools/rktrace_chunk_map.py`: map `.lchunk` chunk indices to raw RKTRACE
+  record indices; `--resume` extends an existing map from its last chunk.
+- `lwk-tools/chunk_checkpoint.py`: build CV1 differential-execution
+  checkpoints (flow/CPU digests, capability bits) from `.rktrace`, `.htrace`,
+  or `.trace64`; PRE_STATE aware; `--kind insn|block`.
+- `lwk-tools/chunk_verify.py`: compare CV1 checkpoints by domain, resynchronize
+  by flow or block `first_rva`, report the first mismatch, and optionally
+  refine to the first divergent step. See `docs/chunk_verifier_roadmap.md`.
+- `lwk-tools/chunk_divergence_dump.py`: turn a comparison's failing chunk into
+  the exact first divergent instruction with one Kernemul rerun (`--plan` emits
+  the `KERNEMUL_CHUNK_DUMP_*` command); exit 0/2/3 = aligned/diverged/coverage.
 - `lwk-tools/bisect_leak.sh`: binary-search the single-step prefix
   (`LWK_TRACE_MAX_STEPS=N`) where native execution first diverges; see
   `docs/leak_bisection_sop.md`.
+- `lwk-tools/rea_boundary_scan.py` / `lwk-tools/rea_dispatch_map.py`: static REA
+  recovery prototypes from `docs/c365_investigation.md §11.1` (Pass A boundary map;
+  Pass B dispatch map: `jmp rel32` collapse, runtime `jmp reg` seeding, and
+  anti-disassembly overlap markers such as the `EB FF` at `0x142CD1D41`).
 - `archive/tools/compare_trace64_htrace.py`: legacy `.trace64` versus Windows HTRACE comparison.
 
 ## Concise Trace Investigation Workflow
@@ -244,18 +321,18 @@ Use this sequence for a concrete environmental/modeling question:
    ```
    For HTRACE alignment, add `LWK_TRACE_FROM_ENTRY=1` and write a new
    `LWK_RKTRACE` to `/tmp`, not the repository root.
-4. Validate the RKTRACE with `tools/rktrace.py` and compare it against
+4. Validate the RKTRACE with `lwk-tools/rktrace.py` and compare it against
    `real-800k.htrace` using the correct image bases:
    ```text
    RKTRACE base  = 0x140000000
    HTRACE base   = 0xFFFFF802A31EC000
    ```
-   Use `tools/compare_traces.py`; do not compare raw indices or
+   Use `lwk-tools/compare_traces.py`; do not compare raw indices or
    confuse HTRACE records, RKTRACE steps, and expanded events.
 5. Treat the first aligned divergence as the question. Print the relevant
    RIP/opcode/flags/registers and memory value on both sides. Do not patch a
    later crash before explaining that divergence.
-6. For a concrete writer, use `tools/trace_provenance.py` with
+6. For a concrete writer, use `lwk-tools/trace_provenance.py` with
    `--at-rip` and `--explain-reg` or `--explain-slot`. Do not use the semantic
    reducer as the primary writer-provenance tool.
 7. Apply only the smallest correction backed by the comparison. Rebuild the
@@ -269,8 +346,118 @@ Use this sequence for a concrete environmental/modeling question:
 9. Keep generated traces, logs, semantic events, and provenance under `/tmp`
    or `out/`; do not leave one-off files or tool variants in the project root.
 
+### tmux with completion callback
+
+For a long single run, keep the session observable and still get a callback:
+
+```bash
+tmux new-session -d -s NAME \
+  "cd /root/workplace/lwk-runtime && timeout 3600 CMD > /tmp/NAME.log 2>&1; echo exit=\$? >> /tmp/NAME.log; tmux wait-for -S NAME"
+tmux wait-for NAME
+```
+
+Run the two lines from a background shell (`background: true` in the harness).
+Inspect while it runs with `tmux capture-pane -pt NAME` or
+`tmux attach -t NAME`. The session closes on exit by default; if
+`remain-on-exit` is enabled locally, disable it. The trailing `tmux wait-for -S`
+must run even when the command fails or is killed, so keep it after `timeout`.
+
 ## Run Times
+
+Harness (`./build/test_target_driver_entry_experimental`):
 
 ```text
 1M: 47.41s
 ```
+
+Performance reference for the heavy tooling. Measured on this box (5.8 GB RAM,
+only ~0.7-1.1 GB free with the environment running, plus an 8 GB swapfile), so
+**a cgroup cap is mandatory** for anything above ~1M events - otherwise an
+over-budget run swaps the whole machine instead of dying alone.
+
+The cap is now **bounded RAM + bounded swap**, not "no swap". A hard
+`MemorySwapMax=0` turns every run in the 3-7 GB class into an OOM kill even
+though the box has 8 GB of swap and the run would finish; an *unbounded*
+`MemorySwapMax` lets a runaway job thrash for hours. Both are wrong. Use:
+
+```text
+systemd-run --scope -p MemoryMax=3G -p MemorySwapMax=4G -p MemoryHigh=2G \
+  --quiet -- python3 ...
+```
+
+- `MemoryMax=3G` - hard RAM ceiling; keeps the rest of the box usable.
+- `MemorySwapMax=4G` - hard swap ceiling; total ceiling is 7 GB, so the run
+  still **dies alone** instead of taking the machine down.
+- `MemoryHigh=2G` - soft throttle before the hard limit, which makes a spill
+  visible (ETA grows) instead of a sudden unexpected OOM.
+
+Swap is a *ceiling*, not a target: a run that actually spills pays 5-50x the
+wall time because the Python object graphs here are accessed randomly. Watch
+`eta=` in the progress line; if it grows monotonically, kill the run and switch
+to the windowed walk below rather than waiting it out.
+
+Validated 2026-10-31: a 3.6 GB allocation that used to be OOM-killed under
+`MemorySwapMax=0` now completes (`peak RSS 3064 MiB`, 2.6 GB in swap) - at
+**2m01s wall for a purely sequential touch** (43s of it `sys`). That is the floor
+cost of spilling; treat any random-access workload above ~3 GB as multiply worse.
+
+Historical rows in the table and in `docs/c365_investigation.md` /
+`docs/grfn1_investigation_sop.md` that say "sem swap" record what was run at the
+time; do not rewrite them. New runs use the bounded-swap command above.
+
+| tool | input | wall | peak RSS | outcome |
+|---|---:|---:|---:|---|
+| `triton_trace_semantics.py --jobs 2` | 1.17M records | -- | -- | ok |
+| `triton_trace_semantics.py --jobs 2` | 1.47M records | -- | -- | ok |
+| `triton_trace_semantics.py --jobs 2` | 5.67M records | ~20m | -- | ok |
+| `triton_trace_semantics.py --jobs 2` | 6.99M records | -- | -- | ok (2 undecodable records skipped) |
+| `trace_provenance.py --forward` | 1.17M events | 112s | 928 MB | ok |
+| `trace_provenance.py --forward` | 1.28M events | 128s | 1.02 GB | ok |
+| `trace_provenance.py --forward` | 1.47M events | 148s | 1.21 GB | ok |
+| `trace_provenance.py --forward` | 6.99M events | -- | >5 GB | **OOM** (killed; no cap) |
+| `trace_provenance.py --backward --explain-reg` | 4.10M events | -- | -- | ok (nodes=457,905) |
+| `trace_provenance.py --backward --explain-reg` | 5.67M events | -- | ~2 GB | **cap hit** `nodes=1,500,000` -> `NOT FOUND` |
+
+Rules of thumb (from the forward rows): **~0.1 s and ~0.85 GB RSS per 1M
+events**. Consequences:
+
+- above ~4M events the forward path does **not** fit; use the windowed walk:
+  one `--start-idx/--end-idx` window per ~1.5M events, back to front, feeding
+  each window the previous window's `.frontier.json` roots and reusing
+  `--slot-cache` so an address is only ever analysed once;
+- `--backward --explain-reg` does not OOM but stops at `--bw-max-nodes`
+  (default 1,500,000) and then answers `NOT FOUND` - raise the cap or use the
+  windowed forward walk when the dependency cone is broad;
+- always enable `--progress-every` on a long run: every canonical tool reports
+  `eta=` next to its progress line.
+
+## REA Static Analysis Policy
+
+REA/Ghidra is a STATIC oracle.
+
+Runtime authority remains:
+- LWK runtime
+- RKTRACE
+- HWBP
+- HTRACE
+- fault-transaction logs
+
+For a runtime RIP:
+1. identify module
+2. normalize runtime VA to RVA
+3. map RVA to analysis VA
+4. request instruction context first
+5. request procedure/function info second
+6. decompile only when assembly is insufficient
+7. request callers/callees/xrefs only when needed
+
+Never infer runtime execution from static reachability.
+Never label Ghidra pseudocode as proven runtime behavior.
+Preserve REA Evidence IDs.
+Prefer narrow function-level queries over whole-binary analysis.
+Do not repeatedly request binary overview for the same artifact.
+
+For mapping frames from `docs/frame_full_analysis.md` with REA/Ghidra, follow
+`docs/c365_investigation.md §11.1`. REA is the requested tool there: do not block
+the analysis on missing RKTRACE, Deep Search artifacts, `dump_image.bin`, or a
+runtime hash.

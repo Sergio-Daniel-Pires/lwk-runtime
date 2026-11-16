@@ -1,4 +1,5 @@
 # Build artifacts
+.venv-griffin/
 build/
 bin/
 *.bin
@@ -12,6 +13,7 @@ lib/
 *.sys
 ./vscode
 *.md
+!docs/deobfuscator_region_results.md
 build_ascii/
 out/
 traces/
@@ -44,5 +46,11 @@ build-mingw/
 *.rktrace
 callstack/
 archive/
+!archive/
+archive/*
+!archive/proxy-2026-11-03.md
 AGENTS.md
 experiments/
+
+# local optimized build dir
+build-opt/
