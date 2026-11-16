@@ -291,6 +291,15 @@ to `710206` events; these are different counts.
 - `lwk-tools/chunk_verify.py`: compare CV1 checkpoints by domain, resynchronize
   by flow or block `first_rva`, report the first mismatch, and optionally
   refine to the first divergent step. See `docs/chunk_verifier_roadmap.md`.
+  Domains beyond FLOW: `MEMORY` (the `watch` snapshot), `WRITES` (ordered
+  `(EA,width,value)` digest, `--writes-only`, `--writes-ignore-region`) and
+  `CTRL` (ordered indirect transfer targets, `--ctrl-only`,
+  `--ctrl-ignore-region`), the last one distinguishing
+  `CODE_TARGET_DIVERGENCE` from `ENVIRONMENT_TARGET`.
+- `lwk-tools/chunk_domains.py`: decoders and digests shared by the emitters and
+  the comparator (store/control decoding, `write_digest`, `ctrl_digest`,
+  normalization); tests in `lwk-tools/tests/test_chunk_domains.py` and
+  `test_chunk_ctrl.py`. See `docs/chunk_domains.md`.
 - `lwk-tools/chunk_divergence_dump.py`: turn a comparison's failing chunk into
   the exact first divergent instruction with one Kernemul rerun (`--plan` emits
   the `KERNEMUL_CHUNK_DUMP_*` command); exit 0/2/3 = aligned/diverged/coverage.

@@ -1,0 +1,901 @@
+# Chunk Verifier — LWK × Kernemul comparison log
+
+This is the durable log for differential-execution comparisons. Generated
+traces and JSON reports stay in `out/chunk_verify/` or `/tmp`; the conclusions
+and exact commands live here.
+
+Rules:
+
+- Corrections confined to the verifier, checkpoint format, live emitters, or
+  Python tooling may be applied directly.
+- Corrections that change LWK runtime behavior (loader, stubs, memory model,
+  exception path, KUSER, import binding) are **proposed here and require
+  approval** before being applied.
+- A partial tail (`LWK_TRACE_MAX_STEPS` / `--max-records`) is not a divergence.
+  It is reported as `LEFT_EXHAUSTED`/`RIGHT_EXHAUSTED`.
+- `H_MEMORY`/`H_MBA` are compared only when both sides have the same watch
+  spec. `UNKNOWN` is not equality.
+- `H_MEMORY` and `H_WRITES` were added on 2026-11-16; see
+  `docs/chunk_domains.md` for the enablement flags, normalisation rules and
+  limitations.
+
+## 2026-11-16 — CTRL_TARGETS domain: first behavioural divergence
+
+New `H_CTRL` domain (ordered indirect control-transfer targets) on both sides:
+
+```text
+LWK:      LWK_CHUNK_CTRL=1 LWK_CHUNK_CTRL_LOG=64
+Kernemul: KERNEMUL_CHUNK_CTRL=1 KERNEMUL_CHUNK_CTRL_LOG=64
+```
+
+Artifacts (`/tmp/opencode/dom/`): `lwk-ctrl700.lchunk` (700,000 LWK steps,
+171 chunks) vs `km-ctrl.kchunk` (18,004 chunks), `KERNEMUL` base
+`0xFFFFF800019D2000`, LWK base `0x140000000`, image size `0x32EE000`,
+`--ignore-opcodes 9C,9D` on both emitters.
+
+```text
+# default comparison (FLOW + CPU + domains)
+Status: DIVERGED  Compared: 1
+  FLOW MATCH  CPU_RAW MISMATCH  CPU_SYMBOLIC MISMATCH  CTRL MATCH
+Likely class: ARCH_STATE
+
+# behavioural domain only
+python3.10 lwk-tools/chunk_verify.py \
+  /tmp/opencode/dom/lwk-ctrl700.lchunk /tmp/opencode/dom/km-ctrl.kchunk \
+  --ctrl-only
+Status: DIVERGED  Compared: 156  Aligned: 155
+  Ctrl (indirect targets) divergence:
+    transfer #6 class=ENVIRONMENT_TARGET
+    left  ord=6 rip=0x00000000032C2EF0 class=2(pool) target=0xFFFFF800102F01F0
+    right ord=6 rip=0x00000000032C2EF0 class=2(pool) target=0xFFFFF800002B44D0
+
+# same, with the placement ranges excluded
+Status: LEFT_EXHAUSTED  Compared: 171  Aligned: 169 (+1 normalized)
+```
+
+Conclusion (observation): the 700,000-step window is behaviourally identical
+apart from indirect transfers whose target is a runtime placement (pool/kernel
+pointer).  The raw comparison cannot see that because `CPU_RAW` diverges at
+chunk 0 on stack/pool placement; `H_CTRL` moves the first reported difference
+from chunk 0 to chunk 155 and names the exact `jmp` and both targets.
+
+Emitter coverage on the same LWK window: 220 transfers over the first 49
+chunks, `ct_skipped=0`, class `image` for all of them.
+
+Tests: `lwk-tools/tests/test_chunk_ctrl.py` (45 cases, including C<->Python
+parity over a synthetic chunk).
+
+## 2026-11-16 — MEMORY and WRITES domains go live
+
+The comparator previously reported `MEMORY=UNKNOWN WRITES=UNKNOWN` because no
+emitter carried those domains. Both sides now emit them:
+
+```text
+LWK:      LWK_CHUNK_WATCH=code:0x140000000:16
+          LWK_CHUNK_WRITES=1 LWK_CHUNK_WRITE_LOG=8
+Kernemul: KERNEMUL_CHUNK_WATCH=code:0:16
+          KERNEMUL_CHUNK_WRITES=1 KERNEMUL_CHUNK_WRITE_LOG=8
+```
+
+Short validation runs (20k LWK steps; Kernemul killed after ~25 s, 4927
+chunks; artifacts under `/tmp/opencode/dom/`):
+
+```text
+python3.10 lwk-tools/chunk_verify.py /tmp/opencode/dom/lwk.lchunk \
+  /tmp/opencode/dom/km3.kchunk --max-chunks 1 \
+  --left-image-size 0x32EE000 --right-image-size 0x32EE000
+```
+
+```text
+Domains: FLOW=AVAILABLE CPU_RAW=AVAILABLE CPU_SYMBOLIC=AVAILABLE
+         MEMORY=AVAILABLE WRITES=AVAILABLE NT=UNKNOWN MBA=UNKNOWN
+  FLOW         MISMATCH
+  MEMORY       MATCH
+  WRITES       MISMATCH
+Writes (ordered) divergence:
+  write #0 class=ENVIRONMENT_ADDRESS_DEPENDENT
+```
+
+- `MEMORY MATCH`: both runtimes read the same 16 bytes
+  `4D5A90000300000004000000FFFF0000` (MZ header) at their own image base, so
+  the watch digest is equal across bases.
+- `WRITES MISMATCH` at write #0 is the first stack store; the report classifies
+  it `ENVIRONMENT_ADDRESS_DEPENDENT` (LWK `0x6000007FD728` vs Kernemul
+  `0xFFFFF80004CD6C10` stack ranges), not `CODE_DIVERGENCE`.
+- `FLOW MISMATCH` at chunk 0 is the known tracer `PUSHFQ/POPFQ` difference:
+  these short runs did not pass `--ignore-opcodes 9C,9D` to the emitters, so
+  it is a settings artefact, not a new finding.
+
+The exact FLOW baseline was re-checked after the change:
+`lwk-12m.lchunk` vs `km-oracle.kchunk --flow-only --ignore-opcodes 9C,9D`
+still reports `Compared: 2929  Aligned: 2928  Status: LEFT_EXHAUSTED`.
+
+Emitter parity (same artifacts, 20k-step run with
+`LWK_RKTRACE=/tmp/opencode/dom/lwk2.rktrace` and
+`LWK_CHUNK_WRITE_LOG=256`): replaying the `.rktrace` through
+`chunk_domains.writes_from_steps` reproduces **every** per-chunk `writes64`
+and `writes_skipped` (5 chunks, 1,704 writes, 0 mismatches). The C and C++
+emitters agree on the first 256 write positions of chunk 0 (all `EA - RSP`
+offsets and widths identical); see `docs/chunk_domains.md` §3.
+
+## 2026-11-15 — first live LWK × Kernemul comparison
+
+### Settings
+
+```text
+chunk kind      insn
+chunk size      4096 instructions
+ignore opcodes  9C,9D   (tracer PUSHFQ/POPFQ)
+LWK base        0x140000000
+Kernemul base   0xFFFFF80001A0B000
+LWK run         200,000 traced steps (199,998 captured)
+```
+
+Kernemul was run with:
+
+```text
+KERNEMUL_RIP_TRACE=1
+KERNEMUL_CHUNK_OUT=/tmp/opencode/cmp/kernemul.kchunk
+KERNEMUL_CHUNK_KIND=insn
+KERNEMUL_CHUNK_EVERY=4096
+KERNEMUL_CHUNK_IGNORE_OPCODES=9C,9D
+```
+
+LWK was run with:
+
+```text
+GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image
+LWK_TRACE_FROM_ENTRY=1 LWK_TRACE_MAX_STEPS=200000
+LWK_CHUNK_OUT=/tmp/opencode/cmp/lwk-200k.lchunk
+LWK_CHUNK_KIND=insn LWK_CHUNK_EVERY=4096
+LWK_CHUNK_IGNORE_OPCODES=9C,9D
+```
+
+### Flow comparison
+
+```text
+python3.10 lwk-tools/chunk_verify.py \
+  /tmp/opencode/cmp/lwk-200k.lchunk \
+  /tmp/opencode/cmp/kernemul.kchunk \
+  --ignore-opcodes 9C,9D --flow-only \
+  --save-dir out/chunk_verify/2026-11-15-lwk-vs-kernemul
+```
+
+Result:
+
+```text
+Status: LEFT_EXHAUSTED
+Compared: 49  Aligned: 48  Realignments: 0
+FLOW=AVAILABLE  CPU_RAW=UNKNOWN  CPU_SYMBOLIC=UNKNOWN
+MEMORY=UNKNOWN  WRITES=UNKNOWN  NT=UNKNOWN  MBA=UNKNOWN
+```
+
+Interpretation: the first **48 full chunks** — **196,608 instructions** — have
+an identical control-flow sequence. The 49th chunk is the partial LWK tail
+(3,393 of 4,096 steps); it is reported as exhaustion, not divergence.
+
+The previous false positive at chunk 48 was fixed by carrying a `partial` flag
+on each checkpoint and treating a shorter final chunk as a tail.
+
+### Full comparison (stops at the first CPU difference)
+
+```text
+python3.10 lwk-tools/chunk_verify.py \
+  /tmp/opencode/cmp/lwk-plain.lchunk \
+  /tmp/opencode/cmp/kernemul.kchunk \
+  --max-chunks 12 --ignore-opcodes 9C,9D
+```
+
+Result at chunk 0:
+
+```text
+FLOW         MATCH
+CPU_RAW      MISMATCH
+CPU_SYMBOLIC MISMATCH
+Likely class: ARCH_STATE
+First divergent RVA: 0x2cbe13c
+```
+
+CPU differences at the chunk boundary (RVA `0x3288929`):
+
+| reg | LWK | Kernemul |
+|---|---|---|
+| `rax` | `0x00000000BD2BCB79` | `0x00000000FB8B1B79` |
+| `rbx` | `0x0000000142D43486` | `0xFFFFF8000474E486` |
+| `rsp` | `0x00006000007FD728` | `0xFFFFF80004D0F648` |
+| `rdi` | `0xFFFF900000002000` | `0xFFFFF80004CFF000` |
+| `r8`  | `0x0000000142C8A000` | `0xFFFFF80004695000` |
+| `r15` | `0x00006000007FDCF0` | `0xFFFFF80004D0FC10` |
+| `rip` | `0x0000000143288929` | `0xFFFFF80004C93929` |
+
+Interpretation:
+
+- `rbx` and `r8` are the **same module pointers**: both normalize to RVA
+  `0x2D43486` and `0x2C8A000`.
+- `rsp`/`r15` are different stack addresses.
+- `rdi` is loaded by `mov rdi, [rsp+0x290]` at RVA `0x328860F`. The slot was
+  filled earlier; LWK puts `0xFFFF900000002000` (descriptor) and Kernemul puts
+  the driver object `0xFFFFF80004CFF000`. The RVA is only the checkpoint
+  boundary; `rdi` is an object-identity difference, not an address-normalized
+  one.
+- `rax` is `~low32(rbx)`, not an independent scalar:
+  - `~0x42D43486 = 0xBD2BCB79` (LWK)
+  - `~0x0474E486 = 0xFB8B1B79` (Kernemul)
+- `rflags` match after the arithmetic mask (`0x881`).
+- `rip` has the same RVA.
+
+Conclusion: the first move is **address/environment**, not a logic divergence.
+The raw values stay visible; normalization must not erase the address bits.
+
+### Artifacts
+
+- `out/chunk_verify/2026-11-15-lwk-vs-kernemul/report.json`
+- `out/chunk_verify/2026-11-15-lwk-vs-kernemul/report.txt`
+- `/tmp/opencode/cmp/lwk-200k.lchunk`
+- `/tmp/opencode/cmp/kernemul.kchunk`
+
+### Resume semantics
+
+- The **comparison** is resumable: `--skip-chunks 48` starts at chunk 48,
+  because chunks 0–47 are already verified.
+- The **execution** is not resumable yet. A new live run still starts at the
+  entry; only the comparator skips the verified prefix. True execution resume
+  needs a snapshot (CV5).
+
+### 10M bootstrap check
+
+Started on 2026-11-15:
+
+```text
+tmux session: lwk10m
+LWK_TRACE_MAX_STEPS=10000000
+LWK_CHUNK_OUT=/tmp/opencode/cmp/lwk-10m.lchunk
+LWK_CHUNK_KIND=insn LWK_CHUNK_EVERY=4096
+LWK_CHUNK_IGNORE_OPCODES=9C,9D
+```
+
+This run has no RKTRACE, only checkpoints. It is intended to confirm the
+bootstrap path (`riot1` → `.text` → `.grfn1`) over a much longer window.
+
+### 10M run and the chunk-185 artifact
+
+The 10M LWK run completed:
+
+```text
+steps_captured=9,993,761
+chunks=2441
+driver_status=0xC0000365
+crashed=0
+final_signal=none
+```
+
+Flow-only comparison against Kernemul initially diverged at chunk 185, RVA
+`0x2DBE293`. Step-level tracing showed:
+
+- both sides execute `mov ecx,0x19` at RVA `0x2CB68C3` and 25 iterations of
+  `rep stosq` (`F3 48 AB`) at `0x2CB68CA`;
+- Kernemul also emits a PRE_STATE record for the **zero-count** `rep stosq`
+  (`rcx=0`), which is a no-op;
+- LWK does not emit that record.
+
+Fix: both emitters and the Python chunker now drop REP-string instructions with
+`rcx == 0` (and the ignore-opcode check is prefix-aware, so `66 9C`/`F3 9C` are
+handled). After the fix, a 770k-step RKTRACE window compares:
+
+```text
+Compared: 188  Aligned: 187  Realignments: 0
+Status: LEFT_EXHAUSTED (partial tail)
+```
+
+i.e. 187 full chunks / 765,952 instructions aligned. The old 10M `.lchunk` was
+built before these filters; regenerate it before treating the 10M flow as
+final.
+
+### Performance improvements (applied)
+
+- Hot `getenv()` calls in `trap_handler` are cached once at startup.
+- `TRAP_AUDIT` (6 KiB stack copy + FNV twice per instruction) is now **off by
+  default**; `LWK_TRAP_AUDIT=1` restores it.
+- `build-opt` compiles with `-O2` (the default `build/` has no optimization).
+- Measured 200k steps with `build-opt`, audit off:
+  **6.21 s → ~32.2k instructions/s**, versus ~11.5k/s for the old 10M run
+  (2.8×).
+- The 10M run with the new build is expected around 5–6 minutes.
+
+### Open questions (LWK runtime — approval required)
+
+1. `rdi` at RVA `0x3288929`: should LWK's descriptor at
+   `0xFFFF900000002000` be the driver object, or is this an intentional
+   environment difference? Changing it is an LWK runtime correction.
+2. Stack base: LWK `0x6000007FD728` vs Kernemul `0xFFFFF80004D0F648`.
+   Normalization can compare them symbolically; changing LWK's stack placement
+   is a runtime decision.
+3. Whether the LWK live emitter should record the raw `first_seq` of the
+   RKTRACE instead of its filtered internal sequence. This affects only
+   refinement metadata, not FLOW/CPU comparison.
+
+### Verifier/tooling corrections applied
+
+- Partial tail is `LEFT_EXHAUSTED`/`RIGHT_EXHAUSTED`, not `DIVERGED`.
+- `--flow-only` compares control flow without stopping at the first CPU state
+  difference.
+- `--save-dir` writes `report.json` and `report.txt` for durable storage.
+- `cpu_diff` prints the per-register values at the first CPU mismatch.
+- `.lchunk`/`.kchunk` inputs no longer attempt to reopen themselves as a
+  per-step trace during refinement.
+
+## Full 12M flow alignment with the flag oracle
+
+The step-level analysis of chunks 1999 and 2011 showed that the only flow
+difference up to 12M steps is the ZF restored at RVA `0x2CC3D75`
+(`jne 0x3084000`).  The ZF is not a Kernemul flag bug: `.riot1` hashes the
+image base and stack pointer into its obfuscated state, and LWK/Kernemul place
+those in different address ranges.
+
+`KERNEMUL_FLAG_ORACLE` applies the LWK-observed flag bit at the n-th execution
+of one RVA (`<rva> <occurrence> <mask> <value>`).  Generated with:
+
+```bash
+python3.10 lwk-tools/rktrace_flag_oracle.py \
+  --trace /tmp/opencode/cmp/lwk-12m.rktrace \
+  --rva 0x2CC3D75 --out /tmp/opencode/cmp/lwk-jne-oracle.txt
+```
+
+Observed table: `3650` occurrences, `3486` ZF=0 (taken), `164` ZF=1
+(fall-through).  Comparison:
+
+```text
+python3.10 lwk-tools/chunk_verify.py \
+  /tmp/opencode/cmp/lwk-12m.lchunk /tmp/opencode/cmp/km-oracle.kchunk \
+  --flow-only --ignore-opcodes 9C,9D
+```
+
+Result:
+
+```text
+Compared: 2929  Aligned: 2928  Realignments: 0
+Status: LEFT_EXHAUSTED (LWK stream ended)
+```
+
+The whole 12M-step LWK window aligns chunk-for-chunk.  Section coverage of
+that window is **100% `.riot1`** (2929 chunks, 11,995,374 kept steps), i.e. the
+default path never leaves the packer/VM; `.grfn1` still requires the F4-skip
+path documented in `docs/grfn1_f4skip_coverage.md`.  Artifacts:
+
+```text
+/tmp/opencode/cmp/lwk-12m.rktrace          11.992.482 steps / 2929 chunks
+/tmp/opencode/cmp/lwk-12m.lchunk
+/tmp/opencode/cmp/lwk-jne-oracle.txt
+/tmp/opencode/cmp/km-oracle.kchunk
+```
+
+`docs/grfn1_f4skip_coverage.md` has the address-to-branch chain and the
+step-level context.
+
+## 24M flow alignment: four branch oracles + one Kernemul API
+
+Extending the LWK window to 24M found one new divergent branch roughly every
+3-4M steps.  All are the same class: a `jcc` fed by the packer's VM flag
+register, whose value is hashed from the image base and stack pointer.
+
+| new branch | instruction | LWK | Kernemul (before oracle) |
+|---|---|---|---|
+| `0x2CC3D75` | `jne 0x3084000` | taken/fall-through (data) | mismatched at one occurrence |
+| `0x2D3C793` | `jz 0x322106C` | ZF=1 | ZF=0 |
+| `0x2D1C9F5` | `jne 0x315A6AC` | ZF=0 | ZF=1 |
+| `0x2CD2B3A` | `je 0x313E094` | ZF=1 | ZF=0 |
+
+Oracle table for the 24M run: `11.185` entries (`lwk-jne-oracle-24m-v4.txt`).
+
+The 24M run then stopped at ~22,14M because Kernemul did not implement
+`ExAllocateFromPagedLookasideList` (the packer resolves it dynamically):
+
+```text
+[error] unimplemented function ntoskrnl.exe!ExAllocateFromPagedLookasideList
+```
+
+Implementations added locally (`nt_pool_ops.cpp`): `ExAllocateFromPagedLookasideList`,
+`ExAllocateFromNPagedLookasideList`, `ExFreeToPagedLookasideList`,
+`ExFreeToNPagedLookasideList`.  The call passes `lookaside=0x200` with
+`Size=0/Type=0/Tag=0`, so the code logs a warning and falls back to 256 bytes.
+
+Comparison after the fix:
+
+```text
+Compared: 5853  Aligned: 5852  Realignments: 0
+Status: LEFT_EXHAUSTED (LWK stream ended at 24M)
+```
+
+The entire 24M window aligns.  Next: `lwk-130m.rktrace` (130M cap) to extend
+the same analysis.
+
+## 130M window: branch oracle grows with the trace
+
+The 130M LWK run (`129.954.853` steps) extends the same analysis.  Each new
+divergence is a conditional branch whose flags come from the packer's VM state;
+the oracle gains one RVA per occurrence:
+
+| RVA | instruction | LWK | Kernemul |
+|---|---|---|---|
+| `0x2D3F956` | `jne 0x301B3CE` | ZF=0 | ZF=1 |
+| `0x2D24BA7` | `je 0x3005278` | ZF=1 | ZF=0 |
+| `0x2D1A8A3` | `jne 0x30891DC` | ZF=0 | ZF=1 |
+| `0x2CB7B12` | (chunk 9219, ~37,8M) | - | - |
+
+Progress with the growing oracle: 28,9M -> 35,0M -> 36,2M -> 37,8M.
+
+### Reproducibility requirement (Kernemul)
+
+Two Kernemul runs with the same oracle were **not** flow-identical:
+
+| environment | first flow difference |
+|---|---|
+| default (host vCPU count), no determinism | chunk 9257 vs 9745 |
+| `KERNEMUL_DETERMINISM=1` only | chunk 9257 |
+| `setarch -R` + `KERNEMUL_DETERMINISM=1` | chunk 9745 |
+| `KERNEMUL_VCPUS=1 KERNEMUL_DETERMINISM=1` | **none through ~125M steps** |
+
+The host CPU count gives several emulated vCPUs, and their interleaving is not
+reproducible.  Every comparison run must set:
+
+```text
+KERNEMUL_VCPUS=1
+KERNEMUL_DETERMINISM=1
+```
+
+### RDTSC: the packer's entropy source
+
+Even then, two runs differed at chunk 9257 (rbp loaded from a
+`.riot0` table entry).  Four runs produced four different values.  The guest
+executes **RDTSC exactly once**, at seq `652664` / RVA `0x2D1F256`:
+
+```text
+LWK:  RAX=0xB8A004E0  RDX=0x186529   -> TSC 0x186529B8A004E0
+```
+
+The value is hashed into the VM state and selects a table entry, so a
+host-TSC read makes every Kernemul run different.  Kernemul now accepts:
+
+```text
+KERNEMUL_RDTSC_VALUE=0x186529B8A004E0
+```
+
+which answers RDTSC with the given 64-bit value (insn hook, instruction left
+unexecuted).  With it, two runs are flow-identical and the LWK comparison
+aligns far past chunk 9257.
+
+The LWK 130M trace is stable: its 12M and 24M prefixes are chunk-identical.
+
+Tooling added for the loop:
+
+- `lwk-tools/rktrace_branch_index.py`: one pass over the 130M trace indexes
+  the flags at every executed conditional branch (`535` RVAs, `8.6M`
+  occurrences, 22 MB).  Any new oracle RVA is emitted instantly afterwards.
+- `lwk-tools/rktrace_chunk_map.py`: chunk -> raw RKTRACE index, with
+  `--resume`; each refinement scans only the delta.
+- `/tmp/opencode/cmp/auto_align.py` (scratch driver): repeats
+  run -> compare -> refine -> append RVA automatically.
+
+## 130M window: full flow alignment
+
+Final run of the LWK 130M window:
+
+```text
+KERNEMUL_VCPUS=1
+KERNEMUL_DETERMINISM=1
+KERNEMUL_RDTSC_VALUE=0x186529B8A004E0
+KERNEMUL_FLAG_ORACLE=<9-RVA oracle>
+```
+
+Result:
+
+```text
+Compared: 31726  Aligned: 31725  Realignments: 0
+Status: LEFT_EXHAUSTED (LWK stream ended at 130M)
+```
+
+i.e. **the whole 130M-step window aligns chunk for chunk** (the last chunk is
+the partial LWK tail).  The window is 100% `.riot1` (`31,726` chunks,
+`129,948,355` steps) — the default path does not enter `.grfn1`.
+
+The oracle has 9 conditional branches; the first five were individually
+verified as required:
+
+```text
+0x2CC3D75  jne   0x2D3C793  jz    0x2D1C9F5  jne
+0x2CD2B3A  je    0x2D3F956  jne
+```
+
+i.e. a 4-RVA oracle still diverges at chunk 7052 (~28.9M) and a 3-RVA oracle at
+chunk 5404 (~22.1M).  The branch sites are the packer's flag-save/restore
+sequences; their flags depend on environment addresses, which is the same
+class documented above.
+
+## Trace region pairs (ignore / allow)
+
+The LWK harness can switch single-step tracing off (or on) by region:
+
+```text
+LWK_TRACE_IGNORE_PAIRS="START:EXIT,..."   # start traced; interior+exit not
+LWK_TRACE_ALLOW_PAIRS="START:EXIT,..."    # only [start, exit) traced
+```
+
+Kernemul now mirrors the same region rules in the chunk emitter:
+
+```text
+KERNEMUL_TRACE_IGNORE_PAIRS="START:EXIT,..."
+KERNEMUL_TRACE_ALLOW_PAIRS="START:EXIT,..."
+KERNEMUL_TRACE_PAIR_MAX=<steps>            # default 1<<23
+```
+
+Values may be module RVAs (`0x2D3A8FB`) or LWK absolute RIPs (`0x142D3A8FB`).
+The start instruction is traced, the interior and the exit are not.  A region
+whose exit is never reached (the guest jumps elsewhere) is dropped after
+`KERNEMUL_TRACE_PAIR_MAX` instructions so the emitter cannot wedge.
+
+The analyzer applies the same rules offline:
+
+- `VerifyConfig.ignore_pairs` / `allow_pairs` (`chunk_checkpoint.py`);
+- `--ignore-pairs` / `--allow-pairs` on `chunk_checkpoint.py` and
+  `chunk_verify.py`;
+- `RegionFilter` is shared by both and has the same step cap;
+- `.kchunk` headers carry `"ignore_pairs"`/`"allow_pairs"` for provenance.
+
+Measured (F4 pair, `0x2D3A8FB:0x2D3A900`): the pair only removes the region
+from the **trace**; the guest path is unchanged.  Default and F4-skip traces
+are identical through seq `591302`; the default then records the call and the
+callee, while the F4-skip trace omits the callee (TF off) and its next record
+is the resume point `0x2D6438E`.  Comparing by record index shifts by the
+omitted count and falsely suggests a different path.  The guest still executes
+the callee natively: the F4-skip run records 7.83M steps in 279 s (no
+per-instruction trap in the region), and `.grfn1` is reached after ~181.7M
+real steps (Kernemul observation), beyond the 130M trace cap.
+
+Kernemul has no TF single-step, so its pair support gates the emitter only;
+that is the same thing LWK's pair does to the trace.
+
+## Candidate-read software breakpoint removed (chunk 153)
+
+The F4-skip comparison failed at chunk 153 on one byte: LWK memory had `0xCC`
+at `0x2E7E50A` while the file and Kernemul have `0x49` (`mov r9,rdx`).  The
+byte was not written by the guest: the harness installed a software breakpoint
+there (`install_breakpoint`, caller `g_candidate_bp`) because the embedded
+target profile names the site as `candidate_read_rva = 0x2E7E50A`.
+
+The breakpoint patched the guest byte and stayed armed for millions of steps,
+so it leaked into the chunk FLOW window.  It only served the D449
+`[CANDIDATE]` capture, which still runs on the single-step trace path, so the
+install was removed (`tests/test_target_driver_entry_experimental.c`).  A 4k
+watch run now reads `49 89 D1 ...` at the site.
+
+## `.grfn1` F4-skip coverage
+
+A separate run with the F4 pair (`0x142D3A8FB:0x142D3A900`) plus the
+frame14/frame5/.riot1 pairs, 20M cap, produced a clean `.grfn1` capture:
+
+```text
+steps_captured=7.826.745  chunks=1.861
+.grfn1: 1.704 chunks / 6.978.084 steps (89,1%)
+.riot1: 155 chunks / 634.880 steps (8,1%)
+```
+
+Details: `docs/grfn1_f4skip_coverage.md` and
+`out/chunk_verify/2026-11-15-f4skip-grfn1/`.
+
+## Template for the next run
+
+```bash
+python3.10 lwk-tools/chunk_verify.py LEFT RIGHT \
+  --ignore-opcodes 9C,9D \
+  --flow-only \
+  --save-dir out/chunk_verify/$(date +%Y-%m-%d)-NAME
+
+python3.10 lwk-tools/chunk_verify.py LEFT RIGHT \
+  --ignore-opcodes 9C,9D \
+  --save-dir out/chunk_verify/$(date +%Y-%m-%d)-NAME-full
+
+# MEMORY/WRITES (docs/chunk_domains.md)
+python3.10 lwk-tools/chunk_verify.py LEFT RIGHT --writes-only
+python3.10 lwk-tools/chunk_verify.py LEFT RIGHT --normalize-memory-rva \
+  --left-image-size 0x32EE000 --right-image-size 0x32EE000
+```
+
+Record: source artifacts and hashes, chunk kind/size, ignore list, bases,
+compared/aligned counts, first mismatch RVA, component statuses, CPU diff
+table, likely class, and whether any LWK runtime change is proposed.
+
+## One-rerun step-level divergence (`chunk_divergence_dump.py`)
+
+`chunk_verify.py` stops at the chunk boundary: a FLOW mismatch reports
+`first_divergent_rva` = that chunk's `first_rva`, i.e. a 4096-instruction
+window.  Narrowing it used to need two extra runs plus manual inspection; the
+loop is now one rerun plus one command.
+
+1. Compare as usual and read the failing chunk index:
+
+   ```text
+   python3.10 lwk-tools/chunk_verify.py LEFT.lchunk RIGHT.kchunk \
+     --ignore-opcodes 9C,9D --flow-only
+   ...
+   First mismatch: chunk 154 (right 154)
+   ```
+
+2. Print the rerun command (nothing is executed or written):
+
+   ```text
+   python3.10 lwk-tools/chunk_divergence_dump.py --plan \
+     --chunk 154 \
+     --kchunk /tmp/opencode/cmp/km-154.kchunk \
+     --kernemul-dir /path/to/kernemul-build \
+     --trace /tmp/opencode/cmp/f4fix.rktrace \
+     --map /tmp/opencode/cmp/f4fix.chunkmap.json
+   ```
+
+   It prints `KERNEMUL_CHUNK_DUMP_FROM=<first_seq(154)>`,
+   `KERNEMUL_CHUNK_DUMP_STEPS=<n_steps(154)>`,
+   `KERNEMUL_CHUNK_DUMP_REGS=1`, the `ignore_pairs`/`allow_pairs`/
+   `ignore_opcodes`/chunk kind and size recorded in the `.kchunk` header, and
+   the follow-up analysis command.  Options that are not in the header
+   (`KERNEMUL_VCPUS`, `KERNEMUL_DETERMINISM`, `KERNEMUL_RDTSC_VALUE`,
+   `KERNEMUL_FLAG_ORACLE`, ...) are kept by hand with `--extra-env`.
+
+3. Re-run Kernemul **once** with that command; the dump goes to stderr.
+
+4. Name the instruction:
+
+   ```text
+   python3.10 lwk-tools/chunk_divergence_dump.py \
+     --trace /tmp/opencode/cmp/f4fix.rktrace \
+     --map /tmp/opencode/cmp/f4fix.chunkmap.json --chunk 154 \
+     --kchunk /tmp/opencode/cmp/km-154.kchunk \
+     --km-dump /tmp/opencode/cmp/km-154.err --context 8
+   ```
+
+   Output: chunk/stream header lines, `--context` rows before the divergence
+   (`idx=`, LWK RVA/opcode/registers, Kernemul RVA/opcode/registers), `[DIFF]`
+   lines for the divergent step, and one `[SUMMARY]` line.
+
+   Exit codes: `0` aligned, `2` divergence, `3` input/coverage problem
+   (argparse usage errors are also 3, so `2` always means a real divergence).
+
+### Alignment rules
+
+- The window is the chunk's own step window.  `first_seq` comes from
+  `--km-first-seq`, from the `.kchunk` record, or from an unambiguous anchor
+  of the LWK chunk prefix in the dump.  A dump that starts before the chunk is
+  accepted; lines before `first_seq` are ignored.
+- `[KCHUNK_STEP] seq=` counts every executed instruction, so a dropped
+  PUSHFQ/POPFQ leaves a gap in it.  The compared index is the rank in the
+  kept-step stream, not `seq - first_seq`.  The same 9C/9D (prefix-aware) and
+  `rcx == 0` REP-string filters are applied to both sides, so an emitter that
+  dumps before filtering cannot shift the index.
+- Register and `rflags` differences at the divergent step are reported as
+  observations, never as the divergence criterion.  The dump's `rflags` may
+  omit IF (`0x2` versus LWK `0x202`), so an `rflags` line alone is not a
+  finding.
+
+### Limitations
+
+- A window smaller than the chunk is `COVERAGE` (`missing N trailing steps`),
+  not alignment: re-plan with the chunk's `n_steps`.
+- A dump that starts *after* `first_seq` cannot be re-anchored -> `COVERAGE`.
+- PUSHFQ/POPFQ and zero-count REP strings are absent from both streams, so a
+  divergence in one of them cannot be reported here.
+- A flag-only difference is reported at the first branch that consumes it,
+  as an RVA/opcode divergence.
+
+### Observed on the f4fix artifacts (2026-11-16)
+
+Inputs: `/tmp/opencode/cmp/f4fix.rktrace` (base `0x140000000`) +
+`f4fix.chunkmap.json` (7,621,156 kept steps), and
+`/tmp/opencode/cmp/km-154.kchunk` + `/tmp/opencode/cmp/km-154.err`
+(4,096 dumped steps, 4,096 kept).  Command is step 4 above.
+
+```text
+[CHUNK_DUMP] chunk=154 n_steps=4096 status=DIVERGED
+[CHUNK_DUMP] lwk raw_start=630787 kept=4096 rva=0x2E7E806..0x2361421
+[CHUNK_DUMP] km first_seq=181691764 source=kchunk dump_steps=4096 kept=4096 window=0..4095
+[CHUNK_DUMP] compared=2906
+[CHUNK_DUMP] first divergence at step 2905 (kind=RVA)
+[DIFF] lwk rva=0x5A536 op=0f3148c1e220488d0df54c0500480b
+[DIFF] km  rva=0x5A558 op=488b05d94c050048f7d0488905d74c
+```
+
+Observation (not a proven cause): the last equal step is
+`0x5A534: 75 22` (`jne 0x5A558`) with observed `rflags` LWK `0x246` (ZF=1,
+fall through) and Kernemul `0x87` (ZF=0, branch taken).  LWK's next kept step
+is `0x5A536` (`0F 31`, `rdtsc`); Kernemul's is the branch target `0x5A558`.
+Chunk 154 has identical boundaries in `km-154.kchunk` and
+`km-f4skip-e.kchunk` (`first_seq 181691764`, `last_rva 0x236144F`), so the
+dump belongs to the chunk `chunk_verify.py` flagged
+(`/tmp/opencode/cmp/compare-f4fix.txt`: diverged at chunk 154, coarse
+`first_divergent_rva 0x2E7E806`).  Whether the ZF difference is the
+packer's environment-hashed flag state or the RDTSC value is **not**
+established here — it is resolved below: it was the Kernemul loader rebasing
+the opaque `__security_cookie`.
+
+## Chunk 154 resolved: Kernemul rebased the security cookie
+
+The `0x5A531`/`0x5A534` branch is `__security_init_cookie`:
+
+```text
+0x5A531  cmp rax, 0x2B992DDFA232   ; MSVC default cookie
+0x5A534  jne 0x5A558               ; non-default => skip initialisation
+```
+
+`0x5A518` loads the cookie from `.data` (RVA `0xAF238`, file value
+`0x2B992DDFA232`).  Kernemul's loader rebased it like a pointer
+(`src/kernel/map.cpp`: `cookie_val + delta`), which produced exactly the value
+Kernemul read:
+
+```text
+delta (base - preferred) = 0xFFFFF7FEC19D2000
+0x2B992DDFA232 + delta   = 0x2397EF7CC232   (observed in Kernemul)
+```
+
+The MSVC cookie is opaque, not a relocatable pointer: Windows does not rebase
+it.  LWK (`src/pe/pe_loader.c`) only validates and logs it, so it already
+behaved correctly.  With the rebase removed Kernemul also falls through into
+the RDTSC initialisation and **chunk 154 aligns** (comparison then reaches
+chunk 165: 165 chunks compared).
+
+Note the cookie formula, confirmed against the LWK trace:
+`cookie = rdtsc ^ (image_base + 0xAF238)`, so the value is base- and
+time-dependent by construction and can never be equal across two runtimes with
+different image bases. That is fine while it is only a canary; it matters only
+if the guest uses it as data.
+
+## Chunk 165: the VM dispatches to a different handler
+
+After the cookie fix the first mismatch is chunk 165 at trace step 3595
+(within the chunk): `FF E0` (`jmp rax`) at RVA `0x165933C`.  Every opcode up
+to that instruction is byte-identical on both sides, so every conditional
+branch agreed; only the *value* of `rax` differs:
+
+```text
+LWK  rax = 0xFFFFFFFEBF2A679C  ( ~0x140D59863   handler in .grfn1)
+KM   rax = 0x000007FFFE32DB91  ( ~0xFFFFF80001CD246F  .riot1 thunk -> 0x18695D2)
+```
+
+The VM therefore selected a different continuation handler from data, not
+from a branch.  The candidate seed is the `rdtsc` in `.stub0`:
+
+```text
+step 667300 (chunk 162), RVA 0xDECA3:  0F 31   ; mov [rsi+0x10], rax follows
+LWK (real TSC)   EDX:EAX = 0x18D05B : B005E4
+KM  (pinned)     EDX:EAX = 0x186529 : B8A004E0   (KERNEMUL_RDTSC_VALUE)
+```
+
+Three chunks later the dispatch differs.  LWK has no RDTSC emulation, so each
+LWK trace reads a different TSC; this is also why LWK traces are not
+reproducible.  Kernemul is deterministic here (two independent runs produced
+the same chunk-165 `flow64 = 0x557C509B96038B38`).
+
+### The RDTSC hypothesis was tested and is WRONG
+
+`LWK_RDTSC_PIN=0x186529B8A004E0` was implemented in the harness (rewrite
+`RAX/RDX` after a traced `0F 31`, before the guest resumes) and a full
+F4-skip stream was regenerated (`/tmp/opencode/cmp/pin.lchunk`,
+`pin.rktrace`).  The pin fired four times
+(`0x5A536`, `0xDECA3`, `0xE0E7B`, `0x29ED7A`) and the comparison **still
+diverges at chunk 165, at the same instruction, with the same targets**
+(`0xA593F4` apart, LWK `0xD59863` vs Kernemul `0x30046F`).  So the handler
+choice is **not** seeded by the RDTSC value; pinning is still worth keeping
+(it makes LWK traces reproducible), but it does not explain this divergence.
+
+What the step dump actually shows (mixing only registers the Kernemul dump
+prints: `rcx rdi rax rbx rbp rsp r8 r9 rflags`):
+
+- At step 915 (RVA `0x1658F17`) both sides hold the **same** table entry
+  `rax = 0x14030046F` — a *preferred-base* pointer (`0x140000000 + 0x30046F`).
+- At step 917 the first *value* divergence appears, right after
+  `mov rax,[rsp+rax+0x4A0]` with `rax = 0xB0` on both sides: the slot holds
+  `0x2ABA93E073ED4779` (LWK) vs `0x7FACBBE173ED4679` (Kernemul).  That is a
+  runtime-built table in the VM context, not file content.
+- At step 3535 Kernemul holds the image delta in `rcx`
+  (`0xFFFFF7FEC19D2000`) where LWK holds `0` (LWK is loaded at its preferred
+  base), and the next instructions add it to a preferred-base pointer.  So the
+  packer rebases its own dispatch table by `delta = base - preferred`.
+- Kernemul's final target `0xFFFFF80001CD246F` is exactly
+  `0x14030046F + delta`; LWK's target `0x140D59863` is `0x14030046F + 0xA593F4`.
+  Both interpret the table, but they end up with different RVAs.
+
+Next candidate: make both runtimes use the **same image base** (Kernemul at the
+PE `ImageBase` `0x140000000`, or LWK at Kernemul's base).  With `delta = 0` on
+both sides the packer's rebasing arithmetic is identical and the table entry
+cannot diverge for that reason.  That is a runtime decision, not a normalization.
+
+### Constraints found while setting up the base experiment
+
+- **The Windows HTRACE cannot arbitrate this site.** `real-800k.htrace` has
+  800,000 records whose RVA range is `0x2CB1FEF..0x32C2EF0` — 100% `.riot1`
+  (the packer's first phase).  It never reaches `.grfn1` `0x1658F17`, so it has
+  no equivalent of the dispatch-table slot.
+- **LWK cannot load at a kernel-space base.** `LWK_IMAGE_BASE=<va>` was added to
+  `src/pe/pe_loader.c` (explicit `MAP_FIXED_NOREPLACE` mapping, `fixed_base=0`
+  so relocations run, and `guest_base` set to the requested base).  Setting it
+  to Kernemul's `0xFFFFF800019D2000` fails: a user-space process cannot map
+  above the canonical user limit (`LWK_IMAGE_BASE=0xfffff800019d2000
+  unavailable (base=(nil))`).  So LWK can only use user-space bases; aligning on
+  a kernel VA is impossible by construction.
+- **Therefore the alignment has to happen on the Kernemul side.** `map_img` now
+  accepts `KERNEMUL_IMAGE_BASE=<va>` (`KERNEMUL_IMAGE_BASE_MODULE`, default
+  `target_driver`) and maps the module under test at that base through a new
+  `addr_space::alloc_at` (x86 implementation in `src/emu/x86/mmu.cpp`).
+  With `KERNEMUL_IMAGE_BASE=0x140000000` the driver runs at its PE `ImageBase`,
+  i.e. `delta = 0`, exactly like LWK.
+
+
+### Results: the base does not matter, the stack does
+
+Three controlled experiments on the chunk-165 divergence:
+
+1. **Image base — no effect.** Kernemul now accepts `KERNEMUL_IMAGE_BASE=<va>`
+   (`KERNEMUL_IMAGE_BASE_MODULE`, default `target_driver`; new
+   `addr_space::alloc_at`).  A full F4-skip run with
+   `KERNEMUL_IMAGE_BASE=0x140000000` (the PE `ImageBase`, `delta = 0`) produced
+   **47,604/47,604 chunks with a flow64 identical** to the run at
+   `0xFFFFF800019D2000` (`delta != 0`), including chunk 165.  So the packer's
+   dispatch does **not** depend on the image base or on the delta, and the
+   earlier `rcx = delta` observation was data it never used for selection.
+   (The Windows HTRACE cannot arbitrate this either: `real-800k.htrace` has
+   800,000 records with RVA range `0x2CB1FEF..0x32C2EF0`, i.e. 100% `.riot1`;
+   it never reaches `.grfn1 0x1658F17`.)
+2. **RDTSC — no effect** (`LWK_RDTSC_PIN`, see above).
+3. **Stack address — yes.** Re-running LWK with
+   `LWK_STACK_BASE=0x500000000000` (instead of `0x600000000000`) keeps chunks
+   0..174 identical and moves the first flow difference to **chunk 175**
+   (`0x206E3A5`), where the default stack still matches Kernemul.  So the VM's
+   dispatch is keyed on the **stack address**, which is why the divergent value
+   appears in a runtime-built table (`[rsp+0xB0+0x4A0]`, step 917) rather than
+   in file content.
+
+The step-165 registers confirm that reading: at step 853 LWK holds
+`0xFFFF9FFFFF80270F` where Kernemul holds `0x7FFFB3297EF`, and each is the
+complement of **its own** stack pointer (`0x600000007FD8F0` vs
+`0xFFFFF80004CD6810`).  The packer hashes the stack pointer into its VM state,
+so two runtimes with different stacks derive different (both valid) dispatch
+tables.
+
+**Consequence.** LWK is a user-space process and cannot bind either the image
+or the guest stack to a kernel-space VA (`LWK_IMAGE_BASE=0xFFFFF800019D2000`
+→ `unavailable`; `LWK_STACK_BASE=0xFFFFF80004CD0000` →
+`GUEST_STACK_MAP_FAILED ... Cannot allocate memory`), while a real kernel driver
+runs with exactly such addresses.  Kernelemul can, because it owns its address
+space.  Therefore:
+
+- byte-exact FLOW equality in `.grfn1` is **not** attainable by matching the
+  environment while LWK's guest VAs remain host VAs;
+- `.riot1` and `.text`/CRT remain byte-comparable (they were aligned to 130M
+  steps);
+- `.grfn1` has to be compared **semantically** (state at frame boundaries,
+  memory effects, the C365 selector) unless LWK's hybrid mode stops binding
+  guest VAs to host VAs for the image and the stack — which is the real "gap"
+  this divergence exposed.
+
+## CTRL_TARGETS on the real F4-skip comparison (2026-11-16)
+
+Streams: `ctrl.lchunk` (LWK, 700k steps, CTRL=1 LOG=64) vs `ctrl.kchunk`
+(Kernemul, same pairs/oracle, stop at kept 700k).
+
+- Without region filtering: first CTRL mismatch at **chunk 156**, transfer #3
+  at RVA `0x294DEE`, both targets class *pool*
+  (`0xFFFFF80010942F10` vs `0xFFFFF80000918DC0`) →
+  `ENVIRONMENT_TARGET` (import/pool placement, not code).
+- Ignoring the kernel placement range (`--*-ctrl-ignore-region
+  0xFFFFF80000000000:0x100000000`, which only filters non-image targets):
+
+```text
+Compared: 166   Aligned (domain-normalized): 165
+First mismatch: chunk 165   CTRL MISMATCH   CODE_TARGET_DIVERGENCE
+transfer #6  rip=0x165933C
+  LWK  target=0x140D59863 (rva 0xD59863)
+  KE   target=0xFFFFF80001CD246F (rva 0x30046F)
+last equal anchor: chunk 164 (0x21688A6)
+```
+
+That is the known `jmp rax` divergence, now classified as a **code** target
+divergence (both sides jump to a module RVA) instead of being buried under the
+raw environmental differences at chunk 0. The domain answers "em que chunk
+começa a ficar errado" in behavioural terms: **165**, with chunk 156 being pure
+placement noise.
