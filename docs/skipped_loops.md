@@ -32,11 +32,11 @@ iteracoes e corpo.  Filtro deste indice: **>= 6 ocorrencias** e **corpo mediano
 
 | # | loop | entrada -> back-edge | iters | corpo | cobertura | secao |
 |---|---|---|---:|---:|---:|---|
-| G1 | ciclo VM indireto | `0x69BE77` / `0x300802` -> `0x296C9A5` (`jmp rdx`) | 456 | 7.177 | 68,1% | `.grfn1` |
-| G4 | cadeia 8.684 | `0x2F0F578` / `0x2D68E9C` -> `0x2F1374E` | 63 | 8.684 | 11,4% | `.grfn1` |
-| G5 | cadeia 6.606 | `0x25BEFA2` / `0x3004BF` -> `0x25C01A6` | 52 | 6.606 | 7,1% | `.grfn1` |
-| G6 | fase copia/mix 9.877 | `0x1EFA21` / `0x120AA5` -> `0x225F57` | 12 | 9.877 | 2,5% | `.grfn1` |
-| G7 | cadeia dispatch 6.872 (NtSystemRoot) | `0x300087` -> `0x2ABFC9D` (`jmp rax`) | 11 | 6.872 | 1,6% | `.grfn1` |
+| G1 | ciclo VM indireto | `0x296C9A5` -> `0x69BE77` (`jmp rdx`) / `0x69FBA8` -> `0x300802` | 456 | 7.177 | 68,1% | `.grfn1` |
+| G4 | cadeia 8.684 | `0x2F1374E` -> `0x2F0F578` (+4 back-edges) | 63 | 8.684 | 11,4% | `.grfn1` |
+| G5 | cadeia 6.606 | `0x25C01A6` -> `0x25BEFA2` (+2) | 52 | 6.606 | 7,1% | `.grfn1` |
+| G6 | fase copia/mix 9.877 | `0x225F57` -> `0x1EFA21` (+12) | 12 | 9.877 | 2,5% | `.grfn1` |
+| G7 | cadeia dispatch 6.872 (NtSystemRoot) | `0x2ABFC9D` -> `0x300087` (`jmp rax`) (+2) | 11 | 6.872 | 1,6% | `.grfn1` |
 | G2 | memset SIMD 64 B | `0x9F961` -> `0x9F977` (`jne`) | 158 | 7 | 0,02% | `.text` |
 | G3 | comparacao de words | `0xDF2AB` -> `0xDF2CB` (`jb`) | 118 | 8 | 0,02% | `.text` |
 
