@@ -643,11 +643,23 @@ are absent as a whole, not just their interiors. The last record of the capture
 is `.stub0` (`seq 4,804,643`, RVA `0xE1000`, `call [rip+...]`), so the trace is
 not cut at the end - the middle is missing.
 
-`FACT` (expected size of the full path, for matching caps):
-`entry -> cookie` = 633,686 traced steps and `cookie -> dispatch` =
-194,461,264 instructions (Kernemul `idx 182,498,104 -> 376,959,368`), i.e.
-**195,094,950** instructions; a 200,000,000 cap covers the whole run with ~2.5%
-slack, and the run ends by itself when DriverEntry returns.
+`FACT` (size of the path, for matching caps). Kernemul's driver-instruction
+counter is stable across every run of the current configuration and gives:
+
+```text
+entry                                  idx 0
+__security_init_cookie (0x5A518)       idx 182,498,104
+first log emitter (0x18AD30)           idx 376,959,368
+thread returns (end of run)            idx ~377,007,738
+```
+
+so `entry -> first emitter` = **376,959,368** and `cookie -> first emitter` =
+194,461,264. (The four independent runs `km-stores`, `km-x`, `km-cookie` and
+`km-window` all report the same `376,959,368`.) A cap of 380,000,000 covers the
+whole run; a 200,000,000 cap stops at ~53% of the path. Runs with different
+knobs (flag oracle, extra probes) change the path and therefore the counter
+(e.g. `instrs=376,044,521` with the oracle), which is why the number looks
+different between non-equivalent runs.
 
 ### Next concrete question
 
