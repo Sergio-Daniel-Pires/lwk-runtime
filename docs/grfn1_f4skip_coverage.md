@@ -631,6 +631,24 @@ Next: to go past the instance boundary, compare at block level
 (`chunk_verify.py` FLOW hashes on `.lchunk`/`.kchunk`) or compare the input that
 selects one instance over the other.
 
+`FACT` (why the shipped capture is not a full stream). The capture ran with
+`[TRACE_IGNORE_ARM_MODE] on_demand=1 pairs=4`, and
+`[TRACE_IGNORE_ENTRY] rip=0x142D3A8FB to=0x142D3A900 source=TRAP_TRACE
+tf_before=1 tf_after=0` shows TF switched off on entry to the frame-4 callee.
+Host-bound stubs also run with TF off
+(`[GUEST_API_TRACE_MODE] guest_va=... domain=HOST tf=OFF`). The trace contains
+**none** of the eight pair endpoints (`0x2D4AFA9`, `0x2CCBBDA`, `0x2D40488`,
+`0x2D1A7DE`, `0x2DBE18D`, `0x2CC3D7B`, `0x2D3A8FB`, `0x2D3A900`): the regions
+are absent as a whole, not just their interiors. The last record of the capture
+is `.stub0` (`seq 4,804,643`, RVA `0xE1000`, `call [rip+...]`), so the trace is
+not cut at the end - the middle is missing.
+
+`FACT` (expected size of the full path, for matching caps):
+`entry -> cookie` = 633,686 traced steps and `cookie -> dispatch` =
+194,461,264 instructions (Kernemul `idx 182,498,104 -> 376,959,368`), i.e.
+**195,094,950** instructions; a 200,000,000 cap covers the whole run with ~2.5%
+slack, and the run ends by itself when DriverEntry returns.
+
 ### Next concrete question
 
 Which input produces the `E0000050` payload (`0xC0000022` in Kernemul vs
