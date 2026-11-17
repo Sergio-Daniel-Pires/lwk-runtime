@@ -65,14 +65,13 @@ $ env_contract_audit.py scan --schema lwk-tools/windows_env_schema.json \
     --ke-dump /tmp/opencode/cmp/ke-dump2.out \
     --start-seq 182540900 --end-seq 182544000 --window 3000
 
-[ENV_READ] seq=182541240 rip=0xFFFFF8000302B3E9 \
-           DRIVER_OBJECT.DriverSection value=0xfffff80004cc2000
-  test  seq=182541243 rip=0xFFFFF8000302B3F7 test
-  cond  seq=182541245 rip=0xFFFFF8000302B3FF cmove
-  cond  seq=182541246 rip=0xFFFFF8000302B408 sete
-  cond  seq=182541264 rip=0xFFFFF8000302B45C cmovne
+[ENV_READ] seq=182541240 rva=0x16593E9 DRIVER_OBJECT.DriverSection value=0xfffff80004cc2000
+  test  seq=182541243 rva=0x16593F7 test
+  cond  seq=182541245 rva=0x16593FF cmove
+  cond  seq=182541246 rva=0x1659408 sete
+  cond  seq=182541264 rva=0x165945C cmovne
   ...
-  sink  seq=182543860 rip=0xFFFFF8000302B33C jmp (indirect)
+  sink  seq=182543860 rva=0x165933C jmp (indirect)
 ```
 
 That is the N2 report: `DRIVER_OBJECT`, `+0x28`, `DriverSection`,
