@@ -151,18 +151,19 @@ LWK_ENV_SNAPSHOT=/tmp/opencode/lwk-env.json   ./build-opt/test_target_driver_ent
 [ENV_SNAPSHOT] wrote /tmp/opencode/lwk-env.json
 ```
 
-Diffing that snapshot against the KE fixture gives the real preflight:
+Diffing that snapshot against the KE fixture gives the real preflight.  After
+the P2 pointer fields, `DriverName` and `DriverInit`:
 
 ```text
-[ENV_CONTRACT_SUMMARY] fields=47 mismatches=4
-[ENV_MISMATCH] DRIVER_OBJECT.DriverSection  ZEROED_REQUIRED_OBJECT  LWK=DriverSection+0x0 (zeroed)  KE=DriverSection+0x0
-[ENV_MISMATCH] DRIVER_OBJECT.DriverName     DIFFERENT               LWK=''  KE='\\Driver\\vgk'
-[ENV_MISMATCH] DRIVER_OBJECT.DriverInit     MISMATCH_NULL            LWK=NULL  KE=IMAGE+0x2CBE13C
-[ENV_MISMATCH] KLDR_DATA_TABLE_ENTRY.*      ZEROED_REQUIRED_OBJECT   LWK=zero-filled  KE=content present
+[ENV_CONTRACT_SUMMARY] fields=67 mismatches=2
+[ENV_MISMATCH] KLDR_DATA_TABLE_ENTRY.FullDllName DIFFERENT LWK='' KE='\\SystemRoot\\System32\\drivers\\vgk.sys'
+[ENV_MISMATCH] KLDR_DATA_TABLE_ENTRY.BaseDllName DIFFERENT LWK='' KE='vgk.sys'
 ```
 
-`DriverExtension->DriverObject` now matches by logical identity: the shared
-builder links it and both the harness and `driver_runtime` call the link.
+`DllBase`, `EntryPoint`, `SizeOfImage`, `LoadCount`,
+`DriverExtension->DriverObject`, `DriverName` and `DriverInit` match.  Only
+the two loader-entry name buffers remain, and they are the P2 crash blocker
+(section 6).
 
 ## 4. What else the Windows/Kernemul side has that the LWK harness does not
 
@@ -176,12 +177,12 @@ The canonical experimental harness uses a simpler path than the runtime's
 | `DeviceObject` | NULL or real | 0 | 0 | unknown |
 | `DriverStart`/`DriverSize` | image base/size | set | set | match |
 | `DriverSection` | `KLDR_DATA_TABLE_ENTRY` | pointer set, **object zeroed** | pointer set, object zeroed | content missing |
-| `DriverSection` fields | `DllBase`, `EntryPoint`, `SizeOfImage`, names, links | all zero | all zero | missing |
+| `DriverSection` fields | `DllBase`, `EntryPoint`, `SizeOfImage`, names, links | **DllBase/EntryPoint/SizeOfImage/links set; names empty** | all zero | partial |
 | `DriverExtension` | non-null, back-pointer | pointer set; **back-pointer set**, rest zero | object zeroed | partial |
 | `DriverExtension->DriverObject` | back-pointer | set by `lwk_driver_entry_link_driver_object` | set | **match** |
-| `DriverName` | `\Driver\vgk` | empty | empty | missing |
+| `DriverName` | `\Driver\vgk` | **set** (guest buffer) | empty | match |
 | `HardwareDatabase` | registry path | 0 | 0 | missing |
-| `DriverInit` | entry VA | 0 (entry called directly) | 0 | missing |
+| `DriverInit` | entry VA | **set** (`image.guest_entry_point`) | 0 | match |
 | `DriverUnload` | optional | 0 | 0 | unknown |
 | `MajorFunction[]` | real/zero | 0 | default dispatch | gap |
 | `RegistryPath` | `...\Services\vgk` | `...\Services\TargetDriver` | `...\Services\vgk` | **mismatch** |
@@ -239,15 +240,14 @@ zeroed 0x100-byte allocation.
    `UNICODE_STRING` by text, `LIST_ENTRY` links, `KSYSTEM_TIME` by
    LowPart/High1Time, zeroed object as a mismatch, volatile time separate.
    Remaining: generic recursive structs/unions for the full catalog.
-3. **P2 — builder content (partial).**  The extension back-pointer is linked
-   by the shared builder and both paths.  Filling the `KLDR` content
-   (DllBase, EntryPoint, SizeOfImage, self-links, names) was attempted and
-   **crashed** at `0x9F6D2` (SIGSEGV, wild source `0xFFFF9FAA36B98150`,
-   `rsi/r12=0x142CBE13C`, `rcx=0x700000017320`).  The packer follows the
-   loader entry and decodes a name/entry pointer that the current arena model
-   does not map.  The fill was reverted; the pointer-only path is green
-   (`0x30046F -> 0xD59863`, 1.5M, `crashed=0`).  Recover that decode (and the
-   `0x700000...` arena) before re-enabling the content.
+3. **P2 — builder content (nearly done).**  The extension back-pointer,
+   `KLDR` pointer fields (`DllBase`, `EntryPoint`, `SizeOfImage`, self-links),
+   `DriverName` and `DriverInit` are set and green at 1.5M.  Only the two
+   `KLDR` name buffers (`FullDllName`, `BaseDllName`) are blocked: filling
+   them **crashes** at `0x9F6D2` (SIGSEGV, wild source
+   `0xFFFF9FAA36B98150`, `rsi/r12=0x142CBE13C`, `rcx=0x700000017320`).
+   `DriverName` proves a guest name buffer itself is fine; the defect is the
+   loader-entry name decode/path, not the arena in general.
 4. **P3 — snapshots.**  LWK `LWK_ENV_SNAPSHOT` is done; the Kernemul
    per-phase memory extractor and the same `run_id`/`phase` anchors remain.
 5. **P4 — causality.**  Optional; the plan explicitly does not require it to

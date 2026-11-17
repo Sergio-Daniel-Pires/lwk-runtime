@@ -3725,3 +3725,9 @@ ignore pairs).  O run no-step de referência termina `crashed=0`, `leaks=0`,
   como anotação.  Correções de layout incluídas: `KLDR` 0xA0, `_DRIVER_EXTENSION`
   0x28/0x58, `KPCR.Irql +0x50`, `KUSER` 0x720/0xA80 com `KSYSTEM_TIME` e o
   overlay `TickCount`/`TickCountQuad`.  Ver `docs/env_contract_audit.md`.
+- Atualização 2026-11-17 (P2): o preenchimento mínimo da LDR
+  (`DllBase`/`EntryPoint`/`SizeOfImage`/self-links), `DriverName` e
+  `DriverInit` passam em 1,5M (`crashed=0`; N2/N5 inalterados).  Somente
+  `FullDllName`/`BaseDllName` crasham em `0x9F6D2`; o snapshot real fica com
+  **2 mismatches** (os dois nomes da LDR).  `DriverName` (buffer guest) passa,
+  então o defeito é o decode de nome do loader-entry, não o arena em geral.

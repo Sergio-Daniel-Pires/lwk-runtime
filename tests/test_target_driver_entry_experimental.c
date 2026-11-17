@@ -12284,6 +12284,22 @@ int main(void) {
     dispatch_initialize(&driver);
     driver.DriverStart = (void*)(uintptr_t)image.guest_base;
     driver.DriverSize = (ULONG)image.image_size;
+    /* The I/O manager sets DriverInit to the image entry point and
+     * DriverName to \Driver\<service>. */
+    driver.DriverInit = (PVOID)(uintptr_t)image.guest_entry_point;
+    {
+        static LWK_GUEST_OBJECT driver_name_object;
+        if (lwk_guest_kernel_alloc(32, 2, "DriverEntry.DriverName",
+                                   &driver_name_object) == 0) {
+            WCHAR* name = (WCHAR*)driver_name_object.host_ptr;
+            size_t chars = lwk_utf16_from_ascii(name, 16, "\\Driver\\vgk");
+            driver.DriverName.Length = (USHORT)(chars * sizeof(WCHAR));
+            driver.DriverName.MaximumLength =
+                (USHORT)((chars + 1) * sizeof(WCHAR));
+            driver.DriverName.Buffer =
+                (WCHAR*)(uintptr_t)driver_name_object.guest_va;
+        }
+    }
     /* DriverObject->DriverSection is read by the packer at [DriverObject+0x28]
      * (Kernemul chain 0x1658A24..0x16593E9 -> cmovne at 0x165945C).  A NULL
      * section selects the 0xD59863 handler; a loader-provided section selects

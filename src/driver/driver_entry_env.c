@@ -139,6 +139,18 @@ int lwk_driver_entry_build_guest_objects(const char* module_name,
         lwk_driver_entry_free_guest_objects(out);
         return -1;
     }
+    {
+        /* P2 A/B: pointer fields and self-links only; names stay empty. */
+        LWK_KLDR_DATA_TABLE_ENTRY* kldr =
+            (LWK_KLDR_DATA_TABLE_ENTRY*)out->driver_section.host_ptr;
+        uint64_t self = out->driver_section.guest_va;
+        kldr->in_load_flink = self;
+        kldr->in_load_blink = self;
+        kldr->dll_base = module.guest_base;
+        kldr->entry_point = module.entry_guest_va;
+        kldr->size_of_image = (uint32_t)module.guest_size;
+        kldr->load_count = 1;
+    }
     if (lwk_guest_module_set_driver_section(module_name,
                                             out->driver_section.guest_va) != 0) {
         lwk_driver_entry_free_guest_objects(out);
