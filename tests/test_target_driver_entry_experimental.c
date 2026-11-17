@@ -1616,6 +1616,16 @@ static void observe_guest_debug_flags(greg_t* raw, const GPR_SNAPSHOT* current) 
 #define RKTRACE_STEP_TF 1u
 static int g_rktrace_fd = -1;
 static uint64_t g_rktrace_sequence = 0;
+
+/* LWK_RKTRACE_RAW_BIN: a bare uint64 RVA stream (8 bytes per traced driver
+ * instruction) for whole-run sequence comparisons.  It replaces the RKTRACE V2
+ * record stream when set: the compare only needs the RVA order, and the file is
+ * ~5x smaller and cheap to append (one buffered write per 131k steps). */
+static int g_rktrace_raw_fd = -1;
+#define RKTRACE_RAW_BUF_QWORDS 131072
+static uint64_t g_rktrace_raw_buf[RKTRACE_RAW_BUF_QWORDS];
+static size_t g_rktrace_raw_len = 0;
+static uint64_t g_rktrace_raw_steps = 0;
 static int g_rktrace_v2 = 1;
 static uint8_t g_rktrace_block[256 * 1024];
 static size_t g_rktrace_block_used = 0;
@@ -1913,15 +1923,39 @@ static void rktrace_observe_frame14(const GPR_SNAPSHOT* regs) {
     g_frame14_last_valid = 1;
 }
 
+static void rktrace_raw_flush(void) {
+    if (g_rktrace_raw_fd < 0 || !g_rktrace_raw_len) return;
+    size_t bytes = g_rktrace_raw_len * sizeof(uint64_t);
+    const char* cursor = (const char*)g_rktrace_raw_buf;
+    while (bytes) {
+        ssize_t written = write(g_rktrace_raw_fd, cursor, bytes);
+        if (written <= 0) break;
+        cursor += written;
+        bytes -= (size_t)written;
+    }
+    g_rktrace_raw_len = 0;
+}
+
 static void rktrace_emit_pre(const GPR_SNAPSHOT* regs) {
     if (regs && g_image_base &&
         regs->rip >= g_image_base && regs->rip < g_image_end) {
         uint64_t prof_chunk = STEP_PROFILE_BEGIN();
-        uint8_t opcode[15];
-        memcpy(opcode, (const void*)(uintptr_t)regs->rip, sizeof(opcode));
-        lwk_chunk_observe(regs->rip, regs->rflags,
-                          (const uint64_t*)regs->gpr, opcode, g_image_base);
+        if (lwk_chunk_active()) {
+            uint8_t opcode[15];
+            memcpy(opcode, (const void*)(uintptr_t)regs->rip, sizeof(opcode));
+            lwk_chunk_observe(regs->rip, regs->rflags,
+                              (const uint64_t*)regs->gpr, opcode, g_image_base);
+        }
         STEP_PROFILE_END(STEP_PROFILE_RKTRACE_CHUNK_PART, prof_chunk);
+    }
+    if (g_rktrace_raw_fd >= 0 && regs &&
+        regs->rip >= g_image_base && regs->rip < g_image_end) {
+        g_rktrace_raw_buf[g_rktrace_raw_len++] =
+            (uint64_t)(regs->rip - g_image_base);
+        ++g_rktrace_raw_steps;
+        if (g_rktrace_raw_len == RKTRACE_RAW_BUF_QWORDS)
+            rktrace_raw_flush();
+        return;
     }
     if (g_trace_count_only || g_rktrace_fd < 0 || !regs ||
         regs->rip < g_image_base || regs->rip >= g_image_end)
@@ -2000,6 +2034,12 @@ static void rktrace_close(void) {
         close(g_rktrace_fd);
         g_rktrace_fd = -1;
     }
+    if (g_rktrace_raw_fd >= 0) {
+        rktrace_raw_flush();
+        close(g_rktrace_raw_fd);
+        g_rktrace_raw_fd = -1;
+        fprintf(stderr, "[RKTRACE_RAW] steps=%" PRIu64 "\n", g_rktrace_raw_steps);
+    }
 }
 
 static void trace_ignore_abort_fast_path(uintptr_t rip) {
@@ -2035,6 +2075,18 @@ static void rktrace_open(const PE_IMAGE* image) {
     if (g_trace_count_only) {
         fprintf(stderr, "[TRACE_COUNT_ONLY] RKTRACE output disabled\n");
         return;
+    }
+    const char* raw_path = getenv("LWK_RKTRACE_RAW_BIN");
+    if (raw_path && *raw_path && image) {
+        g_rktrace_raw_fd =
+            open(raw_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (g_rktrace_raw_fd < 0) {
+            fprintf(stderr, "warning: cannot open raw RVA stream %s: %s\n",
+                    raw_path, strerror(errno));
+        } else {
+            fprintf(stderr, "[RKTRACE_RAW] base=0x%lX path=%s (8 bytes/step)\n",
+                    (unsigned long)(uintptr_t)image->executable_base, raw_path);
+        }
     }
     const char* path = getenv("LWK_RKTRACE");
     if (!path || !*path || !image) return;
@@ -6951,6 +7003,59 @@ static int exercise_guest_pool_memory(void) {
            guest_address == (uintptr_t)allocation ? 0 : -1;
 }
 
+/* Sorted-by-address index over the pointer events so a register value only has
+ * to look at the ranges that can actually contain it, instead of testing all
+ * events (114) against all 16 registers on every step.  The index is rebuilt
+ * when the event count shrinks and extended by insertion when it grows; the
+ * event order itself is untouched, so the record_escape() call order (event
+ * index order, registers inside) is exactly the same as the linear scan. */
+#define ESCAPE_ORDER_MAX 512
+static uint32_t g_escape_order[ESCAPE_ORDER_MAX];
+static size_t g_escape_order_count = 0;
+static uint64_t g_escape_max_size = 0;
+static uint8_t g_escape_candidate[ESCAPE_ORDER_MAX];
+
+static void escape_order_sync(const LwkGuestPointerEvent* events, size_t count) {
+    if (count > ESCAPE_ORDER_MAX) {
+        g_escape_order_count = 0;
+        return;
+    }
+    if (count < g_escape_order_count) {
+        g_escape_order_count = 0;
+        g_escape_max_size = 0;
+    }
+    if (g_escape_order_count == 0) {
+        if (!count) return;
+        for (size_t i = 0; i < count; ++i) g_escape_order[i] = (uint32_t)i;
+        for (size_t i = 1; i < count; ++i) {
+            uint32_t key = g_escape_order[i];
+            size_t j = i;
+            while (j > 0 && events[g_escape_order[j - 1]].guest_address >
+                            events[key].guest_address) {
+                g_escape_order[j] = g_escape_order[j - 1];
+                --j;
+            }
+            g_escape_order[j] = key;
+        }
+        g_escape_order_count = count;
+        for (size_t i = 0; i < count; ++i)
+            if (events[i].size > g_escape_max_size) g_escape_max_size = events[i].size;
+        return;
+    }
+    for (size_t i = g_escape_order_count; i < count; ++i) {
+        uint32_t key = (uint32_t)i;
+        size_t j = i;
+        while (j > 0 && events[g_escape_order[j - 1]].guest_address >
+                        events[key].guest_address) {
+            g_escape_order[j] = g_escape_order[j - 1];
+            --j;
+        }
+        g_escape_order[j] = key;
+        if (events[i].size > g_escape_max_size) g_escape_max_size = events[i].size;
+    }
+    g_escape_order_count = count;
+}
+
 static void record_guest_register_escapes(const greg_t* regs) {
     const LwkGuestPointerEvent* events = NULL;
     size_t count = lwk_address_space_pointer_events(&events);
@@ -6963,6 +7068,48 @@ static void record_guest_register_escapes(const greg_t* regs) {
     for (unsigned r = 0; r < 16; ++r)
         values[r] = (uint64_t)regs[g_ucontext_regs[r]];
     uint64_t rip = (uint64_t)regs[REG_RIP];
+    /* A/B switch for the sorted-index path (default on). */
+    static int escape_index_enabled = -1;
+    if (escape_index_enabled < 0) {
+        const char* flag = getenv("LWK_ESCAPE_INDEX");
+        escape_index_enabled = !(flag && *flag == '0');
+    }
+    escape_order_sync(events, count);
+    if (escape_index_enabled && g_escape_order_count == count &&
+        count <= ESCAPE_ORDER_MAX) {
+        memset(g_escape_candidate, 0, count);
+        for (unsigned r = 0; r < 16; ++r) {
+            uint64_t value = values[r];
+            /* first order slot whose start is greater than the value */
+            size_t lo = 0, hi = g_escape_order_count;
+            while (lo < hi) {
+                size_t mid = lo + (hi - lo) / 2;
+                if (events[g_escape_order[mid]].guest_address <= value)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            for (size_t p = lo; p-- > 0;) {
+                const LwkGuestPointerEvent* event = &events[g_escape_order[p]];
+                if (value - event->guest_address >= g_escape_max_size) break;
+                if (value - event->guest_address < event->size)
+                    g_escape_candidate[g_escape_order[p]] = 1;
+            }
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (!g_escape_candidate[i]) continue;
+            if (!events[i].active) continue;
+            if (lifecycles && lifecycles[i].state != LWK_POINTER_PRODUCED) continue;
+            for (unsigned r = 0; r < 16; ++r) {
+                uint64_t value = values[r];
+                if (value < events[i].guest_address ||
+                    value - events[i].guest_address >= events[i].size)
+                    continue;
+                (void)lwk_address_space_record_escape(value, rip, g_reg_names[r]);
+            }
+        }
+        return;
+    }
     for (size_t i = 0; i < count; ++i) {
         if (!events[i].active) continue;
         /* record_escape() only acts on a PRODUCED lifecycle, so an event that

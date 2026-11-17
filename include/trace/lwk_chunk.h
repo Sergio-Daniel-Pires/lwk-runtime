@@ -54,5 +54,6 @@ void lwk_chunk_observe(uint64_t rip, uint64_t rflags,
                        const uint64_t gprs[16],
                        const uint8_t opcode[15], uint64_t image_base);
 void lwk_chunk_finish(void);
+int lwk_chunk_active(void);
 
 #endif

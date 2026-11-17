@@ -661,6 +661,48 @@ knobs (flag oracle, extra probes) change the path and therefore the counter
 (e.g. `instrs=376,044,521` with the oracle), which is why the number looks
 different between non-equivalent runs.
 
+### Trace modes and speed (2026-11-17)
+
+`FACT`: the canonical `build/` directory is configured **without** `-O2`
+(`CMAKE_C_FLAGS` empty) and is older than the current source (it still shows the
+pre-fix entry register set: `flags=0x206`, host `rbx`/`rbp` instead of guest
+values).  Tracing runs should use `build-opt` (`-O2`).
+
+`FACT`: 200k-step measurements on this box, `LWK_TRACE_FROM_ENTRY=1`,
+`LWK_RDTSC_PIN=0x186529B8A004E0`:
+
+```text
+build/      + LWK_RKTRACE          wall 5.94 / 5.23 s
+build-opt   + LWK_RKTRACE          wall 3.54 / 3.11 s
+build-opt   + LWK_RKTRACE_RAW_BIN  wall 2.70 / 2.97 s
+```
+
+`FACT`: new `LWK_RKTRACE_RAW_BIN=<path>` writes a bare `uint64` RVA stream (8
+bytes per traced driver instruction, buffered in 131,072-entry blocks).  It
+replaces the RKTRACE V2 record stream when set, so it is ~15% faster and ~5x
+smaller, and it matches `KERNEMUL_CHUNK_DUMP_BIN`, which makes the LWK x Kernemul
+comparison a direct `rva_diff.py` over two uint64 files (no semantic pass, no
+extraction).  Verified at 20k: the raw stream and the RKTRACE-derived RVA
+sequence are identical.
+
+`FACT`: the harness changes behind this:
+- `lwk_chunk_active()` lets `rktrace_emit_pre` skip the 15-byte opcode snapshot
+  when chunk output is off;
+- `lwk_address_space_lookup_guest/host` gained a region epoch plus an 8-entry
+  direct cache (the 172-entry table was scanned linearly on every lookup);
+- `record_guest_register_escapes()` uses a sorted-by-address index over the
+  pointer events, so a register value only tests the ranges that can contain it
+  (`LWK_ESCAPE_INDEX=0` restores the linear scan for A/B).  A/B at 20k, pinned:
+  the RIP sequence is identical in all 20,001 records.
+
+`FACT` (speed shape): the steady-state rate of the full single-stepped run is
+~105,000 steps/s, i.e. ~1 h for the 377M steps of `entry -> first emitter`; the
+first minutes are slower (loader + prologue).  Kernemul executes the same path
+in minutes because it emulates (~0.4 us/instruction) while the harness pays a
+signal, a sigreturn and the perf machinery per instruction (~9.5 us/step).
+
+See `docs/determinism_notes.md` for why only RVA sequences can be compared.
+
 ### Next concrete question
 
 Which input produces the `E0000050` payload (`0xC0000022` in Kernemul vs

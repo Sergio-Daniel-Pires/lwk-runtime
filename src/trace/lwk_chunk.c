@@ -830,6 +830,13 @@ static void start_chunk(void) {
         g_chunk.mba[i].seen = 0;
 }
 
+/* Cheap, idempotent check so a caller can skip building the 15-byte opcode
+ * snapshot when chunk output is off. */
+int lwk_chunk_active(void) {
+    chunk_init();
+    return g_chunk.active;
+}
+
 void lwk_chunk_observe(uint64_t rip, uint64_t rflags,
                        const uint64_t gprs[16],
                        const uint8_t opcode[15], uint64_t image_base) {
