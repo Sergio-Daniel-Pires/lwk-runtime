@@ -3731,3 +3731,5 @@ ignore pairs).  O run no-step de referência termina `crashed=0`, `leaks=0`,
   `FullDllName`/`BaseDllName` crasham em `0x9F6D2`; o snapshot real fica com
   **2 mismatches** (os dois nomes da LDR).  `DriverName` (buffer guest) passa,
   então o defeito é o decode de nome do loader-entry, não o arena em geral.
+- `RegistryPath` do harness alinhado para `...\Services\vgk` (runtime/KE); A/B
+  de 1,5M verde (`ldr6`, `crashed=0`), N2/N5 inalterados.

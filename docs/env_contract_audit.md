@@ -185,7 +185,7 @@ The canonical experimental harness uses a simpler path than the runtime's
 | `DriverInit` | entry VA | **set** (`image.guest_entry_point`) | 0 | match |
 | `DriverUnload` | optional | 0 | 0 | unknown |
 | `MajorFunction[]` | real/zero | 0 | default dispatch | gap |
-| `RegistryPath` | `...\Services\vgk` | `...\Services\TargetDriver` | `...\Services\vgk` | **mismatch** |
+| `RegistryPath` | `...\Services\vgk` | `...\Services\vgk` (aligned) | `...\Services\vgk` | **match/A-B green** |
 | `KPCR.Self/CurrentPrcb/Irql` | real | modeled minimal | processor control region | partial |
 | `KPRCB.CurrentThread` | real KTHREAD | 0 | set | missing in harness |
 | `KTHREAD/ETHREAD/EPROCESS` | real graph | absent (host TLS) | built | missing in harness |

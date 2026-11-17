@@ -315,8 +315,10 @@ Ordem por retorno:
 1. **Loader-entry names/arena (P2).**  Modelar o decode que o packer faz de
    `FullDllName`/`BaseDllName` e o arena `0x700000...`; só então reativar os
    nomes.  Sem isso, o N5 fica sem o estado do estágio N2.
-2. **`RegistryPath`.**  O harness usa `...\Services\TargetDriver`; o runtime e
-   o KE usam `...\Services\vgk`.  Alinhar e registrar o A/B.
+2. **`RegistryPath` (feito).**  O harness usava `...\Services\TargetDriver`;
+   agora usa `...\Services\vgk`, como o runtime/KE.  A/B de 1,5M verde
+   (`ldr6`): `crashed=0`, N2/N5 inalterados.  Falta apenas o snapshot desse
+   objeto para o diff (não incluído no `LWK_ENV_SNAPSHOT`).
 3. **KPRCB/thread graph.**  `KPRCB.CurrentThread +0x08`, `KTHREAD`/`ETHREAD`/
    `EPROCESS`, GS base por CPU.  O harness usa o perfil mínimo; o runtime já
    tem `kernel_execution_context`.

@@ -12325,7 +12325,7 @@ int main(void) {
 
     static WCHAR registry_buffer[128];
     lwk_utf16_from_ascii(registry_buffer, sizeof(registry_buffer) / sizeof(registry_buffer[0]),
-                         "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\TargetDriver");
+                         "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\vgk");
     UNICODE_STRING registry_path = {
         .Length = (USHORT)(lwk_utf16_len(registry_buffer) * sizeof(WCHAR)),
         .MaximumLength = (USHORT)(lwk_utf16_len(registry_buffer) * sizeof(WCHAR)),
