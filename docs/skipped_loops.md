@@ -34,14 +34,15 @@ iteracoes e corpo.  Filtro deste indice: **>= 6 ocorrencias** e **corpo mediano
 |---|---|---|---:|---:|---:|---|
 | G1 | ciclo VM indireto | `0x296C9A5` -> `0x69BE77` (`jmp rdx`) / `0x69FBA8` -> `0x300802` | 456 | 7.177 | 68,1% | `.grfn1` |
 | G4 | cadeia 8.684 | `0x2F1374E` -> `0x2F0F578` (+4 back-edges) | 63 | 8.684 | 11,4% | `.grfn1` |
-| G5 | cadeia 6.606 | `0x25C01A6` -> `0x25BEFA2` (+2) | 52 | 6.606 | 7,1% | `.grfn1` |
+| G5 | cadeia 6.606 | `0x25C01A6` -> `0x25BEFA2` (+2) | 52 | 6.606 | 7,2% | `.grfn1` |
 | G6 | fase copia/mix 9.877 | `0x225F57` -> `0x1EFA21` (+12) | 12 | 9.877 | 2,5% | `.grfn1` |
-| G7 | cadeia dispatch 6.872 (NtSystemRoot) | `0x2ABFC9D` -> `0x300087` (`jmp rax`) (+2) | 11 | 6.872 | 1,6% | `.grfn1` |
+| G7 | cadeia dispatch 6.872 (NtSystemRoot) | `0x2ABFC9D` -> `0x300087` (`jmp rax`) (+2) | 11 | 6.872 | 1,4% | `.grfn1` |
 | G2 | memset SIMD 64 B | `0x9F961` -> `0x9F977` (`jne`) | 158 | 7 | 0,02% | `.text` |
 | G3 | comparacao de words | `0xDF2AB` -> `0xDF2CB` (`jb`) | 118 | 8 | 0,02% | `.text` |
 
-`FATO`: somando iteracoes x corpo, **~90,7%** do capture esta dentro desses sete
-corpos.  "Iters" e o numero de back-edges tomados; quando o ciclo tem varios
+`FATO`: a **uniao** desses sete corpos cobre **~91,9%** do capture (a soma
+`iters x corpo` da ~90,7% porque conta corpos repetidos).  "Iters" e o numero
+de back-edges tomados; quando o ciclo tem varios
 back-edges (G1, G4, G5, G6, G7) todos tem o mesmo periodo — sao pontos de saida
 do mesmo corpo, nao loops diferentes.
 
@@ -118,6 +119,87 @@ G3  0xDF2AB   cmp word [rdi+rcx*2],r12w; jmp 0x1400DF2B5;
 straight-line de ~7-10k instrucoes com perfil MBA, entrada por tabela de
 thunks e retorno por `jmp`/`jmp rax`.  Nao sao "loops de espera"; sao estagios
 do unpacker.  G2/G3 sao os unicos loops pequenos de verdade (.text).
+
+## Fora do filtro principal (2026-11-17)
+
+O indice acima usa `>= 6` iteracoes e corpo `<= 50k`.  Expandindo o censo para
+**todas** as ocorrencias (`>= 2`) e **qualquer** tamanho de corpo:
+
+| grupo | linhas | uniao coberta | % do capture |
+|---|---:|---:|---:|
+| principal (`>=6`, corpo `<=50k`) | 28 | 4.416.607 | 91,92% |
+| 2-5 iteracoes, corpo `<=50k` | 11 | 135.467 | 2,82% |
+| corpo `>50k` | 23 | 4.792.654 | 99,75% |
+| todos | 62 | 4.792.654 | 99,75% |
+
+"Uniao" marca os indices de instrucao cobertos por todas as ocorrencias de
+todos os back-edges do grupo; nao e `iters x corpo` (que conta o mesmo corpo
+varias vezes).  Sobram ~0,25% (11.990 instrucoes) fora de qualquer corpo de
+back-edge — preambulo/epilogo.
+
+`FATO`: os loops "principais" ja explicam 91,92% do capture.  O grupo de corpo
+`>50k` cobre 99,75% porque e o **ciclo externo** que contem os demais; nao
+some as duas fracoes.
+
+### 2-5 iteracoes (loops pequenos que o filtro descartava)
+
+| loop | entrada -> back-edge | iters | corpo | forma |
+|---|---|---:|---:|---|
+| cadeia 8.900 | `0x28EB94F` (tabela `0x3005FF`) -> `0x28EBA61` | 3-4 | 8.900 | cadeia MBA; mesmo template de G4/G5/G7 |
+| walker de ponteiro | `0x1A9D77` -> `0x1EE933` | 3 | 118 | avanca `[rsp+0xE8]` em 0x10 com PUSHFQ/POPFQ |
+| walker variante | `0x120C13` -> `0x2A4F52` | 3 | 118 | idem, avanca `[rsp+0x58]` em 0x20 |
+| anti-disassembly | `0x1BD85A` -> `0x1BD864` | 2 | 5.186 | header cai em `int 0x66`; back-edge `jae` |
+| anti-disassembly | `0x2674F7` -> `0x267501` | 2 | 6.960 | header cai em `hlt`; back-edge `jae` |
+| trampolim `.riot1` | `0x2E81696` -> `0x2E8177C` | 2 | 38.030 | movabs seeds + `jmp` de volta; 2 passadas |
+
+```text
+0x28EB94F  movabs rax,0xCCE57748909BF6A7; movabs rax,0x62D16F4BC518F716;
+           test rax,0; call 0x1428EB979; je 0x1428EB97A
+0x28EBA61  jmp 0x1428EB94F
+0x1A9D77   push [rsp+0x198]; popfq; mov rdx,[rsp+0xE8]; add rdx,0x10;
+           mov [rsp+0x140],rdx; pushfq; pop [rsp+0x1B8]
+0x1EE933   jmp 0x1401A9D77
+0x120C13   push [rsp+0x1B8]; popfq; mov rcx,[rsp+0x58]; add rcx,0x20; ...
+0x2E81696  movabs rax,0x9642EAEDF7424F11; movabs rax,0xE7DD83841FF25800; ...
+0x2E8177C  jmp 0x142E81696
+```
+
+`OBS`: os dois walkers de 118 instrucoes sao o **stepper do contexto da VM** —
+salvam/restauram flags e avancam um ponteiro em 0x10/0x20.  Eles rodam 3 vezes
+cada (nao entram no filtro principal).  Os de 5.186/6.960 tem header em cima de
+codigo sobreposto (`int 0x66`, `hlt`); nao tratar o header estatico como
+instrucao real.
+
+### Corpo `> 50k`: o ciclo externo e os falsos positivos
+
+| transicao | iters | periodo (p10/med/p90) | leitura |
+|---|---:|---|---|
+| `0x2389737 -> 0x2389147` (`jmp`) | 6 | 583.452 / 583.516 / 638.599 | **ciclo externo real** (~583k, estavel) |
+| `0x172781 -> 0x172777` (`jae`) | 5 | 27.683 / 873.386 / 2.384.427 | loop de topo data-dependente |
+| `0x19E049 -> 0x19E03F` (`jae`) | 4 | 5.251 / 105.708 / 1.666.040 | loop de topo data-dependente |
+| `0xE0EB1 -> 0x9F93B` | 7 | 392.940 / 583.516 / 638.606 | **falso positivo**: alloc -> memset, 1x por ciclo |
+| `0xDF0D3 -> 0x9F93B` | 5 | 583.452 / 583.488 / 638.942 | **falso positivo**: log -> memset |
+| `0x22F833 -> 0xDF0CF` | 3 | 583.452 / 583.484 / 583.516 | **falso positivo**: ZwWriteFile -> formatador de log |
+
+```text
+0x2389147  movabs rax,0x393F7ECDDC752E23; movabs rax,0xC77F5CF4C5BB7641; ...
+0x2389737  jmp 0x142389147
+0x172777   jmp 0x140172788; ... test r8,rdx; jae 0x140172777;
+           jo 0x1401727FE; call 0x19C00EED2
+0x19E03F   jmp 0x14019E050; jle 0x14019E08D; add ebx,edx; test r11,r8;
+           jae 0x14019E03F; jo 0x14019E089; call 0x14003A79A
+```
+
+`FATO`: o ciclo externo de ~583k instrucoes (6 iteracoes, periodo estavel) e o
+nivel superior do unpacker; os loops G1/G4/G5/G6/G7 estao **dentro** dele.
+`OBS`: as transicoes marcadas "falso positivo" nao sao back-edges de loop; sao
+o mesmo par (call -> helper) repetido uma vez por ciclo externo.  O mesmo vale
+para os pares `0x...->0x9F93B` — o detector de back-edge os ve porque o destino
+e menor que a origem, mas eles nao fecham laco.
+
+`OBS`: os dois loops de topo `jae` tem periodo que varia de ~5k a ~2,4M — sao o
+dispatch principal data-dependente do unpacker, nao um laco de corpo fixo.
+Nao usar `iters x corpo` para estimar cobertura deles.
 
 ## Como o "skip" funciona (FACT)
 
