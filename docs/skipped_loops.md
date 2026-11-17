@@ -1415,6 +1415,68 @@ KE carrega `0xFFFFF80004C94EF0`.  **As entradas dos mixers nao sao byte a byte
 iguais entre LWK e Windows** — a relocacao basta para produzir estado diferente,
 independente do caminho.
 
+### Por que cada bloqueio (detalhado)
+
+**P0 — validar numericamente as formulas SIMD.** O bloqueio nao e execucao: o
+stream do Kernemul executa `0x2CBCA3C` **230.335 vezes** (primeiro hit em
+`0x2518624` = 38.879.780) e `0x2CBC951` **14.365 vezes** (primeiro em
+`0x2519045`).  O capture LWK canonico nao executa nenhum dos dois (0 hits).
+O bloqueio e **captura de estado**: o RKTRACE V2 carrega GPR/flags/RIP/opcode,
+**nao carrega XMM**; o `out/auto/cbca3c_...sem` tem `memory accesses: 0` e os
+eventos sao GPR-only.  As duas lanes de 64 bits do mixer vivem em `XMM0/XMM1`
+(as instrucoes sao `movdqu/pshufd/paddq/pmuludq/pxor`), entao sem XMM nao ha
+como comparar `S_i` antes/depois.  Unblock concreto: o fork do Kernemul imprime
+GPR no `[KCHUNK_STEP]`; adicionar `xmm0..xmm15` ao dump (patch pequeno, ja
+temos o fonte/build) e rodar uma janela focada em `0x2CBCA3C` (o KE chega em
+~1,5 min) para pegar `S`, `D` e `A` de uma iteracao.  Alternativa LWK: probe
+de XMM no harness, que hoje so imprime GPR.
+
+**P1 — primeiro uso do estado dos mixers fora dos chunks.** Bloqueio de
+**artefato**: os caminhos que ligam o mixer ao consumidor estao no capture de
+30M/`rearm-d`, e `/tmp/opencode/rearm-d.rktrace`/`gated.rktrace` nao existem
+mais.  O stream KE tem o mixer (230k hits) mas so RVAs; o `.kchunk` tem GPR nos
+limites, nao os 64 bytes do estado.  Unblock concreto: rodar o KE com
+`KERNEMUL_CHUNK_WATCH=<nome>:<contexto+0x100>:<size>` (e `+0x200`, `+0x210`)
+mais `CHUNK_WRITE_LOG`, numa janela que comece no mixer e va ate o primeiro uso;
+o contexto sai dos GPR do mixer (`R8/RDX` no dump).  Sem isso, o "primeiro uso"
+continua sem evidencia.
+
+**P2 — G1 -> V.** `FATO` deste capture: dos 508 stores nos slots de V
+(`D950/D628/D860/D890/D8D0/DA30/D558`), **0** caem dentro de uma janela de
+iteracao do G1 (7.177 passos antes de um back-edge `0x296C9A5`).  Os stores
+desses slots sao do **G7**: `seq 666.199` (`0x206B009`, `D950=0x1C0`),
+`seq 668.868` (`0x206E10E`, `D950=1`), `seq 671.808` (`0x2ABF008`,
+`D860=0x140300087`, a base da tabela), repetindo a cada iteracao de 6.872.  O
+primeiro store em `D950` e antes do G7 (`seq 652.455`, `0x2051188`,
+`0xA654F1609C195D55`).  O G1 escreve em `0x6000007FCCD8..D5A0`, um frame
+**abaixo** dos slots de V.  Logo, neste capture o elo `G1 -> V` **nao** e
+direto; o elo observado e `G7 -> slots de V`.  O `V=0xC100A6610404379E` do
+C365 nao aparece aqui.  O bloqueio e o capture historico (`rearm-d`), onde o
+frame do G1 que alimenta V tem outro layout; sem ele, `G1 -> V` fica como
+HIPOTESE baseada no periodo, nao como fato.
+
+**P3 — consumidores de R12B apos `0x142DA1382`.** O `0x2DA1382` tem 0 hits no
+capture LWK canonico, mas o stream KE o executa **3.415 vezes** (primeiro em
+`0x15F3685` = 22.999.685), junto com `0x2DA1341` (3.415).  O bloqueio e
+**instrumentacao do consumidor**: o dump por passo do KE imprime GPR (incluindo
+`r12` no nosso patch de 16 GPRs), entao uma janela focada em `0x2DA1382` mostra
+`R12B` e os usos seguintes; o que falta e o dump dessa janela, nao o dado.
+Alternativa LWK: reproduzir o `rearm-d` (30M) que tem a varredura.
+
+**P4 — bytes de `0xE85782`.** Nao esta bloqueado: o qword e
+`0x894CD1F749C18949` no load (idx 0) e antes da execucao (idx 374.869.755);
+nenhuma DIR64 cobre a janela; o `ror [rax-0x77],0x84` era decodificacao
+sobreposta.  SMC rejeitado naquele ponto.
+
+**P5 — interseccao DIR64 x mixers.** Nao esta bloqueado: 500 DIR64 = 493
+`.rdata`, 5 `.data`, **1 `.text` em `0x104E`** e **1 `.riot1` em `0x2CC1500`**.
+O qword em `0x104E` e `0x140001058`; LWK carrega igual (delta 0) e o KE carrega
+`0xFFFFF800019D3058`.  Em `0x2CC1500`: `0x1432C2EF0` vs `0xFFFFF80004C94EF0`.
+Como o bloco de 1 KiB copiado de `0x140001000` contem `0x104E`, as entradas do
+mixer **nao** sao byte a byte iguais entre LWK e Windows.  Falta apenas
+confirmar se a janela deslizante da `.riot1` cobre `0x2CC1500`; a parte
+`.text` ja e suficiente para o achado.
+
 ### Cuidados para o outro agente
 
 - **Duas maquinas:** o capture canonico de 4,8M e a cadeia `.grfn1`.  Os
