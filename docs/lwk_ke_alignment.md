@@ -199,6 +199,41 @@ file.  No DIR64 relocation covers its 16-byte window.  The odd
 `ror [rax-0x77],0x84` disassembly comes from decoding at a non-instruction
 offset, not from modified bytes.
 
+### 5.1 Audit of the digest and a controlled positive test
+
+`FACT` (source audit): the Kernemul emitter reads the 15-byte window from
+**live virtual memory** at RIP (`cpu.read_virt_mem(addr, bytes, 15)`), then
+hashes `(rva, length=15, bytes)` with FNV-1a 64.  It does not hash the file.
+`flow_check.c` recomputes the same digest from the loaded image (sections
+copied to their VAs + the 500 DIR64 entries with `base - ImageBase`).
+
+`FACT` (positive control, 2026-11-17): flipping one byte of the image at RVA
+`0x165933C` (`0x49` -> `0x48`) and rerunning the same command produces exactly
+one failing chunk:
+
+```text
+MISMATCH chunk=44532 first_rva=0x0165896c n=4096
+         computed=0x071431fb0e840218 expected=0x96e675883f2e3fb3
+chunks=92013 steps=376882424 mismatches=1 short_windows=0
+```
+
+So the digest is sensitive to a single executed byte, and the 0-mismatch
+result is not vacuous.
+
+`FACT` (independent LWK literal check, 2026-11-17): the RKTRACE `opcode` field
+is the 15-byte window read from live guest memory.  Comparing all **4,804,644**
+records of `frame4-skip.rktrace` with the loaded image (sections at their VAs,
+DIR64 at delta 0) gives **6 mismatches, all at `0x2E7E4FE..0x2E7E50A`**: the
+harness's `candidate_read` software breakpoint (`CANDIDATE_READ_RVA =
+0x2E7E50A`) writes `0xCC` there, and the trace captures the `0xCC` in the
+overlapping 15-byte windows (2 hits x 3 windows).  No other executed byte
+differs; the LWK side is therefore also image-consistent apart from its own
+breakpoint instrumentation.
+
+`CAVEAT`: the digest covers the fetched window, not every write.  A write that
+is reverted before the next fetch of that instruction is not observable.  For
+the observed execution, however, the instruction bytes are the loaded image's.
+
 `OBSERVATION` (same run, different instrumentation): the `km-full.rva.bin`
 stream and `km-full.kchunk` come from two Kernemul invocations whose total
 lengths differ by 137,859 steps, yet all 376,882,424 common steps have matching
