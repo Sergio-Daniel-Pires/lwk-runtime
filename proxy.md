@@ -120,6 +120,13 @@ Default: `GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image`.
     `0x30046F` (mesmo handler do KE) e rejunta em `0xD59863` no cursor KE
     `183.016.569`; no-step segue `crashed=0`, `leaks=0`, C365.  O split #2
     (`0xD5A7F0`, LWK `0xAEB247` vs KE `0xCC63E5`) **permanece**.
+  - **Environment contract audit (2026-11-17):** `lwk-tools/env_contract_audit.py`
+    reproduz mecanicamente o N2 (`DRIVER_OBJECT.DriverSection` NULL vs não-NULL)
+    e a cadeia leitura -> `test` -> `cmovne` -> `jmp rax`.  O inventário do que
+    ainda falta no ambiente (conteúdo da LDR entry zerada,
+    `DriverExtension->DriverObject`, `RegistryPath` `TargetDriver` vs `vgk`,
+    `KPRCB.CurrentThread`, `KTHREAD/ETHREAD`) está em
+    `docs/env_contract_audit.md`.
   Detalhes: `docs/lwk_ke_alignment.md` (método/números) e
   `docs/frame_topology_cookie_dispatch.md` (topologia do fluxo).
 - **Timeline C365 / seletor (2026-10-15; `rearm-d`, TID 495495):**

@@ -3709,3 +3709,6 @@ ignore pairs).  O run no-step de referência termina `crashed=0`, `leaks=0`,
   `LDR_DATA_TABLE_ENTRY` real.  O **split #2** (`0xD5A7F0`: LWK `0xAEB247` vs
   KE `0xCC63E5`) permanece e é o próximo lugar para procurar o campo de
   ambiente que ainda difere.
+- O protótipo `lwk-tools/env_contract_audit.py` reproduz esta cadeia a partir
+  de snapshots e de um dump `[KCHUNK_STEP]`; ver `docs/env_contract_audit.md`
+  para o método, o inventário do que ainda falta e os limites.
