@@ -4,10 +4,33 @@
 #include "nt/guest_ptr.h"
 #include "nt/guest_module_registry.h"
 #include "nt/page_provider.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define LWK_GUEST_KERNEL_OBJECT_BASE UINT64_C(0xFFFF900000000000)
+
+/* Windows 10 kernel _KLDR_DATA_TABLE_ENTRY (the struct DriverSection points
+ * to).  The user-mode LDR_DATA_TABLE_ENTRY has a different prefix; do not
+ * reuse its 0x10/0x20 list offsets here. */
+typedef struct __attribute__((packed)) {
+    uint64_t in_load_flink;        /* +0x00 */
+    uint64_t in_load_blink;        /* +0x08 */
+    uint64_t exception_table;      /* +0x10 */
+    uint32_t exception_table_size; /* +0x18 */
+    uint32_t pad_1c;               /* +0x1c */
+    uint64_t gp_value;             /* +0x20 */
+    uint64_t nonpaged_debug_info;  /* +0x28 */
+    uint64_t dll_base;             /* +0x30 */
+    uint64_t entry_point;          /* +0x38 */
+    uint32_t size_of_image;        /* +0x40 */
+    uint32_t pad_44;               /* +0x44 */
+    UNICODE_STRING full_dll_name;  /* +0x48 */
+    UNICODE_STRING base_dll_name;  /* +0x58 */
+    uint32_t flags;                /* +0x68 */
+    uint16_t load_count;           /* +0x6c */
+    uint16_t pad_6e;               /* +0x6e */
+} LWK_KLDR_DATA_TABLE_ENTRY;
 
 static uint64_t g_next_object;
 
@@ -124,8 +147,20 @@ int lwk_driver_entry_build_guest_objects(const char* module_name,
     return 0;
 }
 
+int lwk_driver_entry_link_driver_object(LWK_DRIVER_ENTRY_OBJECTS* objects,
+                                        uint64_t driver_object_guest_va) {
+    if (!objects || !objects->driver_extension.host_ptr ||
+        !driver_object_guest_va)
+        return -1;
+    *(uint64_t*)objects->driver_extension.host_ptr = driver_object_guest_va;
+    objects->driver_object_guest_va = driver_object_guest_va;
+    return 0;
+}
+
 void lwk_driver_entry_free_guest_objects(LWK_DRIVER_ENTRY_OBJECTS* objects) {
     if (!objects) return;
+    lwk_driver_entry_free_object(&objects->section_base_name);
+    lwk_driver_entry_free_object(&objects->section_full_name);
     lwk_driver_entry_free_object(&objects->default_dispatch);
     lwk_driver_entry_free_object(&objects->driver_extension);
     lwk_driver_entry_free_object(&objects->driver_section);

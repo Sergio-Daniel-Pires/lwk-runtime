@@ -3712,3 +3712,11 @@ ignore pairs).  O run no-step de referência termina `crashed=0`, `leaks=0`,
 - O protótipo `lwk-tools/env_contract_audit.py` reproduz esta cadeia a partir
   de snapshots e de um dump `[KCHUNK_STEP]`; ver `docs/env_contract_audit.md`
   para o método, o inventário do que ainda falta e os limites.
+- O harness agora liga `DriverExtension->DriverObject` e exporta o snapshot
+  com `LWK_ENV_SNAPSHOT`; o auditor real confirma `DriverSection`/`KLDR`
+  zerados e `DriverName`/`DriverInit` ausentes.  Preencher o conteúdo da LDR
+  entry (DllBase/EntryPoint/nomes/links) foi tentado e causou SIGSEGV em
+  `0x9F6D2` (fonte `0xFFFF9FAA36B98150`, `rsi/r12=0x142CBE13C`,
+  `rcx=0x700000017320`); o preenchimento foi revertido e o caminho N2 segue
+  verde.  O próximo contrato é o decode de nome/entry do loader, não só o
+  ponteiro.

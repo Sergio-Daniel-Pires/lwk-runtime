@@ -46,6 +46,9 @@ typedef struct {
     LWK_GUEST_OBJECT driver_section;
     LWK_GUEST_OBJECT driver_extension;
     LWK_GUEST_OBJECT default_dispatch;
+    LWK_GUEST_OBJECT section_full_name;
+    LWK_GUEST_OBJECT section_base_name;
+    uint64_t driver_object_guest_va;
 } LWK_DRIVER_ENTRY_OBJECTS;
 
 int lwk_guest_kernel_alloc(size_t size, size_t alignment, const char* name,
@@ -55,6 +58,8 @@ int lwk_guest_kernel_alloc_paged(size_t size, size_t alignment, const char* name
 int lwk_driver_entry_build_registry_path(LWK_GUEST_UNICODE_STRING* out);
 int lwk_driver_entry_build_guest_objects(const char* module_name,
                                          LWK_DRIVER_ENTRY_OBJECTS* out);
+int lwk_driver_entry_link_driver_object(LWK_DRIVER_ENTRY_OBJECTS* objects,
+                                        uint64_t driver_object_guest_va);
 void lwk_driver_entry_free_guest_objects(LWK_DRIVER_ENTRY_OBJECTS* objects);
 void lwk_driver_entry_stack_context_init(LWK_DRIVER_ENTRY_STACK_CONTEXT* out);
 void lwk_driver_entry_free_object(LWK_GUEST_OBJECT* object);

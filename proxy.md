@@ -129,6 +129,13 @@ Default: `GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image`.
     a elemento; `UNICODE_STRING` por texto.  O `scan` é explicitamente
     `CONTROL_CANDIDATE` (`causal=unproven`), com GS/FS e access attributes.
     Inventário e limites em `docs/env_contract_audit.md`.
+    O harness agora liga `DriverExtension->DriverObject` e exporta o snapshot
+    (`LWK_ENV_SNAPSHOT`); o diff real acusa `DriverSection`/`KLDR` zerados.
+    Preencher o conteúdo da LDR entry (DllBase/EntryPoint/nomes/links) foi
+    tentado e crashou em `0x9F6D2` (fonte `0xFFFF9FAA36B98150`, entry
+    `0x142CBE13C`, destino `0x700000017320`); foi revertido — N2 segue
+    `0x30046F -> 0xD59863`, 1.5M, `crashed=0`.  O próximo contrato é o decode
+    de nome/entry do loader, não só o ponteiro.
   Detalhes: `docs/lwk_ke_alignment.md` (método/números) e
   `docs/frame_topology_cookie_dispatch.md` (topologia do fluxo).
 - **Timeline C365 / seletor (2026-10-15; `rearm-d`, TID 495495):**

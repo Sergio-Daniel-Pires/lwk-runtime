@@ -50,6 +50,11 @@ int main(void) {
 
     assert(lwk_guest_kernel_alloc(sizeof(object), 0x10, "test.DriverObject",
                                   &guest_object) == 0);
+    assert(lwk_driver_entry_link_driver_object(&entry_objects,
+                                               guest_object.guest_va) == 0);
+    assert(*(uint64_t*)entry_objects.driver_extension.host_ptr ==
+           guest_object.guest_va);
+    assert(entry_objects.driver_object_guest_va == guest_object.guest_va);
     assert(lwk_driver_entry_build_registry_path(&path) == 0);
     assert((guest_object.guest_va >> 63) == 1);
     assert((path.guest_descriptor >> 63) == 1);

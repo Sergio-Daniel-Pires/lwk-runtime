@@ -2956,6 +2956,102 @@ static void teardown_guest_entry_arguments(DRIVER_OBJECT* host_driver) {
 #endif
 }
 
+/* LWK_ENV_SNAPSHOT: diagnostic JSON of the object graph handed to DriverEntry.
+ * It is written before the first driver instruction and never mutates guest
+ * state.  The auditor (lwk-tools/env_contract_audit.py) consumes this file. */
+static int env_bytes_zeroed(const void* p, size_t n) {
+    if (!p) return 1;
+    const uint8_t* b = (const uint8_t*)p;
+    for (size_t i = 0; i < n; ++i) if (b[i]) return 0;
+    return 1;
+}
+
+static void env_json_wtext(FILE* f, const WCHAR* s, size_t chars) {
+    fputc('"', f);
+    for (size_t i = 0; i < chars && s; ++i) {
+        uint32_t c = s[i];
+        if (c == '\\' || c == '"') { fputc('\\', f); fputc((int)c, f); }
+        else if (c >= 0x20 && c < 0x7F) fputc((int)c, f);
+        else fprintf(f, "\\u%04x", c);
+    }
+    fputc('"', f);
+}
+
+static void env_json_text_from_guest(FILE* f, const UNICODE_STRING* us) {
+    if (!us || !us->Buffer || !us->Length) { fputs("\"\"", f); return; }
+    const WCHAR* host = (const WCHAR*)lwk_address_space_translate_read(
+        (uint64_t)(uintptr_t)us->Buffer, us->Length);
+    env_json_wtext(f, host, us->Length / sizeof(WCHAR));
+}
+
+static void env_snapshot_write(const char* path, const DRIVER_OBJECT* d,
+                               const LWK_DRIVER_ENTRY_OBJECTS* o,
+                               uint64_t driver_guest, uint64_t image_base,
+                               uint64_t image_size) {
+    FILE* f = fopen(path, "w");
+    if (!f) { fprintf(stderr, "warning: LWK_ENV_SNAPSHOT open failed\n"); return; }
+    const uint8_t* kldr = (const uint8_t*)o->driver_section.host_ptr;
+    const uint8_t* ext = (const uint8_t*)o->driver_extension.host_ptr;
+    uint64_t section_guest = o->driver_section.guest_va;
+    uint64_t extension_guest = o->driver_extension.guest_va;
+    fprintf(f, "{\n\"side\":\"lwk\",\n");
+    fprintf(f, "\"image\":{\"base\":\"0x%016" PRIX64 "\",\"size\":\"0x%016" PRIX64 "\"},\n",
+            image_base, image_size);
+    fprintf(f, "\"regions\":[\n");
+    fprintf(f, " {\"name\":\"DRIVER_OBJECT\",\"kind\":\"object\",\"base\":\"0x%016" PRIX64 "\",\"size\":336,\"zeroed\":false},\n", driver_guest);
+    fprintf(f, " {\"name\":\"DriverSection\",\"kind\":\"object\",\"base\":\"0x%016" PRIX64 "\",\"size\":256,\"zeroed\":%s},\n",
+            section_guest, env_bytes_zeroed(kldr, 0x100) ? "true" : "false");
+    fprintf(f, " {\"name\":\"DRIVER_EXTENSION\",\"kind\":\"object\",\"base\":\"0x%016" PRIX64 "\",\"size\":40,\"zeroed\":%s},\n",
+            extension_guest, env_bytes_zeroed(ext, 0x28) ? "true" : "false");
+    fprintf(f, " {\"name\":\"IMAGE\",\"kind\":\"image\",\"base\":\"0x%016" PRIX64 "\",\"size\":\"0x%016" PRIX64 "\"}\n",
+            image_base, image_size);
+    fprintf(f, "],\n\"objects\":{\n");
+    fprintf(f, " \"DRIVER_OBJECT\":{\"base\":\"0x%016" PRIX64 "\",\"fields\":{\n", driver_guest);
+    fprintf(f, "  \"Type\":%d,\"Size\":%u,\"Flags\":%u,\n", d->Type, d->Size, d->Flags);
+    fprintf(f, "  \"DeviceObject\":\"0x%016" PRIXPTR "\",\"DriverStart\":\"0x%016" PRIXPTR "\",\"DriverSize\":%u,\n",
+            (uintptr_t)d->DeviceObject, (uintptr_t)d->DriverStart, d->DriverSize);
+    fprintf(f, "  \"DriverSection\":\"0x%016" PRIXPTR "\",\"DriverExtension\":\"0x%016" PRIXPTR "\",\n",
+            (uintptr_t)d->DriverSection, (uintptr_t)d->DriverExtension);
+    fprintf(f, "  \"DriverName\":"); env_json_text_from_guest(f, &d->DriverName); fputs(",\n", f);
+    fprintf(f, "  \"HardwareDatabase\":\"0x%016" PRIXPTR "\",\"DriverInit\":\"0x%016" PRIXPTR "\",\n",
+            (uintptr_t)d->HardwareDatabase, (uintptr_t)d->DriverInit);
+    fprintf(f, "  \"DriverStartIo\":\"0x%016" PRIXPTR "\",\"DriverUnload\":\"0x%016" PRIXPTR "\",\n",
+            (uintptr_t)d->DriverStartIo, (uintptr_t)d->DriverUnload);
+    fprintf(f, "  \"MajorFunction\":[");
+    for (int i = 0; i < IRP_MJ_FUNCTION_COUNT; ++i)
+        fprintf(f, "%s\"0x%016" PRIXPTR "\"", i ? "," : "", (uintptr_t)d->MajorFunction[i]);
+    fprintf(f, "]\n }},\n");
+    fprintf(f, " \"DRIVER_EXTENSION\":{\"base\":\"0x%016" PRIX64 "\",\"fields\":{\n", extension_guest);
+    fprintf(f, "  \"DriverObject\":\"0x%016" PRIX64 "\",\"AddDevice\":\"0x%016" PRIX64 "\",\"Count\":%u,\n",
+            ext ? *(const uint64_t*)(ext + 0x00) : 0,
+            ext ? *(const uint64_t*)(ext + 0x08) : 0,
+            ext ? *(const uint32_t*)(ext + 0x10) : 0);
+    fprintf(f, "  \"ServiceKeyName\":\"\"\n }},\n");
+    fprintf(f, " \"KLDR_DATA_TABLE_ENTRY\":{\"base\":\"0x%016" PRIX64 "\",\"fields\":{\n", section_guest);
+    fprintf(f, "  \"ExceptionTable\":\"0x%016" PRIX64 "\",\"ExceptionTableSize\":%u,\"GpValue\":\"0x%016" PRIX64 "\",\"NonPagedDebugInfo\":\"0x%016" PRIX64 "\",\n",
+            kldr ? *(const uint64_t*)(kldr + 0x10) : 0,
+            kldr ? *(const uint32_t*)(kldr + 0x18) : 0,
+            kldr ? *(const uint64_t*)(kldr + 0x20) : 0,
+            kldr ? *(const uint64_t*)(kldr + 0x28) : 0);
+    fprintf(f, "  \"DllBase\":\"0x%016" PRIX64 "\",\"EntryPoint\":\"0x%016" PRIX64 "\",\"SizeOfImage\":%u,\n",
+            kldr ? *(const uint64_t*)(kldr + 0x30) : 0,
+            kldr ? *(const uint64_t*)(kldr + 0x38) : 0,
+            kldr ? *(const uint32_t*)(kldr + 0x40) : 0);
+    fprintf(f, "  \"FullDllName\":{\"Length\":%u,\"MaximumLength\":%u,\"text\":",
+            kldr ? *(const uint16_t*)(kldr + 0x48) : 0,
+            kldr ? *(const uint16_t*)(kldr + 0x4A) : 0);
+    env_json_wtext(f, o->section_full_name.host_ptr, o->section_full_name.size / sizeof(WCHAR));
+    fprintf(f, "},\n  \"BaseDllName\":{\"Length\":%u,\"MaximumLength\":%u,\"text\":",
+            kldr ? *(const uint16_t*)(kldr + 0x58) : 0,
+            kldr ? *(const uint16_t*)(kldr + 0x5A) : 0);
+    env_json_wtext(f, o->section_base_name.host_ptr, o->section_base_name.size / sizeof(WCHAR));
+    fprintf(f, "},\n  \"Flags\":%u,\"LoadCount\":%u\n }}\n}}", 
+            kldr ? *(const uint32_t*)(kldr + 0x68) : 0,
+            kldr ? *(const uint16_t*)(kldr + 0x6C) : 0);
+    fclose(f);
+    fprintf(stderr, "[ENV_SNAPSHOT] wrote %s\n", path);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Small x86-64 decoder                                                       */
 /* ------------------------------------------------------------------------- */
@@ -12232,6 +12328,21 @@ int main(void) {
                                     &entry_driver, &entry_registry) < 0) {
         fprintf(stderr, "guest entry argument setup failed\n");
         goto cleanup;
+    }
+    if (entry_loader_ready) {
+        if (lwk_driver_entry_link_driver_object(&entry_loader_objects,
+                                                g_driver_object_guest) != 0) {
+            fprintf(stderr,
+                    "warning: DriverExtension->DriverObject link failed\n");
+        }
+    }
+    {
+        const char* env_snapshot = getenv("LWK_ENV_SNAPSHOT");
+        if (env_snapshot && *env_snapshot) {
+            env_snapshot_write(env_snapshot, &driver, &entry_loader_objects,
+                               g_driver_object_guest, image.guest_base,
+                               image.image_size);
+        }
     }
     exercise_target_guest_code_map();
     apply_continuation_base_model();

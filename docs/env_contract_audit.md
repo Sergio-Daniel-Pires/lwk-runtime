@@ -114,6 +114,28 @@ chain.  The tool labels it **candidate** because a forward window does not prove
 that the `test` consumes the loaded value or that the flags reach the `jmp`
 without being overwritten.
 
+### 3.4 Real LWK snapshot (P3)
+
+The harness now writes the object graph before the first driver instruction:
+
+```text
+LWK_ENV_SNAPSHOT=/tmp/opencode/lwk-env.json   ./build-opt/test_target_driver_entry_experimental
+[ENV_SNAPSHOT] wrote /tmp/opencode/lwk-env.json
+```
+
+Diffing that snapshot against the KE fixture gives the real preflight:
+
+```text
+[ENV_CONTRACT_SUMMARY] fields=47 mismatches=4
+[ENV_MISMATCH] DRIVER_OBJECT.DriverSection  ZEROED_REQUIRED_OBJECT  LWK=DriverSection+0x0 (zeroed)  KE=DriverSection+0x0
+[ENV_MISMATCH] DRIVER_OBJECT.DriverName     DIFFERENT               LWK=''  KE='\\Driver\\vgk'
+[ENV_MISMATCH] DRIVER_OBJECT.DriverInit     MISMATCH_NULL            LWK=NULL  KE=IMAGE+0x2CBE13C
+[ENV_MISMATCH] KLDR_DATA_TABLE_ENTRY.*      ZEROED_REQUIRED_OBJECT   LWK=zero-filled  KE=content present
+```
+
+`DriverExtension->DriverObject` now matches by logical identity: the shared
+builder links it and both the harness and `driver_runtime` call the link.
+
 ## 4. What else the Windows/Kernemul side has that the LWK harness does not
 
 The canonical experimental harness uses a simpler path than the runtime's
@@ -128,7 +150,7 @@ The canonical experimental harness uses a simpler path than the runtime's
 | `DriverSection` | `KLDR_DATA_TABLE_ENTRY` | pointer set, **object zeroed** | pointer set, object zeroed | content missing |
 | `DriverSection` fields | `DllBase`, `EntryPoint`, `SizeOfImage`, names, links | all zero | all zero | missing |
 | `DriverExtension` | non-null, back-pointer | pointer set, **object zeroed** | object zeroed | missing |
-| `DriverExtension->DriverObject` | back-pointer | 0 | 0 | missing |
+| `DriverExtension->DriverObject` | back-pointer | set by `lwk_driver_entry_link_driver_object` | set | **match** |
 | `DriverName` | `\Driver\vgk` | empty | empty | missing |
 | `HardwareDatabase` | registry path | 0 | 0 | missing |
 | `DriverInit` | entry VA | 0 (entry called directly) | 0 | missing |
@@ -170,16 +192,21 @@ zeroed 0x100-byte allocation.
   by itself; a harness `--dump-env` and a Kernemul memory extractor are the
   next producers.
 
-## 6. Next steps (P2/P3)
+## 6. Next steps (P2/P3 status)
 
-1. **P2 — unify the builder.**  `lwk_driver_entry_build_guest_objects` and
-   `dispatch_initialize_guest_loader_profile` already exist; the harness and
-   `driver_runtime` should both go through one `lwk_prepare_driver_entry_environment`
-   that fills the `KLDR_DATA_TABLE_ENTRY` content, the extension back-pointer
-   and the loader-owned fields (`DriverName`, `DriverInit`), and leaves
-   driver-owned fields (`DriverUnload`, `MajorFunction`) alone.
-2. **P3 — export snapshots.**  Add `--dump-env` to the harness and a
-   `KERNEMUL_MEM_SNAPSHOT` extractor so `diff` runs before `DriverEntry`.
+1. **P2 — builder content (partial).**  The extension back-pointer is linked
+   (`DriverExtension->DriverObject`) by the shared builder and both paths.  The
+   `KLDR_DATA_TABLE_ENTRY` content fill (DllBase, EntryPoint, SizeOfImage,
+   self-links, FullDllName/BaseDllName) was attempted and **crashed** at
+   `0x9F6D2` (SIGSEGV, wild source `0xFFFF9FAA36B98150`, `rsi/r12=0x142CBE13C`,
+   `rcx=0x700000017320`).  The packer follows the loader entry and decodes a
+   name/entry pointer that the current arena model does not map.  The fill was
+   reverted; the pointer-only path is green (`0x30046F -> 0xD59863`, 1.5M,
+   `crashed=0`).  Next: recover that decode (and the `0x700000...` arena)
+   before re-enabling the content.
+2. **P3 — snapshots (done for LWK).**  `LWK_ENV_SNAPSHOT` writes the driver
+   object, extension and section before `DriverEntry`; `diff` consumes it.  The
+   Kernemul memory-snapshot extractor remains.
 3. **P4 — causality.**  Track register versions, flag producers/clobbers and
    the jump target to turn `CONTROL_CANDIDATE` into a proven dependency.
 4. **P5 — N5.**  Run `scan` on `0xD5A7F0` with the post-P2 snapshot and correct

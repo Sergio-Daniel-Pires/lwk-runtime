@@ -395,6 +395,11 @@ static NTSTATUS driver_runtime_load_internal(
         dispatch_initialize_guest_loader_profile(Runtime->DriverObjectHost,
                                                  &Runtime->Image, &guest_module,
                                                  &Runtime->DriverEntryObjects);
+        if (lwk_driver_entry_link_driver_object(&Runtime->DriverEntryObjects,
+                                                Runtime->DriverObjectGuest) != 0) {
+            lwk_driver_entry_free_object(&Runtime->DriverObjectObject);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
         Runtime->RegistryPathGuest = Runtime->RegistryPathObject.guest_descriptor;
         entry_driver = (PDRIVER_OBJECT)(uintptr_t)Runtime->DriverObjectGuest;
         entry_registry = (PUNICODE_STRING)(uintptr_t)Runtime->RegistryPathGuest;
