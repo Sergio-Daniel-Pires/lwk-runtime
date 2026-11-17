@@ -1284,3 +1284,151 @@ Smoke test com intervalo e limite de 1.000 steps mostrou checkpoints em 1.000
 e 2.000; terminou em C365, `crashed=0`, `steps_captured=2000`.
 Log da contagem em andamento: `/tmp/opencode/count-only-image.log`, tmux
 `count-only-image`; a contagem final ainda nao esta disponivel.
+
+## Handoff: slices, snippets e pseudo-C (2026-11-17)
+
+Secao de transferencia para o outro agente.  Tudo abaixo foi medido no
+`out/2mi-artifacts/frame4-skip-10m/frame4-skip.rktrace` (4.804.644 records) e
+no PE `data/drivers/target_driver.sys` (SHA-256
+`04a449c0ff862b87d3f0c67201d2f9264d0965591b45feae30ba1eedc28dc188`).
+
+### Slices dos loops (deobf por `--dry-run`)
+
+Slices reais em `/tmp/opencode/slice-<loop>.rktrace` e `g7.slice.rktrace`; cada
+linha foi um run independente de `apply_pe_patches.py --dry-run --trace64 <slice>`.
+
+| loop | seq start..end | instr | regras aplicadas | contagem |
+|---|---|---:|---:|---|
+| G1 | 1.234.337..1.241.513 | 7.177 | CALL_RET_OPAQUE 12, JMP_CHAIN 7, DEAD_TEST 12, DEAD_OVERWRITE 10, DEMORGAN_ROTATE 4 | 51 |
+| G4 | 20.320..29.003 | 8.684 | DEMORGAN_NOT 12, CALL_RET_OPAQUE 9, DEAD_TEST 8, DEMORGAN_ROTATE 7, DEAD_OVERWRITE 5 | 52 |
+| G5 | 836.061..842.666 | 6.606 | CALL_RET_OPAQUE 4, DEAD_OVERWRITE 3, DEAD_TEST 3, DEMORGAN_NOT 2 | 17 |
+| G6 | 1.202.452..1.212.328 | 9.877 | CALL_RET_OPAQUE 8, DEAD_TEST 7, DEAD_OVERWRITE 6, DEAD_DEF 5, DEMORGAN_ROTATE 4 | 37 |
+| K1 | 775.503..784.402 | 8.900 | CALL_RET_OPAQUE 7, DEAD_TEST 6, DEAD_OVERWRITE 5, DEMORGAN_ROTATE 3 | 30 |
+| S1 | 4.780.345..4.780.462 | 118 | CALL_RET_OPAQUE 1, INDIRECT_JMP 1, BOOLEAN_NETWORK 1 | 3 |
+| S2 | 4.780.357..4.780.474 | 118 | CALL_RET_OPAQUE 1, INDIRECT_JMP 1, BOOLEAN_NETWORK 1 | 3 |
+| R1 | 557.314..595.343 | 38.030 | DEMORGAN_NOT 24, CALL_RET_OPAQUE 22, DEAD_TEST 19, DEAD_OVERWRITE 17, DEMORGAN_ROTATE 14, THUNK 1, TEST_JCC 1 | 118 |
+| G7 | 665.716..672.587 | 6.872 | CALL_RET_OPAQUE 7, JMP_CHAIN 2, DEAD_OVERWRITE 8, DEAD_TEST 6, DEMORGAN_ROTATE 5 | 33 |
+
+`FATO` (G7): as 7 chamadas resolvem para `0x206DF6A`, `0x2ABC26C`,
+`0x206B43E`, `0x2ABFC9F`, `0x2ABEEBE`, `0x2ABFCD1`, `0x2ABCA23`; as 2 cadeias
+de JMP colapsam em `0x2ABCA23`; 30 `mov rax,imm` e 6 `test x,0` mortos; 5
+rotacoes De Morgan + 1 NOT/rotate; 1 rede booleana.  O `0x2CD1D42` que aparece
+em todo slice e o site `EB FF` do `.riot1`, nao regra do loop.
+
+Comando (reproduzir):
+
+```text
+lwk-tools/rktrace_slice.py <trace> /tmp/slice.rktrace --start <seq> --end <seq>
+apply_pe_patches.py --input data/drivers/target_driver.sys \
+  --output /tmp/x.sys --trace64 /tmp/slice.rktrace --force --dry-run \
+  --verify structural --report /tmp/report.json
+```
+
+### Snippets de entrada/back-edge
+
+```text
+G1 0x69BE77  push r15; push r14; push r13; push r12; push rsi; push rdi
+   0x296C9A5 jmp rdx
+G4 0x2F0F578 movabs rax,0xA889E2EB63EA7349; ...
+   0x2F1374E jmp 0x142F0F578
+G5 0x25BEFA2 movabs rax,0x49ACAC145BB4CAED; ...
+   0x25C01A6 jmp 0x1425BEFA2
+G6 0x1EFA21  mov rax,[rsp+0x48]; movups xmm1,[rax+0x10]; jmp 0x1401BDCCB
+   0x225F57  jmp 0x1401EFA21
+G7 0x300087  jmp 0x14206A798; jmp 0x142275B58; ...   (tabela de thunks)
+   0x2ABFC9D jmp rax
+S1 0x1A9D77  push [rsp+0x198]; popfq; mov rdx,[rsp+0xE8]; add rdx,0x10;
+              mov [rsp+0x140],rdx; pushfq; pop [rsp+0x1B8]
+   0x1EE933  jmp 0x1401A9D77
+S2 0x120C13  push [rsp+0x1B8]; popfq; mov rcx,[rsp+0x58]; add rcx,0x20; ...
+R1 0x2E81696 movabs rax,0x9642EAEDF7424F11; ...
+   0x2E8177C jmp 0x142E81696
+```
+
+### Pseudo-C (Griffin, path-scoped)
+
+**G7 prefixo de 662 instrucoes (9 blocos)** —
+`/tmp/opencode/g7.prefix/g7_prefix_pseudocode.c`, status
+`COMPOSED_SYMBOLIC_PATH_PREFIX`:
+
+```c
+v_85  = rol(slot_p90, 0xA) + 0x900263DBA1E77E3F;
+v_101 = (rol(v_85,0x20) >> 7) | 0xFF57FFF5EBFFFF7F;
+v_104 = v_101 * 0x73855F224F956C63;
+v_110 = v_101 * 0x8C7AA0DDB06A939D;
+v_127 = blend MBA de slot_pA0/pC0/p70 com v_104/v_110;   /* fanout 6 */
+v_953 = slot_m5C0_v1;
+v_1063 = low32(v_127) * 0x5F90C098;
+v_1169 = v_127 * 0xB0CD2FA80EB7DE69;
+v_1174 = frame_boundary_load64(low32(v_127) * 0x12EEF8);
+slot_m5C0_v1 = low32(v_127) * 0x8D6CCDD8;
+CALL 0x14206B437 (v_1174, v_1063, v_953, v_1169);
+```
+
+Metricas: `constant_predicates_proven=2`, `opaque_constant_branches_elided=2`,
+`direct_jumps_hidden=4`, `shared_value_reuses=20`.
+
+**Bloco KUSER `0x14206B43E` (2.434 instr) chunked** (3 chunks 1024/1024/386;
+`/tmp/opencode/g7big-14206b43e.chunks/`): 135/68/29 nos `ALGEBRAIC_PROVEN` e
+1/3/6 `STATIC_PROVEN`; `register_definitions` so 1 ALGEBRAIC no chunk 0.  O
+chunk 1 nao renderiza (sem root de RETURN); o chunk 2 tem root CALL em
+`0x14206DF4E` com expressao `XNOR(...) + ...` (nao e o `cmp`).
+
+**Bloco dispatch `0x142ABCA23` (2.126 instr) chunked** (1024/1024/78;
+`/tmp/opencode/g7big-142abca23.chunks/`): 121/126/12 `ALGEBRAIC_PROVEN`;
+ultimo chunk com root CALL em `0x142ABEEA2` e expressao
+`call(cmovcc(slot_p2A8, ...), ...)`.
+
+**Bridge (corrigido):** o `bridged_nodes=0` anterior era o root default
+`0:1394`; com o root do ultimo chunk:
+
+```text
+KUSER   --root 2:570 -> bridged_nodes=12 reachable=194 bridges=157 unresolved=0
+dispatch--root 2:130 -> bridged_nodes=10 reachable=196 bridges=83  unresolved=0
+```
+
+**Reduce:** o `MISSING` era o default de targets nao materializados no
+`pseudo_u64`.  Com `--targets 85,101,104,110,127,953,1063,1169` e
+`.venv-griffin` (Z3 4.16): 8 targets, **0 provados**.  As expressoes sao
+grandes; nao houve degeneracao algebrica provada.
+
+**G6 dedupe:** `rep stosb` em `0x14009FA75` repete 2.016 vezes; o path tem
+2.123 blocos, que deduplicam para **57** (`repeat_count=2015` no bloco).  O
+summarizer ja gera 10 summaries unicos; o cfg para composicao deve usar o path
+deduplicado (`/tmp/opencode/g6.path.dedup.json`).
+
+### P0-P5 (status e bloqueios)
+
+| id | trabalho | status | evidencia/artefato |
+|---|---|---|---|
+| P0 | validar numericamente as formulas SIMD com snapshots de 64 B | **BLOQUEADO** | RKTRACE nao carrega XMM; `out/auto/cbca3c_142cbca3c.sem` tem 0 memory accesses e GPR-only.  Precisa de probe/captura com XMM. |
+| P1 | rastrear o estado dos mixers ate o primeiro uso fora dos chunks | **BLOQUEADO** | `/tmp/opencode/rearm-d.rktrace` e `gated.rktrace` ausentes; o stream KE tem a mixer em 182,4M mas sem valores de memoria. |
+| P2 | reduzir G1 a transicao de estado e ligar ao V | **PARCIAL** | G1 659 stores/221 EAs (vs 609/192 historico); periodo 7.177; nesta ocorrencia os EAs vao de `0x6000007FCCD8` a `0x6000007FD5A0` e **nao** tocam os slots de V (`0x6000007FD558..DA30`, frame acima).  A ligacao e estrutural, nao deste frame. |
+| P3 | consumidores de `R12B` apos `0x142DA1382` | **BLOQUEADO** | `0x2DA1382` tem 0 hits no capture canonico (pertence ao caminho 30M/KE). |
+| P4 | comparar bytes executados em `0xE85782` com a imagem pos-reloc | **FEITO** | qword `0x894CD1F749C18949` igual no load (idx 0) e antes da execucao (idx 374.869.755); sem DIR64 na janela; SMC rejeitado naquele ponto. |
+| P5 | interseccao das 500 DIR64 com as regioes processadas pelos mixers | **FEITO (positivo)** | 500 DIR64: 493 `.rdata`, 5 `.data`, **1 `.text` em RVA `0x104E`** (dentro do bloco de 1 KiB copiado de `0x140001000`) e **1 `.riot1` em `0x2CC1500`**. |
+
+`FATO` (P5): o qword em `0x104E` e `0x140001058` no arquivo; LWK carrega
+`0x140001058` (delta 0) e Kernemul carrega `0xFFFFF800019D3058` (delta
+`0xFFFFF800019D2000 - 0x140000000`).  O qword em `0x2CC1500` e `0x1432C2EF0`;
+KE carrega `0xFFFFF80004C94EF0`.  **As entradas dos mixers nao sao byte a byte
+iguais entre LWK e Windows** — a relocacao basta para produzir estado diferente,
+independente do caminho.
+
+### Cuidados para o outro agente
+
+- **Duas maquinas:** o capture canonico de 4,8M e a cadeia `.grfn1`.  Os
+  mixers, a copia u16, o corredor `0x2D86D6D` e a varredura `.edata`
+  (`0x2DA1382`) tem **0 hits** nele; sao do caminho 30M/KE (`.riot1`).  Nao
+  alinhar os dois corredores como o mesmo algoritmo.
+- **Terminal:** o stepped de 4,8M termina `steps_captured=4.802.734`,
+  `trace_done=0`, `trace_active=1`, `driver_status=0xC0000365`, **sem**
+  `TRACE_EVENT_LIMIT`.  Nao e fallback de cap; e mais forte que os runs
+  2M/10M/30M que retornam C365 no limite.
+- **Callstack:** os ignore-pairs terminados em `RET` escondem retornos; a
+  profundidade de frames do collapse nao prova recursao.
+- **Back-edge:** saltos para tras podem ser chamadas a helpers; o indice marca
+  "falso positivo" para `alloc->memset`, `log->memset` e `ZwWriteFile->log`.
+- **G1/G4/G5** sao corpos de dispatch/MBA com estado persistente; chamar de
+  "unpacker" ainda exige escrita seguida de execucao (o SMC global continua
+  negativo no prefixo dumpado do Kernemul).
