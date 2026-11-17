@@ -93,7 +93,12 @@ exists, the LDR object is a zeroed 0x100-byte block).
   !! +0x58 DriverInit         MISMATCH_NULL            LWK=NULL  KE=IMAGE+0x2CBE13C
 [ENV_CONTRACT] KLDR_DATA_TABLE_ENTRY
   !! +0x00 *                  ZEROED_REQUIRED_OBJECT  LWK=zero-filled  KE=content present
-[ENV_CONTRACT_SUMMARY] fields=44 mismatches=6
+  !! +0x30 DllBase            REQUIRED_FIELD_UNINITIALIZED LWK=NULL KE=0xFFFFF800019D2000
+  !! +0x38 EntryPoint         REQUIRED_FIELD_UNINITIALIZED LWK=NULL KE=0xFFFFF8000469013C
+  !! +0x40 SizeOfImage        REQUIRED_FIELD_UNINITIALIZED LWK=NULL KE=0x32EE000
+  !! +0x48 FullDllName        REQUIRED_FIELD_UNINITIALIZED LWK=NULL KE='\\SystemRoot\\System32\\drivers\\vgk.sys'
+  !! +0x58 BaseDllName        REQUIRED_FIELD_UNINITIALIZED LWK=NULL KE='vgk.sys'
+[ENV_CONTRACT_SUMMARY] fields=51 mismatches=13
 ```
 
 This is the case the earlier prototype got wrong: `DriverSection` pointed to an
