@@ -12188,6 +12188,28 @@ int main(void) {
     dispatch_initialize(&driver);
     driver.DriverStart = (void*)(uintptr_t)image.guest_base;
     driver.DriverSize = (ULONG)image.image_size;
+    /* DriverObject->DriverSection is read by the packer at [DriverObject+0x28]
+     * (Kernemul chain 0x1658A24..0x16593E9 -> cmovne at 0x165945C).  A NULL
+     * section selects the 0xD59863 handler; a loader-provided section selects
+     * the 0x30046F handler.  Model the loader object so the guest sees a normal
+     * driver load instead of a bare zero field. */
+    static LWK_DRIVER_ENTRY_OBJECTS entry_loader_objects;
+    static int entry_loader_ready = 0;
+    if (!entry_loader_ready &&
+        lwk_driver_entry_build_guest_objects("vgk.sys",
+                                             &entry_loader_objects) == 0) {
+        driver.DriverSection =
+            (PVOID)(uintptr_t)entry_loader_objects.driver_section.guest_va;
+        driver.DriverExtension =
+            (PVOID)(uintptr_t)entry_loader_objects.driver_extension.guest_va;
+        entry_loader_ready = 1;
+        fprintf(stderr, "[ENTRY_LOADER_PROFILE] section=0x%016" PRIX64
+                        " extension=0x%016" PRIX64 "\n",
+                entry_loader_objects.driver_section.guest_va,
+                entry_loader_objects.driver_extension.guest_va);
+    } else if (!entry_loader_ready) {
+        fprintf(stderr, "warning: guest driver loader profile unavailable\n");
+    }
 
     static WCHAR registry_buffer[128];
     lwk_utf16_from_ascii(registry_buffer, sizeof(registry_buffer) / sizeof(registry_buffer[0]),

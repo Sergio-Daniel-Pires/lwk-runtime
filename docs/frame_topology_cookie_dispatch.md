@@ -105,10 +105,75 @@ stores, estado pequeno que evolui), mas o LWK roda 11 iteracoes **na pilha** e
 inclui o scan de `NtSystemRoot`; o KE roda 46 iteracoes sobre o **frame de pool**
 e nao faz esse scan.  Sao ramos diferentes do mesmo gerador de handlers.
 
+### N2.1 — causa do split #1 (resolvida em 2026-11-17)
+
+`FATO` (KE, dump de 900k steps): o packer lê `DRIVER_OBJECT->DriverSection`
+antes do `jmp rax` e usa o resultado para escolher o handler.
+
+```text
+0x1658A28  mov rcx,[rsp+rcx+0x4A0]         ; rcx = DriverObject
+0x1658A38  lea r8,[rcx+r8]                 ; r8 = &DriverObject->DriverSection (+0x28)
+0x16593E1  mov rax,[rsp+0x128]             ; rax = &DriverSection
+0x16593E9  mov r8,[rax]                    ; r8 = DriverSection
+0x16593F7  test r8,r8                      ; ZF = (DriverSection == 0)
+0x165940C  sete r14b                       ; r14b = ZF
+0x1659448  test r13b,r14b                  ; r13b = [rsp+0x90] (=1)
+0x165945C  cmovne rdx,[rsp+0x268]          ; ZF=0 -> rdx = [rsp+0x268]
+0x1659465  mov [rsp+0x280],rdx             ; handler escolhido
+```
+
+- **KE**: `DriverObject = 0xFFFFF80004CC4038`, `DriverSection = 0xFFFFF80004CC2000`
+  (log do Kernemul: `driver object ... (section=0xFFFFF80004CC2000)`).  O campo
+  não é nulo → ZF=0 → `r14b=0` → `test r13b,r14b` = 0 → ZF=1 → o `cmovne` não
+  dispara e `rdx` mantém o handler default `0x14030046F`.
+- **LWK**: o harness canônico chamava `dispatch_initialize(&driver)` (que zera o
+  objeto) e definia `DriverStart`/`DriverSize`, mas nunca `DriverSection`; o
+  campo era **0**.  ZF=1 → `r14b=1` → `test r13b,r14b` = 1 → ZF=0 → o `cmovne`
+  dispara e `rdx = [rsp+0x268] = 0x140D59863`.
+
+`FATO` (representação do alvo): os dois lados gravam o **VA na base preferida**
+(`0x14030046F` / `0x140D59863`) e só depois somam o delta de relocação
+(`r12`): KE `r12 = 0xFFFFF7FEC19D2000`, LWK `r12 = 0`, em `0x1659417`
+(`add r8,r12`).  Isso confirma o modelo "delta no contexto" descrito nas
+Griffin Notes, mas **a seleção do handler não vem do delta**: vem do teste de
+`DriverSection`.
+
+`CORREÇÃO` (`tests/test_target_driver_entry_experimental.c`): alocar os objetos
+de loader do módulo `vgk.sys` com `lwk_driver_entry_build_guest_objects` e
+definir `driver.DriverSection` / `driver.DriverExtension` antes de
+`setup_guest_entry_arguments`.  O runtime já tinha o caminho canônico
+(`dispatch_initialize_guest_loader_profile`), mas o harness experimental não o
+usava.  Log novo: `[ENTRY_LOADER_PROFILE] section=0xFFFF900000001000
+extension=0xFFFF900000001100`.
+
+`VALIDAÇÃO` (run de 1,5M, mesmos ignore pairs do capture):
+
+```text
+cookie 0x5A518 ................ idx 633.686
+jmp rax 0x165933C ............. idx 679.439  r8=0xFFFF900000001000 (não nulo)
+0x30046F ...................... idx 679.440  (mesmo handler do KE)
+0x18695D2 ..................... idx 679.441
+0xD59863 (rejoin Z) ........... idx 683.936
+0xAEB247 (detour N6) .......... idx 687.749  (split #2 ainda LWK-only)
+0xCC63E5 (rejoin N7) .......... idx 762.747
+```
+
+Alinhamento por subsequência: o rejoin Z cai no cursor KE **183.016.569**
+(buraco nativo de **+606.060**; o LWK executa o estágio com TF desligado nos
+ignore pairs).  O run no-step de referência termina `crashed=0`, `leaks=0`,
+`driver_status=0xC0000365`, como antes.
+
+`OBSERVAÇÃO`: o **split #2** (`0xD5A7F0`: LWK `0xAEB247` vs KE `0xCC63E5`)
+**permanece**.  A causa do #1 não explica o #2: o estado na saída do estágio
+(seção LDR ainda zerada, pool/tempo) ainda difere.  O próximo passo é repetir
+esta cadeia no `0xD5A7F0`.
+
 ### N4 — rejoin Z
 
-`FATO`: os dois lados executam `0xD59863` e as **3.812** instruções seguintes
-casam uma a uma (até `0xD5A7F0`).  Z não é coincidência de RVA.
+`FATO`: os dois lados executam `0xD59863` e as **3.813** instruções seguintes
+casam uma a uma (até `0xD5A7F0`, inclusive).  Z não é coincidência de RVA.
+(Os 3.812 anteriores vinham de contar `25.459..29.270`; o intervalo exato é
+`25.458..29.270` = 3.813 nos dois lados.)
 
 ### N5/N6 — split #2 e o detour do LWK
 

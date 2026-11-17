@@ -79,9 +79,12 @@ Default: `GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image`.
   376.882.424 RVAs):
   - idênticos por **25.458** instruções após o cookie, até o próprio `jmp`;
   - **split #1, X = `0x165933C` (`jmp rax`)**: LWK → `0xD59863`; o KE →
-    `0x30046F` e paga **610.556** instruções (47.460 RVAs distintos, laço de
-    7.481 ×46, 1 alloc em `0xE0EB1`, memset `0x9F900`) antes de rejuntar;
-  - **Z = `0xD59863`**: re-junção real (as **3.812** instruções seguintes
+    `0x30046F` e paga **610.556** instruções (47.459 RVAs distintos no detour,
+    47.460 incluindo o rejoin; laço de 7.481 ×46, 1 alloc em `0xE0EB1`, memset
+    `0x9F900`) antes de rejuntar. **Causa resolvida em 2026-11-17**:
+    `DriverObject->DriverSection` era NULL no LWK e não-NULL no KE; o teste em
+    `0x16593F7`/`cmovne` em `0x165945C` escolhia o handler (ver abaixo);
+  - **Z = `0xD59863`**: re-junção real (as **3.813** instruções seguintes
     idênticas);
   - **split #2 = `0xD5A7F0` (`jmp rax`)**: LWK → `0xAEB247` e paga **74.998**
     instruções (9.631 RVAs, laço de 6.872 ×11) até **rejuntar em `0xCC63E5`**,
@@ -109,8 +112,14 @@ Default: `GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image`.
     = **`C:\Windows\0`**. O KE não executa esse check (`0x206B48D` = 0 hits);
     o detour dele é 46 × uma cadeia de 7.481 instruções, mesmo perfil MBA e
     **sem** KUSER;
-  - **causa de X continua aberta** (valor do `jmp`; aponta para `[rsp+0x268]`
-    escrito dentro do callee da frame 4).
+  - **causa de X resolvida (2026-11-17)**: o packer lê
+    `DRIVER_OBJECT->DriverSection` (+0x28) em `0x16593E9`; o harness canônico
+    zerava o campo.  Correção: `lwk_driver_entry_build_guest_objects("vgk.sys")`
+    + `driver.DriverSection`/`DriverExtension` antes de
+    `setup_guest_entry_arguments`.  No run de 1,5M o `jmp` agora vai para
+    `0x30046F` (mesmo handler do KE) e rejunta em `0xD59863` no cursor KE
+    `183.016.569`; no-step segue `crashed=0`, `leaks=0`, C365.  O split #2
+    (`0xD5A7F0`, LWK `0xAEB247` vs KE `0xCC63E5`) **permanece**.
   Detalhes: `docs/lwk_ke_alignment.md` (método/números) e
   `docs/frame_topology_cookie_dispatch.md` (topologia do fluxo).
 - **Timeline C365 / seletor (2026-10-15; `rearm-d`, TID 495495):**

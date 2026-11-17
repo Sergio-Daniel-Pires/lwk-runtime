@@ -1494,3 +1494,61 @@ confirmar se a janela deslizante da `.riot1` cobre `0x2CC1500`; a parte
 - **G1/G4/G5** sao corpos de dispatch/MBA com estado persistente; chamar de
   "unpacker" ainda exige escrita seguida de execucao (o SMC global continua
   negativo no prefixo dumpado do Kernemul).
+
+## N2 resolvido: `DriverObject->DriverSection` (2026-11-17)
+
+Esta e a causa do primeiro `jmp rax` divergente (`0x165933C`), medida no dump
+por passo do Kernemul e validada com uma correcao no harness LWK.
+
+### Cadeia (KE, dump de 900k; LWK, capture canonico)
+
+```text
+0x1658A28  mov rcx,[rsp+rcx+0x4A0]     ; rcx = DriverObject
+0x1658A38  lea r8,[rcx+r8]             ; r8 = &DriverObject->DriverSection (0x28)
+0x16593E1  mov rax,[rsp+0x128]         ; rax = &DriverSection
+0x16593E9  mov r8,[rax]                ; r8 = DriverSection
+0x16593F7  test r8,r8                  ; ZF = (DriverSection == 0)
+0x165940C  sete r14b                   ; r14b = ZF
+0x1659448  test r13b,r14b              ; r13b = byte [rsp+0x90] = 1
+0x165945C  cmovne rdx,[rsp+0x268]      ; ZF=0 -> rdx = [rsp+0x268]
+0x1659465  mov [rsp+0x280],rdx         ; handler escolhido
+```
+
+| lado | DriverObject | `[+0x28]` | ZF | `test r13b,r14b` | `rdx` final |
+|---|---|---|---:|---:|---|
+| KE | `0xFFFFF80004CC4038` | `0xFFFFF80004CC2000` | 0 | 1 | `0x14030046F` (default) |
+| LWK antes | `0xFFFF900000002000` | `0x0` | 1 | 0 | `0x140D59863` (`[rsp+0x268]`) |
+| LWK depois | `0xFFFF900000002000` | `0xFFFF900000001000` | 0 | 1 | `0x14030046F` |
+
+O Kernemul imprime a identidade no log:
+`driver object for target_driver.sys at 0xFFFFF80004CC4038
+(section=0xFFFFF80004CC2000, registry path at 0xFFFFF80004CC6000)`.
+
+### Por que o LWK zerava o campo
+
+O harness experimental chama `dispatch_initialize(&driver)` (que faz
+`memset`) e define `DriverStart`/`DriverSize`, mas nunca `DriverSection`.  O
+runtime ja tinha o caminho correto:
+
+```c
+lwk_driver_entry_build_guest_objects("vgk.sys", &objects);
+driver.DriverSection   = (PVOID)(uintptr_t)objects.driver_section.guest_va;
+driver.DriverExtension = (PVOID)(uintptr_t)objects.driver_extension.guest_va;
+```
+
+### Validacao (run de 1,5M, ignore pairs canonicos)
+
+```text
+[ENTRY_LOADER_PROFILE] section=0xFFFF900000001000 extension=0xFFFF900000001100
+0x165933C jmp rax  ->  0x30046F  ->  0x18695D2   (mesmo caminho do KE)
+0xD59863 rejoin    no cursor KE 183.016.569 (+606.060 nativo)
+0xAEB247 split #2  permanece; 0xCC63E5 rejoin em 762.747 (indice LWK)
+driver_status=0xC0000365  crashed=0  leaks=0
+```
+
+### O que falta
+
+O split #2 (`0xD5A7F0`: LWK `0xAEB247` vs KE `0xCC63E5`) **nao** foi explicado
+pelo #1.  O estado na saida do estagio ainda difere (secao LDR zerada, pool e
+tempo).  O proximo passo e aplicar a mesma cadeia no `0xD5A7F0`: achar o
+`cmov`/slot que decide o handler e comparar o campo de ambiente com o KE.

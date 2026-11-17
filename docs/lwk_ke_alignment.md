@@ -49,7 +49,7 @@ split #1 (X)     LWK 25,458      0x165933C    jmp rax
                         times with a 7,481-instruction period; one pool
                         allocation)
 rejoin (Z)       LWK 25,459 / KE 183,016,569 at 0xD59863
-                 3,812 instructions identical
+                 3,813 instructions identical
 split #2         LWK 29,270      0xD5A7F0     jmp rax
                  LWK -> 0xAEB247, a 74,998-instruction detour
                         (9,631 distinct RVAs, all in `.grfn1`; RVA 0x300087
@@ -80,8 +80,9 @@ remainder.  The only LWK-only runs are the three above (74,998 + 436 + 18 =
 75,452 instructions).  So the two runs do not wander into disjoint code: they
 execute almost the same instruction set, in a different order.
 
-`FACT` (split #1 is not a small branch difference): only **66 of the 47,460**
-distinct RVAs of the Kernemul detour (0.1%) ever appear in the LWK slice.  The
+`FACT` (split #1 is not a small branch difference): only **65 of the 47,459**
+distinct RVAs of the Kernemul detour (0.14%; 66 of 47,460 if the rejoin is
+counted) ever appear in the LWK slice.  The
 detour is a genuinely different VM stage, not a reordering of shared code.
 
 `FACT` (`rep` is not a divergence): the only run of identical consecutive RVAs
@@ -96,10 +97,52 @@ difference; the neighbouring `0x9FA70 movq rax,xmm0` is the same memset.
 |---|---|---|
 | X = `0x165933C` (`jmp rax`) is the first divergence after the cookie | confirmed | 25,458 identical instructions before it; targets differ there |
 | X+Y = 610,556 | confirmed (count) | Kernemul reaches `0xD59863` 610,556 instructions after the split |
-| Z = `0xD59863` is a real rejoin | confirmed | both run `0xD59863`, and the next 3,812 instructions match one for one |
+| Z = `0xD59863` is a real rejoin | confirmed | both run `0xD59863`, and the next 3,813 instructions match one for one |
 | second split at `0xD5A7F0` | confirmed | LWK detours through `0xAEB247` (74,998) and rejoins at `0xCC63E5`; KE goes to `0xCC63E5` directly |
 | tail | confirmed | 98.2% of the LWK tail exists in the KE remainder; the last 7,486 instructions align to the dispatch with one 1-instruction KE hole |
-| cause of X (why the `jmp rax` target differs) | **open** | the target comes from a VM stack slot; prior work points at `[rsp+0x268]` (LWK `0x6000007FD388` vs KE `0xFFFFF80004CD62A8`) written inside the frame-4 callee, which the capture skips |
+| cause of X (why the `jmp rax` target differs) | **resolved 2026-11-17** | `DriverObject->DriverSection` is NULL in LWK and non-NULL in KE; the null test at `0x16593F7` drives the `cmovne` at `0x165945C` (see §3.1) |
+
+### 3.1 Cause of X: `DriverObject->DriverSection`
+
+`FACT` (KE per-step dump, 900k window): the packer loads `DriverObject` from
+`[rsp+0x678]` (`0x1658A28`), forms `&DriverObject->DriverSection` with
+`lea r8,[rcx+r8]` (`0x1658A38`, offset 0x28), and reads it with
+`mov r8,[rax]` (`0x16593E9`).  Kernemul's driver object is
+`0xFFFFF80004CC4038` and its `+0x28` field is `0xFFFFF80004CC2000` (the
+section object printed by the Kernemul log).  The chain is:
+
+```text
+0x16593F7  test r8,r8          ; r8 = DriverSection
+0x165940C  sete r14b           ; r14b = (DriverSection == 0)
+0x1659448  test r13b,r14b      ; r13b = [rsp+0x90] = 1
+0x165945C  cmovne rdx,[rsp+0x268]
+```
+
+KE: `r8 != 0` -> `r14b=0` -> ZF=1 -> `cmovne` is not taken -> `rdx` keeps the
+default handler `0x14030046F`.  LWK: `r8 == 0` -> `r14b=1` -> ZF=0 -> `cmovne`
+takes `[rsp+0x268] = 0x140D59863`.
+
+`FACT` (LWK): the canonical harness called `dispatch_initialize(&driver)`
+(zeroes the object) and set `DriverStart`/`DriverSize`, but never
+`DriverSection`; the field was 0.  The runtime already provides
+`lwk_driver_entry_build_guest_objects()` and
+`dispatch_initialize_guest_loader_profile()`, which populate `DriverSection` and
+`DriverExtension`, but the experimental harness did not use them.
+
+`CORRECTION` (`tests/test_target_driver_entry_experimental.c`): build the
+`vgk.sys` loader objects and set `driver.DriverSection`/`driver.DriverExtension`
+before `setup_guest_entry_arguments()`; log
+`[ENTRY_LOADER_PROFILE] section=... extension=...`.
+
+`VALIDATION` (1.5M-step run, same ignore pairs): at `0x165933C` the LWK now
+reads `r8=0xFFFF900000001000` (non-null), the `cmovne` does not fire, and the
+target is `0x14030046F`; the trace follows `0x30046F -> 0x18695D2` like
+Kernemul and rejoins `0xD59863` at KE cursor `183016569` (native hole
+`+606060`).  The no-single-step reference stays `crashed=0`, `leaks=0`,
+`driver_status=0xC0000365`.
+
+`REMAINING`: split #2 at `0xD5A7F0` (`0xAEB247` vs `0xCC63E5`) is unchanged;
+the next environmental input to recover is the one at that site.
 
 ## 4. Runtime creation
 
