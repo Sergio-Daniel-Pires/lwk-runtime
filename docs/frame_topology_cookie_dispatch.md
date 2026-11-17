@@ -198,7 +198,7 @@ chunks=92013 steps=376882424 mismatches=0 short_windows=0
 `FATO`: nenhuma das 376.882.424 instruções do prefixo dumpado difere da imagem
 carregada.  O mesmo vale para o par `smc-full.rva.bin` + `smc-full.kchunk`
 gerado por um único run.  **Não há código automodificado sendo executado no
-Kernemul**; o packer executa código da imagem o tempo todo.
+prefixo dumpado do Kernemul**; o packer executa código da imagem o tempo todo.
 
 Teste focal em `0xE85782` (hipótese de SMC levantada a partir de um disassembly
 `ror [rax-0x77],0x84`): a qword no RVA é `0x894CD1F749C18949` tanto na imagem

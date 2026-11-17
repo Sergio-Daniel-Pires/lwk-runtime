@@ -147,7 +147,7 @@ chunks=92013 steps=376882424 mismatches=0 short_windows=0
 377,020,283 total) hash to the loaded image.  The same result holds for the
 `smc-full.rva.bin` + `smc-full.kchunk` pair produced by a single run, so it is
 not a cross-run coincidence.  **No drafted/modified code is executed anywhere
-in the Kernemul run.**  This also rules out the focal hypothesis at
+in the dumped prefix.**  This also rules out the focal hypothesis at
 `0xE85782`: with `KERNEMUL_MEM_SNAPSHOT_RVA`/`_VA` the qword at that RVA is
 `0x894CD1F749C18949` both at entry (idx 0, i.e. the loaded image) and
 immediately before execution (idx 374,869,755) — the same
