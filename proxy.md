@@ -68,8 +68,11 @@ Default: `GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image`.
   `0x2489DD` e seguindo idênticos). A única diferença de 1 instrução dentro do
   trecho alinhado é `0x172667` (`pushfq`), que o Kernemul registra e o harness
   LWK virtualiza. Alegação anterior de "caminho igual até Z" fica **corrigida**:
-  vale só para essa janela local; alinhamento global continua não provado.
-  Detalhes: `docs/grfn1_f4skip_coverage.md`.
+  vale só para essa janela local. O alinhamento global foi medido depois (ver a
+  entrada "Mapa do alinhamento cookie→dispatch" abaixo): há dois splits com
+  rejoin e a cauda fecha alinhada; o que não está provado é a *causa* do
+  split #1. Detalhes: `docs/grfn1_f4skip_coverage.md` e
+  `docs/frame_topology_cookie_dispatch.md`.
 - **Mapa do alinhamento cookie→dispatch (2026-11-17):** alinhamento por
   **subsequência** (`lwk-tools/subsequence_align.py`) entre a capture (com
   buracos de execução nativa) e o stream completo do KE (`km-full.rva.bin`,
@@ -86,7 +89,7 @@ Default: `GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image`.
     estava errada: o teste parava no primeiro mismatch;
   - **cauda**: **98,2%** das instruções da cauda LWK existem em algum ponto do
     resto do KE; os únicos trechos só-LWK são 436 instr em `0x61AD3B` e 18 em
-    `0x176687`; as **7.486/7.487** instruções finais alinham até o dispatch
+    `0x176687`; as **7.486** instruções finais do lado LWK alinham até o dispatch
     `0x18AD30` (a leitura anterior de "converge só intermitentemente" vinha do
     teste sem `--skip-partial`);
   - **criação em runtime**: nos sites diretos de `ExAllocatePoolWithTag` /

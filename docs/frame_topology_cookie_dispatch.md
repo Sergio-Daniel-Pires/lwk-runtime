@@ -34,7 +34,7 @@ LWK  idx        KE idx          nó
      |               |
      | 0xD59863      | 0x30046F -> 0x18695D2
      |               | N3  detour KE: 610.556 instr
-     |               |     47.460 RVAs distintos, laço de 7.481 x46
+     |               |     47.460 RVAs distintos; 0x3005AF x46 (período 7.481)
      |               |
 25.459          183.016.569     N4  rejoin Z = 0xD59863, 3.812 instr iguais
 29.270          183.020.381     N5  split #2: 0xD5A7F0 jmp rax
@@ -43,7 +43,7 @@ LWK  idx        KE idx          nó
      | N6  detour   |
      | LWK 74.998   |
      | 9.631 RVAs   |
-     | laço 6.872x11|
+     | 0x300087 x11 |
      |               |
 104.269         183.020.382     N7  rejoin 0xCC63E5
 104.269..558.036 183.020.382..  N8  trecho compartilhado com buracos de laço
@@ -76,9 +76,9 @@ Composição do detour (KE 182.406.013..183.016.568):
 ```text
 610.433 .grfn1 + 88 .text + 36 .stub0
 47.460 RVAs distintos
-laço de 7.481 instruções repetido 46 vezes (0x3005AF e 0x28FBB38 a cada 7.481)
+0x3005AF (e 0x28FBB38) aparecem 46 vezes, com período de 7.481 instruções
 1 alocação de pool: 0xE0EB1 em detour+12.099
-0x9F900/0x9F93B: memset (mesmo usado depois pelo lado LWK)
+0x9F900/0x9F93B: memset (0x9F93B em detour+12.125; mesmo usado depois pelo LWK)
 ```
 
 `FATO`: apenas **66 dos 47.460** RVAs distintos do detour (0,1%) aparecem em
@@ -94,7 +94,8 @@ casam uma a uma (até `0xD5A7F0`).  Z não é coincidência de RVA.
 
 `FATO`: em `0xD5A7F0` (`jmp rax`) o KE vai direto para `0xCC63E5`; o LWK vai
 para `0xAEB247` e executa **74.998** instruções (9.631 RVAs distintos, todos
-`.grfn1`, laço de 6.872 repetido 11 vezes) até entrar no mesmo `0xCC63E5`.
+`.grfn1`; `0x300087` aparece 11 vezes com período de 6.872) até entrar no mesmo
+`0xCC63E5`.
 O `0xAEB247` não aparece em nenhum ponto do stream KE.
 
 ### N7 — rejoin #2
@@ -116,7 +117,7 @@ ignore pairs.
 `0x9F900` é a entrada).  O cursor KE em 183.630.398 segue em `.grfn1`
 (`0x280364`, `0x2803E1`, `0x1BCDEB`, ...) e só alcança `0x9F93B` cerca de
 2,3M instruções depois.  A rotina existe dos dois lados (o KE também a executa
-em 182.417.626, dentro do detour do split #1); o que difere é **quando** ela é
+em 182.418.138, dentro do detour do split #1); o que difere é **quando** ela é
 chamada.
 
 ### N10/N11 — blocos só-LWK
@@ -132,7 +133,7 @@ não executa.
 `FATO`: a cauda **fecha alinhada**.  LWK 4.158.900..4.158.908 = KE
 376.814.022..376.814.030 (9 instruções), um único buraco KE de 1 instrução,
 e LWK 4.158.909..4.166.385 = KE 376.814.032..376.821.508 (7.477 instruções).
-Somando, 7.486 das 7.487 instruções finais casam; as duas linhas chegam ao
+Somando, as 7.486 instruções finais do lado LWK casam: as duas linhas chegam ao
 dispatch `0x18AD30` juntas.  A leitura anterior de que a cauda "converge só
 intermitentemente" vinha de um teste sem `--skip-partial`, que parava nas 18
 instruções do N11.
@@ -148,7 +149,7 @@ instruções do N11.
 | N9: `0x9F93B` em posições diferentes | ordem de chamada (mesma rotina) |
 | `0x9FA75 rep stosb` repetido 2.016 vezes | artefato de single-step; o KE também registra por iteração |
 | `0x176687` (18 instr) / `0x61AD3B` (436 instr) | código que só o LWK executa |
-| cauda até o dispatch | alinhada (7.486/7.487) |
+| cauda até o dispatch | alinhada (7.486/7.486 instruções LWK + 1 instrução só-KE no meio) |
 
 `FATO` (presença, ordem ignorada): **98,2%** das instruções da cauda LWK
 (4.061.663 / 4.137.115 depois do split #2) existem em algum ponto do resto do

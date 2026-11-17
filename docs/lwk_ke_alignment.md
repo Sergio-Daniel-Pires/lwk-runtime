@@ -45,14 +45,15 @@ shared prefix    LWK 0..25,457   25,458 instructions identical (ends at the
 split #1 (X)     LWK 25,458      0x165933C    jmp rax
                  LWK -> 0xD59863 (function entry) with nothing in between
                  KE  -> 0x30046F -> 0x18695D2, then 610,556 instructions
-                        (47,460 distinct RVAs, a 7,481-instruction loop
-                        repeated 46 times, one pool allocation)
+                        (47,460 distinct RVAs; RVA 0x3005AF appears 46
+                        times with a 7,481-instruction period; one pool
+                        allocation)
 rejoin (Z)       LWK 25,459 / KE 183,016,569 at 0xD59863
                  3,812 instructions identical
 split #2         LWK 29,270      0xD5A7F0     jmp rax
-                 LWK -> 0xAEB247, an 74,998-instruction detour
-                        (9,631 distinct RVAs, a 6,872-instruction loop
-                        repeated 11 times, all in `.grfn1`)
+                 LWK -> 0xAEB247, a 74,998-instruction detour
+                        (9,631 distinct RVAs, all in `.grfn1`; RVA 0x300087
+                        appears 11 times with a 6,872-instruction period)
                  KE  -> 0xCC63E5 immediately
 rejoin #2        LWK 104,269 = 0xCC63E5 = KE 183,020,382
                  (KE reaches 0xCC63E5 directly; LWK arrives 74,998
@@ -62,13 +63,14 @@ shared stretch   LWK 104,269..558,036 over KE 183,020,382..183,630,398
 helper order     LWK 558,037 calls the `.text` memset at 0x9F93B; the Kernemul
                  cursor at that point continues and only reaches 0x9F93B about
                  2.3M instructions later.  The routine itself exists on both
-                 sides (it is also called at KE 182,417,626, inside split #1).
+                 sides (it is also called at KE 182,418,138, inside split #1).
 LWK-only block   LWK 4,129,733..4,130,168 436 instructions from 0x61AD3B
 LWK-only tail    LWK 4,158,882..4,158,899 18 instructions from 0x176687
                  (`mov [rsp+0x238],rax; add rsp,0x40; jmp 0x1B40B9`)
 final stretch    LWK 4,158,900..4,158,908 = KE 376,814,022..376,814,030 (9)
                  1 Kernemul-only instruction
                  LWK 4,158,909..4,166,385 = KE 376,814,032..376,821,508 (7,477)
+                 => 7,486 of 7,486 final LWK instructions align
 dispatch         both at 0x18AD30
 ```
 
