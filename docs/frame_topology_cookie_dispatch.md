@@ -98,6 +98,41 @@ para `0xAEB247` e executa **74.998** instruções (9.631 RVAs distintos, todos
 `0xCC63E5`.
 O `0xAEB247` não aparece em nenhum ponto do stream KE.
 
+### N6.1 — semântica do bloco que se repete
+
+`FATO` (estrutura): o detour N6 é **10 iterações completas + 1 parcial** de uma
+cadeia de **6.872 instruções**, com sequência de RVAs **byte-a-byte idêntica**
+em todas as iterações (prólogo de 2.759 e epílogo de 3.519 fora da cadeia;
+9.631 RVAs distintos no detour). A cadeia é straight-line: 6.872 RVAs
+distintos, um único `jmp rax` (volta para `0x300087`), 15 `jmp rel32` e 7
+`call`. Perfil MBA: `mov` 2.139, `and` 1.257, `not` 1.250, `imul` 672,
+`add` 539, `movabs` 268, `lea` 201, `cmovne` 96.
+
+`FATO` (semântica): dentro da cadeia há **um** acesso a KUSER:
+`0x206B48D cmp word ptr [rcx], di` com `rcx` andando
+`KUSER+0x30, +0x32, ..., +0x44`. Os 11 valores lidos são
+`43 3A 5C 57 69 6E 64 6F 77 73 00` = **`C:\Windows\0`** (UTF-16), e o ZF é 0
+nas 10 primeiras palavras e 1 na 11ª. Ou seja: a cadeia percorre
+`NtSystemRoot` (`KUSER_SHARED_DATA+0x30`) um caractere por iteração,
+testando cada palavra contra zero. É o fingerprint de ambiente do packer.
+
+`FATO` (estado): a cadeia faz 680 stores por iteração, todas na pilha; 654
+valores são iguais entre a iteração 0 e a 1 e **26 mudam** (o estado que
+evolui: ponteiro `KUSER+0x30 -> +0x32 -> ...`, contadores e hashes). Não há
+branch dependente de dado dentro da cadeia — só `cmov`/`setcc`; o fluxo é fixo
+e só o dado muda.
+
+`FATO` (KE): o lado KE não executa esse check (`0x206B48D` tem 0 ocorrências
+nas 376,9M instruções). O detour dele é da **mesma família**, mas outro bloco:
+46 iterações de 7.481 instruções straight-line (mesmo perfil MBA: `mov` 2.299,
+`and` 1.410, `not` 1.391, `imul` 735, `add` 574, `movabs` 336, `cmovne` 114),
+entrada por tabela em `0x3005AF` (458 entradas), **sem** acesso a KUSER e sem
+`cmp word [mem], reg`.
+
+`NOTA` (leitura do RKTRACE): para instruções emuladas por fault (KUSER), as
+flags lógicas aparecem um registro depois; o ZF do `cmp` está em `seq+2`, não
+em `seq+1`.
+
 ### N7 — rejoin #2
 
 `FATO`: LWK 104.269 = `0xCC63E5` = KE 183.020.382.  O KE chega lá direto;

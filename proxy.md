@@ -100,6 +100,15 @@ Default: `GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image`.
     (arquivo + 500 DIR64) e bate em **376.882.424 / 376.882.424** instruções,
     `mismatches=0`; o teste focal em `0xE85782` também mostra bytes idênticos ao
     arquivo antes da execução (hipótese de SMC ali rejeitada);
+  - **semântica do bloco repetido (2026-11-17)**: o detour LWK é 10+1
+    iterações idênticas de uma cadeia straight-line de 6.872 instruções
+    (MBA: `mov`/`and`/`not`/`imul`/`movabs`/`cmovne`), com 680 stores/iteração
+    na pilha (26 valores mudam). A cadeia percorre
+    `KUSER_SHARED_DATA+0x30` = `NtSystemRoot` de 2 em 2 bytes, testando cada
+    palavra contra zero: os 11 valores são `43 3A 5C 57 69 6E 64 6F 77 73 00`
+    = **`C:\Windows\0`**. O KE não executa esse check (`0x206B48D` = 0 hits);
+    o detour dele é 46 × uma cadeia de 7.481 instruções, mesmo perfil MBA e
+    **sem** KUSER;
   - **causa de X continua aberta** (valor do `jmp`; aponta para `[rsp+0x268]`
     escrito dentro do callee da frame 4).
   Detalhes: `docs/lwk_ke_alignment.md` (método/números) e
