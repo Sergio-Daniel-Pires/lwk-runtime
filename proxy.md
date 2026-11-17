@@ -70,6 +70,21 @@ Default: `GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image`.
   LWK virtualiza. Alegação anterior de "caminho igual até Z" fica **corrigida**:
   vale só para essa janela local; alinhamento global continua não provado.
   Detalhes: `docs/grfn1_f4skip_coverage.md`.
+- **Mapa X / X+Y / Z do alinhamento cookie→dispatch (2026-11-17):** usando
+  alinhamento por **subsequência** (`lwk-tools/subsequence_align.py`) entre a
+  capture (com buracos) e o stream completo do KE:
+  - idênticos por **25.458** instruções após o cookie;
+  - **X = `0x165933C` (`jmp rax`)**: LWK vai direto para `0xD59863`, o KE vai
+    para `0x30046F` e gasta **Y = 610.556** instruções até chegar em `0xD59863`;
+  - **Z = `0xD59863`**: re-junção real (as **3.813** instruções seguintes casam
+    uma a uma);
+  - **split #2 = `0xD5A7F0` (`jmp rax`)**: LWK → `0xAEB247`, KE → `0xCC63E5`, e
+    `0xAEB247` não aparece nas 200M instruções seguintes do KE; no tail eles
+    convergem só intermitentemente (496 instruções, depois divergem em
+    `0x176687`);
+  - **causa de X continua aberta** (valor do `jmp`; aponta para `[rsp+0x268]`
+    escrito dentro do callee da frame 4).
+  Detalhes, método e repro: `docs/lwk_ke_alignment.md`.
 - **Timeline C365 / seletor (2026-10-15; `rearm-d`, TID 495495):**
   - **Cadeia observada de V:** `0x140CCAF33` grava zero em
     `0x6000007FD900` (`idx 3.035.194`); esse zero é lido em `idx 4.274.357`.
@@ -459,6 +474,9 @@ instrução exata, `LWK_CHUNK_EVERY=64` +
 | HTRACE × RKTRACE (alinhamento Windows) | `docs/trace_htrace_rktrace_comparison.md` |
 | SOP de bisseção de leak (single-step) | `docs/leak_bisection_sop.md` |
 | SOP de captura de stubs (sem GDB) | `docs/project_findings.md` ("SOP: capturar entradas/resultados de stub") |
+| **Alinhamento LWK × Kernemul (método por subsequência, mapa X/X+Y/Z, modos de trace e tempos)** | `docs/lwk_ke_alignment.md` |
+| Determinismo (flags/registradores vs RVA; fontes: tempo/KUSER/ponteiros de host) | `docs/determinism_notes.md` |
+| Chunk verifier (domínios, WRITES/CTRL, normalização) | `docs/chunk_domains.md`, `docs/chunk_verifier_comparison.md`, `docs/chunk_verifier_roadmap.md` |
 | KUSER (`TickCount`/`TickCountMultiplier`, reads) | `archive/docs/kuser_region.md`, `archive/docs/kuser_shared_data_provenance_analysis.md` |
 | Contrato de continuação (`0x4BE84`) | `archive/docs/continuation_context.md` |
 

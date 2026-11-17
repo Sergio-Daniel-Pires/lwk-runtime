@@ -593,155 +593,19 @@ packer's verdict, materialised in its VM and carried through the same stack slot
 that LWK uses for `0xC0000365`; the runtime difference between the two is which
 VM path produced that verdict.
 
-### How far the two runs are actually aligned (2026-11-17)
+### Alignment, trace modes and speed
 
-`FACT` (instruction sequences, not chunk indices). LWK side: the last 40,000
-driver-module instructions of `out/2mi-artifacts/frame4-skip-10m/frame4-skip.rktrace`
-ending at the dispatch call `0x18AD30` (`seq 4,800,071`). Kernemul side: the
-per-instruction dump `KERNEMUL_CHUNK_DUMP_FROM=376920000
-KERNEMUL_CHUNK_DUMP_STEPS=40000 KERNEMUL_CHUNK_DUMP_REGS=1`
-(`[KCHUNK_STEP]` lines, driver-module only). Both reduced to RVA sequences and
-cut at the dispatch call.
+Moved to `docs/lwk_ke_alignment.md` (subsequence method, the measured
+X / X+Y / Z map, the trace modes and the wall-clock numbers).  Summary: the runs
+agree for 25,458 instructions after the cookie, split at `0x165933C` (`jmp rax`),
+the Kernemul side spends 610,556 instructions before rejoining at `0xD59863`,
+both run 3,813 instructions together, then a second `jmp rax` at `0xD5A7F0`
+separates them again.
 
-```text
-common suffix ending at the dispatch:  7,486 instructions
-first difference, going back:          different thunk instances
-  LWK: 0x1B40FD 0x1B4102 0x1B410A 0x1B410F 0x1B4117 0x1B411C
-  KE : 0x2AAD7E 0x2AAD83 0x2AAD8B 0x2AAD93 0x2AAD9B 0x2AADA3
-  both then: 0x2489DD 0x2489E1 ... -> dispatch (identical)
-```
+`FACT` (unchanged here): the canonical `build-opt` has `-O2` while the deleted
+`build/` did not, and `LWK_RKTRACE_RAW_BIN` writes a bare uint64 RVA stream that
+matches `KERNEMUL_CHUNK_DUMP_BIN`.
 
-`FACT`: the only single-instruction difference inside the aligned part is
-`0x172667` (`pushfq`), which Kernemul records and the LWK harness virtualizes
-(`[VIRTUALIZE] kind=PUSHFQ` in the LWK log). Dropping that one entry makes the
-common suffix 7,486 instead of 7,477.
-
-`CORRECTION`: an earlier note in this file said "the path is the same up to Z".
-That is only true for this local window. The suffix is 7,486 instructions; the
-step before that already executes a *different instance* of the same thunk
-family (the packer duplicates those islands), and both rejoin at `0x2489DD`.
-RVA-level comparison cannot follow further back, so the global alignment of the
-two runs is still unproven.
-
-`OBSERVATION`: LWK `seq` counts every traced instruction while the Kernemul dump
-counts driver-module instructions only, so only the *order* of RVAs is
-comparable between the two, never the indices.
-
-Next: to go past the instance boundary, compare at block level
-(`chunk_verify.py` FLOW hashes on `.lchunk`/`.kchunk`) or compare the input that
-selects one instance over the other.
-
-`FACT` (why the shipped capture is not a full stream). The capture ran with
-`[TRACE_IGNORE_ARM_MODE] on_demand=1 pairs=4`, and
-`[TRACE_IGNORE_ENTRY] rip=0x142D3A8FB to=0x142D3A900 source=TRAP_TRACE
-tf_before=1 tf_after=0` shows TF switched off on entry to the frame-4 callee.
-Host-bound stubs also run with TF off
-(`[GUEST_API_TRACE_MODE] guest_va=... domain=HOST tf=OFF`). The trace contains
-**none** of the eight pair endpoints (`0x2D4AFA9`, `0x2CCBBDA`, `0x2D40488`,
-`0x2D1A7DE`, `0x2DBE18D`, `0x2CC3D7B`, `0x2D3A8FB`, `0x2D3A900`): the regions
-are absent as a whole, not just their interiors. The last record of the capture
-is `.stub0` (`seq 4,804,643`, RVA `0xE1000`, `call [rip+...]`), so the trace is
-not cut at the end - the middle is missing.
-
-`FACT` (size of the path, for matching caps). Kernemul's driver-instruction
-counter is stable across every run of the current configuration and gives:
-
-```text
-entry                                  idx 0
-__security_init_cookie (0x5A518)       idx 182,498,104
-first log emitter (0x18AD30)           idx 376,959,368
-thread returns (end of run)            idx ~377,007,738
-```
-
-so `entry -> first emitter` = **376,959,368** and `cookie -> first emitter` =
-194,461,264. (The four independent runs `km-stores`, `km-x`, `km-cookie` and
-`km-window` all report the same `376,959,368`.) A cap of 380,000,000 covers the
-whole run; a 200,000,000 cap stops at ~53% of the path. Runs with different
-knobs (flag oracle, extra probes) change the path and therefore the counter
-(e.g. `instrs=376,044,521` with the oracle), which is why the number looks
-different between non-equivalent runs.
-
-### Trace modes and speed (2026-11-17)
-
-`FACT`: the canonical `build/` directory is configured **without** `-O2`
-(`CMAKE_C_FLAGS` empty) and is older than the current source (it still shows the
-pre-fix entry register set: `flags=0x206`, host `rbx`/`rbp` instead of guest
-values).  Tracing runs should use `build-opt` (`-O2`).
-
-`FACT`: 200k-step measurements on this box, `LWK_TRACE_FROM_ENTRY=1`,
-`LWK_RDTSC_PIN=0x186529B8A004E0`:
-
-```text
-build/      + LWK_RKTRACE          wall 5.94 / 5.23 s
-build-opt   + LWK_RKTRACE          wall 3.54 / 3.11 s
-build-opt   + LWK_RKTRACE_RAW_BIN  wall 2.70 / 2.97 s
-```
-
-`FACT`: new `LWK_RKTRACE_RAW_BIN=<path>` writes a bare `uint64` RVA stream (8
-bytes per traced driver instruction, buffered in 131,072-entry blocks).  It
-replaces the RKTRACE V2 record stream when set, so it is ~15% faster and ~5x
-smaller, and it matches `KERNEMUL_CHUNK_DUMP_BIN`, which makes the LWK x Kernemul
-comparison a direct `rva_diff.py` over two uint64 files (no semantic pass, no
-extraction).  Verified at 20k: the raw stream and the RKTRACE-derived RVA
-sequence are identical.
-
-`FACT`: the harness changes behind this:
-- `lwk_chunk_active()` lets `rktrace_emit_pre` skip the 15-byte opcode snapshot
-  when chunk output is off;
-- `lwk_address_space_lookup_guest/host` gained a region epoch plus an 8-entry
-  direct cache (the 172-entry table was scanned linearly on every lookup);
-- `record_guest_register_escapes()` uses a sorted-by-address index over the
-  pointer events, so a register value only tests the ranges that can contain it
-  (`LWK_ESCAPE_INDEX=0` restores the linear scan for A/B).  A/B at 20k, pinned:
-  the RIP sequence is identical in all 20,001 records.
-
-`FACT` (speed shape): the steady-state rate of the full single-stepped run is
-~105,000 steps/s, i.e. ~1 h for the 377M steps of `entry -> first emitter`; the
-first minutes are slower (loader + prologue).  Kernemul executes the same path
-in minutes because it emulates (~0.4 us/instruction) while the harness pays a
-signal, a sigreturn and the perf machinery per instruction (~9.5 us/step).
-
-See `docs/determinism_notes.md` for why only RVA sequences can be compared.
-
-### Subsequence map from the cookie to the dispatch (2026-11-17)
-
-`METHOD`: the shipped capture runs natively inside its ignore pairs, so its RVA
-stream is a *subsequence* of the full instruction stream.  Testing that - every
-captured instruction must appear in the full stream, in order, with any number
-of full-stream instructions in between - answers "how far do the runs agree"
-without a full single-step LWK capture.  Tool:
-`lwk-tools/subsequence_align.py --resync`.
-
-`FACT`: LWK `lwk-cookie-to-Z.txt` (4,166,386 entries, cookie -> dispatch) against
-Kernemul `km-full.rva.bin` (376,882,424 entries, entry -> return), anchored at
-the cookie (`km index 182,360,256`):
-
-```text
-allowed holes (ignore pairs; Kernemul-only instructions) at LWK index:
-    27 (+1)   6,671 (+4,297)   7,818 (+1)   15,039 (+1)   22,838 (+15,999)
-
-split #1   LWK index 25,458   RVA 0x165933C   jmp rax
-           LWK -> 0xD59863 (function entry) immediately
-           KE  -> 0x30046F (jmp 0x18695D2) and reaches 0xD59863 610,556
-                  instructions later
-rejoin     both execute 0xD59863 and stay identical for 3,813 instructions
-split #2    RVA 0xD5A7F0   jmp rax
-           LWK -> 0xAEB247, KE -> 0xCC63E5, and the Kernemul stream never
-                  executes 0xAEB247 again in the following 200,000,000
-                  instructions
-```
-
-`CONCLUSION`: "aligned from the cookie to the dispatch" is **false**.  The runs
-agree for the first 25,458 instructions after the cookie, the Kernemul side then
-takes a 610,556-instruction detour and rejoins at `0xD59863` for 3,813
-instructions, after which a second `jmp rax` (`0xD5A7F0`) sends them to different
-functions and they never meet again.  The first divergence is the already known
-chunk-165 `jmp rax` at `0x165933C`.
-
-`OBSERVATION`: this makes a full single-step LWK capture unnecessary for the
-alignment question.  The heavy loop regions can keep running natively (the
-subsequence test tolerates the holes), which is why the 1h `build-opt` +
-`LWK_RKTRACE_RAW_BIN` run was stopped after 60.8M steps.
 
 ### Next concrete question
 
