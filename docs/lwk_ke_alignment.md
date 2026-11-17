@@ -1,7 +1,9 @@
 # LWK x Kernemul alignment: method and measured map (2026-11-17)
 
 How far do the LWK single-step capture and the Kernemul run execute the *same*
-code, from the `__security_init_cookie` boundary to the status dispatch?
+code, from the `__security_init_cookie` boundary to the status dispatch?  The
+flow-level topology that comes out of this measurement is in
+`docs/frame_topology_cookie_dispatch.md`.
 
 ## 1. Method: subsequence alignment
 
@@ -30,40 +32,61 @@ that their exits line up.
 
 Artifacts:
 - LWK: `lwk-cookie-to-Z.txt`, 4,166,386 RVAs, cookie -> dispatch
-  (extracted from the capture; `seq 633,686` = RVA `0x5A518`).
+  (`lwk[0] = 0x5A518`, `lwk[-1] = 0x18AD30`).
 - Kernemul: `km-full.rva.bin`, `KERNEMUL_CHUNK_DUMP_BIN`, anchored so that
   `0x5A518` is at index 182,360,256 and the dispatch `0x18AD30` at 376,821,508.
 
 ## 2. Measured map
 
 ```text
-allowed holes (Kernemul-only instructions) at LWK index:
-    27 (+1)   6,671 (+4,297)   7,818 (+1)   15,039 (+1)   22,838 (+15,999)
-
-split #1   LWK index 25,458    RVA 0x165933C   jmp rax
-           LWK -> 0xD59863 (function entry) with nothing in between
-           KE  -> 0x30046F (jmp 0x18695D2) and reaches 0xD59863 610,556
-                  instructions later
-rejoin Z   both execute 0xD59863 and stay identical for 3,813 instructions
-split #2   RVA 0xD5A7F0   jmp rax
-           LWK -> 0xAEB247 (function entry)
-           KE  -> 0xCC63E5 (function entry)
-           the LWK instruction 0xAEB247 never appears in the Kernemul stream's
-           following 200,000,000 instructions
+cookie           LWK 0           0x5A518      KE 182,360,256
+shared prefix    LWK 0..25,457   25,458 instructions identical (ends at the
+                                 `jmp rax` itself, 0x165933C)
+split #1 (X)     LWK 25,458      0x165933C    jmp rax
+                 LWK -> 0xD59863 (function entry) with nothing in between
+                 KE  -> 0x30046F -> 0x18695D2, then 610,556 instructions
+                        (47,460 distinct RVAs, a 7,481-instruction loop
+                        repeated 46 times, one pool allocation)
+rejoin (Z)       LWK 25,459 / KE 183,016,569 at 0xD59863
+                 3,812 instructions identical
+split #2         LWK 29,270      0xD5A7F0     jmp rax
+                 LWK -> 0xAEB247, an 74,998-instruction detour
+                        (9,631 distinct RVAs, a 6,872-instruction loop
+                        repeated 11 times, all in `.grfn1`)
+                 KE  -> 0xCC63E5 immediately
+rejoin #2        LWK 104,269 = 0xCC63E5 = KE 183,020,382
+                 (KE reaches 0xCC63E5 directly; LWK arrives 74,998
+                  instructions later, at the same function entry)
+shared stretch   LWK 104,269..558,036 over KE 183,020,382..183,630,398
+                 with loop holes, largest +85,878 / +37,776 / +21,673 / +10,884
+helper order     LWK 558,037 calls the `.text` memset at 0x9F93B; the Kernemul
+                 cursor at that point continues and only reaches 0x9F93B about
+                 2.3M instructions later.  The routine itself exists on both
+                 sides (it is also called at KE 182,417,626, inside split #1).
+LWK-only block   LWK 4,129,733..4,130,168 436 instructions from 0x61AD3B
+LWK-only tail    LWK 4,158,882..4,158,899 18 instructions from 0x176687
+                 (`mov [rsp+0x238],rax; add rsp,0x40; jmp 0x1B40B9`)
+final stretch    LWK 4,158,900..4,158,908 = KE 376,814,022..376,814,030 (9)
+                 1 Kernemul-only instruction
+                 LWK 4,158,909..4,166,385 = KE 376,814,032..376,821,508 (7,477)
+dispatch         both at 0x18AD30
 ```
 
-`FACT` (tail, same Kernemul stream): the last 8,000 LWK instructions before the
-dispatch do **not** form a single aligned tail.  They match from KE index
-376,717,592 for 496 entries and then diverge again at LWK RVA `0x176687`
-(KE executes `0x28DFC6`, `0x28DFCE`, ...).  So with this Kernemul run the two
-sides converge only intermittently after split #2, not into one aligned tail.
+`FACT` (RVA presence, order ignored): after split #2, **98.2%** of the LWK tail
+instructions (4,061,663 / 4,137,115) also exist somewhere in the Kernemul
+remainder.  The only LWK-only runs are the three above (74,998 + 436 + 18 =
+75,452 instructions).  So the two runs do not wander into disjoint code: they
+execute almost the same instruction set, in a different order.
 
-`OBSERVATION` (tail, different Kernemul run): the 40k-window comparison against
-the earlier `KERNEMUL_CHUNK_DUMP_*` run (`km-window.err`) found a 7,486
-instruction identical suffix ending at the dispatch.  The Kernemul path itself
-varies between instrumentation configurations (the pre-cookie span differs by
-~138k instructions), so a tail result is only valid for the run it was measured
-on.
+`FACT` (split #1 is not a small branch difference): only **66 of the 47,460**
+distinct RVAs of the Kernemul detour (0.1%) ever appear in the LWK slice.  The
+detour is a genuinely different VM stage, not a reordering of shared code.
+
+`FACT` (`rep` is not a divergence): the only run of identical consecutive RVAs
+in the whole LWK slice is `0x9FA75 rep stosb` repeated 2,016 times
+(LWK 570,249..572,264).  Kernemul records the same instruction per iteration
+too (17,382 hits), so the run is present on both sides and is not a code
+difference; the neighbouring `0x9FA70 movq rax,xmm0` is the same memset.
 
 ## 3. What is confirmed, and what is not
 
@@ -71,22 +94,85 @@ on.
 |---|---|---|
 | X = `0x165933C` (`jmp rax`) is the first divergence after the cookie | confirmed | 25,458 identical instructions before it; targets differ there |
 | X+Y = 610,556 | confirmed (count) | Kernemul reaches `0xD59863` 610,556 instructions after the split |
-| Z = `0xD59863` is a real rejoin | confirmed | both run `0xD59863`, and the next 3,813 instructions match one for one |
-| second split at `0xD5A7F0` | confirmed | `jmp rax`; LWK `0xAEB247` vs KE `0xCC63E5`; no rejoin at that instruction in 200M |
+| Z = `0xD59863` is a real rejoin | confirmed | both run `0xD59863`, and the next 3,812 instructions match one for one |
+| second split at `0xD5A7F0` | confirmed | LWK detours through `0xAEB247` (74,998) and rejoins at `0xCC63E5`; KE goes to `0xCC63E5` directly |
+| tail | confirmed | 98.2% of the LWK tail exists in the KE remainder; the last 7,486 instructions align to the dispatch with one 1-instruction KE hole |
 | cause of X (why the `jmp rax` target differs) | **open** | the target comes from a VM stack slot; prior work points at `[rsp+0x268]` (LWK `0x6000007FD388` vs KE `0xFFFFF80004CD62A8`) written inside the frame-4 callee, which the capture skips |
 
-## 4. Reproduce
+## 4. Runtime creation
+
+`FACT` (direct IAT call sites in the driver, all `call [rip+disp]` to the
+`ExAllocatePoolWithTag` / `ExFreePoolWithTag` slots; 14 alloc + 29 free sites
+scanned by byte pattern, only three are ever executed):
+
+| site | LWK hits | Kernemul hits |
+|---|---:|---:|
+| `0xE0EB1` alloc | 7 | 22 |
+| `0x6932` free | 0 | 16 |
+| `0xE1000` free | 0 | 6 |
+
+So both sides create pool objects at runtime, but not the same number: Kernemul
+allocates 22 and frees 22 inside the cookie -> dispatch window; LWK allocates 7
+and executes none of the scanned free sites in the traced stream.  The
+Kernemul detour of split #1 contains the first allocation at detour +12,099
+(`0xE0EB1`), followed by the `.text` memset at `0x9F900`.  LWK performs the same
+allocation helper after its own detour (first hit at LWK 179,871).
+
+`CAVEAT`: this count covers direct IAT call sites in the traced stream.  A free
+inside a natively executed ignore pair would not appear; the 0 for LWK is a
+statement about the capture, not proof that LWK never frees.
+
+## 5. Runtime code generation (self-modifying code): global negative
+
+The Debray/Patel unpacker-extraction first pass asks whether an executed
+instruction's bytes were written after load.  That question can be answered
+globally from artifacts we already have, without a byte trace: the Kernemul
+chunk emitter hashes, for every executed instruction, the fixed 15-byte window
+at RIP as `(rva, length=15, window)` with FNV-1a 64 (`flow64` per 4,096-step
+chunk).  Recomputing the same digest from the *loaded* image (file sections +
+the 500 DIR64 relocations with `base - ImageBase`) and comparing gives a proof
+per chunk that the executed bytes equal the image bytes.
+
+Tool: `lwk-tools/flow_check.c` (build: `cc -O2 -o flow_check flow_check.c`).
+
+```text
+$ ./flow_check km-full.rva.bin km-full.kchunk target_driver.sys 0xFFFFF800019D2000
+image: base=0x140000000 size=0x32ee000 sections=16 relocs64=500
+chunks=92013 steps=376882424 mismatches=0 short_windows=0
+```
+
+`FACT`: all 376,882,424 executed instructions of the dumped prefix (of
+377,020,283 total) hash to the loaded image.  The same result holds for the
+`smc-full.rva.bin` + `smc-full.kchunk` pair produced by a single run, so it is
+not a cross-run coincidence.  **No drafted/modified code is executed anywhere
+in the Kernemul run.**  This also rules out the focal hypothesis at
+`0xE85782`: with `KERNEMUL_MEM_SNAPSHOT_RVA`/`_VA` the qword at that RVA is
+`0x894CD1F749C18949` both at entry (idx 0, i.e. the loaded image) and
+immediately before execution (idx 374,869,755) — the same
+`49 89 C1 49 F7 D1 4C 89` (`mov r9,rax; not r9; mov [rsp+0x3f8],r9`) as the
+file.  No DIR64 relocation covers its 16-byte window.  The odd
+`ror [rax-0x77],0x84` disassembly comes from decoding at a non-instruction
+offset, not from modified bytes.
+
+`OBSERVATION` (same run, different instrumentation): the `km-full.rva.bin`
+stream and `km-full.kchunk` come from two Kernemul invocations whose total
+lengths differ by 137,859 steps, yet all 376,882,424 common steps have matching
+flow digests; the extra instructions are after the dumped prefix (teardown).
+That is why cross-run index comparisons must anchor at an RVA, not at step 0.
+
+## 6. Reproduce
 
 ```text
 lwk-tools/subsequence_align.py lwk-cookie-to-Z.txt km-full.rva.bin \
   --start 182360256 --end 376821508 --window 4000000 --resync
 ```
 
-Expected output: the five holes, split #1, the `+610556` rejoin, then the
-divergence at partial index 29,271 (`0xAEB247`).
+Expected output: the five pre-split holes, split #1, the `+610556` rejoin, then
+`DIVERGENCE at partial index 29271` (`0xAEB247`).  Resuming at partial 104,270
+shows the second rejoin at `0xCC63E5`.
 
 The LWK side is regenerated from the capture with the RKTRACE reader (start at
 the first `0x5A518`, stop at the first `0x18AD30`); the Kernemul side with
-`KERNEMUL_CHUNK_DUMP_BIN=<path> KERNEMUL_CHUNK_DUMP_FROM=0
-KERNEMUL_CHUNK_DUMP_STEPS=380000000 KERNEMUL_CHUNK_STOP_AFTER_DUMP=1` on the
-pinned run (`KERNEMUL_RDTSC_VALUE=0x186529B8A004E0`).
+`KERNEMUL_CHUNK_DUMP_BIN=<path> KERNEMUL_CHUNK_DUMP_STEPS=380000000` on the
+pinned run (`KERNEMUL_RDTSC_VALUE=0x186529B8A004E0`).  The flow digests come
+from `KERNEMUL_CHUNK_OUT=<path>` on the same kind of run.

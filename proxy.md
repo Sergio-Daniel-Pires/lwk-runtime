@@ -70,21 +70,37 @@ Default: `GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image`.
   LWK virtualiza. Alegação anterior de "caminho igual até Z" fica **corrigida**:
   vale só para essa janela local; alinhamento global continua não provado.
   Detalhes: `docs/grfn1_f4skip_coverage.md`.
-- **Mapa X / X+Y / Z do alinhamento cookie→dispatch (2026-11-17):** usando
-  alinhamento por **subsequência** (`lwk-tools/subsequence_align.py`) entre a
-  capture (com buracos) e o stream completo do KE:
-  - idênticos por **25.458** instruções após o cookie;
-  - **X = `0x165933C` (`jmp rax`)**: LWK vai direto para `0xD59863`, o KE vai
-    para `0x30046F` e gasta **Y = 610.556** instruções até chegar em `0xD59863`;
-  - **Z = `0xD59863`**: re-junção real (as **3.813** instruções seguintes casam
-    uma a uma);
-  - **split #2 = `0xD5A7F0` (`jmp rax`)**: LWK → `0xAEB247`, KE → `0xCC63E5`, e
-    `0xAEB247` não aparece nas 200M instruções seguintes do KE; no tail eles
-    convergem só intermitentemente (496 instruções, depois divergem em
-    `0x176687`);
+- **Mapa do alinhamento cookie→dispatch (2026-11-17):** alinhamento por
+  **subsequência** (`lwk-tools/subsequence_align.py`) entre a capture (com
+  buracos de execução nativa) e o stream completo do KE (`km-full.rva.bin`,
+  376.882.424 RVAs):
+  - idênticos por **25.458** instruções após o cookie, até o próprio `jmp`;
+  - **split #1, X = `0x165933C` (`jmp rax`)**: LWK → `0xD59863`; o KE →
+    `0x30046F` e paga **610.556** instruções (47.460 RVAs distintos, laço de
+    7.481 ×46, 1 alloc em `0xE0EB1`, memset `0x9F900`) antes de rejuntar;
+  - **Z = `0xD59863`**: re-junção real (as **3.812** instruções seguintes
+    idênticas);
+  - **split #2 = `0xD5A7F0` (`jmp rax`)**: LWK → `0xAEB247` e paga **74.998**
+    instruções (9.631 RVAs, laço de 6.872 ×11) até **rejuntar em `0xCC63E5`**,
+    que é para onde o KE foi direto.  A conclusão anterior de "sem rejunte"
+    estava errada: o teste parava no primeiro mismatch;
+  - **cauda**: **98,2%** das instruções da cauda LWK existem em algum ponto do
+    resto do KE; os únicos trechos só-LWK são 436 instr em `0x61AD3B` e 18 em
+    `0x176687`; as **7.486/7.487** instruções finais alinham até o dispatch
+    `0x18AD30` (a leitura anterior de "converge só intermitentemente" vinha do
+    teste sem `--skip-partial`);
+  - **criação em runtime**: nos sites diretos de `ExAllocatePoolWithTag` /
+    `ExFreePoolWithTag`, o LWK faz **7 alloc / 0 free** e o KE **22 alloc /
+    22 free** no trecho cookie→dispatch;
+  - **código gerado em runtime: negativo global** — `lwk-tools/flow_check.c`
+    recalcula o `flow64` (janela de 15 B em RIP) a partir da imagem carregada
+    (arquivo + 500 DIR64) e bate em **376.882.424 / 376.882.424** instruções,
+    `mismatches=0`; o teste focal em `0xE85782` também mostra bytes idênticos ao
+    arquivo antes da execução (hipótese de SMC ali rejeitada);
   - **causa de X continua aberta** (valor do `jmp`; aponta para `[rsp+0x268]`
     escrito dentro do callee da frame 4).
-  Detalhes, método e repro: `docs/lwk_ke_alignment.md`.
+  Detalhes: `docs/lwk_ke_alignment.md` (método/números) e
+  `docs/frame_topology_cookie_dispatch.md` (topologia do fluxo).
 - **Timeline C365 / seletor (2026-10-15; `rearm-d`, TID 495495):**
   - **Cadeia observada de V:** `0x140CCAF33` grava zero em
     `0x6000007FD900` (`idx 3.035.194`); esse zero é lido em `idx 4.274.357`.
@@ -475,6 +491,7 @@ instrução exata, `LWK_CHUNK_EVERY=64` +
 | SOP de bisseção de leak (single-step) | `docs/leak_bisection_sop.md` |
 | SOP de captura de stubs (sem GDB) | `docs/project_findings.md` ("SOP: capturar entradas/resultados de stub") |
 | **Alinhamento LWK × Kernemul (método por subsequência, mapa X/X+Y/Z, modos de trace e tempos)** | `docs/lwk_ke_alignment.md` |
+| **Topologia do caminho cookie→dispatch (nós, splits, rejoins, criação em runtime)** | `docs/frame_topology_cookie_dispatch.md` |
 | Determinismo (flags/registradores vs RVA; fontes: tempo/KUSER/ponteiros de host) | `docs/determinism_notes.md` |
 | Chunk verifier (domínios, WRITES/CTRL, normalização) | `docs/chunk_domains.md`, `docs/chunk_verifier_comparison.md`, `docs/chunk_verifier_roadmap.md` |
 | KUSER (`TickCount`/`TickCountMultiplier`, reads) | `archive/docs/kuser_region.md`, `archive/docs/kuser_shared_data_provenance_analysis.md` |

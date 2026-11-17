@@ -275,6 +275,11 @@ to `710206` events; these are different counts.
 - `lwk-tools/rktrace.py`: RKTRACE reader/validation.
 - `lwk-tools/validate_htrace.py`: Windows HTRACE V1 validation.
 - `lwk-tools/compare_traces.py`: normalized execution-trace comparison.
+- `lwk-tools/flow_check.c`: recompute the Kernemul per-chunk `flow64` (FNV-1a
+  over the 15-byte window at RIP) from the loaded PE image (file + DIR64
+  relocations) and compare it with `KERNEMUL_CHUNK_OUT`; `mismatches=0` proves no
+  executed instruction byte differs from the loaded image (global SMC check).
+  Build with `cc -O2 -o flow_check lwk-tools/flow_check.c`.
 - `lwk-tools/rktrace_flag_oracle.py`: flag oracle (`<rva> <occurrence> <mask>
   <value>`) generated from an LWK RKTRACE for
   `KERNEMUL_FLAG_ORACLE`; use when `.riot1` hashes environment addresses into
