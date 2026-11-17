@@ -85,6 +85,26 @@ Composição do detour (KE 182.406.013..183.016.568):
 algum ponto da captura LWK.  Não é reordenação de código compartilhado: é um
 estágio de VM que o lado LWK não executa nesse ponto.
 
+### N3.1 — semantica do detour do KE
+
+`FATO` (dump de 900k steps com os 16 GPRs, run pinado; 46 hits de `0x3005AF`
+em `182.4M..183.3M`): a cadeia de 7.481 instrucoes e executada **46 vezes** com
+sequencia de RVAs identica.  Por iteracao:
+
+- 1.761 acessos a memoria (1.045 leituras + 716 stores), **todos** na faixa
+  `0xFFFFF80004CD60E0..0x4CDE2E4` (218 enderecos fixos: o frame do contexto da
+  VM e um bloco de pool);
+- 631 dos 716 valores de store sao iguais entre as iteracoes 0 e 1; 85 mudam
+  (ponteiros/hashes);
+- o mixer SIMD de 64 bytes `0x2CBCA3C..0x2CBCA73` (o `CBCA3C` do
+  `docs/skipped_loops.md`) roda ~56 vezes por iteracao;
+- **nenhum** acesso a KUSER (`0x206B48D` = 0 hits).
+
+Contraste com o LWK (N6.1): mesmo template (cadeia straight-line MBA, ~700
+stores, estado pequeno que evolui), mas o LWK roda 11 iteracoes **na pilha** e
+inclui o scan de `NtSystemRoot`; o KE roda 46 iteracoes sobre o **frame de pool**
+e nao faz esse scan.  Sao ramos diferentes do mesmo gerador de handlers.
+
 ### N4 — rejoin Z
 
 `FATO`: os dois lados executam `0xD59863` e as **3.812** instruções seguintes

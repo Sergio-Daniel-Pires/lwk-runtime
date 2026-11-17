@@ -100,6 +100,8 @@ G7  0x300087  jmp 0x14206A798; jmp 0x142275B58; ...        (tabela de thunks)
     corpo 6.872 instr.; 11 iteracoes; 1,6%
     semantica: percorre KUSER+0x30 (NtSystemRoot) 2 bytes por iteracao
                -> "C:\Windows\0" (ver N6.1 em frame_topology_cookie_dispatch.md)
+    irmao KE: 46 x 7.481, frame de pool, mixer CBCA3C ~56x/iteracao, sem KUSER
+               (ver N3.1 no mesmo doc)
 
 G2  0x9F961   movaps [rcx],xmm0; movaps [rcx+0x10],xmm0; add rcx,0x40;
               dec r8; ...
