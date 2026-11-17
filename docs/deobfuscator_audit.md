@@ -432,3 +432,35 @@ degeneracao algebrica.  O formato reduzido e `const * (slot | const)`.
 do `rep stosb` (mesmo entry `0x14009FA75`) vira um bloco de 1 instrucao.  O
 summarizer deduplica; para composicao e preciso segmentar/deduplicar `rep`
 antes de montar o CFG.
+
+### Cruzamentos com a analise externa de mixers/G1/.edata (2026-11-17)
+
+`FATO` (este capture): a iteracao G1 tem **659 stores** (631 `mov` + 16 `push`
++ 12 `call`) sobre **221 EAs distintos**; a analise historica do cone C365
+reporta 609 stores/192 EAs.  Mesmo regime, numeros diferentes por
+captura/iteracao — nao contradiz.
+
+`FATO` (este capture): `0x2DA1382` (varredura `.edata`), `0x2CBCA3C` /
+`0x2CBC951` (mixers), `0x2D32370` (copia u16) e `0x2D86D6D` (corredor) tem
+**0 hits** no capture canonico de 4,8M.  Eles pertencem ao outro caminho
+(30M/KE, `.riot1`), nao a cadeia `.grfn1`.  Confirma a separacao "duas
+maquinas": o capture canonico e a cadeia `.grfn1`; o processamento de imagem
+`.riot1` e outro caminho e nao deve ser alinhado como se fosse o mesmo
+algoritmo.
+
+`OBS` (estrutural): a cobertura semantica existente do mixer CBCA3C
+(`out/auto/cbca3c_142cbca3c.sem/instruction_coverage.md`) tem exatamente
+`movdqu` 742, `pshufd` 742, `paddq` 740, `pxor` 371, `pmuludq` 370 — consistente
+com a formula de acumulacao reportada externamente.  Validacao numerica (P0)
+nao foi feita e nao entra nesta rodada.
+
+`FATO` (terminal): o stepped do 4,8M termina com `steps_captured=4.802.734`,
+`trace_done=0`, `trace_active=1`, `driver_status=0xC0000365` e **sem**
+`TRACE_EVENT_LIMIT`.  Nao e fallback de cap; e uma referencia terminal mais
+forte que os runs 2M/10M/30M que retornam C365 no limite.
+
+`OBS` (vocabulario): o prefixo G7 (662 instrucoes) mostra
+acumular/misturar/derivar endereco/chamar o helper KUSER; G1/G4/G5 sao corpos
+de dispatch/MBA com estado persistente.  Nao ha prova de que sejam
+"unpackers" — ate haver escrita seguida de execucao, chamar de estagios de
+dispatch/MBA.

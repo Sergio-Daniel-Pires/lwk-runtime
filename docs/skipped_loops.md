@@ -41,7 +41,9 @@ iteracoes e corpo.  Filtro deste indice: **>= 6 ocorrencias** e **corpo mediano
 | G3 | comparacao de words | `0xDF2AB` -> `0xDF2CB` (`jb`) | 118 | 8 | 0,02% | `.text` |
 
 `FATO`: a desobfuscacao por slice (regras aplicadas por loop) esta em
-`docs/deobfuscator_audit.md` (secao "Implementacao 2026-11-17").  A **uniao**
+`docs/deobfuscator_audit.md` (secao "Implementacao 2026-11-17"), com os
+cruzamentos com a analise externa (G1 659/221 stores/EAs, mixers `.riot1` fora
+deste capture, terminal sem `TRACE_EVENT_LIMIT`).  A **uniao**
 desses sete corpos cobre **~91,9%** do capture (a soma
 `iters x corpo` da ~90,7% porque conta corpos repetidos).  "Iters" e o numero
 de back-edges tomados; quando o ciclo tem varios
