@@ -331,7 +331,7 @@ LWK_CHUNK_WATCH=code:0x140000000:16 \
 LWK_CHUNK_WRITES=1 LWK_CHUNK_WRITE_LOG=64 \
 LWK_CHUNK_CTRL=1 LWK_CHUNK_CTRL_LOG=64 \
 LWK_CHUNK_CTRL_STACK=0x6000007F0000:0x20000 \
-./build/test_target_driver_entry_experimental
+./build-opt/test_target_driver_entry_experimental
 
 # Kernemul side
 KERNEMUL_VCPUS=1 KERNEMUL_DETERMINISM=1 \

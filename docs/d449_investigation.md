@@ -4222,7 +4222,7 @@ Comando canônico:
 
 ```text
 GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid \
-LWK_MOCK_NTOSKRNL=1 ./build/test_target_driver_entry_experimental
+LWK_MOCK_NTOSKRNL=1 ./build-opt/test_target_driver_entry_experimental
 ```
 
 O artefato completo correspondente é:

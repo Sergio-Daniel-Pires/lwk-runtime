@@ -1,6 +1,6 @@
 # proxy.md — LWK C365 / TF-#DB / KUSER
 
-Build: `build/test_target_driver_entry_experimental`.
+Build: `build-opt/test_target_driver_entry_experimental`.
 Default: `GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image`.
 
 > **Este arquivo é um índice curto de estado, não o log cronológico.** O log

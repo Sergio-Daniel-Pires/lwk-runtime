@@ -108,7 +108,7 @@ LWK_NT_MODE=image \
 LWK_TRACE_FROM_ENTRY=1 \
 LWK_TRACE_MAX_STEPS=1000000 \
 LWK_RKTRACE=/tmp/lwk-image-1m-loop.rktrace \
-./build/test_target_driver_entry_experimental
+./build-opt/test_target_driver_entry_experimental
 ```
 
 This limit reaches frame 14 and exposes the stable loop without requiring a
@@ -158,7 +158,7 @@ GS_VARIANT=windows_minimal \
 LWK_ADDRESS_MODE=hybrid \
 LWK_NT_MODE=image \
 LWK_RKTRACE=/tmp/lwk-unlimited-image.rktrace \
-./build/test_target_driver_entry_experimental
+./build-opt/test_target_driver_entry_experimental
 ```
 
 Do not set `LWK_TRACE_MAX_STEPS` for this run and do not set
@@ -373,7 +373,7 @@ must run even when the command fails or is killed, so keep it after `timeout`.
 
 ## Run Times
 
-Harness (`./build/test_target_driver_entry_experimental`):
+Harness (`./build-opt/test_target_driver_entry_experimental`):
 
 ```text
 1M: 47.41s
