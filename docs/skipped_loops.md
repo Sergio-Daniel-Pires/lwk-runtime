@@ -17,6 +17,10 @@ Convencao de evidencia: `FACT` (medido/validado), `OBS` (observado),
 
 ## Indice de loops (2026-11-17)
 
+Este indice cobre **os dois casos**: os pares ignorados (historico) e os loops
+que **permanecem** no trace (medidos agora).  A distincao esta na coluna
+"status" da tabela de historicos.
+
 Levantamento por back-edge no capture canonico
 (`out/2mi-artifacts/frame4-skip-10m/frame4-skip.rktrace`, 4.804.644 records):
 loop = salto tomado cujo destino e menor que o proprio RIP; agrupando por
