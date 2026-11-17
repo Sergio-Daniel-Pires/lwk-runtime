@@ -40,7 +40,9 @@ iteracoes e corpo.  Filtro deste indice: **>= 6 ocorrencias** e **corpo mediano
 | G2 | memset SIMD 64 B | `0x9F961` -> `0x9F977` (`jne`) | 158 | 7 | 0,02% | `.text` |
 | G3 | comparacao de words | `0xDF2AB` -> `0xDF2CB` (`jb`) | 118 | 8 | 0,02% | `.text` |
 
-`FATO`: a **uniao** desses sete corpos cobre **~91,9%** do capture (a soma
+`FATO`: a desobfuscacao por slice (regras aplicadas por loop) esta em
+`docs/deobfuscator_audit.md` (secao "Implementacao 2026-11-17").  A **uniao**
+desses sete corpos cobre **~91,9%** do capture (a soma
 `iters x corpo` da ~90,7% porque conta corpos repetidos).  "Iters" e o numero
 de back-edges tomados; quando o ciclo tem varios
 back-edges (G1, G4, G5, G6, G7) todos tem o mesmo periodo — sao pontos de saida

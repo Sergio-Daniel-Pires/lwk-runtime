@@ -288,3 +288,79 @@ anti-disassembly `EB FF` do `.riot1`, nao uma regra do loop.
 `mov rax,imm` sao mortas; 6 `test x,0` sao mortos; 5 rotacoes De Morgan + 1
 NOT/rotate; 1 rede booleana colapsada.  Detalhe completo em
 `/tmp/opencode/deobf-g7.json` (e `g7.deobf-report.json`).
+
+## Implementacao 2026-11-17: Griffin no `apply_pe_patches.py`
+
+Implementados os itens 1-5 do plano:
+
+1. `--griffin-summaries DIR` + `--griffin-cfg CFG/PATH`: ingestao de fatos
+   Griffin no `SemanticFactEngine`.
+2. `--semantic-findings JSON`: mesmo schema do reducer
+   (`width_specializations`, `phase_boundaries`), registrado no report.
+3. Summaries gerados para os blocos observados de cada loop
+   (`griffin_stress_trace_path.py` -> cfg/selection -> `griffin_stress_summarize_sample.py`).
+4. `mba_rewrite` conectado: as expressoes provadas dos summaries passam por
+   `simplify_rhs` (report-only) e o report registra `base_tokens/best_tokens`.
+5. Composicao: `griffin_edge_recovery.py` + `griffin_region_composition.py` no
+   caminho observado; onde o lowerer de 1024 instrucoes bloqueia, o caminho
+   canonico e `griffin_long_block_chunks.py` + `griffin_chunk_state_bridge.py`.
+
+### Ingestao
+
+- `register_definitions` com `proof` em `STATIC_PROVEN`/`ALGEBRAIC_PROVEN`
+  viram `FactKind.EXPR` (subject `reg@rip`); se a expressao for literal, tambem
+  `FactKind.CONST`.
+- `memory_definitions` com endereco/valor constantes viram `MEM_CONST`.
+- Se o terminador do bloco (`--griffin-cfg`) for `jmp/call <reg>` e o
+  registrador tiver constante provada, vira `TARGET` para `jmp@<rip>` — a mesma
+  subject que o `IndirectTargetResolver` consulta.
+- `physical_patches_authorized` agora conta apenas `TARGET` com
+  `STATIC_PROVEN`/`ALGEBRAIC_PROVEN` (`SemanticFactEngine.can_authorize_patch`);
+  trace-only continua report-only.
+- `mba_rewrite` roda sobre as expressoes provadas e registra a reducao de
+  tokens (report-only).
+
+### Resultados
+
+Round 5k (5.000 summaries): **2.050 EXPR, 1.048 CONST, 67 TARGET, 0 MEM**;
+`ALGEBRAIC_PROVEN` 1.962 / `STATIC_PROVEN` 88.
+
+Por loop (summaries do caminho observado; `target=0` porque a cadeia nao prova
+o registrador de dispatch):
+
+| loop | blocos | summaries | expr | const | target | mba_simplified | regras aplicadas |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| G1 | 47 | 47 | 1 | 0 | 0 | 1 | 51 |
+| G4 | 39 | 39 | 1 | 0 | 0 | 0 | 52 |
+| G5 | 20 | 20 | 3 | 3 | 0 | 0 | 17 |
+| G6 | 2.123 | 10 | 0 | 0 | 0 | 0 | 37 |
+| K1 | 37 | 37 | 0 | 0 | 0 | 0 | 30 |
+| S1 | 10 | 10 | 1 | 1 | 0 | 0 | 3 |
+| S2 | 13 | 13 | 1 | 1 | 0 | 0 | 3 |
+| R1 | 133 | 113 | 3 | 1 | 0 | 0 | 118 |
+| G7 | 30 | 30 | 2 | 1 | 0 | 1 | 33 |
+
+`FATO` (G1/G7): o `mba_rewrite` reduziu uma expressao em cada
+(`r14@0x1419A2048` e `r13@0x142ABC35F`, 12 -> 9 tokens; a forma reduzida esta
+em `mba_examples` no report).  `FATO`: nenhum loop observado tem `TARGET`
+provado; por isso `physical_patches_authorized=0` em todos.  Onde o fato
+estatico existe (round 5k), o `TARGET` e criado (67) — o mecanismo funciona; o
+que falta e prova cross-block do dispatch, nao plumbing.
+
+### Composicao (G7)
+
+```text
+caminho completo: 30 blocos / 6.872 instrucoes
+  -> COMPOSITION_BLOCKED (lowerer canonico: max_instructions 1..1024)
+chunked: 7 chunks de 1024 + chunk_state_bridge (420 bridges, 1 no alcancavel)
+prefixo de 662 instrucoes (9 blocos)
+  -> COMPOSED_SYMBOLIC_PATH_PREFIX, 3.564 chars de pseudo-C com slot_* explicitos
+griffin_semantic_reduce no chunk_00: 6 targets, 0 provados
+```
+
+`OBS`: a composicao completa do chain precisa do caminho de chunks; o prefixo
+de 662 instrucoes ja produz uma funcao simbolica legivel (entradas `slot_*`,
+condicoes de caminho e expressoes MBA), que e o pseudo-C canonico possivel hoje.
+
+Testes: `lwk-tools/tests/test_apply_pe_patches_griffin.py` (3 passed) cobre
+`_griffin_const`, ingestao com `TARGET` provado e `--semantic-findings`.
