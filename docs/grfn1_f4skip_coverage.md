@@ -593,6 +593,44 @@ packer's verdict, materialised in its VM and carried through the same stack slot
 that LWK uses for `0xC0000365`; the runtime difference between the two is which
 VM path produced that verdict.
 
+### How far the two runs are actually aligned (2026-11-17)
+
+`FACT` (instruction sequences, not chunk indices). LWK side: the last 40,000
+driver-module instructions of `out/2mi-artifacts/frame4-skip-10m/frame4-skip.rktrace`
+ending at the dispatch call `0x18AD30` (`seq 4,800,071`). Kernemul side: the
+per-instruction dump `KERNEMUL_CHUNK_DUMP_FROM=376920000
+KERNEMUL_CHUNK_DUMP_STEPS=40000 KERNEMUL_CHUNK_DUMP_REGS=1`
+(`[KCHUNK_STEP]` lines, driver-module only). Both reduced to RVA sequences and
+cut at the dispatch call.
+
+```text
+common suffix ending at the dispatch:  7,486 instructions
+first difference, going back:          different thunk instances
+  LWK: 0x1B40FD 0x1B4102 0x1B410A 0x1B410F 0x1B4117 0x1B411C
+  KE : 0x2AAD7E 0x2AAD83 0x2AAD8B 0x2AAD93 0x2AAD9B 0x2AADA3
+  both then: 0x2489DD 0x2489E1 ... -> dispatch (identical)
+```
+
+`FACT`: the only single-instruction difference inside the aligned part is
+`0x172667` (`pushfq`), which Kernemul records and the LWK harness virtualizes
+(`[VIRTUALIZE] kind=PUSHFQ` in the LWK log). Dropping that one entry makes the
+common suffix 7,486 instead of 7,477.
+
+`CORRECTION`: an earlier note in this file said "the path is the same up to Z".
+That is only true for this local window. The suffix is 7,486 instructions; the
+step before that already executes a *different instance* of the same thunk
+family (the packer duplicates those islands), and both rejoin at `0x2489DD`.
+RVA-level comparison cannot follow further back, so the global alignment of the
+two runs is still unproven.
+
+`OBSERVATION`: LWK `seq` counts every traced instruction while the Kernemul dump
+counts driver-module instructions only, so only the *order* of RVAs is
+comparable between the two, never the indices.
+
+Next: to go past the instance boundary, compare at block level
+(`chunk_verify.py` FLOW hashes on `.lchunk`/`.kchunk`) or compare the input that
+selects one instance over the other.
+
 ### Next concrete question
 
 Which input produces the `E0000050` payload (`0xC0000022` in Kernemul vs

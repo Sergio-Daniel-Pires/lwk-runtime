@@ -60,6 +60,16 @@ Default: `GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image`.
   retorno de API. Fechar o último elo exige stream decodificado de `.grfn1`
   (ou watch de XMM), não pattern matching — detalhes e artefatos em
   `docs/grfn1_f4skip_coverage.md`.
+- **Alinhamento real LWK × Kernemul no dispatch (2026-11-17):** comparando a
+  *sequência de instruções* (não índice de chunk) da janela final, o sufixo
+  comum terminando em `0x18AD30` é de **7.486 instruções**; a diferença
+  imediatamente anterior é de **instância de thunk**, não de lógica
+  (LWK `0x1B40FD..0x1B411C` vs KE `0x2AAD7E..0x2AADA3`, rejuntando em
+  `0x2489DD` e seguindo idênticos). A única diferença de 1 instrução dentro do
+  trecho alinhado é `0x172667` (`pushfq`), que o Kernemul registra e o harness
+  LWK virtualiza. Alegação anterior de "caminho igual até Z" fica **corrigida**:
+  vale só para essa janela local; alinhamento global continua não provado.
+  Detalhes: `docs/grfn1_f4skip_coverage.md`.
 - **Timeline C365 / seletor (2026-10-15; `rearm-d`, TID 495495):**
   - **Cadeia observada de V:** `0x140CCAF33` grava zero em
     `0x6000007FD900` (`idx 3.035.194`); esse zero é lido em `idx 4.274.357`.
