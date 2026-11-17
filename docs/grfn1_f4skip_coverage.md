@@ -703,6 +703,46 @@ signal, a sigreturn and the perf machinery per instruction (~9.5 us/step).
 
 See `docs/determinism_notes.md` for why only RVA sequences can be compared.
 
+### Subsequence map from the cookie to the dispatch (2026-11-17)
+
+`METHOD`: the shipped capture runs natively inside its ignore pairs, so its RVA
+stream is a *subsequence* of the full instruction stream.  Testing that - every
+captured instruction must appear in the full stream, in order, with any number
+of full-stream instructions in between - answers "how far do the runs agree"
+without a full single-step LWK capture.  Tool:
+`lwk-tools/subsequence_align.py --resync`.
+
+`FACT`: LWK `lwk-cookie-to-Z.txt` (4,166,386 entries, cookie -> dispatch) against
+Kernemul `km-full.rva.bin` (376,882,424 entries, entry -> return), anchored at
+the cookie (`km index 182,360,256`):
+
+```text
+allowed holes (ignore pairs; Kernemul-only instructions) at LWK index:
+    27 (+1)   6,671 (+4,297)   7,818 (+1)   15,039 (+1)   22,838 (+15,999)
+
+split #1   LWK index 25,458   RVA 0x165933C   jmp rax
+           LWK -> 0xD59863 (function entry) immediately
+           KE  -> 0x30046F (jmp 0x18695D2) and reaches 0xD59863 610,556
+                  instructions later
+rejoin     both execute 0xD59863 and stay identical for 3,813 instructions
+split #2    RVA 0xD5A7F0   jmp rax
+           LWK -> 0xAEB247, KE -> 0xCC63E5, and the Kernemul stream never
+                  executes 0xAEB247 again in the following 200,000,000
+                  instructions
+```
+
+`CONCLUSION`: "aligned from the cookie to the dispatch" is **false**.  The runs
+agree for the first 25,458 instructions after the cookie, the Kernemul side then
+takes a 610,556-instruction detour and rejoins at `0xD59863` for 3,813
+instructions, after which a second `jmp rax` (`0xD5A7F0`) sends them to different
+functions and they never meet again.  The first divergence is the already known
+chunk-165 `jmp rax` at `0x165933C`.
+
+`OBSERVATION`: this makes a full single-step LWK capture unnecessary for the
+alignment question.  The heavy loop regions can keep running natively (the
+subsequence test tolerates the holes), which is why the 1h `build-opt` +
+`LWK_RKTRACE_RAW_BIN` run was stopped after 60.8M steps.
+
 ### Next concrete question
 
 Which input produces the `E0000050` payload (`0xC0000022` in Kernemul vs
