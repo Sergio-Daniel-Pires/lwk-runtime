@@ -37,6 +37,18 @@ Default: `GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image`.
      execução; isso **não** afirma que `.grfn1` retornou nem que o status do
      driver foi sucesso. Fonte: `docs/frame_topology.md` (frames 6–7 e terminal
      do capture).
+- **Kernemul no Linux (2026-11-17):** roda até o status real do `DriverEntry`:
+  `thread 168 returned, status=0xC0000022`, determinístico com
+  `KERNEMUL_RDTSC_VALUE=0x186529B8A004E0` (o hook de RIP não muda o caminho; o
+  pin de RDTSC muda, porque o packer semeia o estado da VM com ele). O driver
+  loga o próprio status antes de retornar (`[-] [E0000050]: C0000022`), e o
+  retorno coincide. O LWK loga `C0000365` no mesmo ponto e o `driver_status` do
+  harness é o retorno literal de `g_driver_entry` → é divergência real de
+  status, não de camada de relatório. Com `KERNEMUL_FLAG_ORACLE` o Kernemul
+  falha em `0x18F2A1` (`r8=[rsp+0x68]=0x64000000A5`); sem oracle o mesmo RVA e o
+  mesmo `rsp` executam com `r8=0xFFFFF80004CDE1F8` (contexto válido) → o oracle
+  força decisões do LWK sem o estado correspondente. Matriz de runs, correções
+  de instrumentação e artefatos: `docs/grfn1_f4skip_coverage.md`.
 - **Timeline C365 / seletor (2026-10-15; `rearm-d`, TID 495495):**
   - **Cadeia observada de V:** `0x140CCAF33` grava zero em
     `0x6000007FD900` (`idx 3.035.194`); esse zero é lido em `idx 4.274.357`.

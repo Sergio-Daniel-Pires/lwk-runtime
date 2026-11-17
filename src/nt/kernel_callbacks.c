@@ -1,5 +1,6 @@
 #include "nt/kernel_callbacks.h"
 #include "nt/runtime_event_trace.h"
+#include "driver/log.h"
 #include <stdlib.h>
 
 typedef struct _LWK_CALLBACK_ENTRY {
@@ -38,7 +39,12 @@ static NTSTATUS callback_remove(void* callback, uint32_t kind) {
         }
         link = &entry->next;
     }
-    return STATUS_OBJECT_NAME_NOT_FOUND;
+    /* Windows returns STATUS_PROCEDURE_NOT_FOUND when the routine is not
+     * registered; Kernemul does the same and logs it.  LWK used to answer
+     * STATUS_OBJECT_NAME_NOT_FOUND, which changes what the caller sees. */
+    LOG_WARN("[CALLBACK] remove kind=%u routine=%p was not registered",
+             kind, callback);
+    return STATUS_PROCEDURE_NOT_FOUND;
 }
 
 NTSTATUS PsSetCreateProcessNotifyRoutineEx(void* NotifyRoutine, unsigned char Remove) {
