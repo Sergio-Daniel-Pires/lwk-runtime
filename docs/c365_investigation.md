@@ -3720,3 +3720,8 @@ ignore pairs).  O run no-step de referência termina `crashed=0`, `leaks=0`,
   `rcx=0x700000017320`); o preenchimento foi revertido e o caminho N2 segue
   verde.  O próximo contrato é o decode de nome/entry do loader, não só o
   ponteiro.
+- O auditor V2 adota o catálogo versionado (Win10 22H2 default, Win11 24H2 e
+  25H2) e reporta toda leitura de ambiente, com a cadeia de controle apenas
+  como anotação.  Correções de layout incluídas: `KLDR` 0xA0, `_DRIVER_EXTENSION`
+  0x28/0x58, `KPCR.Irql +0x50`, `KUSER` 0x720/0xA80 com `KSYSTEM_TIME` e o
+  overlay `TickCount`/`TickCountQuad`.  Ver `docs/env_contract_audit.md`.

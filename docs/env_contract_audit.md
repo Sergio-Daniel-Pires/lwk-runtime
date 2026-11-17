@@ -1,6 +1,6 @@
 # Environment contract audit (LWK x Kernemul)
 
-Status: schema v2 + prototype, 2026-11-17.
+Status: schema v2 (versioned profiles) + auditor v2, 2026-11-17.
 
 `lwk-tools/env_contract_audit.py` is a diagnostic over existing artifacts.  It
 does not replace RKTRACE, Kernemul, provenance or the native executor, and it
@@ -8,9 +8,9 @@ never writes guest memory.  It answers two questions:
 
 1. **diff** — does the object graph the LWK gives to `DriverEntry` have the same
    fields, content and relationships as the Kernemul/Windows one?
-2. **scan** — which environment read precedes the first control decision, and
-   which object/field is it?  The result is a *candidate* link, not a causal
-   proof.
+2. **scan** — **every** environment read observed in the trace, not only the
+   ones followed by a control decision.  A control chain is an optional
+   candidate hint, never a filter.
 
 ## 1. Why this exists
 
@@ -26,31 +26,43 @@ driver object at `0xFFFF900000002000` (LWK) and `0xFFFFF80004CC4038` (KE) are
 the same `OBJECT:DRIVER_OBJECT`.  A non-null pointer to a zero-filled region is
 a **mismatch**, not a MATCH.
 
-## 2. Schema v2
+## 2. Schema v2 (versioned catalog)
 
-`lwk-tools/windows_env_schema.json` carries the modeled x64 offsets used by
-`include/nt/ntdef.h` and `src/nt/kuser_shared_data.c`:
+`lwk-tools/windows_env_schema.json` is the migration of
+`windows_env_schema_v2_seed.json` into the auditor: 21 structures plus three
+profiles (`win10_22h2_x64` default, `win11_24h2_x64`, `win11_25h2_x64`).
+`load_schema(path, profile)` applies `objects_overrides`
+(`size`/`fields_add`/`fields_remove`/`fields_modify`).  The target build/PDB
+still overrides any public table.
 
 - `DRIVER_OBJECT` (0x150): `DriverSection` +0x28, `DriverExtension` +0x30,
   `DriverName` +0x38, `HardwareDatabase` +0x48, `DriverInit` +0x58,
   `DriverStartIo` +0x60, `DriverUnload` +0x68, `MajorFunction` +0x70
   (28 pointers).
-- `DRIVER_EXTENSION` (0x28): `DriverObject` +0x0, `AddDevice` +0x8,
-  `Count` +0x10, `ServiceKeyName` +0x18 (not `ServiceKeyName` at +0x10).
-- `KLDR_DATA_TABLE_ENTRY`: the Windows 10 kernel layout used by
-  `DriverSection`: `InLoadOrderLinks` +0x0, `ExceptionTable` +0x10,
-  `ExceptionTableSize` +0x18, `GpValue` +0x20, `NonPagedDebugInfo` +0x28,
-  `DllBase` +0x30, `EntryPoint` +0x38, `SizeOfImage` +0x40, names +0x48/+0x58.
-  The user-mode `LDR_DATA_TABLE_ENTRY` remains declared separately; the two
-  are not conflated.
-- `KSYSTEM_TIME` (12 bytes) for `KUSER.SystemTime` (+0x14) and `TickCount`
-  (+0x320), instead of a flat `u64`.
-- `KPCR_MODEL` / `KPRCB_MODEL` for the `windows_minimal` profile; the `Irql`
-  byte overlaps `CurrentPrcb` and declares that overlap explicitly.
+- `DRIVER_EXTENSION`: Win10 22H2/Win11 25H2 `0x28` (`DriverObject` +0x0,
+  `AddDevice` +0x8, `Count` +0x10, `ServiceKeyName` +0x18); Win11 24H2
+  `0x58` with the six extra pointers at +0x28..+0x50.  The profiles are not
+  inherited silently.
+- `KLDR_DATA_TABLE_ENTRY`: `0xA0`, the kernel layout used by `DriverSection`:
+  `InLoadOrderLinks` +0x0, `ExceptionTable` +0x10, `GpValue` +0x20,
+  `DllBase` +0x30, `EntryPoint` +0x38, `SizeOfImage` +0x40, names
+  +0x48/+0x58, `SectionPointer` +0x70, `CheckSum` +0x78,
+  `CoverageSection` +0x80, `LoadedImports` +0x88, `SizeOfImageNotRounded`
+  +0x98, `TimeDateStamp` +0x9C.  The user-mode `LDR_DATA_TABLE_ENTRY` remains
+  a separate type.
+- `KPCR` (Win10 22H2 `0x178`): `Self` +0x18, `CurrentPrcb` +0x20,
+  **`Irql` +0x50**, version fields +0x60.  `KPCR_MODEL` (harness
+  `windows_minimal`, `Irql` +0x24) is kept separate and declares its overlap
+  with `CurrentPrcb`; it is not silently merged with `KPCR`.
+- `KUSER_SHARED_DATA`: 0x720 on Win10, 0xA80 on Win11 24H2/25H2;
+  `InterruptTime` +0x08, `SystemTime` +0x14, `TimeZoneBias` +0x20 and
+  `TickCount` +0x320 are `KSYSTEM_TIME` (12 bytes); `TickCountQuad` +0x320 is
+  a declared overlay (`overlay_group: TickCountOverlay`).
 
 `validate_schema()` rejects overlapping fields without an `overlaps`/`alias`
-declaration, `ptr_array` without `count`/`element_size`, and required pointers
-without a target type.  The v2 schema passes.
+or a shared `overlay_group`, `ptr_array` without `element_size`, and required
+pointers without a target type.  `validate-schema --profile ...` prints the
+effective profile.
 
 ## 3. N2, reproduced automatically
 
@@ -78,7 +90,7 @@ exists, the LDR object is a zeroed 0x100-byte block).
   !! +0x28 DriverSection      ZEROED_REQUIRED_OBJECT  LWK=DriverSection+0x0 (zeroed)  KE=DriverSection+0x0
   !! +0x30 DriverExtension    ZEROED_REQUIRED_OBJECT  LWK=DRIVER_EXTENSION+0x0 (zeroed)  KE=DRIVER_EXTENSION+0x0
   !! +0x38 DriverName         DIFFERENT               LWK=''  KE='\\Driver\\vgk'
-  !! +0x58 DriverInit         MISMATCH_NULL            LWK=NULL  KE=IMAGE+0x32CC13C
+  !! +0x58 DriverInit         MISMATCH_NULL            LWK=NULL  KE=IMAGE+0x2CBE13C
 [ENV_CONTRACT] KLDR_DATA_TABLE_ENTRY
   !! +0x00 *                  ZEROED_REQUIRED_OBJECT  LWK=zero-filled  KE=content present
 [ENV_CONTRACT_SUMMARY] fields=44 mismatches=6
@@ -90,7 +102,11 @@ with a note.  Now it is a mismatch, both at the pointer and at the object
 level.  `MajorFunction` is compared as 28 elements; `UNICODE_STRING` values are
 compared as text; `KSYSTEM_TIME` as LowPart/High1Time.
 
-### 3.3 The control-read scan
+### 3.3 The access scan (all reads)
+
+The V2 scanner reports every resolved environment read.  The control chain is
+optional enrichment (`--no-control` disables it) and is labelled
+`causal=unproven`.
 
 ```text
 $ env_contract_audit.py scan --schema lwk-tools/windows_env_schema.json \
@@ -98,7 +114,7 @@ $ env_contract_audit.py scan --schema lwk-tools/windows_env_schema.json \
     --ke-dump /tmp/opencode/cmp/ke-dump2.out \
     --start-seq 182540900 --end-seq 182544000 --window 3000
 
-[ENV_READ] seq=182541240 rva=0x16593E9 DRIVER_OBJECT.DriverSection value=0xFFFFF80004CC2000
+[ENV_READ] seq=182541240 rva=0x16593E9 DRIVER_OBJECT.DriverSection width=8 value=0xFFFFF80004CC2000
   test  seq=182541243 rva=0x16593F7 test
   cond  seq=182541245 rva=0x16593FF cmove
   cond  seq=182541246 rva=0x1659408 sete
@@ -109,10 +125,17 @@ $ env_contract_audit.py scan --schema lwk-tools/windows_env_schema.json \
 [ENV_READ_SUMMARY] environment_reads=1 control_candidates=1
 ```
 
+A read with no following control decision is still reported:
+
+```text
+[ENV_READ] seq=... rva=... KUSER_SHARED_DATA.NtSystemRoot width=4 value=<not_a_direct_load>
+  control=none
+```
+
 The read, the `test`, the selecting `cmovne` and the `jmp rax` are the N2
-chain.  The tool labels it **candidate** because a forward window does not prove
-that the `test` consumes the loaded value or that the flags reach the `jmp`
-without being overwritten.
+chain.  The tool labels the chain **candidate** because a forward window does
+not prove that the `test` consumes the loaded value or that the flags reach
+the `jmp` without being overwritten; the read itself is the contract event.
 
 ### 3.4 Real LWK snapshot (P3)
 
@@ -149,7 +172,7 @@ The canonical experimental harness uses a simpler path than the runtime's
 | `DriverStart`/`DriverSize` | image base/size | set | set | match |
 | `DriverSection` | `KLDR_DATA_TABLE_ENTRY` | pointer set, **object zeroed** | pointer set, object zeroed | content missing |
 | `DriverSection` fields | `DllBase`, `EntryPoint`, `SizeOfImage`, names, links | all zero | all zero | missing |
-| `DriverExtension` | non-null, back-pointer | pointer set, **object zeroed** | object zeroed | missing |
+| `DriverExtension` | non-null, back-pointer | pointer set; **back-pointer set**, rest zero | object zeroed | partial |
 | `DriverExtension->DriverObject` | back-pointer | set by `lwk_driver_entry_link_driver_object` | set | **match** |
 | `DriverName` | `\Driver\vgk` | empty | empty | missing |
 | `HardwareDatabase` | registry path | 0 | 0 | missing |
@@ -173,44 +196,60 @@ zeroed 0x100-byte allocation.
 
 ## 5. Limits
 
-- `scan` is a **candidate forward slice**: it links a read to the first
-  `test`/`cmp` on the destination register and then to the first
-  `setcc`/`cmov`/`jcc` and the first indirect `jmp`/`call` in the window.  It
-  does not track register versions, flag clobbers or the actual jump target.
-  The output says `causal=unproven`.
+- `scan` reports every read, but the **control chain** is a candidate forward
+  slice: it links a read to the first `test`/`cmp` on the destination register,
+  then the first `setcc`/`cmov`/`jcc` and the first indirect `jmp`/`call` in the
+  window.  It does not track register versions, flag clobbers or the actual
+  jump target; the output says `causal=unproven`.  `--no-control` omits it.
 - A read inside an LWK ignore pair is not in the RKTRACE.  For N2 the LWK
   capture jumps from `0x255392` to `0x16593EC`, so `scan --ke-dump` is the path
-  that sees `0x16593E9`.
+  that sees `0x16593E9`.  A partial LWK capture must not be read as
+  `NOT_ACCESSED`.
 - GS/FS-relative operands use `--gs-base`/`--fs-base`; the value is not in the
-  RKTRACE header, so the caller supplies the profile base.
+  RKTRACE header, so the caller supplies the profile base (never the host
+  Linux TLS base).
 - `mem_read()` uses the Capstone operand access attributes when available and
   falls back to the mnemonic heuristic; read-modify-write (`add [mem],reg`) is
   a read.  `load_value()` only attributes a value for direct loads
   (`mov`/`movzx`/`movsx`); `cmp`/`test` and RMW instructions report
-  `<not_a_direct_load>`.
-- The snapshots are an explicit interface.  The tool does not read guest memory
-  by itself; a harness `--dump-env` and a Kernemul memory extractor are the
-  next producers.
+  `<not_a_direct_load>` rather than an invented value.
+- `field_path_for_offset` recurses only through inline composite fields
+  (`UNICODE_STRING`, `LIST_ENTRY`, `KSYSTEM_TIME`), never through a pointer.
+  A `DRIVER_OBJECT.DriverSection` read is therefore reported as
+  `DriverSection`, not as a field of the pointed-to KLDR.
+- Volatile `KSYSTEM_TIME` fields are compared for format/coherence and reported
+  as `VOLATILE_DIFFERENT`, not as byte equality.
+- The snapshots are an explicit interface.  The LWK `LWK_ENV_SNAPSHOT` producer
+  exists; the Kernemul per-phase memory extractor and the PDB-driven catalog
+  import remain.
+- A schema field that is not modeled is `UNKNOWN`, not a MATCH.  An unknown
+  target build must not silently inherit the Win10 or Win11 profile.
 
-## 6. Next steps (P2/P3 status)
+## 6. Next steps
 
-1. **P2 — builder content (partial).**  The extension back-pointer is linked
-   (`DriverExtension->DriverObject`) by the shared builder and both paths.  The
-   `KLDR_DATA_TABLE_ENTRY` content fill (DllBase, EntryPoint, SizeOfImage,
-   self-links, FullDllName/BaseDllName) was attempted and **crashed** at
-   `0x9F6D2` (SIGSEGV, wild source `0xFFFF9FAA36B98150`, `rsi/r12=0x142CBE13C`,
-   `rcx=0x700000017320`).  The packer follows the loader entry and decodes a
-   name/entry pointer that the current arena model does not map.  The fill was
-   reverted; the pointer-only path is green (`0x30046F -> 0xD59863`, 1.5M,
-   `crashed=0`).  Next: recover that decode (and the `0x700000...` arena)
-   before re-enabling the content.
-2. **P3 — snapshots (done for LWK).**  `LWK_ENV_SNAPSHOT` writes the driver
-   object, extension and section before `DriverEntry`; `diff` consumes it.  The
-   Kernemul memory-snapshot extractor remains.
-3. **P4 — causality.**  Track register versions, flag producers/clobbers and
-   the jump target to turn `CONTROL_CANDIDATE` into a proven dependency.
-4. **P5 — N5.**  Run `scan` on `0xD5A7F0` with the post-P2 snapshot and correct
-   the first remaining contract field.
+1. **P0 — layouts (done).**  `KLDR` 0xA0, `DRIVER_EXTENSION` 0x28/0x58 profiles,
+   `KPCR.Irql +0x50`, `KUSER` 0x720/0xA80 with `KSYSTEM_TIME` and the
+   `TickCount`/`TickCountQuad` overlay; `validate-schema` enforces it.
+2. **P1 — typed diff (done for the reached objects).**  Arrays elementwise,
+   `UNICODE_STRING` by text, `LIST_ENTRY` links, `KSYSTEM_TIME` by
+   LowPart/High1Time, zeroed object as a mismatch, volatile time separate.
+   Remaining: generic recursive structs/unions for the full catalog.
+3. **P2 — builder content (partial).**  The extension back-pointer is linked
+   by the shared builder and both paths.  Filling the `KLDR` content
+   (DllBase, EntryPoint, SizeOfImage, self-links, names) was attempted and
+   **crashed** at `0x9F6D2` (SIGSEGV, wild source `0xFFFF9FAA36B98150`,
+   `rsi/r12=0x142CBE13C`, `rcx=0x700000017320`).  The packer follows the
+   loader entry and decodes a name/entry pointer that the current arena model
+   does not map.  The fill was reverted; the pointer-only path is green
+   (`0x30046F -> 0xD59863`, 1.5M, `crashed=0`).  Recover that decode (and the
+   `0x700000...` arena) before re-enabling the content.
+4. **P3 — snapshots.**  LWK `LWK_ENV_SNAPSHOT` is done; the Kernemul
+   per-phase memory extractor and the same `run_id`/`phase` anchors remain.
+5. **P4 — causality.**  Optional; the plan explicitly does not require it to
+   open a coverage issue.  Track register versions, flag producers/clobbers and
+   the jump target only to turn `CONTROL_CANDIDATE` into a dependency.
+6. **P5 — N5.**  Run `scan` on `0xD5A7F0` with the post-P2 snapshot; every
+   environment read is now in the report, recognized or `UNKNOWN`.
 
 Related: `docs/c365_investigation.md` §17, `docs/frame_topology_cookie_dispatch.md`
 §N2.1, `docs/lwk_ke_alignment.md` §3.1.

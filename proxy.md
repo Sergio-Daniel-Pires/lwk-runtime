@@ -121,13 +121,16 @@ Default: `GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image`.
     `183.016.569`; no-step segue `crashed=0`, `leaks=0`, C365.  O split #2
     (`0xD5A7F0`, LWK `0xAEB247` vs KE `0xCC63E5`) **permanece**.
   - **Environment contract audit v2 (2026-11-17):** `lwk-tools/env_contract_audit.py`
-    reproduz o N2 (`DriverSection` NULL vs não-NULL) e agora rejeita o caso
-    seguinte: ponteiro não-nulo para `KLDR_DATA_TABLE_ENTRY`/`DRIVER_EXTENSION`
-    **zerado** vira `ZEROED_REQUIRED_OBJECT` (não `MATCH`).  O schema usa
-    `_KLDR_DATA_TABLE_ENTRY`, os offsets de `_DRIVER_EXTENSION` e `KSYSTEM_TIME`,
-    e valida sobreposições declaradas.  `MajorFunction[]` é comparado elemento
-    a elemento; `UNICODE_STRING` por texto.  O `scan` é explicitamente
-    `CONTROL_CANDIDATE` (`causal=unproven`), com GS/FS e access attributes.
+    reproduz o N2 (`DriverSection` NULL vs não-NULL) e rejeita o caso seguinte:
+    ponteiro não-nulo para `KLDR_DATA_TABLE_ENTRY`/`DRIVER_EXTENSION` **zerado**
+    vira `ZEROED_REQUIRED_OBJECT` (não `MATCH`).  O schema é o catálogo
+    versionado de 21 estruturas com perfis `win10_22h2_x64` (default),
+    `win11_24h2_x64` e `win11_25h2_x64`: `KLDR` 0xA0, `DRIVER_EXTENSION`
+    0x28/0x58, `KPCR.Irql +0x50`, `KUSER` 0x720/0xA80 com `KSYSTEM_TIME` e
+    overlay `TickCount`/`TickCountQuad`.  `MajorFunction[]` elemento a elemento;
+    `UNICODE_STRING` por texto; `LIST_ENTRY`/`KSYSTEM_TIME` compostos.
+    O `scan` reporta **toda leitura** de ambiente; a cadeia de controle é
+    opcional (`causal=unproven`, `--no-control`), com GS/FS e access attributes.
     Inventário e limites em `docs/env_contract_audit.md`.
     O harness agora liga `DriverExtension->DriverObject` e exporta o snapshot
     (`LWK_ENV_SNAPSHOT`); o diff real acusa `DriverSection`/`KLDR` zerados.
