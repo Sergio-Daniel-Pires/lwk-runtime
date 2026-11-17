@@ -364,3 +364,71 @@ condicoes de caminho e expressoes MBA), que e o pseudo-C canonico possivel hoje.
 
 Testes: `lwk-tools/tests/test_apply_pe_patches_griffin.py` (3 passed) cobre
 `_griffin_const`, ingestao com `TARGET` provado e `--semantic-findings`.
+
+### Analise das saidas (2026-11-17)
+
+**Por que `target=0` nos loops.** Os summaries dos caminhos observados falham
+exatamente nos blocos que importam:
+
+```text
+G7 0x14206B43E (KUSER scan)   2.434 instrucoes -> BLOCK_LOWERING_ERROR
+G7 0x142ABCA23 (dispatch)     2.126 instrucoes -> BLOCK_LOWERING_ERROR
+   "block exceeds instruction unit budget"
+```
+
+Erros por loop: G1 2, G4 2, G5 2, G6 1, K1 2, R1 9, S1 0, S2 0, G7 2.  O
+dispatch e o scan KUSER caem nesses blocos grandes; os blocos pequenos que
+baixam nao contem o `jmp`/a leitura.  Logo `target=0` nao e falta de fato
+estatico — e o limite de 1.024 instrucoes do lowerer por bloco.  O caminho
+correto e `griffin_long_block_chunks.py` **dentro** do bloco, nao mais
+summaries de bloco inteiro.
+
+**Validacao dos 67 `TARGET` do round 5k contra o runtime.**  Quatro desses
+`jmp` aparecem no capture canonico; todos os quatro batem:
+
+```text
+jmp 0x140190172 -> estatico 0x140172667 | runtime 0x140172668
+jmp 0x14011C432 -> estatico 0x14012C312 | runtime 0x14012C313
+jmp 0x140270944 -> estatico 0x140172667 | runtime 0x140172668
+jmp 0x14023685A -> estatico 0x14019DF30 | runtime 0x14019DF31
+```
+
+O `+1` e o `PUSHFQ` virtualizado pelo harness (o alvo estatico e o endereco do
+`pushfq`; o RKTRACE retoma na instrucao seguinte).  `FATO`: 4/4 corretos; os
+outros 63 nao sao executados no caminho canonico.  Os 67 `TARGET` sao fatos
+estaticos utilizaveis.
+
+**Prefixo G7 (662 instrucoes, `COMPOSED_SYMBOLIC_PATH_PREFIX`).**  O pseudo-C
+mostra o miolo MBA:
+
+```text
+v_85  = rol(slot_p90, 0xA) + 0x900263DBA1E77E3F
+v_101 = (rol(v_85,0x20) >> 7) | 0xFF57FFF5EBFFFF7F
+v_127 = mistura MBA de 3 slots (slot_pA0/pC0/p70) com v_104/v_110
+v_1063 = low32(v_127) * 0x5F90C098
+v_1169 = v_127 * 0xB0CD2FA80EB7DE69
+v_1174 = frame_boundary_load64(low32(v_127) * 0x12EEF8)
+slot_m5C0_v1 = low32(v_127) * 0x8D6CCDD8
+CALL 0x14206B437 (helper do NtSystemRoot)
+```
+
+`constant_predicates_proven=2` (os `TEST x,0` viram constantes e os branches
+opacos sao elididos), `direct_jumps_hidden=4`, `shared_value_reuses=20`.
+O helper `0x206B43E` (2.434 instrucoes) e o bloco que nao baixou.
+
+**Chunks, bridge e reduce.**  7 chunks de 1.024 instrucoes; o bridge produziu
+**420 bridges, mas `bridged_nodes=0`** e so 1 no alcancavel — o estado entre
+chunks nao foi conectado.  `griffin_semantic_reduce` no chunk_00: 6 targets
+`MISSING` (os IDs nao estao definidos no arquivo; nao e falta de Z3 — o
+`.venv-griffin` tem Z3 4.16).  Ou seja: a composicao completa exige (a) chunk
+lowering com state bridge resolvido e (b) alimentar o reduce com as definicoes
+`pseudo_u64` do summary, nao com o pseudocodigo do chunk isolado.
+
+**`mba_rewrite`.**  Reduziu 1 expressao em G1 (`r14@0x1419A2048`, 12 -> 9
+tokens) e 1 em G7 (`r13@0x142ABC35F`, 12 -> 9); as demais nao tinham
+degeneracao algebrica.  O formato reduzido e `const * (slot | const)`.
+
+**Anomalia G6.**  O path tem 2.123 blocos, mas so 10 summaries: cada iteracao
+do `rep stosb` (mesmo entry `0x14009FA75`) vira um bloco de 1 instrucao.  O
+summarizer deduplica; para composicao e preciso segmentar/deduplicar `rep`
+antes de montar o CFG.
