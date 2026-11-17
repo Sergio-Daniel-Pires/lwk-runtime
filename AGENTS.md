@@ -275,6 +275,9 @@ to `710206` events; these are different counts.
 - `lwk-tools/rktrace.py`: RKTRACE reader/validation.
 - `lwk-tools/validate_htrace.py`: Windows HTRACE V1 validation.
 - `lwk-tools/compare_traces.py`: normalized execution-trace comparison.
+- `lwk-tools/loop_inventory.py`: list every loop in an LWK RKTRACE by taken
+  back-edge (`(source, target)` groups, iteration count, median body length,
+  static span); the index in `docs/skipped_loops.md` comes from this.
 - `lwk-tools/flow_check.c`: recompute the Kernemul per-chunk `flow64` (FNV-1a
   over the 15-byte window at RIP) from the loaded PE image (file + DIR64
   relocations) and compare it with `KERNEMUL_CHUNK_OUT`; `mismatches=0` proves no
