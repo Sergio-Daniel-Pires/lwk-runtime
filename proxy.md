@@ -49,6 +49,17 @@ Default: `GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image`.
   mesmo `rsp` executam com `r8=0xFFFFF80004CDE1F8` (contexto válido) → o oracle
   força decisões do LWK sem o estado correspondente. Matriz de runs, correções
   de instrumentação e artefatos: `docs/grfn1_f4skip_coverage.md`.
+- **Origem do payload `E0000050` (2026-11-17):** no Kernemul **nada do
+  ambiente devolve `C0000022`** — 0 hits nos 7 pontos do modelo que podem negar
+  acesso (`[ACCESS_DENIED]`), nenhum retorno `C0000022` entre 2639 `[STUB_RET]`,
+  nenhuma chamada BCrypt, e não existe mapeamento errno→NTSTATUS (o FS guest é
+  em memória). O valor chega ao log pelo mesmo slot que o LWK documenta: no
+  `RVA 0x18AD30` (o `call [IAT]` do log) `r9=0xC0000022` e `[rsp+0xc0]` idem; o
+  `r9` é carregado pelo thunk `RVA 0x20C798 = mov r9,[rsp+0x1c0]`. Ou seja: é
+  veredito materializado pela VM do packer e transportado pela pilha, não
+  retorno de API. Fechar o último elo exige stream decodificado de `.grfn1`
+  (ou watch de XMM), não pattern matching — detalhes e artefatos em
+  `docs/grfn1_f4skip_coverage.md`.
 - **Timeline C365 / seletor (2026-10-15; `rearm-d`, TID 495495):**
   - **Cadeia observada de V:** `0x140CCAF33` grava zero em
     `0x6000007FD900` (`idx 3.035.194`); esse zero é lido em `idx 4.274.357`.

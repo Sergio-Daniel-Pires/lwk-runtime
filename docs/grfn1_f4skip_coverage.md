@@ -534,6 +534,65 @@ the cause: on the clean pinned path the API is never called at all.
   though the slot is written later). Arm the watch on an address that is already
   mapped, or extend the hook to install at mapping time.
 
+### Where the `E0000050` payload comes from (Kernemul side, 2026-11-17)
+
+`FACT`: no environment API returns `0xC0000022` on the clean pinned path.
+
+- `[ACCESS_DENIED]` probes were added at every place the model returns
+  `STATUS_ACCESS_DENIED` (`nt_task_ops.cpp` token impersonate, `nt_vm_ops.cpp`
+  target/map-section/process-VM, `nt_token_ops.cpp` token rights,
+  `nt_dbg_ops.cpp` `NtSystemDebugControl`, `token.cpp check_access`). The whole
+  run logs **zero** of them.
+- `[STUB_RET]` (new: value returned by every redirected call) reports 2639
+  returns; the only failures are `ZwQuerySystemInformation -> 0xC0000004`
+  (two-call length probe) and the `PsRemove*/PsSet* -> 0xC000007A` teardown
+  notices. Nothing returns `0xC0000022`.
+- `BCryptVerifySignature`/`BCryptImportKeyPair` are never called in this run,
+  so signature verification is not the source.
+- There is no errno/host-error mapping in Kernemul (`EACCES`, `errno`,
+  `permission_denied` appear nowhere in the sync path) and the guest filesystem
+  is an in-memory `std::map` during the run, so a Linux permission error cannot
+  become `0xC0000022`.
+
+`FACT`: the driver's own image contains `0xC0000022` as an immediate nine times
+(seven in `.text` at RVA `0x5127C, 0x51FED, 0x5220B, 0x523B7, 0x52566, 0x542D4,
+0x547F4`, two in `.stub0`), and the packer can also build it arithmetically.
+
+`FACT`: the value reaches the logger through the same slot LWK documents.
+`KERNEMUL_REGS_AT=0x18AD30` (the driver's `call [IAT]` log call, VA
+`0xFFFFF80001B5CD30`) reports `r9=0x00000000C0000022`, `rsp=0xFFFFF80004CD5FF0`,
+and `KERNEMUL_MEM_SNAPSHOT_RVA=0x18AD30 KERNEMUL_MEM_SNAPSHOT_VA=<rsp+0xc0>`
+reads `qword=0x00000000C0000022` there - the mirror of LWK's
+`rdx=0xE0000050, r9=[rsp+0xc0]=0xC0000365` in `docs/c365_investigation.md §13.10`.
+
+`FACT`: the instruction that loads the status into `r9` is a packer thunk,
+`RVA 0x20C798 = mov r9,[rsp+0x1c0]` (preceded by `mov r8,[rsp+0x198]`,
+`mov rcx,[rsp+0x98]`, followed by the `mov rdx,[rsp+0x1f0]` argument setup).
+The status therefore lives in the VM's own stack frame slot
+`[rsp+0x1c0]` - it is *transported*, not returned.
+
+`OBSERVATION`: watching a stack slot in Kernemul cannot close the last hop as
+written. Unicorn reports the writes at the backing physical address
+(`addr=0x10AD350B0` for VA `0xFFFFF80004CD60B0`), and the VA-to-PA mapping of
+the stack page changes during the run, so a fixed-address watch stops seeing
+later writes (last observed write `idx=174402443`, while the slot is
+`0xC0000022` at `idx=376959368`). A value-filtered watch (only writes whose
+store register holds `0xC0000022`, all 16 GPRs) fires zero times, so the store
+into that slot does not carry the value in a GPR (SSE/XMM spill).
+
+`OBSERVATION`: a raw-byte scan for `mov [rsp+0x1c0], reg` finds 5867 candidate
+sites, and ranking them by last execution before the log call puts
+`0x13A33ED` (misaligned: `imul r9,r8`) and `0x13A39EE`
+(`mov rcx,[rsp+0x1b0]`) at the top - both false positives from the packed code.
+Static pattern matching over `.grfn1` is not trustworthy; the last hop needs a
+correctly decoded instruction stream (REA/`lwk-tools` decoder) or the VM-ISA
+level that `docs/c365_investigation.md §13.10` already names as the wall.
+
+`CONCLUSION`: `0xC0000022` is not a stub, access-check or host error. It is the
+packer's verdict, materialised in its VM and carried through the same stack slot
+that LWK uses for `0xC0000365`; the runtime difference between the two is which
+VM path produced that verdict.
+
 ### Next concrete question
 
 Which input produces the `E0000050` payload (`0xC0000022` in Kernemul vs
@@ -547,6 +606,12 @@ version print is `10 ; 0 ; 19045` in Kernemul but
 `10 ; 105553116266496 ; 17469601961186708069` in LWK, i.e. LWK is formatting the
 wrong arguments there (varargs/format modelling), which should be fixed before
 using that print as an environment signal.
+
+Given the facts above, the payload question is the VM-ISA question: the value
+is materialised inside the packer and spilled to `[rsp+0x1c0]` before the
+`0x20C798` thunk loads it into `r9`. Closing it needs a decoded `.grfn1`
+instruction stream (REA or `lwk-tools`) instead of static byte patterns, or an
+XMM-aware spill watch; neither exists in the current tooling.
 
 ## Documented LWK × Windows/Kernemul divergences
 
