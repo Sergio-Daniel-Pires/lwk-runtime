@@ -1,8 +1,9 @@
 # LWK — Relatório de contrato ambiental (2026-11-18)
 
 **Escopo:** estado atual do contrato de ambiente entregue ao `DriverEntry`, do
-auditor V2, do split N2 e do bloqueio N5.  `0xC0000365`/`0xD4494E49` continuam
-sendo o **terminal observado**, não um critério de sucesso.
+auditor V2, do split N2 e do bloqueio N5.  O **terminal é observado**, não um
+critério de sucesso: antes `0xC0000365`/`0xD4494E49`, depois do FS NT
+`0xC000007A` (STATUS_PROCEDURE_NOT_FOUND); ver §12.
 
 Este arquivo substitui o índice antigo.  O índice anterior está preservado em
 `/tmp/opencode/proxy-before-env-report.md` e no git
@@ -26,7 +27,7 @@ Classificação: `FATO` (medido), `OBSERVAÇÃO` (medido com limite),
    `Length > 0x20`.  O fault `0xFFFF9FAA36B98150` é exatamente
    `src + (host_dst - dst)` — a tradução do source com a base da região de
    destino.  Com o decodificador `guest_memory_operand`, `full`/`both` passam
-   (`[SSE_MEMORY_EMULATIONS] count=826`).
+   (`[SSE_MEMORY_EMULATIONS] count=1569` no run de 1,5M com o FS NT).
 3. `FATO` — `FullDllName` completo muda um branch **real** em `0x186E691`
    (683.936): `base_only` vai para `0xD59863`; `both` segue a rota de
    1.215.177.  O KE tem o nome completo; `both` é o default fiel.
@@ -42,7 +43,7 @@ Classificação: `FATO` (medido), `OBSERVAÇÃO` (medido com limite),
    (idêntico ao KE).  `0xAEB247` não ocorre mais em 1,5M.
 7. `FATO` — cadeia canônica: N2 `0x165933C → 0x30046F` (679.439), Z
    `0xD59863` (1.215.177), N5 → `0xCC63E5` (1.218.990), `crashed=0`,
-   `driver_status=0xC0000365`, 1.499.723 passos.
+   `driver_status=0xC000007A` (STATUS_PROCEDURE_NOT_FOUND), 1.499.697 passos.
 8. `FATO` — o FS foi substituído por um núcleo NT (`fs_core`) com 6
    disposições, share/access, offset/EOF, query e lifetime.  O caminho real é o
    default (`LWK_FILE_PATH_LEGACY=0`); com ele o run reproduz Z→N5 e
@@ -132,6 +133,10 @@ Run `ldr5-1.5m` (DriverSection + LDR parcial + DriverName + DriverInit):
 0xCC63E5 N7 idx 762.747
 driver_status=0xC0000365  crashed=0  steps=1.499.671
 ```
+
+`OBSERVAÇÃO` — este é o run **histórico** `ldr5-1.5m` (LDR parcial).  O run
+atual, com `both` e o FS NT, está em §5/§12: N5 → `0xCC63E5`, terminal
+`0xC000007A`.
 
 Alinhamento por subsequência: rejoin Z no cursor KE `183.016.569` (+606.060
 nativo).  O no-step termina `crashed=0`, `leaks=0`.
@@ -460,15 +465,15 @@ ctest --test-dir build-opt --output-on-failure \
 - CTest: `address_space_registry`, `guest_translation_contract`,
   `runtime_snapshot`, `guest_memory_operand`, `guest_copy`, `list_entry`,
   `loader_objects`, `file_image`, `file_names`, `fs_core`, `file_api`,
-  `crt_strings`, `privileged_register` — todos passam (29 no total).
+  `crt_strings`, `privileged_register` — todos passam (31 no total).
 - `test_windows_driver_entry_contract`: PASS.
 - Python: 25 testes do auditor + `pdb_identity` + `pdb_types` (4) +
   `ke_phase_snapshot` (3).
 - 1,5M canônico (`both`, caminho real): `crashed=0`, 1.499.697 passos,
   N2 `0x30046F`, Z `0xD59863`, N5 → `0xCC63E5`, snapshot 0 mismatches,
   terminal `0xC000007A`.
-- Commits desta rodada: `30020ec`, `28e6cf4`, `cf3daa8`, `9ade95c` e o commit
-  final (SSE/cópia/list/thread/FS/PDB/fases).
+- Commits: `30020ec`, `28e6cf4`, `cf3daa8`, `9ade95c`, `e12dba7` (SSE,
+  cópia, list, thread graph, snapshot) e `b02dfef` (FS NT, string span, CR).
 
 ---
 
@@ -477,8 +482,9 @@ ctest --test-dir build-opt --output-on-failure \
 - **Não forçar** `STATUS_SUCCESS`/`0xD4494E49`; o terminal é observado.
 - **Não** tratar o crash do `FullDllName` como estado do guest: era cobertura do
   emulador (SSE).
-- **Não** promover `LWK_FILE_PATH_LEGACY` a default sem explicar o branch; ele é
-  um pino de comparação, não uma correção.
+- **Não** usar `LWK_FILE_PATH_LEGACY=1` como desculpa: com o FS NT o default
+  (`0`, caminho real) reproduz a rota do KE; o modo antigo é só regressão
+  histórica.
 - **Não** tratar os offsets públicos como verdade do binário alvo; use o PDB
   com identidade.
 - **Não** comparar timestamps voláteis byte a byte; `KSYSTEM_TIME` volátil é
@@ -487,3 +493,114 @@ ctest --test-dir build-opt --output-on-failure \
   spots.
 - **Não** usar `KPCR_MODEL` como se fosse o `KPCR` real; são tipos separados.
 - **Não** preencher `DriverUnload`/`MajorFunction[]` com endereços artificiais.
+
+---
+
+## 12. FS NT — entrega completa (2026-11-18, commit `b02dfef`)
+
+Esta seção registra a saída integral da rodada que transformou o FS emulado em
+um núcleo NT pequeno e testável.
+
+### 12.1 Resposta à pergunta: já existia `FILE_OBJECT`/tabela guest?
+
+Sim, mas eram **duas fontes de verdade**.  O Object Manager guardava
+`handle → FILE_OBJECT*` e o FS guardava `handle → FS_HANDLE*` (conteúdo +
+cursor), com `fs_open_or_create()` alheio à disposition.  Não era "só um handle
+sintético no backing": era um modelo duplicado e incoerente.  Agora existe uma
+única tabela:
+
+```text
+handle → LWK_FILE_OPEN → LWK_FS_NODE → backend (memory / image RO)
+```
+
+O `FILE_OBJECT` guest é um descritor modelado; `ObReferenceObjectByHandle`
+devolve o **VA guest** dele (antes devolvia ponteiro host) e
+`ObfDereferenceObject` libera a mesma referência.
+
+### 12.2 FS-0 — inventário
+
+`docs/lwk_fs_inventory.md` classifica os 10 problemas: 7 `CONFIRMED`, 1
+`ALREADY_FIXED` (#3), 1 `PARTIAL` (#5) e 1 `CONFIRMED` histórico (#6).  Nenhum
+comportamento foi removido sem verificar a revisão atual.
+
+### 12.3 FS-1…FS-9 — o que foi implementado
+
+| patch | entrega |
+|---|---|
+| FS-1 | node / open / handle distintos; uma tabela; refcount; cleanup; fechar não apaga conteúdo; duplo close → `INVALID_HANDLE` |
+| FS-2 | `file_names`: `OBJECT_ATTRIBUTES`/`UNICODE_STRING` lidos por `Length` (sem NUL/16 KiB), aliases declarados, `RootDirectory`, normalização, `..` sem escape, ASCII ci |
+| FS-3 | `lwk_fs_open`: 6 disposições + `Information`, `GENERIC_*` expandido, share nas duas direções, opções validadas, transação (nada trunca antes do handle) |
+| FS-4 | `lwk_fs_read`: offset explícito, cursor síncrono, `FILE_USE_FILE_POINTER_POSITION`, `END_OF_FILE`, overflow |
+| FS-5 | `lwk_fs_write`: overwrite, extensão, buraco **zerado**, append, falha de alocação não corrompe |
+| FS-6 | query real (Basic/Standard/Name/Position/NetworkOpen), close/flush pelo Object Manager |
+| FS-7 | backends `read_at/write_at/get_size/flush/destroy`; imagem RO dos **bytes brutos** (`host_backing`), mounts/aliases explícitos |
+| FS-8 | `[FS_CONTRACT]` por operação, categorias `FS_PATH/OBJECT/ACCESS/BACKEND/GUEST_MEMORY/UNSUPPORTED` |
+| FS-9 | 7 cenários ponta a ponta com estruturas guest |
+
+### 12.4 Dois bugs reais que os testes acharam (ASan)
+
+1. `lwk_guest_unicode_string_build` escrevia `host[count] = 0` mesmo com
+   `nul_terminate=0` → **heap-buffer-overflow de 2 bytes** em
+   `driver_entry_env.c:386`.
+2. O backend de memória não zerava a lacuna criada por escrita além do EOF
+   (`realloc` não zera) → leitura de buraco retornava lixo.
+
+### 12.5 Dois gaps do harness que o FS coerente expôs
+
+1. **`<bad-str>` em caminhos reais.**  O formatador wide exigia 16 KiB
+   contíguos e substituía buffers pequenos de kernel.  O driver abria
+   literalmente `<bad-str><bad-str>\Logs\`.  `runtime_guest_wstring_span()`
+   usa a extensão real da região; agora os caminhos chegam intactos.
+2. **`mov rax,cr0`.**  O packer executa leitura de CR em `0x140127941`; em
+   ring 3 isso é `#GP` e o run morria com `fault=0`.  `privileged_register`
+   decodifica `0F 20/21/22/23` (CR/DR e `LOCK`→CR8) e o handler aplica sobre
+   CR0/CR3/CR4 modelados.
+
+### 12.6 Resultado no alvo — 1,5M, caminho real (default)
+
+```text
+N2  0x165933C -> 0x30046F            (679.439)
+Z   0xD59863                         (1.215.177)
+N5  0xD5A7F0 -> 0xCC63E5             (1.218.989 / 1.218.990)
+crashed=0  steps=1.499.697  driver_status=0xC000007A
+[SSE_MEMORY_EMULATIONS] count=1569   [PRIV_REG_EMULATIONS] count=1
+snapshot: 74 campos, 0 mismatches
+```
+
+O driver agora cria `...\Logs\` (diretório), escreve o log
+(40/190/172/86 bytes) e cria/escreve `\??\C:\Windows\vgkbootstatus.dat`.
+**A rota Z→N5 é a mesma do KE com `LWK_FILE_PATH_LEGACY=0`.**  O desvio
+`0x170B710` que apareceu antes era artefato do modelo antigo (diretório
+inválido e EOF inexistente), não do caminho real.  `LEGACY=1` ficou só como
+regressão histórica.
+
+O terminal mudou de `0xC0000365` para **`0xC000007A`
+(STATUS_PROCEDURE_NOT_FOUND)** — registrado como observação; a causa provável é
+resolução de import/procedimento e ainda não foi isolada.
+
+### 12.7 Testes
+
+- **31 CTest** (novos: `file_names`, `fs_core`, `file_api`, `file_image`,
+  `crt_strings`, `privileged_register`).
+- **33 Python** (auditor, PDB, fases, identidade).
+- `test_windows_driver_entry_contract`: PASS.
+- Todos os testes de FS também passam sob `-fsanitize=address`; foi assim que
+  os dois bugs de memória apareceram.  O `build-asan` foi removido no fim.
+
+Cenários do `file_api`: arquivo inexistente → `OBJECT_NAME_NOT_FOUND`;
+`FILE_OPEN_IF` → `FILE_CREATED`; persistência após close; offset write/read;
+dois handles com posições independentes; `SHARING_VIOLATION`; handle inválido,
+acesso negado e buffer guest somente-leitura (sem escrita); query de
+nome/tamanho/posição por estruturas guest.
+
+### 12.8 Deliberadamente fora de escopo
+
+IRP/MDL/pipeline assíncrono, NTFS/reparse/oplocks/ECP, backend POSIX/host,
+case folding Unicode além de ASCII e `ZwQueryDirectoryObject` completo.
+
+### 12.9 Commit
+
+- `b02dfef` — fs: NT file core (FS-1..FS-9), string span and CR emulation.
+- Documentos: `docs/lwk_fs_inventory.md` (novo),
+  `docs/lwk_copy_and_loader_contracts.md` §4, `docs/lwk_missing_inventory.md`
+  §2, e este `proxy.md`.
