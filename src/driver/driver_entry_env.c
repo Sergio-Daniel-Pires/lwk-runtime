@@ -150,6 +150,52 @@ int lwk_driver_entry_build_guest_objects(const char* module_name,
         kldr->entry_point = module.entry_guest_va;
         kldr->size_of_image = (uint32_t)module.guest_size;
         kldr->load_count = 1;
+
+        /* Diagnostic A/B: LWK_LDR_NAMES=none|full|base|both|full_only|base_only|short.
+         * Default is none (pointer fields only).  Names are loader-owned. */
+        const char* names = getenv("LWK_LDR_NAMES");
+        if (!names || !*names) names = "base_only";
+        if (strcmp(names, "none") != 0) {
+            int want_full = strcmp(names, "full") == 0 ||
+                            strcmp(names, "both") == 0 ||
+                            strcmp(names, "full_only") == 0 ||
+                            strcmp(names, "short") == 0;
+            int want_base = strcmp(names, "base") == 0 ||
+                            strcmp(names, "both") == 0 ||
+                            strcmp(names, "base_only") == 0 ||
+                            strcmp(names, "short") == 0;
+            const char* full_text = strcmp(names, "short") == 0
+                ? "vgk.sys" : "\\SystemRoot\\System32\\drivers\\vgk.sys";
+            const char* base_text = "vgk.sys";
+            if (want_full) {
+                size_t chars = strlen(full_text);
+                if (lwk_guest_kernel_alloc((chars + 1) * sizeof(WCHAR), 2,
+                                           "DriverEntry.DriverSection.FullName",
+                                           &out->section_full_name) == 0) {
+                    lwk_utf16_from_ascii((WCHAR*)out->section_full_name.host_ptr,
+                                         chars + 1, full_text);
+                    kldr->full_dll_name.Length = (USHORT)(chars * sizeof(WCHAR));
+                    kldr->full_dll_name.MaximumLength =
+                        (USHORT)((chars + 1) * sizeof(WCHAR));
+                    kldr->full_dll_name.Buffer = (WCHAR*)(uintptr_t)
+                        out->section_full_name.guest_va;
+                }
+            }
+            if (want_base) {
+                size_t chars = strlen(base_text);
+                if (lwk_guest_kernel_alloc((chars + 1) * sizeof(WCHAR), 2,
+                                           "DriverEntry.DriverSection.BaseName",
+                                           &out->section_base_name) == 0) {
+                    lwk_utf16_from_ascii((WCHAR*)out->section_base_name.host_ptr,
+                                         chars + 1, base_text);
+                    kldr->base_dll_name.Length = (USHORT)(chars * sizeof(WCHAR));
+                    kldr->base_dll_name.MaximumLength =
+                        (USHORT)((chars + 1) * sizeof(WCHAR));
+                    kldr->base_dll_name.Buffer = (WCHAR*)(uintptr_t)
+                        out->section_base_name.guest_va;
+                }
+            }
+        }
     }
     if (lwk_guest_module_set_driver_section(module_name,
                                             out->driver_section.guest_va) != 0) {

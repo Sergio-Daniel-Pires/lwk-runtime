@@ -153,7 +153,9 @@ sem discriminante retornam `UNKNOWN`, nunca um membro arbitrário.
   `layout_status=partial_known_offsets`.
 - `KUSER`/`KPCR`/`KPRCB` no snapshot do harness.
 - O bloqueio funcional do N5 (`0xD5A7F0`): o estado do estágio N2 (nomes da
-  LDR/pool/mixer) ainda é o suspeito; ver `proxy.md` §7.
+  LDR/pool/mixer) ainda é o suspeito; ver `proxy.md` §7.  `BaseDllName` já
+  passa; o `FullDllName` completo crasha no large-copy do caller `0x189A55`
+  (72 bytes do path no LWK vs 92 bytes de uma seção no KE).
 
 ## 9. Arquivos
 

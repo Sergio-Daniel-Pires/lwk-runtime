@@ -3040,11 +3040,13 @@ static void env_snapshot_write(const char* path, const DRIVER_OBJECT* d,
     fprintf(f, "  \"FullDllName\":{\"Length\":%u,\"MaximumLength\":%u,\"text\":",
             kldr ? *(const uint16_t*)(kldr + 0x48) : 0,
             kldr ? *(const uint16_t*)(kldr + 0x4A) : 0);
-    env_json_wtext(f, o->section_full_name.host_ptr, o->section_full_name.size / sizeof(WCHAR));
+    env_json_wtext(f, o->section_full_name.host_ptr,
+                   kldr ? (*(const uint16_t*)(kldr + 0x48) / sizeof(WCHAR)) : 0);
     fprintf(f, "},\n  \"BaseDllName\":{\"Length\":%u,\"MaximumLength\":%u,\"text\":",
             kldr ? *(const uint16_t*)(kldr + 0x58) : 0,
             kldr ? *(const uint16_t*)(kldr + 0x5A) : 0);
-    env_json_wtext(f, o->section_base_name.host_ptr, o->section_base_name.size / sizeof(WCHAR));
+    env_json_wtext(f, o->section_base_name.host_ptr,
+                   kldr ? (*(const uint16_t*)(kldr + 0x58) / sizeof(WCHAR)) : 0);
     fprintf(f, "},\n  \"Flags\":%u,\"LoadCount\":%u\n }}\n}}", 
             kldr ? *(const uint32_t*)(kldr + 0x68) : 0,
             kldr ? *(const uint16_t*)(kldr + 0x6C) : 0);

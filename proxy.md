@@ -22,16 +22,18 @@ Classificação: `FATO` (medido), `OBSERVAÇÃO` (medido com limite),
    `0xD59863`.
 2. `FATO` — o P2 foi isolado por A/B: preencher `DllBase`, `EntryPoint`,
    `SizeOfImage`, self-links, `DriverName` e `DriverInit` **passa** em 1,5M;
-   preencher `FullDllName`/`BaseDllName` **crasha** em `0x9F6D2` com fonte
-   selvagem `0xFFFF9FAA36B98150`.  O arena guest funciona (`DriverName` é um
-   buffer guest); o defeito é o decode de nome do **loader-entry**.
+   `BaseDllName` (e `short`) **passa**; o `FullDllName` completo
+   (`\SystemRoot\System32\drivers\vgk.sys`) **crasha** em `0x9F6D2` no
+   large-copy do caller `0x189A55`.  O arena guest funciona (`DriverName` é um
+   buffer guest); o defeito é o **caminho completo/stack slot** do
+   loader-entry, não o campo em si.
 3. `FATO` — o auditor V2 usa o catálogo de 21 estruturas e três perfis
    (`win10_22h2_x64`, `win11_24h2_x64`, `win11_25h2_x64`), reporta **toda
    leitura** de ambiente e transforma ponteiro não nulo para objeto zerado em
    mismatch com os campos obrigatórios nomeados.
-4. `FATO` — o snapshot real `pre_driver_entry` agora fecha com **2 mismatches**:
-   `KLDR.FullDllName` e `KLDR.BaseDllName`.  `DllBase`, `EntryPoint`,
-   `SizeOfImage`, `LoadCount`, `DriverExtension->DriverObject`, `DriverName` e
+4. `FATO` — o snapshot real `pre_driver_entry` agora fecha com **1 mismatch**:
+   `KLDR.FullDllName`.  `DllBase`, `EntryPoint`, `SizeOfImage`, `LoadCount`,
+   `KLDR.BaseDllName`, `DriverExtension->DriverObject`, `DriverName` e
    `DriverInit` casam.
 5. `OBSERVAÇÃO` — N5 (`0xD5A7F0`: LWK `0xAEB247` vs KE `0xCC63E5`) continua.
    O scan de 137k instruções compartilhadas até o N5 **não encontrou leitura de
@@ -213,9 +215,8 @@ LWK_ENV_SNAPSHOT=/tmp/opencode/lwk-env3.json \
 Diff real, após P2 parcial + DriverName + DriverInit:
 
 ```text
-[ENV_CONTRACT_SUMMARY] fields=67 mismatches=2
+[ENV_CONTRACT_SUMMARY] fields=67 mismatches=1
 [ENV_MISMATCH] KLDR_DATA_TABLE_ENTRY.FullDllName DIFFERENT LWK='' KE='\SystemRoot\System32\drivers\vgk.sys'
-[ENV_MISMATCH] KLDR_DATA_TABLE_ENTRY.BaseDllName DIFFERENT LWK='' KE='vgk.sys'
 ```
 
 `DllBase`, `EntryPoint`, `SizeOfImage`, `LoadCount`,
@@ -259,12 +260,14 @@ Implementados em `docs/guest_translation_contract.md`:
 
 ## 4. P2 — A/B do conteúdo da LDR (FATO)
 
-| variante | resultado |
+| variante (`LWK_LDR_NAMES`) | resultado |
 |---|---|
 | só ponteiros + self-links (`DllBase`, `EntryPoint`, `SizeOfImage`, `LoadCount`) | **passa** 1,5M, C365, `crashed=0`; N2/N5 inalterados |
 | + `DriverName` (buffer guest `\Driver\vgk`) | **passa** 1,5M |
 | + `DriverInit` (`image.guest_entry_point`) | **passa** 1,5M |
-| + `FullDllName`/`BaseDllName` | **crasha** em `0x9F6D2` |
+| + `BaseDllName` = `vgk.sys` (`base`/`base_only`) | **passa** 720k; default atual |
+| + `FullDllName` = `vgk.sys` (`short`) | **passa** 720k |
+| + `FullDllName` = `\SystemRoot\...\vgk.sys` (`full`/`both`) | **crasha** em `0x9F6D2` (697.640) |
 
 Crash:
 
@@ -274,12 +277,14 @@ rsi/r12 = 0x142CBE13C (entry)   rcx = 0x700000017320
 rdx = 0xFFFF1FFFFE9E30           rbx/r14 = 0xFFFFF80004CC4038
 ```
 
-Faults anteriores: `0xFFFF900000001050` (KLDR+0x50, `FullDllName.Buffer`),
-`0xFFFF900000001048`, `0xFFFF900000001150` (buffer de nome).  O packer lê os
-nomes e decodifica um ponteiro que o arena atual não mapeia.  `DriverName`
-prova que um buffer de nome guest no arena funciona; o defeito é o **caminho
-de nome do loader-entry** (provavelmente a construção do path do módulo), não
-o arena em geral.
+`FATO` — no mesmo ponto (`0x189AE1`) o KE copia 92 bytes (`r8=0x5C`) de
+`0xFFFFF80004CC1000` (seção/pool) para `0xFFFFF80004CDE2E0`; o LWK copia 72
+bytes (`r8=0x48`) do `FullDllName` (`0xFFFF900000001150`) para
+`0x700000017320`.  O `0x48` é exatamente `Length` do path completo.  O
+large-copy do `memmove` (`0x9F640`) corrompe/usa um slot de comprimento que no
+KE aponta para a seção; com path curto (`short`) o large-copy não é usado e
+passa.  `DriverName` prova que um buffer guest funciona; o bloqueio é o
+**slot/frame do path completo** no caller `0x189A55`, não o arena.
 
 ---
 
@@ -316,10 +321,11 @@ o arena em geral.
 
 ## 7. Bloqueios
 
-1. **Nomes da LDR.**  `FullDllName`/`BaseDllName` crasham em `0x9F6D2`
-   (fonte `0xFFFF9FAA36B98150`).  Não é offset: o packer lê o nome e decodifica
-   um ponteiro para uma região que o modelo atual não cobre.  `DriverName`
-   passa, então o bloqueio é específico do loader-entry.
+1. **`FullDllName` completo.**  `BaseDllName`/`short` passam; o path completo
+   crasha no large-copy do `memmove` (`0x9F6D2`).  No KE o mesmo ponto copia 92
+   bytes de uma seção (`0x4CC1000`); no LWK copia os 72 bytes do path.  O
+   bloqueio é o slot/frame do caller `0x189A55` (comprimento/fonte), não o
+   campo `UNICODE_STRING` nem o arena.
 2. **N5.**  Sem leitura de objeto no trecho compartilhado; o estado do estágio
    N2 (nomes/pool/mixer) é o suspeito.  Depende do item 1.
 3. **Snapshot KE por fase.**  Só existe o dump contínuo de 900k e o
@@ -346,9 +352,10 @@ o arena em geral.
 
 Ordem por retorno:
 
-1. **Loader-entry names/arena (P2).**  Modelar o decode que o packer faz de
-   `FullDllName`/`BaseDllName` e o arena `0x700000...`; só então reativar os
-   nomes.  Sem isso, o N5 fica sem o estado do estágio N2.
+1. **`FullDllName` completo (P2).**  Modelar o slot/frame do caller
+   `0x189A55` (92 bytes da seção no KE vs 72 do path no LWK) e a fonte
+   seção/pool; `BaseDllName`/`short` já passam.  Sem isso, o N5 fica sem o
+   estado do estágio N2.
 2. **`RegistryPath` (feito).**  O harness usava `...\Services\TargetDriver`;
    agora usa `...\Services\vgk`, como o runtime/KE.  A/B de 1,5M verde
    (`ldr6`): `crashed=0`, N2/N5 inalterados.  Falta apenas o snapshot desse
