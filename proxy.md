@@ -221,7 +221,7 @@ Diff real, após P2 parcial + DriverName + DriverInit:
 `DllBase`, `EntryPoint`, `SizeOfImage`, `LoadCount`,
 `DriverExtension->DriverObject`, `DriverName` e `DriverInit` casam.
 
-### 3.5 Contratos genéricos de runtime (Patches 1–3)
+### 3.5 Contratos genéricos de runtime (Patches 1–6)
 
 Implementados em `docs/guest_translation_contract.md`:
 
@@ -239,8 +239,21 @@ Implementados em `docs/guest_translation_contract.md`:
 - Novo teste `tests/test_guest_translation_contract.c` (CTest
   `guest_translation_contract`) cobre os três patches; o run de 1,5M continua
   `crashed=0` e N2/N5 inalterados.
-- **Pendente:** P4 snapshot genérico, P5 diff recursivo/cobertura, P6
-  identidade PE/PDB.
+- **Patch 4:** `lwk_snapshot_capture()` genérico (`runtime_snapshot.h/.c`):
+  regiões por `generation`, JSON com `capture.complete`/`consistent`/
+  `unknown[]`, conteúdo copiado com verificação de geração e `rename` atômico.
+  Teste `tests/test_runtime_snapshot.c` (CTest `runtime_snapshot`).
+- **Patch 5:** auditor com `coverage` (OBSERVED/NOT_OBSERVED/CAPTURE_GAP/
+  UNKNOWN_REGION) separada de `comparison` (EQUAL/DIFFERENT/
+  VOLATILE_DIFFERENT/UNKNOWN/NOT_COMPARABLE), `compare_value()` recursivo e
+  `[ENV_COVERAGE]` com `modeled/observed/compared/equal/different/unknown/
+  capture_gap`.  Saída atual do snapshot real: `modeled=39 observed=24
+  compared=24 equal=22 different=2 unknown=15`.
+- **Patch 6:** `target`/`binary_identity`/`layout_status`/`provenance` no
+  schema; `validate-schema --identity`/`--require-identity`; `pdb_identity.py`
+  extrai SHA-256/TimeDateStamp/RSDS GUID+Age (`target_driver.sys`:
+  `04a449c0...c28dc188`, GUID `CA05EB3C-BFE5-47D0-90F3-68E2D95C03D0`, age 1).
+  A extração de tipos do PDB (DIA/WinDbg) continua externa.
 
 ---
 
@@ -408,10 +421,12 @@ Testes do auditor:
 
 ## 10. Testes e commits
 
-- 17 testes do auditor passando: `validate-schema` dos 3 perfis, `KLDR` 0xA0,
+- 23 testes do auditor passando: `validate-schema` dos 3 perfis, `KLDR` 0xA0,
   `KPCR.Irql +0x50`, overlay do `TickCount`, all-read, campos obrigatórios do
   objeto zerado, arrays/strings, GS/FS, access attributes.
-- `test_windows_driver_entry_contract` passa.
+- `test_windows_driver_entry_contract`, `test_address_space_registry`,
+  `test_guest_translation_contract` e `test_runtime_snapshot` passam.
+- `test_pdb_identity` confere SHA/RSDS do PE alvo.
 - Submódulo `lwk-tools`: `f91b8e7` (schema/perfis/all-read), `f3f1b21`
   (campos obrigatórios), `847db23`/`e2d0084` (docs).
 - Raiz: `51c449f` (LDR parcial/DriverName/DriverInit), `b0a20be`

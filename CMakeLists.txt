@@ -223,6 +223,10 @@ add_executable(test_guest_translation_contract tests/test_guest_translation_cont
 target_link_libraries(test_guest_translation_contract runtime m)
 add_test(NAME guest_translation_contract COMMAND test_guest_translation_contract)
 
+add_executable(test_runtime_snapshot tests/test_runtime_snapshot.c)
+target_link_libraries(test_runtime_snapshot runtime m)
+add_test(NAME runtime_snapshot COMMAND test_runtime_snapshot)
+
 add_executable(test_ntcrt_stubs tests/test_ntcrt_stubs.c)
 target_link_libraries(test_ntcrt_stubs runtime m)
 
