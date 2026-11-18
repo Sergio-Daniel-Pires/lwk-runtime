@@ -1552,3 +1552,24 @@ O split #2 (`0xD5A7F0`: LWK `0xAEB247` vs KE `0xCC63E5`) **nao** foi explicado
 pelo #1.  O estado na saida do estagio ainda difere (secao LDR zerada, pool e
 tempo).  O proximo passo e aplicar a mesma cadeia no `0xD5A7F0`: achar o
 `cmov`/slot que decide o handler e comparar o campo de ambiente com o KE.
+
+## Loop de nomes de export (`0x7CB18..0x7CC56`) — existe, mas **não executa**
+
+`FACT` (2026-11-18) — o resolver de exports do driver em `.text`
+(`0x7C9DC`) contém um laço real sobre `NumberOfNames`:
+
+```text
+0x7CB18  laço: lê [rsi] (RVA do nome), strlen, chama 0x7B964, compara com rbp
+0x7CC25  cmp edi,[rbx+0x18]      ; NumberOfNames
+0x7CC28  jge 0x7CC9D             ; esgotou -> STATUS_PROCEDURE_NOT_FOUND
+0x7CC4D  inc edi ; add rsi,4 ; volta
+```
+
+`FACT` — **nenhum** stream completo o executa: 0 ocorrências de `0x7CB18`,
+`0x7CC2A`, `0x7CC34`, `0x7CC43` e `0x7CC9E` no LWK de 13,4M instruções e no
+Kernelmul de 376,9M.  O mesmo vale para o wrapper `0x7C900` e o `mov` de falha.
+
+Portanto ele **não** entra no índice de loops pulados (não é um loop ignorado:
+é código não executado neste caminho).  Se um dia aparecer num capture, o par a
+considerar é `0x7CC4D -> 0x7CB18` (back-edge), com iterações = `NumberOfNames`
+do módulo percorrido.

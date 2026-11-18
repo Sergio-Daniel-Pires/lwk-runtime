@@ -73,71 +73,58 @@ recusado antes de qualquer cópia, `FILE_OVERWRITE*`/`SUPERSEDE` sem escrita →
 
 ---
 
-## 3. Origem do `0xC000007A`
+## 3. Origem do `0xC000007A` (medida com captura completa)
 
 ### 3.1 O que é fato
 
-1. `FATO` — existe **exatamente um** `mov eax,0xC000007A` no `.text` do alvo:
-   `VA 0x14007CC9E` (RVA `0x7CC9E`).  O código em volta é um **walker de
-   tabela de exports**:
-   - lê `NumberOfNames` (`+0x18`), `AddressOfFunctions` (`+0x1C`) e
-     `AddressOfNames` (`+0x20`) do diretório;
-   - percorre os nomes, calcula o comprimento e chama o comparador
-     `0x14007B964`;
-   - o bloco de falha `0x14007CC9D` é alcançado quando o ponteiro do
-     diretório é nulo **ou** o laço de nomes termina sem match.
-2. `FATO` — o LWK **não podia** produzir esse valor.  O único ponto que
-   retornava `STATUS_PROCEDURE_NOT_FOUND` era `kernel_callbacks.c`
-   (`PsRemove{CreateThread,LoadImage,BugCheckReason}NotifyRoutine` quando a
-   rotina não está registrada), e valia `0xC000007F`.  Nenhum stub retorna
-   `0xC000007A`.
-3. `FATO` — a resolução dinâmica é feita **pelo próprio driver**: ele importa
-   `RtlPcToFileHeader`, chama uma vez com `pc=0xFFFFF80010D23888` e recebe
-   `module_base=0xFFFFF80010000000` do registro de módulos guest; a partir daí
-   caminha os exports em memória guest.
-4. `FATO` — `MmGetSystemRoutineAddress` **não existe** no runtime e **não está
-   entre os 85 imports** do alvo (`ntoskrnl.exe` 75, `cng.sys` 9, `HAL.dll` 1,
-   0 ordinais).  Não pode ser a origem.
-5. `OBSERVAÇÃO` — o valor é produzido **depois** da janela de 1,5M: nenhum dos
-   1.499.829 registros tem `rax` com low32 `0xC000007A` (varredura comparando
-   32 bits); o run completo tem 13.617.952 passos.
+1. **O valor não é constante literal em `.text`.**  Ele é *calculado* pela
+   camada ofuscada em `.grfn1`:
 
-### 3.2 Por que o status **continua** `0xC000007A`
+   ```text
+   idx 12.591.403  0x16CE597  imul ecx,ecx,0xA1AE6366
+                    ecx 0x05D130405B19CEE3 -> 0xC000007A
+   idx 12.592.350  0x16CF654  segunda materialização (r8)
+   ```
 
-Achar o `mov` identificou o **produtor**, não a **causa**.  O que mudou:
+2. **O `mov eax,0xC000007A` de `.text` (`0x7CC9E`) não é executado** — nem pelo
+   LWK nem pelo KE (0 ocorrências em 13,4M e 376,9M instruções).  Ele fica no
+   resolver `0x7C9DC`, que também não executa em nenhum dos dois.  Era um falso
+   positivo da rodada anterior.
+3. **O LWK executa um bloco de 3.334 instruções em `.grfn1`** (`0x16CBB04`,
+   idx 12.589.068..12.592.401) que o KE **nunca** executa (0 de 3.334; 0
+   também nos 2.000 RVAs do LWK imediatamente anteriores).  É nesse bloco que
+   o status aparece.
+4. **Os dois runs chegam ao mesmo dispatch** `0x18AD30`, mas com status
+   diferentes: LWK `r9=0xC000007A` (`rax=0x30666F0F`, `r12=0x142CBE13C`),
+   KE `0xC0000022` (STATUS_ACCESS_DENIED).
+5. O status viaja em **r9**, não em `rax`, até o dispatch.
+
+### 3.2 Por que o status continua `0xC000007A`
 
 | antes | depois |
 |---|---|
-| log: `driver_status=0xC000007A (STATUS_UNKNOWN)` | log: `driver_status=0xC000007A (STATUS_PROCEDURE_NOT_FOUND)` |
+| `driver_status=0xC000007A (STATUS_UNKNOWN)` | `driver_status=0xC000007A (STATUS_PROCEDURE_NOT_FOUND)` |
 
-- O **número nunca mudou** e não deveria mudar: `0xC000007A` é o valor correto
-  de `STATUS_PROCEDURE_NOT_FOUND`, e quem o devolve é o driver.
-- O que estava errado era o **nosso** lado: o decoder não conhecia o código
-  (daí `STATUS_UNKNOWN`) e o `ntdef.h` dava ao *mesmo nome* o valor
-  `0xC000007F` (que é `STATUS_DISK_FULL`).  Corrigir o `ntdef.h` **não** altera
-  esta execução, porque o único consumidor desse macro
-  (`PsRemove*NotifyRoutine`) não é chamado aqui.
-- O `mov` é o ponto de **retorno da falha**: enquanto o lookup não encontrar a
-  rotina, o driver sai por ali de novo.  Para o status mudar é preciso mudar o
-  **resultado do lookup** — não o `mov`, não a tabela de imports do LWK e não o
-  valor do status.
-- Corolário: se um dia o status mudar sem que o lookup mude, isso é sinal de
-  manipulação, não de progresso.
-
-`FATO` (medido depois) — o KE **também falha**, mas em `0xC0000022`
-(STATUS_ACCESS_DENIED), e **nunca executa** esse resolver (§10).  Então o
-critério de alinhamento não é "o LWK chegar em 0xC000007A" nem "chegar em
-sucesso": é chegar no **mesmo caminho e no mesmo status do KE** — o que hoje
-não acontece, pelos dois lados.
+- O **número nunca mudou**, e não deveria: quem o produz é a camada de
+  proteção do driver, não o LWK.  O que estava errado do nosso lado era só o
+  **nome** (decoder) e o valor do *nosso* macro `STATUS_PROCEDURE_NOT_FOUND`
+  (`0x7F`, que é `STATUS_DISK_FULL` → corrigido para `0x7A`).  Esse macro só é
+  usado por `PsRemove*NotifyRoutine`, que este run não chama.
+- O valor é **decidido** pela seleção de handler da VM; enquanto essa seleção
+  não mudar, o status não muda.  Mudar o status sem mudar a seleção seria
+  manipulação, não progresso.
 
 ### 3.3 Classificação
 
-- `FATO` — o valor é produzido por código guest do driver.
-- `HIPÓTESE BEM FUNDAMENTADA` — vem de resolução dinâmica que falhou (mesmo
-  padrão do exemplo `KernelRuntimeImport`).
-- `NÃO PROVADO` — qual símbolo ele procura.  Também não está provado que o
-  loader/import table do LWK esteja errado; os 85 imports estão resolvidos e o
-  único status do loader para símbolo ausente é o trap de import.
+- `FATO` — o valor é produzido por código guest (`.grfn1`) por aritmética
+  ofuscada (MBA), não por `mov` literal nem por retorno de stub.
+- `FATO` — os dois ambientes falham: LWK `0xC000007A`, KE `0xC0000022`.
+- `HIPÓTESE` (sustentada pela medida) — o dispatcher da proteção seleciona
+  handlers diferentes: o KE faz 2.479 `strcmp` e 236 probes de cabeçalho PE; o
+  LWK faz zero dos dois e entra no handler que calcula o status.  Ver
+  `docs/lwk_ke_alignment.md` §7.
+- `NÃO PROVADO` — qual condição/símbolo esse handler avalia, e se o caminho do
+  KE (ACCESS_DENIED) é o "correto" para este ambiente.
 
 ### 3.4 Referências externas
 
@@ -255,18 +242,24 @@ Consequências:
 ## 9. Artefatos e commits
 
 ```text
-/tmp/opencode/audit2-1.5m.rktrace     run canônico (build final)
+/tmp/opencode/audit2-1.5m.rktrace     run canônico de 1,5M
 /tmp/opencode/audit2-1.5m.log
 /tmp/opencode/audit2-env.json         snapshot (74 campos, 0 mismatches)
 /tmp/opencode/audit2-nostep.log       referência sem single-step
-/tmp/opencode/audit-1.5m.rktrace      build B (rota 0x170B710)
-/tmp/opencode/base-1.25m.rktrace      build C (b02dfef em worktree)
-/tmp/opencode/count-ignore.log        run completo: 13.617.952 passos
+/tmp/opencode/full-14m.rktrace        run completo do LWK (13,4M registros)
+/tmp/opencode/full-14m.log            terminal + steps_captured
+/tmp/opencode/cmp/km-full.rva.bin     stream do Kernemul (376,9M, u64 LE)
+/tmp/opencode/count-ignore.log        contagem completa: 13.617.952 passos
 ```
 
+Capturas antigas (builds A/B/C, `lwk-400m`, `ldr*`, `names-*`, slices) foram
+removidas de `/tmp` em 2026-11-18; os números delas continuam registrados
+abaixo e em `docs/lwk_ke_alignment.md` §7.
+
+- `00b20eb` — docs: KE nunca executa o resolver; terminal do KE.
 - `876e7a9` — pe/fs: auditoria de contrato; correção de
   `STATUS_PROCEDURE_NOT_FOUND`.
-- `92b2a52` — FS NT e terminal observado (seção 12 da versão anterior).
+- `92b2a52` — FS NT e terminal observado.
 - `b02dfef` — núcleo de FS NT, string span, CR/DR.
 
 ---
@@ -277,18 +270,18 @@ Varredura do stream completo do Kernemul
 (`/tmp/opencode/cmp/km-full.rva.bin`, 376.882.424 instruções, entradas u64)
 contra os RVAs do caminho de resolução dinâmica:
 
-| RVA | papel | ocorrências no KE |
-|---|---|---:|
-| `0x18AD30` | dispatch final | 1 (índice 376.821.508) |
-| `0xD59863` (Z) | rejoin do split #1 | 2 (183.016.569; 376.357.550) |
-| `0xD5A7F0` (N5) | split #2 | 2 (183.020.381; 376.361.362) |
-| `0xCC63E5` | destino do N5 | 1 (183.020.382) |
-| `0xAEB247` | desvio do LWK no N5 | 0 |
-| `0x7C9DC` | **resolver de exports** | **0** |
-| `0x7C900` | wrapper (tail, monta a string) | **0** |
-| `0x7C99E` | chamada do wrapper ao resolver | **0** |
-| `0x7CC9E` | `mov eax,0xC000007A` | **0** |
-| `0x7CB18` / `0x7CC34` | laço de nomes / cálculo de comprimento | **0** |
+| RVA | papel | no KE | no LWK |
+|---|---|---:|---:|
+| `0x18AD30` | dispatch final | 1 (índice 376.821.508) | 1 (13.383.892) |
+| `0xD59863` (Z) | rejoin do split #1 | 2 (183.016.569; 376.357.550) | 1 |
+| `0xD5A7F0` (N5) | split #2 | 2 (183.020.381; 376.361.362) | 1 |
+| `0xCC63E5` | destino do N5 | 1 (183.020.382) | 1 |
+| `0xAEB247` | desvio do LWK no N5 | 0 | **0** |
+| `0x7C9DC` | **resolver de exports** | **0** | **0** |
+| `0x7C900` | wrapper (tail, monta a string) | **0** | **0** |
+| `0x7C99E` | chamada do wrapper ao resolver | **0** | **0** |
+| `0x7CC9E` | `mov eax,0xC000007A` | **0** | **0** |
+| `0x7CB18` / `0x7CC34` | laço de nomes / cálculo de comprimento | **0** | **0** |
 
 O KE executa, na mesma vizinhança, 236 iterações de um bloco de 29 RVAs
 (`0x7CDA0..0x7CE1A`) que é um **probe de cabeçalho PE**
@@ -353,14 +346,16 @@ formalmente VPC, bytecode ou handlers.  O que é `FATO`: o caminho que produz
 
 ### 10.3 Próximo passo (medível)
 
-1. Stream completo do LWK (≈13,6M, sem ignore-pairs) e
-   `lwk-tools/subsequence_align.py` contra `km-full.rva.bin` a partir do
-   dispatch: a primeira sequência LWK-only que leva ao resolver `0x7C9DC` é a
-   divergência a investigar.
-2. Comparar a contagem do probe `0x7CDA0` (KE = 236) com a do LWK: se diferir,
-   o input que muda a seleção está antes dele.
-3. Só depois decidir se o símbolo ausente é dependência real do driver (caso
-   issue #87) ou falha do nosso walk (diretório de exports ilegível no guest).
-4. Usar o **terminal do KE (`0xC0000022`)** como critério de alinhamento, além
-   do dispatch `0x18AD30`: o LWK teria de chegar ao mesmo status que o KE, e
-   hoje chega a `0xC000007A` por um caminho que o KE nunca executa.
+1. **Feito**: com a captura completa (13,4M) a divergência foi localizada — o
+   LWK entra em `0x16CBB04` (`.grfn1`) no idx 12.589.068 e executa 3.334
+   instruções que o KE não executa, incluindo o cálculo de `0xC000007A`
+   (`docs/lwk_ke_alignment.md` §7).
+2. Falta a **seleção**: encontrar o dispatcher indireto que escolheu esse
+   handler (o LWK chega nele por `jmp 0x16CBB04` em `0x27382A`, precedido do
+   `ret` de uma função `.text` com cookie em `0x5B1xx`).  O dispatcher é
+   data-driven (`.grfn1`, `jmp rax`), então a comparação tem de ser de
+   **valores** (o índice/handler nos dois lados), não de presença de RVA.
+3. Usar o **terminal do KE (`0xC0000022`)** como critério de alinhamento: o LWK
+   teria de chegar ao mesmo status, e hoje chega a `0xC000007A`.
+4. Capturar o retorno com teto ≥ 20M (ou `LWK_RKTRACE_RAW_BIN`): com 14M faltam
+   ~200k instruções finais no arquivo.

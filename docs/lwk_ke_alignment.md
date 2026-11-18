@@ -256,3 +256,114 @@ the first `0x5A518`, stop at the first `0x18AD30`); the Kernemul side with
 `KERNEMUL_CHUNK_DUMP_BIN=<path> KERNEMUL_CHUNK_DUMP_STEPS=380000000` on the
 pinned run (`KERNEMUL_RDTSC_VALUE=0x186529B8A004E0`).  The flow digests come
 from `KERNEMUL_CHUNK_OUT=<path>` on the same kind of run.
+
+## 7. Estado 2026-11-18: onde LWK e KE divergem hoje
+
+O mapa das seções 2–3 foi medido com uma captura LWK que terminava no dispatch.
+Com uma captura **completa** do run atual (13.617.952 passos, tolerando os
+ignore-pairs) e o stream completo do KE (`km-full.rva.bin`, 376.882.424
+instruções), o quadro depois de N5 é outro: os dois runs chegam ao dispatch,
+mas por caminhos diferentes, e o status final difere.
+
+### 7.1 Âncoras e terminais
+
+| evento | LWK | KE |
+|---|---:|---:|
+| N2 `0x165933C` | 679.439 | — |
+| Z `0xD59863` | 1.215.177 | 183.016.569 |
+| N5 `0xD5A7F0` | 1.218.989 | 183.020.381 |
+| `0xCC63E5` | 1.218.990 | 183.020.382 |
+| dispatch `0x18AD30` | 13.383.892 | 376.821.508 |
+| terminal | `0xC000007A` | `0xC0000022` |
+
+`FATO` — o LWK chega ao dispatch com `r9=0xC000007A`
+(`rax=0x30666F0F`, `r12=0x142CBE13C`); o KE termina em
+`STATUS_ACCESS_DENIED`.  Ou seja: não é "um lado passa, o outro falha"; os dois
+falham, com status distintos, e o status é o critério de alinhamento que falta.
+
+### 7.2 O status não nasce de um `mov` literal
+
+`FATO` — o valor `0xC000007A` **não** existe como constante em `.text`.  A
+primeira materialização no run do LWK é aritmética, em `.grfn1`:
+
+```text
+idx 12.591.403  0x16CE597  imul ecx,ecx,0xA1AE6366
+                 ecx 0x05D130405B19CEE3 -> 0xC000007A
+idx 12.591.404  0x16CE59D  mov r8,[rsp+0xd8]      (segue a expressão MBA)
+idx 12.592.350  0x16CF654  ...                    (segunda materialização, r8)
+```
+
+Há um único `mov eax,0xC000007A` em `.text` (`0x7CC9E`, dentro do resolver
+`0x7C9DC`), mas **nem o LWK nem o KE o executam** neste run (0 ocorrências nos
+dois streams).  Ele é código morto para este caminho; o status é *calculado*
+pela camada ofuscada, o que é coerente com MBA/constantes escondidas
+(`docs/frame_topology_cookie_dispatch.md`, RE//verse 2026, `libgriffin`).
+
+### 7.3 Onde a execução separa (medido)
+
+`FATO` — o LWK executa **um único bloco contíguo em `.grfn1` que o KE nunca
+executa**:
+
+```text
+entrada   idx 12.589.068   0x16CBB04   (via `jmp` em 0x27382A)
+saída     idx 12.592.401   últimas instruções do handler
+tamanho   3.334 instruções
+janela    0x16C0000..0x16D0000   KE: 0 instruções executadas
+```
+
+Verificações que delimitam a divergência:
+
+| medida | LWK | KE |
+|---|---:|---:|
+| RVAs executados em `0x16C0000..0x16D0000` | 3.334 (1 run) | **0** |
+| 2.000 RVAs do LWK imediatamente anteriores ao bloco | 0 presentes no KE | — |
+| thunk de `strcmp` `0x8E9C0` | **0** | 2.479 |
+| probe de cabeçalho PE `0x7CDA0` | **0** | 236 |
+| resolver de exports `0x7C9DC` / wrapper `0x7C900` | 0 | 0 |
+| dispatch thunk `0x2C44` (`jmp rax`) | 25 | — |
+
+Interpretação (`HIPÓTESE` sustentada pela medida): o dispatcher da camada de
+proteção escolhe **handlers diferentes** nos dois ambientes.  O KE faz a
+comparação de nomes por `strcmp` (2.479 chamadas, sempre de `0x10B182`) e
+valida cabeçalhos PE (236 × `0x7CDA0`); o LWK não faz nenhum dos dois e entra
+num handler de 3.334 instruções que termina por calcular `0xC000007A`.
+
+### 7.4 Classes de divergência (como registrar)
+
+Toda diferença entre os runs deve ser registrada em uma destas classes, com
+índices dos dois lados:
+
+| classe | assinatura | exemplo |
+|---|---|---|
+| **native hole** | instruções só no KE, contíguas, terminando no mesmo RVA | seção 2 (`+606.060`) |
+| **detour** | o LWK executa um bloco ausente no KE e rejunta depois | `0xAEB247` (histórico), `0x16CBB04` (atual) |
+| **KE-only block** | o KE executa um bloco ausente no LWK | `0x10B182` + `strcmp`, `0x7CDA0` |
+| **value divergence** | mesmos RVAs, valores/flags/status diferentes | terminal `0xC0000022` vs `0xC000007A` |
+
+`REGRA` — quando os dois runs **estiverem alinhados** (mesmos RVAs, mesmas
+contagens), o desalinhamento deixa de existir como sintoma: a partir daí o bug
+só pode ser encontrado por **valor** (registrador, memória, status, retorno de
+API), nunca por "onde o trace difere".  Por isso as divergências precisam estar
+documentadas com classe + índices: para não confundir um detour conhecido com
+um defeito novo, e para não usar o alinhamento como búsca de bug quando ele já
+não discrimina nada.
+
+### 7.5 Reproduzir
+
+```text
+# LWK completo (13,6M), com os ignore-pairs canônicos
+GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image \
+  LWK_TRACE_FROM_ENTRY=1 LWK_TRACE_MAX_STEPS=14000000 \
+  LWK_TRACE_IGNORE_PAIRS=0x142D3A8FB:0x142D3A900,0x142D4AFA9:0x142CCBBDA,0x142D40488:0x142D1A7DE,0x142DBE18D:0x142CC3D75 \
+  LWK_RKTRACE=/tmp/opencode/full-14m.rktrace \
+  ./build-opt/test_target_driver_entry_experimental
+
+# contagem de um RVA no stream do KE (u64 LE)
+python3 -c "import numpy as np; m=np.memmap('/tmp/opencode/cmp/km-full.rva.bin',dtype='<u8',mode='r'); \
+print(np.count_nonzero(m==0x16CE597))"
+```
+
+`ATENÇÃO` — capturas maiores que o teto de eventos (`LWK_TRACE_MAX_STEPS`)
+perdem a cauda: com 14M o arquivo tem 13.414.871 registros e
+`steps_captured=13.617.952`, ou seja ~200k instruções finais não escritas.
+Para o retorno, use teto ≥ 20M ou `LWK_RKTRACE_RAW_BIN`.
