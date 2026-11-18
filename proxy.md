@@ -167,8 +167,9 @@ Consequências:
 - “Z→N5 igual ao KE” **não** é invariante nem critério de aceitação.
 - O que se mantém como evidência: destino `0xCC63E5`, N2 `0x30046F`,
   `crashed=0`, `HOST_LEAK_AUDIT leaks=0`, snapshot 0 mismatches.
-- Nada foi reintroduzido para forçar a rota; `LWK_FILE_PATH_LEGACY=1` continua
-  apenas como regressão histórica.
+- Nada foi reintroduzido para forçar a rota.  O knob de caminho legado
+  (`LWK_FILE_PATH_LEGACY`) **não existe mais no código** (removido em
+  `b02dfef`); ver `docs/terminal_status_matrix.md` §6.
 
 ---
 
@@ -208,21 +209,23 @@ Consequências:
 
 ## 7. Aberto
 
-1. **Qual símbolo o driver não encontra.**  Próximo passo concreto: trace com
-   teto ≈13,7M (≈600 MB, ~10 min) e leitura dos nomes comparados em `0x7CC2A`
-   (`[rsi]` + `r12`); alternativa é um `LWK_BP_RVA` genérico no harness para
-   dump no `0x7CC9D` (instrumentação de diagnóstico, não correção de contrato).
-   - Se o símbolo **não** existir nos exports da imagem modelada → dependência
-     real do driver (caso do issue #87): registrar, não “consertar”.
-   - Se existir e o walk falhar → nosso bug (diretório de exports do guest
-     ilegível/ inválido), e aí sim há contrato a corrigir.
-2. Snapshot KE por fase só tem registradores (`complete=false`).
-3. PDB do alvo ausente; schema segue `partial_known_offsets`.
-4. Forwarders não são seguidos (§5).
-5. IRP/MDL/ECP/oplock/reparse fora do escopo síncrono.
-6. Capture parcial (ignore-pairs) não pode ser lido como `NOT_ACCESSED`.
+1. **Seleção de handler.**  O LWK entra em `0x16CBB04` (`.grfn1`, 3.334
+   instruções) por `jmp` em `0x27382A`; falta o dispatcher indireto
+   (`jmp rax`, data-driven) que escolheu esse handler.  Como os dois runs já
+   chegam ao mesmo dispatch, a comparação tem de ser **por valor** (índice/
+   ponteiro do handler), não por presença de RVA.
+2. **Registradores do KE no dispatch.**  Só existe o RVA (`376.821.508`); sem
+   eles não se compara `r9` (C7A vs C22) no mesmo ponto.  `ke_phase_snapshot`
+   tem apenas 4 fases iniciais (`registers_only`).
+3. Captura do retorno: teto ≥ 20M (ou `LWK_RKTRACE_RAW_BIN`); com 14M faltam
+   ~200k instruções finais no arquivo.
+4. PDB do alvo ausente; schema segue `partial_known_offsets`.
+5. Forwarders de export não são seguidos (§5).
+6. IRP/MDL/ECP/oplock/reparse fora do escopo síncrono.
+7. Capture parcial (ignore-pairs) não pode ser lido como `NOT_ACCESSED`.
 
----
+Os três terminais observados e as regras de validação estão em
+`docs/terminal_status_matrix.md`.
 
 ## 8. Avisos
 

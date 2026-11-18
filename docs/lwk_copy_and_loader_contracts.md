@@ -109,8 +109,9 @@ detalhamento e o inventário de cada problema estão em
 
 ### 4.1 Caminho real é o default (`LWK_FILE_PATH_LEGACY=0`)
 
-`LWK_FILE_PATH_LEGACY` existe apenas como cenário de regressão histórica.
-O default lê exatamente `UNICODE_STRING.Length` e resolve o caminho pelo
+`LWK_FILE_PATH_LEGACY` **não existe mais no código** (removido na reescrita do
+FS, `b02dfef`); era um cenário de regressão histórica.  O único caminho
+implementado lê exatamente `UNICODE_STRING.Length` e resolve o caminho pelo
 namespace NT declarado (`\SystemRoot`, `\??\C:`, `\DosDevices\C:`), sem
 substituição textual arbitrária.
 

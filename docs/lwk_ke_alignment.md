@@ -259,6 +259,10 @@ from `KERNEMUL_CHUNK_OUT=<path>` on the same kind of run.
 
 ## 7. Estado 2026-11-18: onde LWK e KE divergem hoje
 
+> Os três terminais observados (`0xC0000365`, `0xC000007A`, `0xC0000022`), a
+> taxonomia de erro e as regras de validação estão em
+> `docs/terminal_status_matrix.md`.
+
 O mapa das seções 2–3 foi medido com uma captura LWK que terminava no dispatch.
 Com uma captura **completa** do run atual (13.617.952 passos, tolerando os
 ignore-pairs) e o stream completo do KE (`km-full.rva.bin`, 376.882.424
