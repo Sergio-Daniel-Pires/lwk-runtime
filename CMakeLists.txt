@@ -247,6 +247,26 @@ add_executable(test_file_image tests/test_file_image.c)
 target_link_libraries(test_file_image runtime m)
 add_test(NAME file_image COMMAND test_file_image)
 
+add_executable(test_file_names tests/test_file_names.c)
+target_link_libraries(test_file_names runtime m)
+add_test(NAME file_names COMMAND test_file_names)
+
+add_executable(test_fs_core tests/test_fs_core.c)
+target_link_libraries(test_fs_core runtime m)
+add_test(NAME fs_core COMMAND test_fs_core)
+
+add_executable(test_file_api tests/test_file_api.c)
+target_link_libraries(test_file_api runtime m)
+add_test(NAME file_api COMMAND test_file_api)
+
+add_executable(test_crt_strings tests/test_crt_strings.c)
+target_link_libraries(test_crt_strings runtime m)
+add_test(NAME crt_strings COMMAND test_crt_strings)
+
+add_executable(test_privileged_register tests/test_privileged_register.c)
+target_link_libraries(test_privileged_register runtime m)
+add_test(NAME privileged_register COMMAND test_privileged_register)
+
 add_executable(test_ntcrt_stubs tests/test_ntcrt_stubs.c)
 target_link_libraries(test_ntcrt_stubs runtime m)
 

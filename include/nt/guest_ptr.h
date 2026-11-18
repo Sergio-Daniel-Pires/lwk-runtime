@@ -77,6 +77,17 @@ guest_ptr_result_t runtime_guest_to_host(
 
 bool runtime_host_to_guest(const void* host, uint64_t* guest_out);
 
+/* Span of a guest C string inside its registered region.  Unlike
+ * runtime_guest_to_host(..., GUEST_STRING_MAX_BOUND) this does not require the
+ * whole 16 KiB bound to fit: it uses the region's real extent, which is what a
+ * small kernel string buffer provides.  Returns 0 on success and writes the
+ * host pointer plus the number of units before the terminator (or the region
+ * end when unterminated). */
+int runtime_guest_wstring_span(uint64_t guest, const uint16_t** units,
+                               size_t* chars_span);
+int runtime_guest_string_span(uint64_t guest, const char** text,
+                              size_t* bytes_span);
+
 lwk_probe_result_t runtime_probe_guest_read(
     uint64_t guest_address,
     uint64_t length,

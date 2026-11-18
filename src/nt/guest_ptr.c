@@ -380,6 +380,47 @@ lwk_probe_result_t runtime_probe_guest_read(
 
 // === Region registration ===
 
+int runtime_guest_wstring_span(uint64_t guest, const uint16_t** units,
+                               size_t* chars_span) {
+    if (units) *units = NULL;
+    if (chars_span) *chars_span = 0;
+    if (!guest) return -1;
+    const LwkGuestRegion* region = lwk_address_space_lookup_guest(guest);
+    if (!region || !(region->permissions & LWK_REGION_PERM_READ)) return -1;
+    uint64_t offset = guest - region->guest_base;
+    if (offset >= region->size) return -1;
+    size_t available = (size_t)(region->size - offset);
+    void* host = lwk_address_space_translate_read(guest, available);
+    if (!host) return -1;
+    const uint16_t* wide = (const uint16_t*)host;
+    size_t max_units = available / sizeof(uint16_t);
+    size_t chars = 0;
+    while (chars < max_units && wide[chars]) ++chars;
+    if (units) *units = wide;
+    if (chars_span) *chars_span = chars;
+    return 0;
+}
+
+int runtime_guest_string_span(uint64_t guest, const char** text,
+                              size_t* bytes_span) {
+    if (text) *text = NULL;
+    if (bytes_span) *bytes_span = 0;
+    if (!guest) return -1;
+    const LwkGuestRegion* region = lwk_address_space_lookup_guest(guest);
+    if (!region || !(region->permissions & LWK_REGION_PERM_READ)) return -1;
+    uint64_t offset = guest - region->guest_base;
+    if (offset >= region->size) return -1;
+    size_t available = (size_t)(region->size - offset);
+    void* host = lwk_address_space_translate_read(guest, available);
+    if (!host) return -1;
+    const char* narrow = (const char*)host;
+    size_t bytes = 0;
+    while (bytes < available && narrow[bytes]) ++bytes;
+    if (text) *text = narrow;
+    if (bytes_span) *bytes_span = bytes;
+    return 0;
+}
+
 void guest_ptr_register_region(
     uint64_t             guest_base,
     size_t               size,

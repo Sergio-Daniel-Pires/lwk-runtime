@@ -31,11 +31,20 @@ para `0xD59863` em 683.936; `both` vai para a rota de 1.215.177 e N5 =
 | item | status | nota |
 |---|---|---|
 | `DeviceObject`, `MajorFunction`, `DriverUnload` | PENDENTE | 0 no harness; só preencher sob acesso real. |
-| `IoCreateFileEx`/`ZwReadFile`/`ZwWriteFile`/`ZwClose` | **OK (modelo)** | 24 chamadas em 1,5M; `test_file_image` cobre abertura, leitura com `ByteOffset`, clamp de EOF, escrita e aliases de caminho. |
-| Caminho do arquivo | **corrigido** | lia `UNICODE_STRING` com bound de 16 KiB e caía em `goto` sem preencher `path` (virava `"?"`).  Agora lê `Length` bytes. |
-| Backing da imagem carregada | OK (opt-in) | `lwk_file_stub_register_image`; `LWK_FILE_IMAGE_BACKING=1`. |
-| `vgkbootstatus.dat` pre-seed | OK (opt-in) | `LWK_FILE_BOOTSTATUS_PRESEED=1`; o default reproduz a rota do KE (sem dados). |
-| IRP/IO_STACK/MDL/FILE_OBJECT | PENDENTE | tipos no catálogo; sem acesso observado. |
+| FS NT (create/open/read/write/query/close/flush) | **OK** | núcleo em `src/nt/fs_core.c` + adapters; 6 disposições, share, access, offset, EOF, query, lifetime.  Ver `docs/lwk_fs_inventory.md`. |
+| Caminho NT | **OK** | lê `UNICODE_STRING.Length`, resolve aliases declarados, `RootDirectory`, `..` sem escape; sem substituição `<bad-str>`. |
+| Backend de imagem | **OK** | somente leitura, bytes brutos do arquivo; opt-in `LWK_FILE_IMAGE_BACKING=1`. |
+| `vgkbootstatus.dat` pre-seed | OK (opt-in) | `LWK_FILE_BOOTSTATUS_PRESEED=1`; o driver escreve a assinatura ele mesmo quando o FS permite. |
+| `FILE_OBJECT`/handles | **OK** | tabela única do Object Manager; `ObReferenceObjectByHandle` devolve VA guest, não host. |
+| IRP/IO_STACK/MDL/ECP/oplock/reparse | NÃO SUPORTADO | fora do escopo declarado; APIs síncronas apenas. |
+| `ZwQueryDirectoryObject` | PARCIAL | namespace separado e mínimo. |
+
+### 2.1 Observação do run com o FS NT
+
+Com o FS coerente, o driver cria `...\Logs\` (diretório), escreve o log e
+cria/escreve `\??\C:\Windows\vgkbootstatus.dat`.  A rota muda em relação ao
+modelo antigo (`"?"`); o terminal observado em 1,5M é registrado em
+`proxy.md` §7/§8 — não é mascarado.
 
 ## 3. CPU, thread e GS
 

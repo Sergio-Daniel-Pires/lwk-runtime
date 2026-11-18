@@ -43,10 +43,10 @@ Classificação: `FATO` (medido), `OBSERVAÇÃO` (medido com limite),
 7. `FATO` — cadeia canônica: N2 `0x165933C → 0x30046F` (679.439), Z
    `0xD59863` (1.215.177), N5 → `0xCC63E5` (1.218.990), `crashed=0`,
    `driver_status=0xC0000365`, 1.499.723 passos.
-8. `OBSERVAÇÃO` — `IoCreateFileEx` lia o caminho como `"?"` (o fallback só
-   rodava dentro do bloco de diagnóstico).  Corrigido e testado; mas o caminho
-   real muda o branch `0x186E691` (0x170B710) e o run canônico de comparação
-   fixa `LWK_FILE_PATH_LEGACY=1`.  O mecanismo exato é `HIPÓTESE`.
+8. `FATO` — o FS foi substituído por um núcleo NT (`fs_core`) com 6
+   disposições, share/access, offset/EOF, query e lifetime.  O caminho real é o
+   default (`LWK_FILE_PATH_LEGACY=0`); com ele o run reproduz Z→N5 e
+   `0xCC63E5`.  O desvio `0x170B710` era artefato do modelo antigo.
 9. `FATO` — `PsLoadedModuleList` real com `Flink/Blink` bidirecionais
    (`modules=2`) e grafo `KPCR→KPRCB→CurrentThread→KTHREAD→EPROCESS`
    (`current_thread=ok`), reutilizando o construtor existente.
@@ -263,15 +263,14 @@ Implementados em `docs/guest_translation_contract.md`:
 
 ---
 
-## 4. P2 — `FullDllName`, SSE e o branch `0x186E691` (FATO)
+## 4. P2 — `FullDllName`, SSE, FS e o branch `0x186E691` (FATO)
 
 | variante (`LWK_LDR_NAMES`) | resultado |
 |---|---|
 | ponteiros + self-links | **passa** 1,5M |
 | + `DriverName` / `DriverInit` | **passa** 1,5M |
-| + `BaseDllName` = `vgk.sys` (`base`/`base_only`) | **passa** 1,5M |
-| + `FullDllName` = `vgk.sys` (`short`) | **passa** 1,5M |
-| + `FullDllName` = `\SystemRoot\...\vgk.sys` (`full`/`both`) | **passa** 1,5M (após o fix SSE) |
+| + `BaseDllName` = `vgk.sys` | **passa** 1,5M |
+| + `FullDllName` completo (`both`, default) | **passa** 1,5M |
 
 Crash anterior (explicado): `rip=0x14009F6D2`, `movups xmm0,[rcx+rdx]` com
 `rcx=0x700000017320`, `rdx=0xFFFF1FFFFE9E30`, `r8=0x48`:
@@ -282,20 +281,32 @@ delta(host) da região de destino = 0xFAA36B97000
 si_addr = src + delta = 0xFFFF9FAA36B98150   (observado)
 ```
 
-O emulador não conhecia `0F 10` (carga SSE) e devolvia 0, então o fault subia.
-O KE no mesmo ponto copia 92 bytes de uma seção (`0x5C`, `0x4CC1000`); o LWK
-copia 72 bytes do path.  Os comprimentos diferem porque são *chamadas distintas*
-do mesmo helper genérico de memcpy, não porque o slot do caller esteja errado.
+O emulador não conhecia `0F 10` (carga SSE) e devolvia 0.  O decodificador
+`guest_memory_operand` cobre a família e o run reporta até
+`[SSE_MEMORY_EMULATIONS] count=1569`.
 
-Com `both` (default), a rota muda em `0x186E691`:
+Com `both`, a rota é a do KE:
 
 ```text
-índice 683.935  LWK/KE: 0x186E691
-índice 683.936  base_only: 0xD59863 (Z)
-                both:      0x12901C8
+683.935 0x186E691
+683.936 0x12901C8 (rota de 1.215.177)
 ```
 
-`both` chega a Z em 1.215.177 e a N5 em 1.218.989 → `0xCC63E5`.
+### 4.1 FS NT e o caminho real
+
+O caminho agora é lido por `UNICODE_STRING.Length` e resolvido pelo namespace
+NT declarado.  O driver cria `...\Logs\` (diretório), escreve o log
+(40/190/172/86 bytes) e cria/escreve `\??\C:\Windows\vgkbootstatus.dat`.
+Com esse modelo, a rota Z→N5 é idêntica à do KE; `LWK_FILE_PATH_LEGACY=1` fica
+apenas como regressão histórica.
+
+Dois gaps do harness apareceram nesse caminho e foram corrigidos:
+
+1. o formatador wide substituía strings guest pequenas por `<bad-str>`
+   (`runtime_guest_wstring_span` usa a extensão real da região);
+2. o packer executa `mov rax,cr0` (`rip=0x140127941`), privilegiado em ring 3;
+   `privileged_register` decodifica `0F 20/21/22/23` e o handler aplica sobre
+   CR0/CR3/CR4 modelados (`[PRIV_REG_EMULATIONS] count=1`).
 
 ---
 
@@ -335,23 +346,19 @@ um campo lido no gate.
 
 ## 7. Bloqueios
 
-1. **Modelo de caminho do FS.**  Com o caminho real, o branch `0x186E691` vai
-   para `0x170B710` (chega a `0xCC63E5` @ 1.218.497) em vez de Z→N5.  O KE
-   segue Z→N5.  `HIPÓTESE`: um resultado de arquivo (status/`Information`) que
-   difere entre "arquivo único compartilhado" e "três arquivos".  O run
-   canônico fixa `LWK_FILE_PATH_LEGACY=1` até a evidência aparecer.
+1. **Terminal observado mudou com o FS.**  Com o FS NT, o run de 1,5M termina
+   em `driver_status=0xC000007A` (STATUS_PROCEDURE_NOT_FOUND), `crashed=0`,
+   1.499.697 passos, N5 → `0xCC63E5`.  É um resultado observado; a causa
+   (provável resolução de import/procedimento) ainda não foi isolada.
 2. **Snapshot KE por fase com memória.**  O dump `[KCHUNK_STEP]` só tem
    registradores; `ke_phase_snapshot.py` declara `registers_only` e
    `complete=false`.
 3. **PDB alvo.**  `pdb_types.py` (MSF+TPI) e `--pdb-types` existem, mas o PDB do
-   binário alvo não está disponível; o schema segue
-   `partial_known_offsets`.
-4. **`KUSER`/`KPCR`/`KPRCB` do KE.**  Exportados no lado LWK; o lado KE não tem
-   dump de memória para comparar.
+   binário alvo não está disponível; o schema segue `partial_known_offsets`.
+4. **IRP/MDL/ECP/oplock/reparse.**  Fora do escopo do FS síncrono; não
+   implementados de propósito.
 5. **Blind spots de ignore-pair.**  Capture parcial não pode ser lido como
    `NOT_ACCESSED`.
-6. **Objetos de I/O** (`DEVICE_OBJECT`, IRP, MDL): sem leitura observada; não
-   preencher artificialmente.
 
 ---
 
@@ -369,9 +376,12 @@ um campo lido no gate.
    harness; `KTHREAD`/`ETHREAD`/`EPROCESS` no snapshot.
 6. **Snapshot.**  `KUSER_SHARED_DATA`/`KPCR`/`KPRCB`/`KTHREAD`/`ETHREAD`/
    `EPROCESS`/`PS_LOADED_MODULE_LIST`; diff 0 mismatches.
-7. **FS.**  Caminho lido por `Length`, `IoStatusBlock`/`FileHandle` com
-   `fs_store_u64`, backing de imagem (`LWK_FILE_IMAGE_BACKING=1`), pre-seed
-   opt-in (`LWK_FILE_BOOTSTATUS_PRESEED=1`), A/B (`LWK_FILE_PATH_LEGACY=1`).
+7. **FS NT.**  `fs_core` com node/open/handle, 6 disposições, share,
+   access, offset/EOF, query e lifetime; backend de memória e imagem RO;
+   caminho real por default; pre-seed e backing de imagem opt-in; `LEGACY=1`
+   só como regressão histórica.
+8. **Harness.**  `runtime_guest_wstring_span` (fim do `<bad-str>`) e
+   `privileged_register` (CR/DR) com testes.
 8. **PDB.**  `pdb_types.py` (MSF 7.0 + TPI) e `--pdb-types` com
    `layout_status=pdb_documented` exigindo identidade.
 9. **Fases do KE.**  `ke_phase_snapshot.py` (`entry` ausente vira `unknown[]`).
@@ -412,9 +422,8 @@ Run canônico (1,5M; `both`, FS no modelo de comparação):
 GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image \
 LWK_TRACE_FROM_ENTRY=1 LWK_TRACE_MAX_STEPS=1500000 \
 LWK_TRACE_IGNORE_PAIRS=0x142D3A8FB:0x142D3A900,0x142D4AFA9:0x142CCBBDA,0x142D40488:0x142D1A7DE,0x142DBE18D:0x142CC3D75 \
-LWK_FILE_PATH_LEGACY=1 \
-LWK_RKTRACE=/tmp/opencode/canon-legacy-1.5m.rktrace \
-LWK_ENV_SNAPSHOT=/tmp/opencode/canon-legacy-env.json \
+LWK_RKTRACE=/tmp/opencode/fs-final-1.5m.rktrace \
+LWK_ENV_SNAPSHOT=/tmp/opencode/fs-final-env.json \
 ./build-opt/test_target_driver_entry_experimental
 ```
 
@@ -450,12 +459,14 @@ ctest --test-dir build-opt --output-on-failure \
 
 - CTest: `address_space_registry`, `guest_translation_contract`,
   `runtime_snapshot`, `guest_memory_operand`, `guest_copy`, `list_entry`,
-  `loader_objects`, `file_image` — todos passam.
+  `loader_objects`, `file_image`, `file_names`, `fs_core`, `file_api`,
+  `crt_strings`, `privileged_register` — todos passam (29 no total).
 - `test_windows_driver_entry_contract`: PASS.
 - Python: 25 testes do auditor + `pdb_identity` + `pdb_types` (4) +
   `ke_phase_snapshot` (3).
-- 1,5M canônico (`LWK_FILE_PATH_LEGACY=1`, `both`): `crashed=0`,
-  N2 `0x30046F`, N5 → `0xCC63E5`, snapshot 0 mismatches.
+- 1,5M canônico (`both`, caminho real): `crashed=0`, 1.499.697 passos,
+  N2 `0x30046F`, Z `0xD59863`, N5 → `0xCC63E5`, snapshot 0 mismatches,
+  terminal `0xC000007A`.
 - Commits desta rodada: `30020ec`, `28e6cf4`, `cf3daa8`, `9ade95c` e o commit
   final (SSE/cópia/list/thread/FS/PDB/fases).
 

@@ -233,14 +233,19 @@ static int char_put_str(char* out, size_t cap, size_t* pos, const char* s) {
     if (!s) s = "(null)";
     uintptr_t sp = (uintptr_t)s;
     if (sp > 0x10000 && sp != (uintptr_t)(ptrdiff_t)"(null)") {
-        guest_ptr_result_t gr = runtime_guest_to_host(sp, GUEST_STRING_MAX_BOUND, GUEST_ACCESS_STRING);
-        int safe = (gr.exact && (gr.region == GUEST_REGION_POOL ||
-                                  gr.region == GUEST_REGION_STACK ||
-                                  gr.region == GUEST_REGION_IMAGE));
-        if (!safe) {
-            LOG_WARN("[BAD_STR_ARG] char_vformat %%s ptr=%p class=%s region=%s",
-                     (void*)sp, classify_arg(sp), gr.region_name);
+        /* A guest string only needs to live in its own registered region; it
+         * does not need 16 KiB of headroom.  The old bound check rejected small
+         * kernel buffers and substituted <bad-str> into real paths. */
+        const char* host = NULL;
+        size_t bytes = 0;
+        if (runtime_guest_string_span(sp, &host, &bytes) != 0 || !host) {
+            LOG_WARN("[BAD_STR_ARG] char_vformat %%s ptr=%p class=%s",
+                     (void*)sp, classify_arg(sp));
             s = "<bad-str>";
+        } else {
+            for (size_t i = 0; i < bytes; ++i)
+                if (char_putc(out, cap, pos, host[i]) != 0) return -1;
+            return 0;
         }
     }
     while (*s) { if (char_putc(out, cap, pos, *s++) != 0) return -1; }
@@ -478,18 +483,13 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
                 {
                     uintptr_t sp = (uintptr_t)s;
                     if (sp != (uintptr_t)L"(null)" && sp > 0x10000) {
-                        guest_ptr_result_t gr = runtime_guest_to_host(sp, GUEST_STRING_MAX_BOUND, GUEST_ACCESS_WSTRING);
-                        int safe = (gr.exact && (gr.region == GUEST_REGION_POOL ||
-                                                  gr.region == GUEST_REGION_STACK ||
-                                                  gr.region == GUEST_REGION_IMAGE));
-                        if (!safe) {
-                            void* caller = __builtin_return_address(0);
-                            TRACE_BAD_PTR(s, (uint32_t)gr.region);
-                            LOG_WARN("[BAD_STR_ARG] w16_vformat %%s ptr=%p class=%s region=%s reason=%s caller=%p",
-                                     (void*)sp, classify_arg(sp),
-                                     gr.region_name,
-                                     gr.fail_reason ? gr.fail_reason : "?",
-                                     caller);
+                        const uint16_t* host = NULL;
+                        size_t chars = 0;
+                        if (runtime_guest_wstring_span(sp, &host, &chars) != 0 ||
+                            !host) {
+                            TRACE_BAD_PTR(s, 0);
+                            LOG_WARN("[BAD_STR_ARG] w16_vformat %%s ptr=%p class=%s",
+                                     (void*)sp, classify_arg(sp));
                             const char* bad = "<bad-str>";
                             while (*bad) {
                                 if (pos + 1 >= sizeOfBuffer) { buffer[sizeOfBuffer - 1] = 0; return -1; }
@@ -497,7 +497,11 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
                             }
                             break;
                         }
-                        if (gr.host_ptr) host_s = (const WCHAR16*)gr.host_ptr;
+                        for (size_t i = 0; i < chars; ++i) {
+                            if (pos + 1 >= sizeOfBuffer) { buffer[sizeOfBuffer - 1] = 0; return -1; }
+                            buffer[pos++] = (WCHAR16)host[i]; buffer[pos] = 0;
+                        }
+                        break;
                     }
                 }
                 while (*host_s) {
@@ -512,23 +516,18 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
                 {
                     uintptr_t sp = (uintptr_t)s;
                     if (sp > 0x10000) {
-                        guest_ptr_result_t gr = runtime_guest_to_host(sp, GUEST_STRING_MAX_BOUND, GUEST_ACCESS_STRING);
-                        int safe = (gr.exact && (gr.region == GUEST_REGION_POOL ||
-                                                  gr.region == GUEST_REGION_STACK ||
-                                                  gr.region == GUEST_REGION_IMAGE));
-                        if (!safe) {
-                            void* caller = __builtin_return_address(0);
-                            TRACE_BAD_PTR(s, (uint32_t)gr.region);
-                            LOG_WARN("[BAD_STR_ARG] w16_vformat %%S ptr=%p class=%s region=%s reason=%s caller=%p",
-                                     (void*)sp, classify_arg(sp),
-                                     gr.region_name,
-                                     gr.fail_reason ? gr.fail_reason : "?",
-                                     caller);
+                        const char* host = NULL;
+                        size_t bytes = 0;
+                        if (runtime_guest_string_span(sp, &host, &bytes) != 0 ||
+                            !host) {
+                            TRACE_BAD_PTR(s, 0);
+                            LOG_WARN("[BAD_STR_ARG] w16_vformat %%S ptr=%p class=%s",
+                                     (void*)sp, classify_arg(sp));
                             const char* bad = "<bad-str>";
                             if (w16_put_ascii(buffer, sizeOfBuffer, &pos, bad) != 0) return -1;
                             break;
                         }
-                        if (gr.host_ptr) host_s = (const char*)gr.host_ptr;
+                        host_s = host;
                     }
                 }
                 if (w16_put_ascii(buffer, sizeOfBuffer, &pos, host_s) != 0) return -1;

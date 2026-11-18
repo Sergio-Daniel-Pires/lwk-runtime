@@ -86,51 +86,63 @@ preencher o caminho em todos os caminhos.  `IoStatusBlock`/`FileHandle` passam a
 ser escritos por `fs_store_u64()` (VA guest ou host), em vez de dereferência
 crua.
 
-## 4. Backing de imagem para leitura (capacidade, opt-in)
+## 4. Filesystem NT (FS-0…FS-9)
 
-`lwk_file_stub_register_image(path, data, size)` registra o arquivo como
-somente-leitura; `fs_read_data` serve `file->data` quando há escrita, senão a
-imagem.  Caminhos Windows diferentes resolvem por **basename**.
+O FS em memória foi substituído por um núcleo NT pequeno e testável; o
+detalhamento e o inventário de cada problema estão em
+`docs/lwk_fs_inventory.md`.  Resumo:
 
-O harness registra as imagens carregadas com `LWK_FILE_IMAGE_BACKING=1`:
+- `IoCreateFileEx`/`ZwOpenFile`/`ZwReadFile`/`ZwWriteFile`/
+  `ZwQueryInformationFile`/`ZwClose`/`ZwFlushBuffersFile` são adapters
+  finos; a semântica vive em `src/nt/fs_core.c`.
+- uma única tabela de handles (Object Manager) e uma única identidade de
+  abertura (`LWK_FILE_OPEN` → `LWK_FS_NODE` → backend);
+- 6 disposições, `ShareAccess` nos dois sentidos, `GENERIC_*` expandido,
+  opções desconhecidas → `STATUS_NOT_SUPPORTED`;
+- leitura/escrita com offset, cursor síncrono, `END_OF_FILE`, lacuna zerada,
+  append e rollback;
+- query real para `FileBasicInformation`, `FileStandardInformation`,
+  `FileNameInformation`, `FilePositionInformation`,
+  `FileNetworkOpenInformation`;
+- backend de imagem somente leitura, servido dos bytes brutos do arquivo
+  (`image.host_backing`), nunca da imagem relocada.
+
+### 4.1 Caminho real é o default (`LWK_FILE_PATH_LEGACY=0`)
+
+`LWK_FILE_PATH_LEGACY` existe apenas como cenário de regressão histórica.
+O default lê exatamente `UNICODE_STRING.Length` e resolve o caminho pelo
+namespace NT declarado (`\SystemRoot`, `\??\C:`, `\DosDevices\C:`), sem
+substituição textual arbitrária.
+
+Resultado com o núcleo NT completo (1,5M, default):
 
 ```text
-[FILE_IMAGE_BACKING] module=vgk.sys guest=0x140000000 size=0x32EE000
-[FILE_IMAGE_BACKING] module=ntoskrnl.exe guest=0xFFFFF80010000000 size=0x1459000
+N2 0x165933C -> 0x30046F           (679.439)
+Z  0xD59863                        (1.215.177)
+N5 0xD5A7F0 -> 0xCC63E5            (1.218.989 / 1.218.990)
+crashed=0  steps=1.499.697  driver_status=0xC000007A
 ```
 
-`IoCreateFileEx`/`ZwReadFile`/`ZwWriteFile`/`ZwFlushBuffersFile` são chamados de
-fato pelo alvo (`[STUB_CALL_NAMES]`: 8 stubs, 24 chamadas em 1,5M).  Os caminhos
-observados são `...\Logs\` (diretório e arquivo de log) e
-`\??\C:\Windows\vgkbootstatus.dat` — **não** o próprio `vgk.sys`.  Por isso o
-backing de imagem não é o que decide a rota do packer hoje; ele fica disponível
-para quando um caminho de imagem for realmente aberto.
+A rota Z→N5 é a mesma do KE.  O desvio `0x170B710` que apareceu no FS
+anterior era artefato do modelo antigo (diretório/caminho inválidos e
+`END_OF_FILE` inexistente), não do caminho real.  `LEGACY=1` continua
+disponível, mas não é usado no run canônico.
 
-### 4.1 A/B do modelo de caminho (resultado desconfortável)
+### 4.2 Formatação de strings e registradores privilegiados
 
-Três variantes, todas com 1,23M passos e o mesmo prefixo até o passo 1.215.176:
+Dois gaps do harness apareceram quando o FS passou a validar caminhos:
 
-| variante | branch em `0x186E691` | N5 |
-|---|---|---|
-| `LWK_FILE_PATH_LEGACY=1` (caminho `"?"`, comportamento anterior) | `0xD59863` (Z) | `0xD5A7F0` @ 1.218.989 → `0xCC63E5` |
-| caminho real (default do código) | `0x170B710` | não visita o gate; `0xCC63E5` @ 1.218.497 |
-| caminho real + `LWK_FILE_BOOTSTATUS_PRESEED=1` | idêntico ao anterior | idêntico |
-
-Ou seja: **o pre-seed não é a causa** (as duas últimas traços são idênticos), e o
-que muda a rota é o modelo de caminho.  Com o caminho real, o driver abre
-`...\Logs\`, `...\Logs\<nome>` e `\??\C:\Windows\vgkbootstatus.dat`
-(3 arquivos distintos); com `"?"` todas as aberturas compartilham um único
-arquivo, e o resultado observado pelo driver muda.
-
-O KE segue a rota com `0xD5A7F0`, então o run canônico de comparação usa
-`LWK_FILE_PATH_LEGACY=1` (explícito, não implícito).  O caminho real é o default
-da implementação e é o que `test_file_image` verifica; promover esse default
-para o run canônico exige entender qual resultado de arquivo o driver consome
-nesse branch.  `HIPÓTESE`: uma leitura/consulta cujo `Information`/status difere
-entre "arquivo único compartilhado" e "três arquivos"; ainda não localizada.
-
-`vgkbootstatus.dat` em si não decide a rota: com e sem o pre-seed `pvpv` o trace
-é idêntico.  O pre-seed continua opt-in e não é necessário para o N5.
+1. **`<bad-str>` em caminhos reais.**  O formatador wide recusava qualquer
+   string guest que não coubesse em 16 KiB contíguos na região e substituía o
+   argumento por `<bad-str>`.  Buffers pequenos de kernel (o caso normal)
+   caíam nisso, e o driver abria literalmente
+   `<bad-str><bad-str>\Logs\`.  `runtime_guest_wstring_span()` usa a extensão
+   real da região; o formatador agora escreve o texto contado.
+2. **`mov rax,cr0`.**  O packer executa leitura de CR (anti-VM/debug).  Em
+   ring 3 isso é `#GP`; o emulador não conhecia a instrução e o run morria com
+   `rip=0x140127941`, `fault=0`, `rcx=0`.  O decodificador
+   `privileged_register` cobre `0F 20/21/22/23` (CR/DR, incluindo `LOCK` para
+   CR8) e o handler aplica o movimento sobre CR0/CR3/CR4 modelados.
 
 ## 5. Primitivas genéricas e testes
 

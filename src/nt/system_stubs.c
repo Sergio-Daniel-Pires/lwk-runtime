@@ -5,6 +5,7 @@
 #include "nt/runtime_trace.h"
 #include "nt/runtime_event_trace.h"
 #include "nt/object_manager.h"
+#include "nt/fs_core.h"
 #include "nt/data_exports.h"
 #include "nt/trace_ring.h"
 #include "nt/process_registry.h"
@@ -492,7 +493,13 @@ NTSTATUS ObReferenceObjectByHandle(
         return st;
     }
 
-    *Object = obj;
+    /* Hand the guest the guest VA of the modeled FILE_OBJECT, never the host
+     * pointer of the internal open. */
+    *Object = lwk_fs_reference_object(obj);
+    if (!*Object) {
+        runtime_trace_stub_failure("ObReferenceObjectByHandle", STATUS_INVALID_HANDLE);
+        return STATUS_INVALID_HANDLE;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -539,7 +546,7 @@ unsigned KeDeregisterBugCheckReasonCallback(
 
 __attribute__((ms_abi))
 void ObfDereferenceObject(void* Object) {
-    (void)Object;
+    lwk_fs_dereference_object(Object);
 }
 
 __attribute__((ms_abi))

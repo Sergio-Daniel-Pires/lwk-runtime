@@ -18,6 +18,7 @@
 #include "runtime/native_frames.h"
 #include "nt/guest_ptr.h"
 #include "nt/guest_memory_operand.h"
+#include "nt/privileged_register.h"
 #include "nt/sync_stubs.h"
 #include "nt/file_stubs.h"
 #include "nt/kuser_shared_data.h"
@@ -6783,8 +6784,49 @@ static void fault_tx_log_mapping(const char* phase, uint64_t guest, size_t width
             mapping.region_name ? mapping.region_name : "UNKNOWN", value);
 }
 
+static uint64_t g_priv_reg_emulations;
+
+/* Windows kernel code may move CR/DR registers; the instruction is privileged
+ * and faults in the user-mode harness.  Apply the move against the modeled
+ * register file and resume after it. */
+static int emulate_privileged_register(ucontext_t* ctx) {
+    greg_t* regs = ctx->uc_mcontext.gregs;
+    const uint8_t* bytes = (const uint8_t*)(uintptr_t)regs[REG_RIP];
+    lwk_priv_reg_access_t access;
+    if (lwk_privileged_register_decode(bytes, 8, &access) != 0) return 0;
+    static uint64_t cr[16];
+    static uint64_t dr[16];
+    static int initialized;
+    if (!initialized) {
+        cr[0] = UINT64_C(0x80050033);   /* PE, MP, ET, NE, WP, AM, paging */
+        cr[3] = UINT64_C(0x1000);       /* modeled directory base */
+        cr[4] = UINT64_C(0x000406F0);   /* PAE, MCE, PGE, OSFXSR, OSXMMEXCPT */
+        initialized = 1;
+    }
+    int is_cr = access.kind == LWK_PRIV_REG_READ_CR ||
+                access.kind == LWK_PRIV_REG_WRITE_CR;
+    int is_read = access.kind == LWK_PRIV_REG_READ_CR ||
+                  access.kind == LWK_PRIV_REG_READ_DR;
+    uint64_t* table = is_cr ? cr : dr;
+    if (access.index >= 16) return 0;
+    if (is_read)
+        fault_reg_store(regs, access.gpr, table[access.index], 8);
+    else
+        table[access.index] = fault_reg_value(regs, access.gpr);
+    regs[REG_RIP] += (greg_t)access.length;
+    ++g_priv_reg_emulations;
+    if (diagnostic_trace_enabled() && g_priv_reg_emulations <= 8)
+        fprintf(stderr, "[PRIV_REG] kind=%s index=%u gpr=%u value=0x%016" PRIX64
+                        " rip=0x%016" PRIX64 "\n",
+                lwk_priv_reg_kind_name(access.kind), access.index,
+                access.gpr, table[access.index],
+                (uint64_t)(uintptr_t)regs[REG_RIP]);
+    return 1;
+}
+
 static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
     greg_t* regs = ctx->uc_mcontext.gregs;
+    if (emulate_privileged_register(ctx)) return 1;
     const int pool_decode_focus =
         (uint64_t)regs[REG_RIP] == g_image_base + g_target_profile.pool_decode_rva;
     const uint8_t* code = (const uint8_t*)(uintptr_t)regs[REG_RIP];
@@ -11629,6 +11671,8 @@ static void print_report(NTSTATUS status, int crashed) {
             g_p33_step);
     fprintf(stderr, "[SSE_MEMORY_EMULATIONS] count=%" PRIu64 "\n",
             g_sse_memory_emulations);
+    fprintf(stderr, "[PRIV_REG_EMULATIONS] count=%" PRIu64 "\n",
+            g_priv_reg_emulations);
     fprintf(stderr, "faults: kernel_va=%" PRIu64 " noncanonical=%" PRIu64 "\n",
             g_kernel_va_faults, g_noncanonical_faults);
     fprintf(stderr, "events: writes=%" PRIu64 " reg_changes=%" PRIu64

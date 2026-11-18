@@ -383,7 +383,10 @@ int lwk_guest_unicode_string_build(LWK_GUEST_UNICODE_STRING64* out,
         return -1;
     uint16_t* host = (uint16_t*)storage->host_ptr;
     if (count) memcpy(host, units, count * sizeof(uint16_t));
-    host[count] = 0;
+    /* Only write a terminator when the caller asked for room for one: with
+     * nul_terminate=0 the allocation is exactly count units, and writing
+     * host[count] used to overflow the guest buffer by two bytes. */
+    if (nul_terminate) host[count] = 0;
     out->Length = (uint16_t)(count * sizeof(uint16_t));
     out->MaximumLength = (uint16_t)(alloc_units * sizeof(uint16_t));
     out->ReservedPadding = 0;
