@@ -42,6 +42,19 @@ typedef enum {
 // === Constantes ===
 #define GUEST_STRING_MAX_BOUND 16384   // nunca buscar \0 além deste limite
 
+// === Classificação tipada da falha de tradução ===
+typedef enum {
+    LWK_TRANSLATE_OK = 0,
+    LWK_TRANSLATE_UNMAPPED,
+    LWK_TRANSLATE_OUT_OF_BOUNDS,
+    LWK_TRANSLATE_PERMISSION_DENIED,
+    LWK_TRANSLATE_ADDRESS_CLASS_MISMATCH,
+    LWK_TRANSLATE_OVERFLOW,
+    LWK_TRANSLATE_INTERNAL_ERROR
+} lwk_translate_status_t;
+
+const char* lwk_translate_status_name(lwk_translate_status_t status);
+
 // === Resultado da tradução ===
 typedef struct {
     void*               host_ptr;         // ponteiro host traduzido (NULL se falha)
@@ -51,6 +64,7 @@ typedef struct {
     const char*         region_name;      // nome legível (ex: "kernel_pool", "IMAGE")
     bool                exact;            // true se guest_original está contido numa região registrada
     const char*         fail_reason;      // NULL se sucesso, senão motivo da falha
+    lwk_translate_status_t status;        // classificação tipada (não comparar strings)
 } guest_ptr_result_t;
 
 // === API principal ===

@@ -221,6 +221,27 @@ Diff real, após P2 parcial + DriverName + DriverInit:
 `DllBase`, `EntryPoint`, `SizeOfImage`, `LoadCount`,
 `DriverExtension->DriverObject`, `DriverName` e `DriverInit` casam.
 
+### 3.5 Contratos genéricos de runtime (Patches 1–3)
+
+Implementados em `docs/guest_translation_contract.md`:
+
+- **`lwk_translate_status_t`** em `guest_ptr_result_t` (`status` append):
+  `OK`, `UNMAPPED`, `OUT_OF_BOUNDS`, `PERMISSION_DENIED`,
+  `ADDRESS_CLASS_MISMATCH`, `OVERFLOW`, `INTERNAL_ERROR`.  O tradutor checa
+  overflow, offset/intervalo e permissão antes de traduzir; `fail_reason`
+  continua só para log.
+- **`LWK_GUEST_UNICODE_STRING64`** (16 bytes, Buffer guest em +0x8) com
+  `lwk_guest_unicode_string_build/validate`: buffer guest, terminador
+  opcional, `Length <= MaximumLength`, `Length` par, Buffer nulo com Length>0
+  rejeitado, string vazia válida.
+- **Regiões:** teste de geração diferente na reutilização de `guest_base` e
+  rejeição de registro com overflow de `base+size`.
+- Novo teste `tests/test_guest_translation_contract.c` (CTest
+  `guest_translation_contract`) cobre os três patches; o run de 1,5M continua
+  `crashed=0` e N2/N5 inalterados.
+- **Pendente:** P4 snapshot genérico, P5 diff recursivo/cobertura, P6
+  identidade PE/PDB.
+
 ---
 
 ## 4. P2 — A/B do conteúdo da LDR (FATO)

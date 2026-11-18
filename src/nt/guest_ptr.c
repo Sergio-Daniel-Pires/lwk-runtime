@@ -157,9 +157,15 @@ guest_ptr_result_t runtime_guest_to_host(
     r.region = GUEST_REGION_UNKNOWN;
     r.region_name = "UNKNOWN";
     r.exact = false;
+    r.status = LWK_TRANSLATE_OK;
 
-    // NULL pointer
+    if (requested_bytes && (uint64_t)requested_bytes > UINT64_MAX - guest_ptr) {
+        r.status = LWK_TRANSLATE_OVERFLOW;
+        r.fail_reason = "guest_va + length overflows 64-bit";
+        return r;
+    }
     if (guest_ptr == 0) {
+        r.status = LWK_TRANSLATE_UNMAPPED;
         r.fail_reason = "NULL guest pointer";
         return r;
     }
@@ -167,34 +173,41 @@ guest_ptr_result_t runtime_guest_to_host(
     const LwkGuestRegion* mapped = lwk_address_space_lookup_guest(guest_ptr);
     if (mapped && (lwk_address_mode_is_hybrid() || lwk_address_mode_is_strict() ||
         lwk_address_mode_is_windows_profile() || mapped->region_class == LWK_REGION_OBJECT)) {
-        if (mapped) {
-            uint32_t permission =
-                (access == GUEST_ACCESS_WRITE) ? LWK_REGION_PERM_WRITE
-                                                : LWK_REGION_PERM_READ;
-            size_t size = requested_bytes ? requested_bytes : 1;
-            void* host = (access == GUEST_ACCESS_FREE)
-                ? lwk_address_space_translate_write(guest_ptr, size)
-                : ((permission == LWK_REGION_PERM_WRITE)
-                    ? lwk_address_space_translate_write(guest_ptr, size)
-                    : lwk_address_space_translate_read(guest_ptr, size));
-            if (host) {
-                if (lwk_test_guest_memory_milestone)
-                    lwk_test_guest_memory_milestone(guest_ptr, size, access, host);
-                r.host_ptr = host;
-                r.available_bytes = mapped->size -
-                    (size_t)(guest_ptr - mapped->guest_base);
-                r.exact = true;
-                r.region = guest_kind_from_lwk(mapped->region_class);
-                r.region_name = region_kind_name(r.region);
-                r.fail_reason = NULL;
-                return r;
-            }
-            r.fail_reason = "registered guest region permission or bounds fault";
+        uint32_t required = (access == GUEST_ACCESS_WRITE || access == GUEST_ACCESS_FREE)
+            ? LWK_REGION_PERM_WRITE : LWK_REGION_PERM_READ;
+        size_t size = requested_bytes ? requested_bytes : 1;
+        uint64_t offset = guest_ptr - mapped->guest_base;
+        if (offset >= mapped->size || size > mapped->size - (size_t)offset) {
+            r.status = LWK_TRANSLATE_OUT_OF_BOUNDS;
+            r.fail_reason = "requested range exceeds the registered region";
             return r;
         }
+        if ((mapped->permissions & required) != required) {
+            r.status = LWK_TRANSLATE_PERMISSION_DENIED;
+            r.fail_reason = "registered region lacks the requested permission";
+            return r;
+        }
+        void* host = (access == GUEST_ACCESS_FREE)
+            ? lwk_address_space_translate_write(guest_ptr, size)
+            : ((required == LWK_REGION_PERM_WRITE)
+                ? lwk_address_space_translate_write(guest_ptr, size)
+                : lwk_address_space_translate_read(guest_ptr, size));
+        if (!host) {
+            r.status = LWK_TRANSLATE_INTERNAL_ERROR;
+            r.fail_reason = "registered region translation failed";
+            return r;
+        }
+        if (lwk_test_guest_memory_milestone)
+            lwk_test_guest_memory_milestone(guest_ptr, size, access, host);
+        r.host_ptr = host;
+        r.available_bytes = mapped->size - (size_t)offset;
+        r.exact = true;
+        r.region = guest_kind_from_lwk(mapped->region_class);
+        r.region_name = region_kind_name(r.region);
+        r.fail_reason = NULL;
+        return r;
     }
 
-    // Classify
     guest_region_kind_t kind = classify_guest_address(guest_ptr);
     r.region = kind;
     r.region_name = region_kind_name(kind);
@@ -202,22 +215,22 @@ guest_ptr_result_t runtime_guest_to_host(
     switch (kind) {
     case GUEST_REGION_STACK:
         if (lwk_address_mode_is_strict()) {
+            r.status = LWK_TRANSLATE_UNMAPPED;
             r.fail_reason = "STRICT requires an explicitly registered stack region";
             return r;
         }
-        // Pass-through as identity. Stack is shared between guest and host.
         r.host_ptr = (void*)(uintptr_t)guest_ptr;
-        r.available_bytes = 4096; // best-effort: assume at least 1 page
+        r.available_bytes = 4096;
         r.exact = true;
         r.fail_reason = NULL;
         return r;
 
     case GUEST_REGION_POOL: {
         if (lwk_address_mode_is_strict()) {
+            r.status = LWK_TRANSLATE_UNMAPPED;
             r.fail_reason = "STRICT requires an explicitly registered pool region";
             return r;
         }
-        // If the pool is mmap'd at its guest VA, it's an identity mapping
         extern int kernel_pool_is_mapped(void);
         if (kernel_pool_is_mapped()) {
             r.host_ptr = (void*)(uintptr_t)guest_ptr;
@@ -235,7 +248,6 @@ guest_ptr_result_t runtime_guest_to_host(
             }
             return r;
         }
-        // Fall through to MEMREGION-style lookup for fallback pool
         __attribute__((fallthrough));
     }
     case GUEST_REGION_KUSER:
@@ -244,16 +256,15 @@ guest_ptr_result_t runtime_guest_to_host(
     case GUEST_REGION_MEMREGION:
     case GUEST_REGION_IMAGE: {
         if (lwk_address_mode_is_strict()) {
+            r.status = LWK_TRANSLATE_UNMAPPED;
             r.fail_reason = "STRICT requires an explicitly registered memory region";
             return r;
         }
-        size_t cap = requested_bytes > 0 ? requested_bytes : 64; // default 64 bytes
-        if (access == GUEST_ACCESS_STRING || access == GUEST_ACCESS_WSTRING) {
-            cap = requested_bytes; // use the bound
-        }
-        if (access == GUEST_ACCESS_FREE) {
-            cap = 0; // free doesn't need size
-        }
+        size_t cap = requested_bytes > 0 ? requested_bytes : 64;
+        if (access == GUEST_ACCESS_STRING || access == GUEST_ACCESS_WSTRING)
+            cap = requested_bytes;
+        if (access == GUEST_ACCESS_FREE)
+            cap = 0;
 
         void* host = lwk_mem_ptr(guest_ptr);
         if (host) {
@@ -261,51 +272,64 @@ guest_ptr_result_t runtime_guest_to_host(
             r.exact = true;
             r.fail_reason = NULL;
             r.available_bytes = cap;
-
-            // For string access, validate null terminator within bounds
             if (access == GUEST_ACCESS_STRING || access == GUEST_ACCESS_WSTRING) {
                 int is_wide = (access == GUEST_ACCESS_WSTRING);
                 size_t term_off = validate_string_terminator(host, cap, is_wide);
                 if (term_off >= cap) {
                     r.fail_reason = "STRING access: no null terminator within bound";
                     r.available_bytes = cap;
-                    // Still return the pointer (caller can decide to use or reject)
                 } else {
-                    r.available_bytes = term_off + (is_wide ? 2 : 1); // include terminator
+                    r.available_bytes = term_off + (is_wide ? 2 : 1);
                 }
             }
             return r;
         }
 
+        r.status = LWK_TRANSLATE_UNMAPPED;
         r.fail_reason = "guest address in known range but not backed by any memory region";
         return r;
     }
 
     case GUEST_REGION_UNKNOWN:
     default: {
-        // Check known backings first (kernel pool backing, etc.)
         const char* backing = find_known_backing(guest_ptr);
         if (backing) {
+            r.status = LWK_TRANSLATE_ADDRESS_CLASS_MISMATCH;
             r.fail_reason = "HOST_BACKING_LEAK — pointer belongs to host backing but "
                            "appeared in guest context (likely POOL_REDIR artifact)";
             r.region_name = backing;
             return r;
         }
-        // Check if it's a plausible HOST pointer that leaked
-        // (0x500000000000 - 0x7F0000000000 range)
         if (guest_ptr >= 0x500000000000ULL && guest_ptr < 0x7F0000000000ULL) {
+            r.status = LWK_TRANSLATE_ADDRESS_CLASS_MISMATCH;
             r.fail_reason = "UNKNOWN region — looks like leaked HOST pointer "
                            "(was a host address passed back to the driver?)";
         } else if (guest_ptr < 0x10000) {
+            r.status = LWK_TRANSLATE_ADDRESS_CLASS_MISMATCH;
             r.fail_reason = "UNKNOWN region — small integer, not a pointer";
         } else if (guest_ptr < 0x800000000000ULL) {
+            r.status = LWK_TRANSLATE_ADDRESS_CLASS_MISMATCH;
             r.fail_reason = "UNKNOWN region — appears to be a truncated/computed Windows user VA "
                            "(likely 32-bit arithmetic on a 64-bit host pointer)";
         } else {
+            r.status = LWK_TRANSLATE_UNMAPPED;
             r.fail_reason = "UNKNOWN region — no translation available";
         }
         return r;
     }
+    }
+}
+
+const char* lwk_translate_status_name(lwk_translate_status_t status) {
+    switch (status) {
+        case LWK_TRANSLATE_OK: return "OK";
+        case LWK_TRANSLATE_UNMAPPED: return "UNMAPPED";
+        case LWK_TRANSLATE_OUT_OF_BOUNDS: return "OUT_OF_BOUNDS";
+        case LWK_TRANSLATE_PERMISSION_DENIED: return "PERMISSION_DENIED";
+        case LWK_TRANSLATE_ADDRESS_CLASS_MISMATCH: return "ADDRESS_CLASS_MISMATCH";
+        case LWK_TRANSLATE_OVERFLOW: return "OVERFLOW";
+        case LWK_TRANSLATE_INTERNAL_ERROR: return "INTERNAL_ERROR";
+        default: return "?";
     }
 }
 

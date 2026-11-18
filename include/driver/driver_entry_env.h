@@ -42,6 +42,36 @@ typedef struct {
     uint64_t guest_buffer;
 } LWK_GUEST_UNICODE_STRING;
 
+/* Guest-visible UNICODE_STRING (Windows x64 layout).  Buffer is a guest VA. */
+typedef struct {
+    uint16_t Length;
+    uint16_t MaximumLength;
+    uint32_t ReservedPadding;
+    uint64_t Buffer;
+} LWK_GUEST_UNICODE_STRING64;
+
+_Static_assert(sizeof(LWK_GUEST_UNICODE_STRING64) == 16,
+               "LWK_GUEST_UNICODE_STRING64 size mismatch");
+_Static_assert(offsetof(LWK_GUEST_UNICODE_STRING64, Buffer) == 8,
+               "LWK_GUEST_UNICODE_STRING64 Buffer offset mismatch");
+
+typedef enum {
+    LWK_STRING_VALID = 0,
+    LWK_STRING_INVALID_LENGTH,
+    LWK_STRING_INVALID_ENCODING,
+    LWK_STRING_UNMAPPED_BUFFER,
+    LWK_STRING_INVALID_DESCRIPTOR
+} lwk_string_status_t;
+
+int lwk_guest_unicode_string_build(LWK_GUEST_UNICODE_STRING64* out,
+                                   LWK_GUEST_OBJECT* storage,
+                                   const uint16_t* units, size_t count,
+                                   int nul_terminate);
+lwk_string_status_t lwk_guest_unicode_string_validate(
+    const LWK_GUEST_UNICODE_STRING64* in,
+    const uint16_t** units,
+    size_t* count);
+
 typedef struct {
     LWK_GUEST_OBJECT driver_section;
     LWK_GUEST_OBJECT driver_extension;

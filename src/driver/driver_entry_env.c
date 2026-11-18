@@ -159,6 +159,50 @@ int lwk_driver_entry_build_guest_objects(const char* module_name,
     return 0;
 }
 
+int lwk_guest_unicode_string_build(LWK_GUEST_UNICODE_STRING64* out,
+                                   LWK_GUEST_OBJECT* storage,
+                                   const uint16_t* units, size_t count,
+                                   int nul_terminate) {
+    if (!out || !storage || (count && !units)) return -1;
+    if (count > UINT16_MAX / sizeof(uint16_t)) return -1;
+    size_t alloc_units = count + (nul_terminate ? 1 : 0);
+    if (alloc_units > UINT16_MAX / sizeof(uint16_t)) return -1;
+    memset(out, 0, sizeof(*out));
+    memset(storage, 0, sizeof(*storage));
+    if (alloc_units == 0) return 0;
+    if (lwk_guest_kernel_alloc(alloc_units * sizeof(uint16_t), 2,
+                               "GuestUnicodeString.Buffer", storage) != 0)
+        return -1;
+    uint16_t* host = (uint16_t*)storage->host_ptr;
+    if (count) memcpy(host, units, count * sizeof(uint16_t));
+    host[count] = 0;
+    out->Length = (uint16_t)(count * sizeof(uint16_t));
+    out->MaximumLength = (uint16_t)(alloc_units * sizeof(uint16_t));
+    out->ReservedPadding = 0;
+    out->Buffer = storage->guest_va;
+    return 0;
+}
+
+lwk_string_status_t lwk_guest_unicode_string_validate(
+    const LWK_GUEST_UNICODE_STRING64* in,
+    const uint16_t** units,
+    size_t* count) {
+    if (units) *units = NULL;
+    if (count) *count = 0;
+    if (!in) return LWK_STRING_INVALID_DESCRIPTOR;
+    if (in->Length > in->MaximumLength || (in->Length & 1))
+        return LWK_STRING_INVALID_LENGTH;
+    if (in->Length == 0) return LWK_STRING_VALID;
+    if (!in->Buffer) return LWK_STRING_UNMAPPED_BUFFER;
+    guest_ptr_result_t r = runtime_guest_to_host(in->Buffer, in->Length,
+                                                 GUEST_ACCESS_READ);
+    if (!r.host_ptr || r.status != LWK_TRANSLATE_OK)
+        return LWK_STRING_UNMAPPED_BUFFER;
+    if (units) *units = (const uint16_t*)r.host_ptr;
+    if (count) *count = in->Length / sizeof(uint16_t);
+    return LWK_STRING_VALID;
+}
+
 int lwk_driver_entry_link_driver_object(LWK_DRIVER_ENTRY_OBJECTS* objects,
                                         uint64_t driver_object_guest_va) {
     if (!objects || !objects->driver_extension.host_ptr ||
