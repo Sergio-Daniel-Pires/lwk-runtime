@@ -110,6 +110,45 @@ real) e `FileNetworkOpenInformation` (0x38).  Classe desconhecida →
   o restante é comparado exatamente (limitação registrada).
 - `ZwQueryDirectoryObject` continua um namespace separado e mínimo.
 
+## Limitações do modelo (declaradas)
+
+- **Namespace plano.** O store é uma tabela de nós por caminho canônico; não há
+  árvore de diretórios. Um `create` não exige que o diretório pai exista, e
+  `ZwQueryDirectoryObject` continua um namespace separado.  Isso é uma
+  simplificação do *store*, não do contrato: abertura, share, acesso, offsets,
+  EOF e queries usam as regras NT.
+- **Posição com offset explícito.** O contrato adotado é o documentado: o
+  offset explícito posiciona a transferência e **não** move o cursor; o cursor
+  (`FilePositionInformation`) avança apenas quando `ByteOffset` é NULL (ou
+  `FILE_USE_FILE_POINTER_POSITION`) numa abertura síncrona.  Está testado nas
+  duas direções (`test_file_api`).
+- **`FILE_APPEND_DATA`.** O append ocorre quando a abertura tem
+  `FILE_APPEND_DATA` sem `FILE_WRITE_DATA`; a posição usada é o tamanho atual.
+  Escritas normais continuam por offset.
+- **Sem I/O assíncrono.** `ByteOffset` NULL numa abertura não síncrona é
+  `STATUS_INVALID_PARAMETER`; não há cursor implícito inventado.
+
+## Correções de contrato da auditoria
+
+A auditoria independente do código (posterior ao commit `b02dfef`) encontrou e
+corrigiu:
+
+1. **Leitura de comprimento zero com buffer nulo.** `lwk_fs_read` checava o
+   destino antes do comprimento; o adapter passa `NULL` quando `Length == 0`,
+   então um read de 0 bytes devolvia `STATUS_INVALID_PARAMETER`.  Agora
+   `requested == 0` é `STATUS_SUCCESS` com 0 bytes.
+2. **Leitura de diretório.** A checagem de `ops == NULL` vinha antes da de
+   diretório e devolvia `STATUS_INVALID_PARAMETER`; o contrato é
+   `STATUS_INVALID_DEVICE_REQUEST`.
+3. **Truncar sem direito de escrita.** `FILE_OVERWRITE`/`FILE_OVERWRITE_IF`/
+   `FILE_SUPERSEDE` exigem `FILE_WRITE_DATA`/`FILE_APPEND_DATA`; antes um open
+   somente leitura truncava o arquivo.
+4. **`ZwQueryInformationFile` publicava o `IO_STATUS_BLOCK` duas vezes** quando
+   havia falha (status de sucesso com `Information` e depois status de erro).
+   Agora há uma publicação por chamada.
+5. **Share nos dois sentidos** ganhou teste explícito: a abertura nova precisa
+   permitir, no seu `ShareAccess`, o acesso já concedido à abertura anterior.
+
 ## Resultado no alvo (1,5M, caminho real)
 
 ```text

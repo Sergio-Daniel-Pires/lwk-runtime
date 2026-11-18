@@ -229,6 +229,69 @@ int main(void) {
     CHECK(status == STATUS_INVALID_PARAMETER,
           "NULL ByteOffset without synchronous I/O is rejected");
 
+    /* Scenario 4b: a synchronous handle advances its own position. */
+    api_create sync_handle = open_file(
+        "\\??\\C:\\api\\file.dat", LWK_GENERIC_READ | LWK_SYNCHRONIZE,
+        LWK_FILE_SHARE_READ | LWK_FILE_SHARE_WRITE, LWK_DISP_OPEN,
+        LWK_FILE_SYNCHRONOUS_IO_NONALERT, &status);
+    CHECK(status == STATUS_SUCCESS, "synchronous handle opens");
+    LWK_GUEST_OBJECT cursor_io;
+    CHECK(lwk_guest_kernel_alloc(16, 8, "api.cursor_io", &cursor_io) == 0,
+          "cursor status block");
+    memset(buffer.host_ptr, 0, 16);
+    status = ZwReadFile((void*)(uintptr_t)api_handle(&sync_handle), NULL, NULL,
+                        NULL, (void*)(uintptr_t)cursor_io.guest_va,
+                        (void*)(uintptr_t)buffer.guest_va, 3, NULL, NULL);
+    CHECK(status == STATUS_SUCCESS && ((uint64_t*)cursor_io.host_ptr)[1] == 3,
+          "first cursor read transfers 3 bytes");
+    CHECK(memcmp(buffer.host_ptr, "ABC", 3) == 0, "first cursor read data");
+    status = ZwReadFile((void*)(uintptr_t)api_handle(&sync_handle), NULL, NULL,
+                        NULL, (void*)(uintptr_t)cursor_io.guest_va,
+                        (void*)(uintptr_t)buffer.guest_va, 2, NULL, NULL);
+    CHECK(status == STATUS_SUCCESS && ((uint64_t*)cursor_io.host_ptr)[1] == 2,
+          "second cursor read transfers 2 bytes");
+    CHECK(memcmp(buffer.host_ptr, "12", 2) == 0, "second cursor read data");
+    LWK_GUEST_OBJECT position;
+    CHECK(lwk_guest_kernel_alloc(8, 8, "api.position", &position) == 0,
+          "position buffer");
+    CHECK(api_query(api_handle(&sync_handle), LWK_FILE_POSITION_INFORMATION,
+                    &position, &status) == 8 && status == STATUS_SUCCESS &&
+          *(uint64_t*)position.host_ptr == 5,
+          "file position advanced to 5");
+
+    /* A zero-length read is legal and transfers nothing. */
+    status = ZwReadFile((void*)(uintptr_t)api_handle(&sync_handle), NULL, NULL,
+                        NULL, (void*)(uintptr_t)cursor_io.guest_va,
+                        (void*)(uintptr_t)buffer.guest_va, 0, NULL, NULL);
+    CHECK(status == STATUS_SUCCESS && ((uint64_t*)cursor_io.host_ptr)[1] == 0,
+          "zero-length read succeeds with zero bytes");
+    CHECK(ZwClose((void*)(uintptr_t)api_handle(&sync_handle)) == 0,
+          "close the synchronous handle");
+
+    /* A guest buffer that only partly fits its region must be refused before
+     * any copy happens. */
+    static uint8_t partial_backing[8];
+    memset(partial_backing, 0x7E, sizeof(partial_backing));
+    uint64_t partial_guest = 0xFFFF900001200000ull;
+    CHECK(lwk_address_space_register(partial_guest, partial_backing,
+                                     sizeof(partial_backing),
+                                     LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
+                                     LWK_REGION_BUFFER, 0, NULL) == 0,
+          "partial guest region registered");
+    LWK_GUEST_OBJECT partial_offset;
+    CHECK(lwk_guest_kernel_alloc(8, 8, "api.partial_offset",
+                                 &partial_offset) == 0,
+          "partial offset object");
+    *(int64_t*)partial_offset.host_ptr = 0;
+    status = ZwReadFile((void*)(uintptr_t)api_handle(&second), NULL, NULL, NULL,
+                        (void*)(uintptr_t)cursor_io.guest_va,
+                        (void*)(uintptr_t)(partial_guest + 4), 8,
+                        (void*)(uintptr_t)partial_offset.guest_va, NULL);
+    CHECK(status == STATUS_INVALID_USER_BUFFER,
+          "buffer crossing the region end is rejected");
+    for (size_t i = 0; i < sizeof(partial_backing); ++i)
+        CHECK(partial_backing[i] == 0x7E, "partial region was not written");
+
     /* Scenario 5: sharing violation. */
     api_create exclusive = open_file(
         "\\??\\C:\\api\\share.dat", LWK_GENERIC_READ, 0, LWK_DISP_OPEN_IF, 0,

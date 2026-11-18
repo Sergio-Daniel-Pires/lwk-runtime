@@ -41,13 +41,14 @@ Classificação: `FATO` (medido), `OBSERVAÇÃO` (medido com limite),
    `EPROCESS` e `PS_LOADED_MODULE_LIST`.
 6. `FATO` — N5 **resolvido**: `0xD5A7F0` idx 1.218.989 → `0xCC63E5`
    (idêntico ao KE).  `0xAEB247` não ocorre mais em 1,5M.
-7. `FATO` — cadeia canônica: N2 `0x165933C → 0x30046F` (679.439), Z
-   `0xD59863` (1.215.177), N5 → `0xCC63E5` (1.218.990), `crashed=0`,
+7. `FATO` — cadeia canônica (build A): N2 `0x165933C → 0x30046F` (679.439),
+   Z `0xD59863` (1.215.177), N5 → `0xCC63E5` (1.218.990), `crashed=0`,
    `driver_status=0xC000007A` (STATUS_PROCEDURE_NOT_FOUND), 1.499.697 passos.
+   No build B o mesmo palco é `0x170B710 → 0xCC63E5`; ver §13.5.
 8. `FATO` — o FS foi substituído por um núcleo NT (`fs_core`) com 6
    disposições, share/access, offset/EOF, query e lifetime.  O caminho real é o
-   default (`LWK_FILE_PATH_LEGACY=0`); com ele o run reproduz Z→N5 e
-   `0xCC63E5`.  O desvio `0x170B710` era artefato do modelo antigo.
+   default (`LWK_FILE_PATH_LEGACY=0`); com ele o run alcança `0xCC63E5`.  O
+   trajeto Z/N5 (ou `0x170B710`) depende do layout do build, não do FS (§13.5).
 9. `FATO` — `PsLoadedModuleList` real com `Flink/Blink` bidirecionais
    (`modules=2`) e grafo `KPCR→KPRCB→CurrentThread→KTHREAD→EPROCESS`
    (`current_thread=ok`), reutilizando o construtor existente.
@@ -147,7 +148,13 @@ nativo).  O no-step termina `crashed=0`, `leaks=0`.
 
 ### 3.1 Schema versionado (FATO)
 
-`lwk-tools/windows_env_schema.json` = catálogo de 21 estruturas + perfis:
+`lwk-tools/windows_env_schema.json` = catálogo de 23 estruturas + perfis
+(`ANSI_STRING`, `CLIENT_ID`, `DEVICE_OBJECT`, `DRIVER_EXTENSION`,
+`DRIVER_OBJECT`, `EPROCESS`, `ETHREAD`, `IO_STACK_LOCATION`,
+`IO_STATUS_BLOCK`, `IRP`, `KLDR_DATA_TABLE_ENTRY`, `KPCR`, `KPCR_MODEL`,
+`KPRCB`, `KPRCB_MODEL`, `KSYSTEM_TIME`, `KTHREAD`, `KUSER_SHARED_DATA`,
+`LIST_ENTRY`, `OBJECT_ATTRIBUTES`, `OBJECT_HEADER`, `PS_LOADED_MODULE_LIST`,
+`UNICODE_STRING`):
 
 | estrutura | Win10 22H2 | Win11 24H2 | Win11 25H2 |
 |---|---:|---:|---:|
@@ -170,9 +177,9 @@ Correções aplicadas:
 - `validate-schema` rejeita overlap sem `overlaps`/`alias`/`overlay_group`.
 
 ```text
-schema-ok profile=win10_22h2_x64 objects=21
-schema-ok profile=win11_24h2_x64 objects=21
-schema-ok profile=win11_25h2_x64 objects=21
+schema-ok profile=win10_22h2_x64 objects=23
+schema-ok profile=win11_24h2_x64 objects=23
+schema-ok profile=win11_25h2_x64 objects=23
 ```
 
 ### 3.2 Scan: todas as leituras (FATO)
@@ -315,21 +322,24 @@ Dois gaps do harness apareceram nesse caminho e foram corrigidos:
 
 ---
 
-## 5. N5 — resolvido (FATO)
+## 5. N5 — destino `0xCC63E5` (FATO); trajeto depende do build
 
 ```text
-LWK (both, 1,5M)  N5 0xD5A7F0 @ 1.218.989 -> 0xCC63E5
-LWK (base_only)   N5 0xD5A7F0 @   687.748 -> 0xAEB247   (rota não-fiel)
-KE                N5 0xD5A7F0 @ 183.158.229 -> 0xCC63E5
+build A (b02dfef)          Z 0xD59863 @ 1.215.177 -> N5 0xD5A7F0 @ 1.218.989 -> 0xCC63E5
+build C (b02dfef, worktree) 0x170B710 @ 1.215.177                          -> 0xCC63E5
+build D (final, auditoria) Z 0xD59863 @ 1.215.177 -> N5 0xD5A7F0 @ 1.218.989 -> 0xCC63E5
+build base_only           N5 0xD5A7F0 @   687.748 -> 0xAEB247   (rota não-fiel)
+KE                        N5 0xD5A7F0 @ 183.158.229 -> 0xCC63E5
 ```
 
-O `0xAEB247` não ocorre no run fiel.  A causa era o conteúdo da LDR: o branch
-`0x186E691` seleciona a rota do estágio N2 a partir do nome completo.  Não foi
-preciso alterar o gate nem injetar destino.
+O `0xAEB247` não ocorre com `both` em nenhum build.  A causa do `base_only` era
+o conteúdo da LDR: o branch `0x186E691` seleciona a rota do estágio a partir do
+nome completo.  Não foi preciso alterar o gate nem injetar destino.
 
-`OBSERVAÇÃO` — o scan do trecho compartilhado até N5 continua com 0 leituras de
-`DRIVER_OBJECT`/`KLDR`/`DRIVER_EXTENSION`; o efeito vem do estado/rota, não de
-um campo lido no gate.
+`OBSERVAÇÃO` — o mesmo commit `b02dfef` reconstruído em outro diretório troca
+`Z→N5` por `0x170B710` e continua chegando em `0xCC63E5`; o gate deriva o alvo
+de um hash sobre endereços determinados pelo linker.  Ver §13.5.  O destino N5
+é evidência; o *trajeto* Z/N5 não é invariante.
 
 ---
 
@@ -351,10 +361,12 @@ um campo lido no gate.
 
 ## 7. Bloqueios
 
-1. **Terminal observado mudou com o FS.**  Com o FS NT, o run de 1,5M termina
-   em `driver_status=0xC000007A` (STATUS_PROCEDURE_NOT_FOUND), `crashed=0`,
-   1.499.697 passos, N5 → `0xCC63E5`.  É um resultado observado; a causa
-   (provável resolução de import/procedimento) ainda não foi isolada.
+1. **Terminal `0xC000007A`.**  Com o FS NT, o run de 1,5M termina em
+   `driver_status=0xC000007A` (STATUS_PROCEDURE_NOT_FOUND), `crashed=0`,
+   1.499.697 passos, destino N5 → `0xCC63E5`.  A origem está caracterizada em
+   §13.3: o valor é produzido pelo próprio driver (walker de exports em
+   `0x14007CC9E`), **depois** da janela de 1,5M (o run completo tem 13,6M
+   passos).  Qual símbolo ele procura e não encontra continua aberto.
 2. **Snapshot KE por fase com memória.**  O dump `[KCHUNK_STEP]` só tem
    registradores; `ke_phase_snapshot.py` declara `registers_only` e
    `complete=false`.
@@ -364,6 +376,8 @@ um campo lido no gate.
    implementados de propósito.
 5. **Blind spots de ignore-pair.**  Capture parcial não pode ser lido como
    `NOT_ACCESSED`.
+6. **Forwarders PE.**  São detectados e classificados, mas não seguidos para o
+   módulo de destino (§13.2).
 
 ---
 
@@ -432,13 +446,14 @@ LWK_ENV_SNAPSHOT=/tmp/opencode/fs-final-env.json \
 ./build-opt/test_target_driver_entry_experimental
 ```
 
-Variantes de FS (A/B):
+Variantes de FS (A/B) — o trajeto do palco Z/N5 muda com o layout do build
+(§13.5), então trate as duas linhas como observações, não como contrato:
 
 ```text
-LWK_FILE_PATH_LEGACY=1              # rota Z -> N5 -> 0xCC63E5 (KE)
-(nada)                             # caminho real -> 0x170B710 -> 0xCC63E5
-LWK_FILE_IMAGE_BACKING=1           # backing das imagens carregadas
-LWK_FILE_BOOTSTATUS_PRESEED=1      # assinatura 'pvpv'
+LWK_FILE_PATH_LEGACY=1              # histórico; também chega em 0xCC63E5
+(nada)                              # caminho real
+LWK_FILE_IMAGE_BACKING=1            # backing das imagens carregadas
+LWK_FILE_BOOTSTATUS_PRESEED=1       # assinatura 'pvpv'
 ```
 
 Fases do KE:
@@ -465,15 +480,16 @@ ctest --test-dir build-opt --output-on-failure \
 - CTest: `address_space_registry`, `guest_translation_contract`,
   `runtime_snapshot`, `guest_memory_operand`, `guest_copy`, `list_entry`,
   `loader_objects`, `file_image`, `file_names`, `fs_core`, `file_api`,
-  `crt_strings`, `privileged_register` — todos passam (31 no total).
+  `crt_strings`, `privileged_register`, `pe_import_contract`, `ntstatus` —
+  todos passam (33 no total).
 - `test_windows_driver_entry_contract`: PASS.
-- Python: 25 testes do auditor + `pdb_identity` + `pdb_types` (4) +
-  `ke_phase_snapshot` (3).
+- Python: 542 testes (`PYTHONPATH=lwk-tools`), 2 skip.
 - 1,5M canônico (`both`, caminho real): `crashed=0`, 1.499.697 passos,
-  N2 `0x30046F`, Z `0xD59863`, N5 → `0xCC63E5`, snapshot 0 mismatches,
-  terminal `0xC000007A`.
+  N2 `0x30046F`, destino N5 `0xCC63E5`, snapshot 0 mismatches, terminal
+  `0xC000007A`; trajeto do palco depende do build (§13.5).
 - Commits: `30020ec`, `28e6cf4`, `cf3daa8`, `9ade95c`, `e12dba7` (SSE,
-  cópia, list, thread graph, snapshot) e `b02dfef` (FS NT, string span, CR).
+  cópia, list, thread graph, snapshot) e `b02dfef` (FS NT, string span, CR),
+  mais o commit desta auditoria (§13).
 
 ---
 
@@ -482,9 +498,10 @@ ctest --test-dir build-opt --output-on-failure \
 - **Não forçar** `STATUS_SUCCESS`/`0xD4494E49`; o terminal é observado.
 - **Não** tratar o crash do `FullDllName` como estado do guest: era cobertura do
   emulador (SSE).
-- **Não** usar `LWK_FILE_PATH_LEGACY=1` como desculpa: com o FS NT o default
-  (`0`, caminho real) reproduz a rota do KE; o modo antigo é só regressão
-  histórica.
+- **Não** usar `LWK_FILE_PATH_LEGACY=1` como desculpa: o caminho real já chega
+  em `0xCC63E5`; o modo antigo é só regressão histórica.
+- **Não** tratar `Z→N5` como invariante: o mesmo commit reconstruído troca esse
+  trajeto (`§13.5`).  Compare destino e chamadas, não o caminho do gate.
 - **Não** tratar os offsets públicos como verdade do binário alvo; use o PDB
   com identidade.
 - **Não** comparar timestamps voláteis byte a byte; `KSYSTEM_TIME` volátil é
@@ -569,14 +586,12 @@ snapshot: 74 campos, 0 mismatches
 
 O driver agora cria `...\Logs\` (diretório), escreve o log
 (40/190/172/86 bytes) e cria/escreve `\??\C:\Windows\vgkbootstatus.dat`.
-**A rota Z→N5 é a mesma do KE com `LWK_FILE_PATH_LEGACY=0`.**  O desvio
-`0x170B710` que apareceu antes era artefato do modelo antigo (diretório
-inválido e EOF inexistente), não do caminho real.  `LEGACY=1` ficou só como
-regressão histórica.
-
-O terminal mudou de `0xC0000365` para **`0xC000007A`
-(STATUS_PROCEDURE_NOT_FOUND)** — registrado como observação; a causa provável é
-resolução de import/procedimento e ainda não foi isolada.
+**O destino N5 `0xCC63E5` é alcançado com `LWK_FILE_PATH_LEGACY=0`; o trajeto
+(`0xD5A7F0` ou `0x170B710`) depende do layout do build do harness, não do
+FS** — o mesmo commit reconstruído em outro diretório troca de trajeto (§13.5).
+O `LEGACY=1` ficou só como regressão histórica.  O terminal é
+**`0xC000007A` (STATUS_PROCEDURE_NOT_FOUND)**; a origem observada está em
+§13.3.
 
 ### 12.7 Testes
 
@@ -604,3 +619,137 @@ case folding Unicode além de ASCII e `ZwQueryDirectoryObject` completo.
 - Documentos: `docs/lwk_fs_inventory.md` (novo),
   `docs/lwk_copy_and_loader_contracts.md` §4, `docs/lwk_missing_inventory.md`
   §2, e este `proxy.md`.
+
+---
+
+## 13. Auditoria independente do resolver PE e das APIs NT (2026-11-18)
+
+Rodada de validação genérica (imagens PE sintéticas + testes de contrato), sem
+tocar no alvo e sem perseguir um status.
+
+### 13.1 Bugs reais encontrados e corrigidos
+
+| # | arquivo | defeito | evidência |
+|---|---|---|---|
+| 1 | `src/pe/import_audit.c` | `[IAT-DATA]` lia `*(void**)reg->Address` de um export de dados de 1 byte (`KeNumberProcessors`) | ASan: `global-buffer-overflow` em `import_audit.c:485`, READ de 8 bytes num objeto de 1 byte |
+| 2 | `src/pe/pe_reloc.c` | load/store de 8 bytes em destino 4-alinhado | UBSan: `load of misaligned address ... requires 8 byte alignment` em `pe_reloc.c:173` |
+| 3 | `src/pe/pe_exports.c` | ordinal livre (`RVA 0`) era reportado como export válido em `base+0`; nome lido sem limite; forwarder sem alvo | `test_pe_import_contract` |
+| 4 | `src/pe/import_audit.c` | import por ordinal era **silenciosamente ignorado** (o IAT ficava com o valor `IMAGE_ORDINAL64` bruto) | `test_pe_import_contract` (ordinal 42) |
+| 5 | `src/pe/import_registry.c` | "módulo desconhecido" e "símbolo ausente em módulo conhecido" eram a mesma resposta | `import_registry_has_module()` + `MissingModules` |
+| 6 | `include/nt/ntdef.h` | `STATUS_PROCEDURE_NOT_FOUND` valia `0xC000007F` (que é `STATUS_DISK_FULL`) | `test_ntstatus`; com o valor antigo o build falha por `case` duplicado no decoder |
+| 7 | `src/nt/ntstatus_decode.c` | status de arquivo e `STATUS_PROCEDURE_NOT_FOUND` apareciam como `STATUS_UNKNOWN` | idem; o run agora imprime `(STATUS_PROCEDURE_NOT_FOUND)` |
+| 8 | `src/nt/fs_core.c` / `file_stubs.c` | read de 0 bytes com buffer nulo; read de diretório; truncar sem escrita; IOSB publicado duas vezes | `test_fs_core`, `test_file_api` |
+
+### 13.2 Resolução de exports/imports: o que existe de fato
+
+- **`MmGetSystemRoutineAddress` não existe no runtime** (nenhuma implementação,
+  nenhum registro no `import_registry`) e **não está entre os 85 imports do
+  alvo** (`ntoskrnl.exe` 75, `cng.sys` 9, `HAL.dll` 1, 0 ordinais).  Logo não
+  pode ser a origem do status terminal.
+- O alvo faz resolução dinâmica **ele mesmo**: importa `RtlPcToFileHeader`,
+  chama uma vez com `pc=0xFFFFF80010D23888` e recebe
+  `module_base=0xFFFFF80010000000` do registro de módulos guest, e depois
+  percorre a tabela de exports em memória guest (ver 13.3).
+- `pe_exports` agora devolve um resultado classificado
+  (`PE_EXPORT_FOUND` / `NOT_FOUND` / `IS_FORWARDER` / `INVALID_IMAGE`) e a
+  string do forwarder (`NTDLL.RtlFoo`).  `lwk_guest_module_lookup_export`
+  separa `0` achado, `1` forwarder, `-1` export ausente, `-2` módulo ausente,
+  `-3` imagem inválida.
+- **Forwarders não são seguidos** por nenhuma camada; a proteção é declarada: o
+  chamador recebe `kind=PE_EXPORT_FORWARDER` com `guest_va=0` e
+  `lwk_import_resolve_address` **não** trata isso como resolvido (usa o stub).
+  Sem recursão, não há ciclo a proteger.  Limitação registrada.
+- Imports por ordinal: o registry é indexado por nome, então ordinal não é
+  resolvível por ele; agora é contado (`OrdinalImports`), listado como `#N` e o
+  slot recebe `runtime_unresolved_import_trap` em vez do valor bruto.
+- `IMPORT_STUB_FAILURE`/`IMPORT_UNRESOLVED`/`IMPORT_BLOCKER` e um stub
+  realmente implementado continuam categorias distintas
+  (`import_resolution_kind_to_string`), com teste explícito.
+
+### 13.3 Origem do `0xC000007A` (FATO estático + OBSERVAÇÃO)
+
+1. `FATO` — existe **exatamente um** `mov eax,0xC000007A` no `.text` do alvo:
+   `VA 0x14007CC9E` (RVA `0x7CC9E`).  O código em volta é um **walker de
+   tabela de exports**: lê `NumberOfNames`/`AddressOfFunctions`/
+   `AddressOfNames` do diretório (`+0x18/+0x1C/+0x20`), percorre os nomes,
+   calcula o comprimento e chama o comparador em `0x14007B964`; o bloco de
+   falha `0x14007CC9D` é alcançado quando o ponteiro do diretório é nulo ou o
+   laço de nomes termina sem match.
+2. `FATO` — o LWK **não podia** produzir esse valor: o único ponto que
+   retornava `STATUS_PROCEDURE_NOT_FOUND` era `kernel_callbacks.c` e valia
+   `0xC000007F` (valor errado; 13.1 #6).  Nenhum stub retorna `0xC000007A`.
+3. `OBSERVAÇÃO` — o terminal é produzido **depois** da janela de 1,5M:
+   `LWK_TRACE_COUNT_ONLY=1` (com os mesmos ignore-pairs) reporta
+   `steps_captured=13.617.952`, `driver_status=0xC000007A`, `crashed=0`.
+   Nenhum registro de 1,5M contém `rax` com low32 `0xC000007A` (varredura com
+   comparação de 32 bits), então a captura de 1,5M **não pode** conter a
+   instrução que o produziu.  Afirmar "onde nasceu" exige captura de ≈13,6M
+   passos ou instrumentação pontual.
+4. `HIPÓTESE BEM FUNDAMENTADA` — o valor vem do próprio driver, no caminho de
+   resolução dinâmica que falhou (mesmo padrão do exemplo
+   `KernelRuntimeImport`).  Não há evidência de falha do loader nem da tabela
+   de imports do LWK: os 85 imports estão resolvidos e o único status do loader
+   para símbolo ausente é o trap de import.
+
+### 13.4 Referências externas (levantadas pelo usuário)
+
+- `KernelRuntimeImport` retorna `STATUS_PROCEDURE_NOT_FOUND` de `DriverEntry`
+  quando a rotina resolvida dinamicamente é nula — um driver pode produzir esse
+  status sem que o loader tenha falhado.
+- ReactOS `ldrutils.c` retorna o mesmo status quando a imagem não oferece a
+  tabela/rotina pedida.
+- `MmGetSystemRoutineAddress` retorna **NULL** (não o status) quando não
+  encontra; se o status aparece depois dela, alguém converteu o NULL.
+- Vanguard issue #87 (`vgk.sys` / `ERROR_PROC_NOT_FOUND`): um `vgk.sys` real
+  falhou por depender de `HalpDmaGetIommuInterface`, rotina privada do HAL não
+  exportada naquela build.  Evidência de que a dependência existe em algumas
+  versões; **não** prova que seja o mesmo símbolo aqui (o binário é outro).
+
+### 13.5 Rota no palco Z/N5 — depende do layout do build
+
+A rodada anterior afirmou "Z→N5 é a mesma rota do KE com o caminho real".
+Isso vale para o build canônico, mas **não é invariante**.  Quatro execuções,
+todas com `both`, caminho real, os mesmos ignore-pairs e 1,5M de teto:
+
+| build | fonte | diretório | 1.215.177 | N5 |
+|---|---|---|---|---|
+| A `fs-final` | `b02dfef` | árvore principal | `0xD59863` (Z) → `0xD5A7F0` | `0xCC63E5` @ 1.218.990 |
+| B `audit` | `b02dfef` + FS/PE da auditoria | árvore principal | `0x170B710` | `0xCC63E5` @ 1.218.497 |
+| C `base` | **`b02dfef` limpo** | worktree `/tmp/opencode/wt-base` | `0x170B710` | `0xCC63E5` |
+| D `audit2` (final) | `b02dfef` + auditoria + correções | árvore principal | `0xD59863` (Z) → `0xD5A7F0` | `0xCC63E5` @ 1.218.990 |
+
+O par decisivo é **A vs C**: mesmo commit, mesma flag, mesma entrada; muda
+apenas o diretório de build.  O destino final é o mesmo nos quatro.
+
+`FATO` — o gate deriva o alvo de um salto de um hash em `.riot1`
+(`0x1FCE2A5`, com `rdx` diferente entre builds), e o hash cobre endereços
+determinados pelo linker: o offset de `IoCreateFileEx`, por exemplo, é
+`0x31920` no build A e `0x31450` no build C.  Duas execuções do **mesmo**
+binário (ASLR diferente) dão a mesma rota, então o discriminante é o layout do
+build, não o ASLR, o tempo ou o FS (as 22 linhas de `[FS_CONTRACT]` e as 35
+chamadas de stub são idênticas em A e B).
+
+Consequências registradas:
+
+- "Z→N5 igual ao KE" não pode ser critério de aceitação nem prova de que o FS
+  está correto; o que se mantém é: **destino `0xCC63E5` alcançado**, N2
+  `0x30046F`, `crashed=0`, `HOST_LEAK_AUDIT leaks=0`, snapshot 0 mismatches.
+- A afirmação anterior de "N5 resolvido" fica restrita ao build canônico.
+- Nada foi reintroduzido para forçar a rota (`LWK_FILE_PATH_LEGACY` continua
+  apenas como regressão histórica).
+
+### 13.6 Testes
+
+Novos: `test_pe_import_contract` (export nome/ordinal/buraco/forwarder/imagem
+inválida; módulo ausente vs export ausente; import ordinal com trap),
+`test_ntstatus` (valor e decodificação), além dos casos novos em
+`test_fs_core`/`test_file_api` (share nos dois sentidos, truncar sem escrita,
+read de 0 bytes, read de diretório, cursor síncrono, buffer parcialmente
+mapeado).
+
+Suíte: 33 CTest + 542 testes Python (`PYTHONPATH=lwk-tools`).  Sob
+`-fsanitize=address,undefined` os testes de FS/PE/CRT/string/reloc passam
+limpos; os cinco testes nativos de unwind (`amd64_unwind`, `deep_probe_engine`,
+`guest_resources`, `native_guest_stack`, `native_nested`) não são compatíveis
+com ASan porque leem a pilha real do processo como pilha guest (falha
+pré-existente; arquivos não tocados nesta rodada).

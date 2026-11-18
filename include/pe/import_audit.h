@@ -35,6 +35,16 @@ typedef struct _PE_IMPORT_AUDIT_REPORT {
     int Unresolved;
     int Blockers;
 
+    /* Ordinal-imported symbols: the host stub registry is name-keyed, so an
+     * ordinal import can never be looked up there.  It is counted and trapped
+     * instead of being skipped silently (which used to leave the raw ordinal
+     * value in the IAT). */
+    int OrdinalImports;
+    /* Distinct DLL names that have no registry entry at all.  A symbol missing
+     * from a known DLL and a DLL the model does not know are different
+     * failures and are counted separately. */
+    int MissingModules;
+
     int SafeToCallDriverEntry;
 
     IMPORT_AUDIT_ITEM UnresolvedItems[IMPORT_AUDIT_MAX_UNRESOLVED];

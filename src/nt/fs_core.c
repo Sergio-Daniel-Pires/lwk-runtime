@@ -442,6 +442,14 @@ NTSTATUS lwk_fs_open(const LWK_FS_OPEN_REQUEST* request,
             return STATUS_FILE_IS_A_DIRECTORY;
         if (wants_directory && !node->is_directory)
             return STATUS_NOT_A_DIRECTORY;
+        if (truncate &&
+            !(desired & (LWK_FILE_WRITE_DATA | LWK_FILE_APPEND_DATA))) {
+            /* Overwrite and supersede discard the data, so NT requires write
+             * access for them; this is not a read-only operation. */
+            lwk_fs_trace(LWK_FS_TRACE_ACCESS, "open",
+                         "detail=truncate_without_write_access");
+            return STATUS_ACCESS_DENIED;
+        }
         if (truncate && (node->is_directory || node->read_only))
             return node->read_only ? STATUS_ACCESS_DENIED
                                    : STATUS_INVALID_DEVICE_REQUEST;
@@ -561,13 +569,16 @@ NTSTATUS lwk_fs_directory_path(uint64_t directory_handle,
 NTSTATUS lwk_fs_read(LWK_FILE_OPEN* open, uint64_t offset, void* destination,
                      size_t requested, size_t* actual) {
     if (actual) *actual = 0;
-    if (!open || !open->node || !open->node->ops || !destination)
-        return STATUS_INVALID_PARAMETER;
+    if (!open || !open->node) return STATUS_INVALID_PARAMETER;
     if (open->cleanup_complete) return STATUS_INVALID_HANDLE;
     if (open->node->is_directory) return STATUS_INVALID_DEVICE_REQUEST;
     if (!(open->granted_access & LWK_FILE_READ_DATA))
         return STATUS_ACCESS_DENIED;
+    /* A zero-length read is legal with no buffer at all: check it before the
+     * destination, otherwise the API path (which passes NULL for Length 0)
+     * wrongly reports STATUS_INVALID_PARAMETER. */
     if (requested == 0) return STATUS_SUCCESS;
+    if (!open->node->ops || !destination) return STATUS_INVALID_PARAMETER;
     uint64_t size = lwk_fs_node_size(open->node);
     if (offset >= size) return STATUS_END_OF_FILE;
     uint64_t available = size - offset;

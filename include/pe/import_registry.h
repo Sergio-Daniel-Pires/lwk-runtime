@@ -40,6 +40,10 @@ const IMPORT_REGISTRY_ENTRY* import_registry_lookup(
     const char* symbol_name
 );
 
+/* 1 when the model knows the DLL at all (any symbol), 0 otherwise.  Used to
+ * separate "unknown module" from "known module, missing symbol". */
+int import_registry_has_module(const char* dll_name);
+
 const char* import_resolution_kind_to_string(IMPORT_RESOLUTION_KIND kind);
 
 #endif

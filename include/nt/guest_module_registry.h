@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#include "pe/pe_loader.h"
+
 struct _PE_IMAGE;
 
 #define LWK_MODULE_NAME_MAX 64
@@ -25,6 +27,17 @@ int lwk_guest_module_register_image(const char* name,
                                     const struct _PE_IMAGE* image);
 int lwk_guest_module_find_export(const char* module_name, const char* symbol,
                                  uint64_t* guest_va);
+
+/* Distinguishes the outcomes a loader must not conflate:
+ *   0  module exists and the export was found (out->status == FOUND)
+ *   1  module exists, export is a forwarder (out->forwarder holds the target)
+ *  -1  module exists, no such export (or a free ordinal slot)
+ *  -2  no module with that name is registered
+ *  -3  module registered without an image, or a malformed export directory
+ */
+int lwk_guest_module_lookup_export(const char* module_name, const char* symbol,
+                                   uint16_t ordinal, int by_ordinal,
+                                   PE_EXPORT_RESULT* out);
 int lwk_guest_module_bind_export(const char* module_name, const char* symbol,
                                   void* host_target);
 void* lwk_guest_module_resolve_binding(uint64_t guest_va);

@@ -506,17 +506,19 @@ NTSTATUS ZwQueryInformationFile(
 
     guest_ptr_result_t buffer = runtime_guest_to_host(
         (uint64_t)(uintptr_t)FileInformation, Length, GUEST_ACCESS_WRITE);
+    size_t written = 0;
     if (!buffer.host_ptr || buffer.status != LWK_TRANSLATE_OK) {
         status = STATUS_INVALID_USER_BUFFER;
     } else {
-        size_t written = 0;
         status = lwk_fs_query(open, FileInformationClass, buffer.host_ptr,
                               Length, &written);
-        fs_publish_io_status(IoStatusBlock, status, written);
+        if (!NT_SUCCESS(status)) written = 0;
         fs_trace_result("ZwQueryInformationFile", open->handle, 0, Length,
                         written, status, "");
     }
-    if (!NT_SUCCESS(status)) fs_publish_io_status(IoStatusBlock, status, 0);
+    /* One publication per call: Status and Information always describe the
+     * same outcome. */
+    fs_publish_io_status(IoStatusBlock, status, written);
     lwk_fs_release(open);
     TRACE_STUB_EXIT(STUB_ZWQUERYINFO, status);
     return status;

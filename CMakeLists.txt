@@ -267,6 +267,14 @@ add_executable(test_privileged_register tests/test_privileged_register.c)
 target_link_libraries(test_privileged_register runtime m)
 add_test(NAME privileged_register COMMAND test_privileged_register)
 
+add_executable(test_pe_import_contract tests/test_pe_import_contract.c)
+target_link_libraries(test_pe_import_contract runtime m)
+add_test(NAME pe_import_contract COMMAND test_pe_import_contract)
+
+add_executable(test_ntstatus tests/test_ntstatus.c)
+target_link_libraries(test_ntstatus runtime m)
+add_test(NAME ntstatus COMMAND test_ntstatus)
+
 add_executable(test_ntcrt_stubs tests/test_ntcrt_stubs.c)
 target_link_libraries(test_ntcrt_stubs runtime m)
 

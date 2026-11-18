@@ -114,7 +114,8 @@ O default lê exatamente `UNICODE_STRING.Length` e resolve o caminho pelo
 namespace NT declarado (`\SystemRoot`, `\??\C:`, `\DosDevices\C:`), sem
 substituição textual arbitrária.
 
-Resultado com o núcleo NT completo (1,5M, default):
+Resultado com o núcleo NT completo (1,5M, default), no build em que o palco
+tomou a rota Z:
 
 ```text
 N2 0x165933C -> 0x30046F           (679.439)
@@ -123,10 +124,13 @@ N5 0xD5A7F0 -> 0xCC63E5            (1.218.989 / 1.218.990)
 crashed=0  steps=1.499.697  driver_status=0xC000007A
 ```
 
-A rota Z→N5 é a mesma do KE.  O desvio `0x170B710` que apareceu no FS
-anterior era artefato do modelo antigo (diretório/caminho inválidos e
-`END_OF_FILE` inexistente), não do caminho real.  `LEGACY=1` continua
-disponível, mas não é usado no run canônico.
+O destino N5 (`0xCC63E5`) é o mesmo do KE.  O **trajeto** do palco
+(`0xD5A7F0` ou `0x170B710`) **não** é invariante: o mesmo commit `b02dfef`
+reconstruído em outro diretório toma `0x170B710` e chega no mesmo destino; o
+gate deriva o alvo de um hash sobre endereços determinados pelo linker
+(`proxy.md` §13.5).  Portanto não use `Z→N5` como critério de aceitação.
+
+`LEGACY=1` continua disponível, mas não é usado no run canônico.
 
 ### 4.2 Formatação de strings e registradores privilegiados
 

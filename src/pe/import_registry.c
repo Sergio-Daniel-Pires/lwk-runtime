@@ -505,6 +505,20 @@ const IMPORT_REGISTRY_ENTRY* import_registry_lookup(
     return NULL;
 }
 
+int import_registry_has_module(const char* dll_name) {
+    if (!dll_name) return 0;
+    if (!g_initialized) {
+        for (IMPORT_REGISTRY_ENTRY* e = g_imports; e->DllName != NULL; e++) {
+            init_registry_entry(e);
+        }
+        g_initialized = 1;
+    }
+    for (IMPORT_REGISTRY_ENTRY* e = g_imports; e->DllName != NULL; e++) {
+        if (strcmp(e->DllName, dll_name) == 0) return 1;
+    }
+    return 0;
+}
+
 const char* import_resolution_kind_to_string(IMPORT_RESOLUTION_KIND kind) {
     switch (kind) {
         case IMPORT_RESOLVED_REAL:       return "resolved_real";

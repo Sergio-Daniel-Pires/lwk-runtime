@@ -23,8 +23,22 @@ SSE, então recusava a carga e o processo morria em `0x9F6D2`.  A correção é 
 decodificador `guest_memory_operand` (`[SSE_MEMORY_EMULATIONS] count=826`).
 
 Com o nome completo, o branch `0x186E691` muda legitimamente: `base_only` ia
-para `0xD59863` em 683.936; `both` vai para a rota de 1.215.177 e N5 =
-`0xCC63E5` (igual ao KE).
+para `0xD59863` em 683.936; `both` segue para o palco de 1.215.177 e alcança
+`0xCC63E5`.  O trajeto dentro desse palco (`0xD5A7F0` vs `0x170B710`) depende
+do layout do build do harness, não da LDR nem do FS (`proxy.md` §13.5).
+
+## 1.2 Resolver PE, exports e imports
+
+| item | status | evidência |
+|---|---|---|
+| Export por nome / ordinal | OK | `pe_lookup_export`; `test_pe_import_contract`. |
+| Ordinal livre (`RVA 0`) não é export | OK | antes devolvia `base+0`; teste cobre o buraco. |
+| Forwarder reconhecido e não executado | OK (limitado) | `PE_EXPORT_IS_FORWARDER` + string; nenhuma camada segue o forwarder. |
+| Nome truncado / tabela malformada | OK | leitura limitada à imagem; `INVALID_IMAGE`/`NOT_FOUND` distintos. |
+| Módulo ausente vs export ausente | OK | `lwk_guest_module_lookup_export` (`-2` vs `-1`) e `import_registry_has_module`. |
+| Import por ordinal | OK (trap) | contado, listado como `#N`, IAT recebe `runtime_unresolved_import_trap`. |
+| `MmGetSystemRoutineAddress` | **AUSENTE** (não usada) | não implementada e não importada pelo alvo; a resolução dinâmica do alvo é feita por ele mesmo via `RtlPcToFileHeader` + walk de exports. |
+| Categorias do registry distintas | OK | `resolved_real`/`stub_*`/`unresolved`/`blocker` com teste. |
 
 ## 2. Driver, I/O, FS e PnP
 

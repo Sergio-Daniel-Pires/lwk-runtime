@@ -29,6 +29,34 @@ typedef enum {
     PE_EXPORT_FORWARDER,
 } PE_EXPORT_KIND;
 
+/* Outcome of an export lookup.  The three failure modes are distinct on
+ * purpose: a missing image/export directory, a missing name/ordinal (including
+ * a free ordinal slot) and a forwarder are different Windows behaviours and
+ * must not collapse into a single NULL. */
+typedef enum {
+    PE_EXPORT_FOUND = 0,
+    PE_EXPORT_NOT_FOUND,
+    PE_EXPORT_IS_FORWARDER,
+    PE_EXPORT_INVALID_IMAGE,
+} PE_EXPORT_STATUS;
+
+#define PE_FORWARDER_MAX 256
+
+typedef struct {
+    PE_EXPORT_STATUS status;
+    PE_EXPORT_KIND kind;     /* NAMED / ORDINAL when found, FORWARDER otherwise */
+    uint64_t guest_va;       /* only meaningful when status == PE_EXPORT_FOUND */
+    char forwarder[PE_FORWARDER_MAX];  /* "NTDLL.RtlFoo" when forwarded */
+} PE_EXPORT_RESULT;
+
+const char* pe_export_status_name(PE_EXPORT_STATUS status);
+
+/* Single entry point used by the registry and the tests.  by_ordinal selects
+ * `ordinal`; otherwise `name` is looked up.  Writes a fully classified result. */
+int pe_lookup_export(const PE_IMAGE* image, const char* name,
+                     uint16_t ordinal, int by_ordinal,
+                     PE_EXPORT_RESULT* out);
+
 /**
  * @brief Carrega o arquivo PE (.sys) e mapeia seções em memória virtual.
  *        NÃO aplica realocações nem resolve imports.

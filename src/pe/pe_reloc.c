@@ -169,8 +169,14 @@ int pe_apply_relocations(PE_IMAGE* image) {
             const uint16_t offset = entries[i] & 0xFFF;
             if (type != IMAGE_REL_BASED_DIR64)
                 continue;
-            uint64_t* addr = (uint64_t*)(base + block->VirtualAddress + offset);
-            *addr += delta;
+            /* The relocation target is only 4-byte aligned in the mapped
+             * image.  A plain uint64_t* access is UB (and UBSan flags it), so
+             * move the value through memcpy. */
+            uint8_t* target = base + block->VirtualAddress + offset;
+            uint64_t value = 0;
+            memcpy(&value, target, sizeof(value));
+            value += delta;
+            memcpy(target, &value, sizeof(value));
             applied++;
         }
         cursor += block->SizeOfBlock;

@@ -74,6 +74,31 @@ int lwk_guest_module_find_export(const char* module_name, const char* symbol,
     return -1;
 }
 
+int lwk_guest_module_lookup_export(const char* module_name, const char* symbol,
+                                   uint16_t ordinal, int by_ordinal,
+                                   PE_EXPORT_RESULT* out) {
+    if (!module_name || !out) return -2;
+    memset(out, 0, sizeof(*out));
+    for (size_t i = 0; i < g_module_count; ++i) {
+        if (strcmp(g_modules[i].public_data.name, module_name) != 0) continue;
+        const PE_IMAGE* image = g_modules[i].public_data.image;
+        if (!image) {
+            out->status = PE_EXPORT_INVALID_IMAGE;
+            return -3;
+        }
+        if (pe_lookup_export(image, symbol, ordinal, by_ordinal, out) != 0 ||
+            out->status == PE_EXPORT_INVALID_IMAGE)
+            return -3;
+        switch (out->status) {
+            case PE_EXPORT_FOUND: return 0;
+            case PE_EXPORT_IS_FORWARDER: return 1;
+            default: return -1;
+        }
+    }
+    out->status = PE_EXPORT_NOT_FOUND;
+    return -2;
+}
+
 size_t lwk_guest_module_count(void) {
     return g_module_count;
 }

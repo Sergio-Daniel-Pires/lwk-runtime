@@ -109,6 +109,11 @@ int main(void) {
                     &result);
     CHECK(status == STATUS_OBJECT_NAME_COLLISION,
           "FILE_CREATE on an existing file fails");
+
+    /* Truncating needs write access: a read-only open must not discard data. */
+    CHECK(open_file("\\??\\C:\\d.dat", LWK_GENERIC_READ, 0,
+                    LWK_DISP_OVERWRITE_IF, 0, &result) == STATUS_ACCESS_DENIED,
+          "FILE_OVERWRITE_IF with read access is denied");
     CHECK(open_file("\\??\\C:\\missing.dat", LWK_GENERIC_READ, 0,
                     LWK_DISP_OVERWRITE, 0, &result) ==
           STATUS_OBJECT_NAME_NOT_FOUND, "FILE_OVERWRITE on missing fails");
@@ -179,6 +184,20 @@ int main(void) {
     lwk_fs_close(exclusive.open);
     lwk_fs_release(exclusive.open);
 
+    /* Share is checked in both directions: the access already granted to the
+     * first open must be allowed by the new open's share mask. */
+    reset_fs();
+    CHECK(open_file("\\??\\C:\\share2.dat", LWK_GENERIC_READ,
+                    LWK_FILE_SHARE_WRITE, LWK_DISP_OPEN_IF, 0, &exclusive) ==
+          STATUS_SUCCESS, "first open grants READ, shares only WRITE");
+    CHECK(open_file("\\??\\C:\\share2.dat",
+                    LWK_GENERIC_READ | LWK_GENERIC_WRITE,
+                    LWK_FILE_SHARE_WRITE, LWK_DISP_OPEN, 0, &result) ==
+          STATUS_SHARING_VIOLATION,
+          "new share lacks READ for the access already granted");
+    lwk_fs_close(exclusive.open);
+    lwk_fs_release(exclusive.open);
+
     /* Access checks. */
     reset_fs();
     CHECK(open_file("\\??\\C:\\a.dat", LWK_GENERIC_READ, 0, LWK_DISP_OPEN_IF, 0,
@@ -205,6 +224,12 @@ int main(void) {
     read_expect(result.open, 20, 4, NULL, STATUS_END_OF_FILE,
                 "read beyond EOF");
     read_expect(result.open, 10, 0, NULL, STATUS_SUCCESS, "zero-length read");
+    {
+        size_t zero_actual = 99;
+        CHECK(lwk_fs_read(result.open, 0, NULL, 0, &zero_actual) ==
+              STATUS_SUCCESS && zero_actual == 0,
+              "zero-length read accepts a NULL buffer");
+    }
     write_bytes(result.open, 12, "XY");
     {
         uint8_t hole = 0;
@@ -291,6 +316,13 @@ int main(void) {
     CHECK(open_file("\\??\\C:\\dir", LWK_GENERIC_READ, 0, LWK_DISP_OPEN, 0,
                     &result) == STATUS_SUCCESS,
           "directory opens without FILE_DIRECTORY_FILE");
+    {
+        uint8_t byte = 0;
+        size_t dir_read = 0;
+        CHECK(lwk_fs_read(result.open, 0, &byte, 1, &dir_read) ==
+              STATUS_INVALID_DEVICE_REQUEST,
+              "reading a directory is INVALID_DEVICE_REQUEST");
+    }
     lwk_fs_close(result.open);
     lwk_fs_release(result.open);
     CHECK(open_file("\\??\\C:\\dir", LWK_GENERIC_READ, 0, LWK_DISP_OPEN,

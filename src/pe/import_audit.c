@@ -24,6 +24,8 @@ void import_audit_print(const PE_IMPORT_AUDIT_REPORT* report) {
     LOG_INFO("  safety_traps:      %d", report->SafetyTraps);
     LOG_INFO("  blockers:          %d", report->Blockers);
     LOG_INFO("  unresolved:        %d", report->Unresolved);
+    LOG_INFO("  ordinal_imports:   %d", report->OrdinalImports);
+    LOG_INFO("  missing_modules:   %d", report->MissingModules);
     LOG_INFO("  safe_to_call_driverentry: %s",
              report->SafeToCallDriverEntry ? "true" : "false");
 
@@ -405,10 +407,46 @@ int pe_resolve_imports_ex(
         }
 
         int thunk_idx = 0;
-        while (*thunk) {
+        int module_known = import_registry_has_module(dll_name);
+        if (!module_known && report) report->MissingModules++;
+        while ((uintptr_t)thunk < (uintptr_t)base + image_sz && *thunk) {
             uint64_t entry = *thunk;
 
-            if (!(entry & (1ULL << 63))) {
+            /* The IAT walk must not leave the image: the old loop only
+             * validated the first slot. */
+            if ((uintptr_t)iat < (uintptr_t)base ||
+                (uintptr_t)iat + sizeof(uint64_t) > (uintptr_t)base + image_sz) {
+                LOG_ERROR("[IMPORT-INVALID] desc[%d] thunk[%d] IAT slot out of bounds",
+                          desc_idx, thunk_idx);
+                break;
+            }
+
+            if (entry & (1ULL << 63)) {
+                /* Import by ordinal.  The stub registry is keyed by symbol
+                 * name, so this cannot be looked up; count it, report it and
+                 * put the trap in the slot instead of leaving the raw
+                 * IMAGE_ORDINAL64 value (which the CPU would jump to). */
+                uint16_t ordinal = (uint16_t)(entry & 0xFFFF);
+                char symbol[32];
+                snprintf(symbol, sizeof(symbol), "#%u", (unsigned)ordinal);
+                if (report) {
+                    report->TotalImports++;
+                    report->OrdinalImports++;
+                    report->Unresolved++;
+                    add_audit_item(report, dll_name, symbol, IMPORT_UNRESOLVED, 0);
+                }
+                LOG_WARN("[IMPORT-ORDINAL] %s!%s: ordinal imports are not "
+                         "name-resolvable; trapping the IAT slot",
+                         dll_name, symbol);
+                *iat = (uint64_t)&runtime_unresolved_import_trap;
+                has_unsafe = 1;
+                thunk++;
+                iat++;
+                ++thunk_idx;
+                continue;
+            }
+
+            {
                 IMAGE_IMPORT_BY_NAME* import =
                     (IMAGE_IMPORT_BY_NAME*)(base + entry);
 
@@ -444,10 +482,13 @@ int pe_resolve_imports_ex(
                         (uintptr_t)*iat,
                         (uintptr_t)reg->Address, 0);
                     if (reg->SymbolKind == IMPORT_SYMBOL_DATA) {
-                        LOG_INFO("[IAT-DATA] %s!%s: IAT slot=%p value=%p (data ptr val=%p)",
+                        /* Data exports have no recorded width: KeNumberProcessors
+                         * is a single byte, so dereferencing it as void* read
+                         * past the object (ASan global-buffer-overflow).  Report
+                         * the identity only, never the value. */
+                        LOG_INFO("[IAT-DATA] %s!%s: IAT slot=%p symbol=%p",
                                  dll_name, import->Name,
-                                 (void*)iat, (void*)*iat,
-                                 *(void**)reg->Address);
+                                 (void*)iat, (void*)reg->Address);
                     }
                 }
 
@@ -482,6 +523,8 @@ int pe_resolve_imports_ex(
                             case IMPORT_UNRESOLVED:
                                 report->Unresolved++;
                                 has_unsafe = 1;
+                                add_audit_item(report, dll_name, import->Name,
+                                               IMPORT_UNRESOLVED, 0);
                                 break;
                         }
                     } else {
@@ -489,6 +532,10 @@ int pe_resolve_imports_ex(
                         has_unsafe = 1;
                         add_audit_item(report, dll_name, import->Name,
                                        IMPORT_UNRESOLVED, 0);
+                        if (!module_known)
+                            LOG_WARN("[IMPORT-MISSING-MODULE] %s!%s: DLL is not "
+                                     "in the stub registry",
+                                     dll_name, import->Name);
                     }
                 }
 
