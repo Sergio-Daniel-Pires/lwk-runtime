@@ -75,3 +75,93 @@ valores que o próprio driver calcula na camada ofuscada (`.grfn1`) e leva em
 reescrita do FS (`b02dfef`).  Menções a ele em `proxy.md` e em
 `docs/lwk_copy_and_loader_contracts.md` são **históricas** e não descrevem um
 knob disponível.  O caminho real é o único implementado.
+
+## 7. Registro rastreável (bytecode) por terminal
+
+A taxonomia da §3 é útil para nomear, mas para **trackear** o que importa é um
+registro diffável, extraído da própria captura.  Ferramenta:
+
+```text
+lwk-tools/terminal_origin.py <rktrace> --pe data/drivers/target_driver.sys \
+  --status 0xC000007A --json /tmp/opencode/origin-c7a.json
+```
+
+Campos do registro (todos vêm do trace; nada é injetado):
+
+| campo | significado |
+|---|---|
+| `status`, `carrier` | valor e registrador no **dispatch** (default `0x18AD30`, `r9`) |
+| `dispatch` | `(índice, RVA)` do dispatch |
+| `carrier_first` | primeira vez que o carrier contém o status |
+| `writes` | últimas mudanças do carrier **até o dispatch** (`índice, RVA, reg, opcode, from, to`) |
+| `handler_of_producer` | bloco `.grfn1` que contém o `carrier_first` |
+| `handler_at_dispatch` | último bloco `.grfn1` antes do dispatch |
+| `handler_after` | primeiro bloco `.grfn1` depois do dispatch |
+| `anchors` | N2, Z, N5, `0xCC63E5` |
+
+### 7.1 As duas linhas medidas
+
+| campo | **C365** (`frame4-skip`, 4,8M) | **C7A** (`full-14m`, 13,4M) | **C22** (KE) |
+|---|---|---|---|
+| `status` | `0xC0000365` | `0xC000007A` | `0xC0000022` |
+| `carrier` | `r9` | `r9` | não medido |
+| `dispatch` | `0x18AD30` @ 4.800.071 | `0x18AD30` @ 13.383.892 | `0x18AD30` @ 376.821.508 (só RVA) |
+| `carrier_first` | `0xDF0CF` @ 3.596.387 (**`.stub0`**) | `0x24EE08` @ 12.598.399 (**`.grfn1`**) | — |
+| `handler_of_producer` | — (primeiro valor fora de `.grfn1`) | `0x27381B`, 9.337 instr `[12.589.065..12.598.401]` | — |
+| `handler_at_dispatch` | `0x125BCC`, 37.220 instr | `0x125BCC`, 55.770 instr | — |
+
+`FATO` — os dois terminais do LWK convergem para o **mesmo bloco de dispatch**
+(`0x125BCC`) e entregam o status em `r9`.  O que muda é **de onde o `r9`
+recebeu o valor**: `.stub0` no C365, `.grfn1` no C7A.  Essa é a assinatura de
+bytecode do terminal — e ela é diffável.
+
+Blocos exclusivos (do `docs/lwk_ke_alignment.md` §7): o LWK executa
+`0x16CBB04` (3.334 instr) que o KE não executa; o KE executa
+`0x10B182`+`strcmp` (2.479) e `0x7CDA0` (236) que o LWK não executa.
+
+### 7.2 Como usar num diff
+
+1. Rodar a ferramenta nas duas capturas (`--json`).
+2. Comparar nesta ordem de significado:
+   - `status` diferente → decisão diferente; não é bug por si (§4).
+   - `dispatch` diferente → ponto de decisão diferente.
+   - `handler_at_dispatch` diferente → o caminho até o dispatch mudou.
+   - `handler_of_producer` diferente → o valor nasceu em outro bloco; **é aqui
+     que se procura o motivo**.
+   - `carrier_first` diferente com mesmo `handler_of_producer` → mesmo bloco,
+     entrada diferente (dado/flag).
+   - `writes` diferente com todo o resto igual → diferença de valor, não de
+     fluxo.
+3. Guardar o JSON ao lado do trace; o diff é textual e não depende de prosa.
+
+### 7.3 Exemplo de registro (C7A, campos principais)
+
+```json
+{
+  "records": 13414871,
+  "status": "0xC000007A",
+  "carrier": "r9",
+  "dispatch": {"index": 13383892, "rva": "0x18AD30"},
+  "carrier_first": {"index": 12598399, "rva": "0x24EE08"},
+  "handler_of_producer": {"entry_rva": "0x27381B", "instructions": 9337,
+                          "start_index": 12589065, "end_index": 12598401},
+  "handler_at_dispatch": {"entry_rva": "0x125BCC", "instructions": 55770,
+                          "start_index": 13347382, "end_index": 13403151},
+  "anchors": {"N2": 679439, "Z": 1215177, "N5": 1218989,
+              "N5_destination": 1218990}
+}
+```
+
+Custo: ~5 min para 13,4M de registros (uma passada), ~1,5 min para 4,8M.
+
+### 7.4 Limites
+
+- **C22 não preenche a matriz** porque o stream do KE só tem RVAs.  Para fechar,
+  capturar uma janela de registradores do KE em `376.821.508` (o
+  `ke_phase_snapshot.py` só cobre 4 fases iniciais, `registers_only`).
+- O `handler_of_producer` do C365 fica vazio porque o primeiro `r9=C365`
+  aparece em `.stub0`; a cadeia manual até `.grfn1` está em
+  `docs/c365_investigation.md`.  A ferramenta para no primeiro valor do
+  carrier — seguir entre registradores é o próximo incremento, se necessário.
+- A ferramenta assume PRE_STATE (regs na entrada da instrução) e base
+  `0x140000000` (driver); ambos são parâmetros (`--base`, `--dispatch`).

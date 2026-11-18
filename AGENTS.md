@@ -275,6 +275,10 @@ to `710206` events; these are different counts.
 - `lwk-tools/rktrace.py`: RKTRACE reader/validation.
 - `lwk-tools/validate_htrace.py`: Windows HTRACE V1 validation.
 - `lwk-tools/compare_traces.py`: normalized execution-trace comparison.
+- `lwk-tools/terminal_origin.py`: extract a diffable terminal record from an
+  RKTRACE (status/carrier at the dispatch, first carrier value, the `.grfn1`
+  handler blocks, milestone anchors); `--pe` classifies the sections.  Tests in
+  `lwk-tools/tests/test_terminal_origin.py`.
 - `lwk-tools/loop_inventory.py`: list every loop in an LWK RKTRACE by taken
   back-edge (`(source, target)` groups, iteration count, median body length,
   static span); the index in `docs/skipped_loops.md` comes from this.
