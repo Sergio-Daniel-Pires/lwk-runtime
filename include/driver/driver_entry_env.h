@@ -81,6 +81,20 @@ typedef struct {
     uint64_t driver_object_guest_va;
 } LWK_DRIVER_ENTRY_OBJECTS;
 
+#define LWK_LOADED_MODULE_MAX 8u
+
+/* PsLoadedModuleList plus the KLDR_DATA_TABLE_ENTRY blocks reachable from it.
+ * The head is a guest LIST_ENTRY; every entry is another module's
+ * InLoadOrderLinks at offset 0 (Windows KLDR layout). */
+typedef struct {
+    LWK_GUEST_OBJECT head;
+    LWK_GUEST_OBJECT blocks[LWK_LOADED_MODULE_MAX];
+    size_t block_count;
+    LWK_GUEST_OBJECT name_buffers[LWK_LOADED_MODULE_MAX * 2u];
+    size_t name_buffer_count;
+    size_t module_count;
+} LWK_LOADED_MODULE_LIST;
+
 int lwk_guest_kernel_alloc(size_t size, size_t alignment, const char* name,
                            LWK_GUEST_OBJECT* out);
 int lwk_guest_kernel_alloc_paged(size_t size, size_t alignment, const char* name,
@@ -91,6 +105,17 @@ int lwk_driver_entry_build_guest_objects(const char* module_name,
 int lwk_driver_entry_link_driver_object(LWK_DRIVER_ENTRY_OBJECTS* objects,
                                         uint64_t driver_object_guest_va);
 void lwk_driver_entry_free_guest_objects(LWK_DRIVER_ENTRY_OBJECTS* objects);
+
+/* Build a real PsLoadedModuleList over the registered guest modules.  The
+ * driver module reuses `objects->driver_section` so its loader identity stays
+ * the single source of truth; every other module gets its own KLDR block.
+ * Returns 0 and a validated list (bidirectional links + head termination). */
+int lwk_driver_entry_build_module_list(LWK_DRIVER_ENTRY_OBJECTS* objects,
+                                       const char* driver_module_name,
+                                       LWK_LOADED_MODULE_LIST* out);
+int lwk_driver_entry_validate_module_list(const LWK_LOADED_MODULE_LIST* list,
+                                          size_t* count);
+void lwk_driver_entry_free_module_list(LWK_LOADED_MODULE_LIST* list);
 void lwk_driver_entry_stack_context_init(LWK_DRIVER_ENTRY_STACK_CONTEXT* out);
 void lwk_driver_entry_free_object(LWK_GUEST_OBJECT* object);
 

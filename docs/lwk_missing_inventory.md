@@ -1,150 +1,108 @@
-# Inventário do que falta no LWK (2026-11-18)
+# Inventário do que falta no LWK (atualizado 2026-11-18)
 
-Este documento lista os contratos de ambiente ainda ausentes ou parciais no
-LWK, com evidência, bloqueio e próximo teste.  Ele complementa `proxy.md` e
-`docs/guest_translation_contract.md`; não substitui RKTRACE/Kernemul.
-
-Legenda: `OK` (implementado e validado), `PARCIAL` (parte do contrato),
-`BLOQUEADO` (evidência de crash/limite), `PENDENTE` (não implementado).
+Complementa `proxy.md` e `docs/lwk_copy_and_loader_contracts.md`.  Cada linha é
+`OK` (implementado e com teste/execução), `PARCIAL`, `PENDENTE` (sem evidência
+de acesso) ou `BLOQUEADO`.
 
 ## 1. Loader e módulos
 
-| item | status | evidência / bloqueio |
+| item | status | evidência |
 |---|---|---|
-| `DriverObject->DriverSection` não nulo | OK | N2; `0x16593C` agora vai para `0x30046F`. |
-| `KLDR.DllBase`/`EntryPoint`/`SizeOfImage` | OK | self-links, `LoadCount=1`; 1,5M verde. |
-| `KLDR.BaseDllName` = `vgk.sys` | OK | `LWK_LDR_NAMES=base_only` passa 720k/1,5M. |
-| `KLDR.FullDllName` = `\SystemRoot\System32\drivers\vgk.sys` | **BLOQUEADO** | `full`/`both`/`full_only` crasham em `0x9F6D2` (697.640); `base`/`base_only`/`short` passam. O `short` (`vgk.sys` nos dois) também passa: o crash é do **caminho completo/large-copy**, não do campo. |
-| `KLDR` na `PsLoadedModuleList` | PENDENTE | só self-loop em `InLoadOrderLinks`; falta lista real e `CONTAINING_RECORD`. |
-| `DriverName` = `\Driver\vgk` | OK | buffer guest; A/B 1,5M verde. |
-| `DriverInit` = entry VA | OK | A/B 1,5M verde. |
-| `RegistryPath` = `...\Services\vgk` | OK | A/B 1,5M verde; falta snapshot do objeto para o diff. |
-| `DriverExtension->DriverObject` | OK | back-pointer compartilhado; diff casa. |
-| `DriverExtension` extra (Win11 24H2) | PARCIAL | schema tem os offsets; runtime/harness alocam bloco zerado. |
+| `DriverObject->DriverSection` não nulo | OK | N2 `0x165933C → 0x30046F`. |
+| `KLDR.DllBase`/`EntryPoint`/`SizeOfImage`/`LoadCount` | OK | self-links; diff 0 mismatches. |
+| `KLDR.BaseDllName` = `vgk.sys` | OK | `test_loader_objects`. |
+| `KLDR.FullDllName` = `\SystemRoot\System32\drivers\vgk.sys` | **OK** | default `both`; was blocked by a missing SSE load in the fault emulator, not by the guest state. |
+| `KLDR` na `PsLoadedModuleList` | OK | `lwk_driver_entry_build_module_list`; `[PS_LOADED_MODULE_LIST] modules=2 links=bidirectional`; `test_list_entry` (3 módulos). |
+| `DriverName`/`DriverInit`/`RegistryPath`/extension back-pointer | OK | diff 0 mismatches. |
 
-### 1.1 FullDllName: evidência do bloqueio
+### 1.1 `FullDllName`: causa real
 
-A/B a 720k, `LWK_LDR_NAMES`:
+`0x9F640` é o `memmove` do packer; para `Length > 0x20` ele usa
+`movups xmm0,[src]` (SSE).  O `emulate_guest_memory_fault()` só conhecia stores
+SSE, então recusava a carga e o processo morria em `0x9F6D2`.  A correção é o
+decodificador `guest_memory_operand` (`[SSE_MEMORY_EMULATIONS] count=826`).
 
-```text
-full       crash 697.640  0xC0000005
-both       crash 697.640
-full_only  crash 697.640
-base       ok    719.968  0xC0000365
-base_only  ok    719.968
-short      ok    719.953   (FullDllName=BaseDllName="vgk.sys")
-```
+Com o nome completo, o branch `0x186E691` muda legitimamente: `base_only` ia
+para `0xD59863` em 683.936; `both` vai para a rota de 1.215.177 e N5 =
+`0xCC63E5` (igual ao KE).
 
-Cadeia do crash: `0x189AE1 call 0x9F640` com `rcx=0x700000017320` (destino no
-arena), `rdx=0xFFFF900000001150` (buffer do `FullDllName`) e `rsi=0x142CBE13C`
-(entry).  `0x9F640` é o `memmove` (`rcx=dest`, `rdx=src`, `r8=len`); o caminho
-`r8 > 0x20` faz `sub rdx,rcx` e `movups [rcx+rdx]`.  O crash em `0x9F6D2`
-acontece no large-copy, com o comprimento/estado vindo de `[rsp+0x88]` do
-chamador `0x189A55`.  `short` não entra no large-copy, então passa.
-
-`HIPÓTESE`: o packer usa o caminho completo para uma cópia/abertura de arquivo
-ou hash de módulo; o slot de comprimento `[rsp+0x88]`/`[rsp+0xC8]` não tem o
-valor que o Windows tem nesse ponto (o `[rsp+0xC8]` observado é um ponteiro de
-código `0x140189A55`).  O próximo teste é um watch/scan em `[rsp+0x88]` e no
-caller `0x189A55` antes do `call 0x9F640`, e um A/B de caminho curto vs longo
-com o mesmo comprimento de bytes.
-
-## 2. Driver, I/O e PnP
+## 2. Driver, I/O, FS e PnP
 
 | item | status | nota |
 |---|---|---|
-| `DeviceObject` | PENDENTE | 0 no harness; `IoCreateDevice`/`device_create` existem no runtime. |
-| `MajorFunction[]`/`DriverUnload` | PARCIAL | harness zero; runtime tem default dispatch.  Não preencher artificialmente. |
-| `FAST_IO_DISPATCH`/`FS_FILTER_CALLBACKS` | PENDENTE | só se o driver acessar. |
-| `IRP`/`IO_STACK_LOCATION`/`MDL`/`FILE_OBJECT` | PENDENTE | tipos no catálogo; instâncias só sob acesso real. |
-| `RegistryPath`/`ServiceKeyName` | PARCIAL | path alinhado; `ServiceKeyName` vazio. |
+| `DeviceObject`, `MajorFunction`, `DriverUnload` | PENDENTE | 0 no harness; só preencher sob acesso real. |
+| `IoCreateFileEx`/`ZwReadFile`/`ZwWriteFile`/`ZwClose` | **OK (modelo)** | 24 chamadas em 1,5M; `test_file_image` cobre abertura, leitura com `ByteOffset`, clamp de EOF, escrita e aliases de caminho. |
+| Caminho do arquivo | **corrigido** | lia `UNICODE_STRING` com bound de 16 KiB e caía em `goto` sem preencher `path` (virava `"?"`).  Agora lê `Length` bytes. |
+| Backing da imagem carregada | OK (opt-in) | `lwk_file_stub_register_image`; `LWK_FILE_IMAGE_BACKING=1`. |
+| `vgkbootstatus.dat` pre-seed | OK (opt-in) | `LWK_FILE_BOOTSTATUS_PRESEED=1`; o default reproduz a rota do KE (sem dados). |
+| IRP/IO_STACK/MDL/FILE_OBJECT | PENDENTE | tipos no catálogo; sem acesso observado. |
 
 ## 3. CPU, thread e GS
 
 | item | status | nota |
 |---|---|---|
-| `KPCR` real (`0x178`, `Irql +0x50`) | PARCIAL | schema tem; harness usa `KPCR_MODEL` (`Irql +0x24`). |
-| `KPRCB.CurrentThread +0x08` | PENDENTE (harness) | runtime `kernel_execution_context` constrói KTHREAD/ETHREAD/EPROCESS; harness não usa. |
-| `KTHREAD`/`ETHREAD`/`EPROCESS` | PENDENTE (harness) | grafo real ausente; TLS do host. |
-| `GS_BASE` por CPU / KPRCB embutido em `KPCR+0x180` | PARCIAL | `gs:[0x188]`/`CurrentThread` precisa do KPRCB real. |
-| `PreviousMode`, IRQL, stack switch | PARCIAL | IRQL modelado; stack guest vs host ainda simplificado. |
+| `KPCR` real (`Self`, `CurrentPrcb`, `Irql +0x50`) | OK | exportado no snapshot. |
+| `KPRCB.CurrentThread` | OK | `lwk_kernel_execution_context_attach` escreve na KPCR do harness. |
+| `KTHREAD`/`ETHREAD`/`EPROCESS` | OK | construtor existente reutilizado; `[THREAD_GRAPH] current_thread=ok`. |
+| IRQL contínuo em `+0x50` | PARCIAL | sync em `+0x24` (modelo); em PASSIVE ambos 0. |
 
 ## 4. KUSER_SHARED_DATA
 
 | item | status | nota |
 |---|---|---|
-| `NtSystemRoot` | OK | `C:\Windows` modelado e lido pela cadeia N6. |
-| `SystemTime`/`InterruptTime`/`TickCount` (`KSYSTEM_TIME`) | PARCIAL | modelados/pinados; valores voláteis, não iguais ao KE. |
-| `ProcessorFeatures`/`NtBuildNumber`/`NtMajorVersion`/`KdDebuggerEnabled` | PARCIAL | schema tem; harness preenche só parte. |
-| `Cookie`/`SharedDataFlags`/`QpcFrequency` | PENDENTE | schema tem; não instanciados. |
+| `NtSystemRoot`, build, versão, `TickCount`, `Cookie`, `ProcessorFeatures` | OK | exportados no snapshot. |
+| valores voláteis iguais ao KE | N/A | comparados como `VOLATILE_DIFFERENT`. |
 
-## 5. Memória, pool, seções e páginas
+## 5. Memória, pool e seções
 
 | item | status | nota |
 |---|---|---|
-| alocador guest / geração / overflow | OK | `lwk_guest_kernel_alloc`, `address_space_register`, testes. |
-| pool tags/lifetime/`POOL_HEADER` | PARENTE | alocação modelada; sem semântica completa de pool. |
-| seções/file-backed images | PENDENTE | o caminho do `FullDllName` sugere leitura de arquivo/seção. |
-| permissões/NX/alias | PARCIAL | `address_space` tem R/W/X; falta coerência com o PE. |
-| high-VA/DBT do guest | BLOQUEADO | §16.4/§16.5; sem tradutor high-VA o LWK mantém o caminho de user space. |
+| alocador guest / geração / overflow | OK | `test_guest_translation_contract`. |
+| cópia guest↔guest tipada | OK | `test_guest_copy` (72/92/128, overlap, RO, EOF, overflow). |
+| pool tags/lifetime | PARCIAL | sem semântica completa de pool. |
+| seções/file-backed images | OK (opt-in) | backing da imagem; sem objeto `SECTION`. |
+| high-VA/DBT | BLOQUEADO | mantém o caminho de user space. |
 
-## 6. Object Manager, registry e FS
-
-| item | status | nota |
-|---|---|---|
-| `OBJECT_HEADER`/handles/tokens | PENDENTE | tipos no catálogo; só sob acesso real. |
-| registry keys/service key | PARCIAL | `RegistryPath` alinhado; conteúdo/keys não modelados. |
-| `IoCreateFileEx`/`ZwReadFile`/FS | **BLOQUEADO** | o crash do `FullDllName` cai no `memmove` do caller `0x189A55`; pode ser cópia de path/arquivo.  Modelar FS/arquivo é o próximo contrato. |
-
-## 7. Tempo, relógios e sincronização
+## 6. Object Manager, registry
 
 | item | status | nota |
 |---|---|---|
-| RDTSC/QPC/timers | PARCIAL | RDTSC pinado; QPC/timers não têm semântica completa. |
-| eventos/mutex/timers | PENDENTE | stubs existem; sem scheduler real. |
+| `OBJECT_HEADER`/handles | PARCIAL | handle table existe; headers mínimos. |
+| registry/service key | PARCIAL | `RegistryPath` alinhado; conteúdo não modelado. |
+
+## 7. Tempo e sincronização
+
+| item | status |
+|---|---|
+| RDTSC/QPC | PARCIAL (pinado) |
+| timers/eventos/mutex | PENDENTE |
 
 ## 8. Instrumentação e cobertura
 
 | item | status | nota |
 |---|---|---|
-| snapshot LWK `pre_driver_entry` | OK | `LWK_ENV_SNAPSHOT`; regiões `DRIVER_OBJECT`/`KLDR`/`DRIVER_EXTENSION`. |
-| snapshot KE por fase | PENDENTE | falta `pre_driver_entry`/`N2_entry`/`N2_rejoin`/`N5_entry`/`N5_rejoin`. |
-| snapshot KUSER/KPCR/KPRCB | PENDENTE | ainda não exportados. |
-| PDB → schema | PARCIAL | identidade SHA/RSDS via `pdb_identity.py`; tipos privados faltam. |
-| cobertura `UNKNOWN_OBJECT_READ` | PARENTE | scan reporta leituras reconhecidas; regiões não modeladas ainda não viram issue. |
-| ignore-pair blind spots | OBSERVAÇÃO | capture LWK parcial não é `NOT_ACCESSED`. |
+| snapshot LWK `pre_driver_entry` | OK | 74 campos, 0 mismatches. |
+| snapshot KE por fase | OK (registers_only) | `ke_phase_snapshot.py`; `entry` ausente no recorte vira `unknown[]`. |
+| `KUSER`/`KPCR`/`KPRCB` no snapshot | OK | exportados. |
+| PDB → schema | PARCIAL | `pdb_types.py` (MSF+TPI) e `--pdb-types`; falta o PDB alvo com identidade. |
+| `UNKNOWN_OBJECT_READ` | OK | `[ENV_UNKNOWN_READ]` + `[ENV_SCAN_COVERAGE]`. |
+| ignore-pair blind spots | OBSERVAÇÃO | captura parcial ≠ `NOT_ACCESSED`. |
 
-## 9. N5 e o estado do estágio N2
+## 9. N2/N5 (resultado)
 
-- `FATO`: N2 resolvido; N5 continua (`0xD5A7F0`: LWK `0xAEB247`, KE
-  `0xCC63E5`).  Scan do trecho compartilhado até N5: 0 leituras de
-  `DRIVER_OBJECT`/`KLDR`/`DRIVER_EXTENSION`.
-- `HIPÓTESE`: N5 consome o estado do estágio N2 (nomes/pool/mixer) ou um
-  contexto copiado para a pilha.  O `FullDllName` completo é o suspeito
-  principal: o A/B mostra que o large-copy do path é o único ponto que crasha;
-  `BaseDllName`/`short` passam e não mudam N5.
-- Próximo teste: rodar com `LWK_LDR_NAMES=short`/`base_only` em 1,5M e comparar
-  N2/N5/N7; se N5 não mudar, instrumentar `[rsp+0x88]`/`[rsp+0xC8]` no caller
-  `0x189A55` e o decode do path.
+```text
+N2  0x165933C -> 0x30046F                     (igual ao KE)
+Z   0xD59863  @ 1.215.177
+N5  0xD5A7F0  @ 1.218.989 -> 0xCC63E5         (igual ao KE)
+N7  0xCC63E5  @ 1.218.990
+terminal: driver_status=0xC0000365, crashed=0, steps=1.499.723
+```
 
-## 10. Ordem de implementação
+`0xD4494E49` continua sendo um resultado observado, não um alvo.
 
-1. **`FullDllName` large-copy** (caller `0x189A55`): identificar o comprimento
-   correto e o destino; é o bloqueio mais próximo do N5.
-2. **FS/arquivo**: se o path for usado para abrir/ler a imagem, modelar
-   `IoCreateFileEx`/`ZwReadFile` com o backing da imagem carregada.
-3. **KPRCB/thread graph** no harness: `CurrentThread`, `KTHREAD`/`ETHREAD`/
-   `EPROCESS`, GS/KPCR real.
-4. **`PsLoadedModuleList`** e links da `KLDR`.
-5. **KUSER/KPCR/KPRCB no snapshot** e snapshot KE por fase.
-6. **PDB tipos privados** (DIA/WinDbg) para substituir offsets públicos.
-7. **Cobertura de leituras não modeladas** e relatório `observed/modeled/unknown`.
+## 10. Ordem restante
 
-## 11. Critério de aceite
-
-- Todo campo que o KE lê aparece como `MODELED`/`MISSING`/`DIFFERENT`/`UNKNOWN`,
-  independentemente de influenciar um `JMP`.
-- O preflight detecta objeto ausente, zerado, ponteiro inválido e campo não
-  inicializado antes do `DriverEntry`.
-- N2 continua verde; N5 só muda com evidência de estado, nunca com destino
-  injetado.
+1. Evidência de conteúdo do `vgkbootstatus.dat` no KE para decidir o pre-seed.
+2. PDB alvo + identidade para substituir `partial_known_offsets`.
+3. Dump de memória do KE por fase (hoje só registradores).
+4. Objetos de I/O (`DEVICE_OBJECT`, IRP) somente se houver leitura observada.

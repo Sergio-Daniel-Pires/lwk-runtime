@@ -19,6 +19,15 @@ __attribute__((ms_abi)) NTSTATUS ZwWriteFile(void* Handle, void* Event, void* Ap
                                               void* ApcContext, void* IoStatusBlock,
                                               void* Buffer, ULONG Length,
                                               void* ByteOffset, void* Key);
+/* Read-only backing for a path served by the file stubs.  When a driver opens
+ * its own image (or the kernel image) and reads it, the read must return the
+ * bytes of the loaded image instead of an empty in-memory file.  Paths are
+ * matched exactly first and then by basename, so the various Windows prefixes
+ * (\SystemRoot\..., \??\C:\...) resolve to the same backing. */
+int lwk_file_stub_register_image(const char* path, const void* data,
+                                 size_t size);
+size_t lwk_file_stub_image_size(const char* path);
+
 __attribute__((ms_abi)) NTSTATUS IoCreateFileEx(
     void** FileHandle,
     ULONG DesiredAccess,

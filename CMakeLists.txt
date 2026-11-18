@@ -227,6 +227,26 @@ add_executable(test_runtime_snapshot tests/test_runtime_snapshot.c)
 target_link_libraries(test_runtime_snapshot runtime m)
 add_test(NAME runtime_snapshot COMMAND test_runtime_snapshot)
 
+add_executable(test_guest_memory_operand tests/test_guest_memory_operand.c)
+target_link_libraries(test_guest_memory_operand runtime m)
+add_test(NAME guest_memory_operand COMMAND test_guest_memory_operand)
+
+add_executable(test_guest_copy tests/test_guest_copy.c)
+target_link_libraries(test_guest_copy runtime m)
+add_test(NAME guest_copy COMMAND test_guest_copy)
+
+add_executable(test_list_entry tests/test_list_entry.c)
+target_link_libraries(test_list_entry runtime m)
+add_test(NAME list_entry COMMAND test_list_entry)
+
+add_executable(test_loader_objects tests/test_loader_objects.c)
+target_link_libraries(test_loader_objects runtime m)
+add_test(NAME loader_objects COMMAND test_loader_objects)
+
+add_executable(test_file_image tests/test_file_image.c)
+target_link_libraries(test_file_image runtime m)
+add_test(NAME file_image COMMAND test_file_image)
+
 add_executable(test_ntcrt_stubs tests/test_ntcrt_stubs.c)
 target_link_libraries(test_ntcrt_stubs runtime m)
 

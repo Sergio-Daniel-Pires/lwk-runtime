@@ -24,6 +24,7 @@ typedef struct _LWK_KERNEL_EXECUTION_CONTEXT {
     int materialized;
     int active;
     int physical_gs_active;
+    int external_processor;   /* KPCR/KPRCB owned by the caller (harness) */
     uint64_t kpcr_guest_va;
     uint64_t kprcb_guest_va;
     uint64_t kthread_guest_va;
@@ -55,5 +56,14 @@ NTSTATUS lwk_kernel_execution_context_validate(
     const LWK_KERNEL_EXECUTION_CONTEXT* context);
 NTSTATUS lwk_kernel_execution_context_activate(
     LWK_KERNEL_EXECUTION_CONTEXT* context);
+
+/* Materialise the thread graph into a KPCR/KPRCB the caller already owns.
+ * This reuses the same KTHREAD/ETHREAD/EPROCESS constructor and writes
+ * KPRCB.CurrentThread at `kprcb_guest_va + 0x08`; it never allocates a second
+ * processor region.  Use it when the runtime has an established GS/KPCR
+ * contract (for example the DriverEntry harness). */
+NTSTATUS lwk_kernel_execution_context_attach(
+    LWK_KERNEL_EXECUTION_CONTEXT* context, uint64_t kpcr_guest_va,
+    uint64_t kprcb_guest_va, uint64_t gs_base);
 
 #endif

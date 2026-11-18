@@ -1,5 +1,6 @@
 #include "nt/kernel_execution_context.h"
 #include "nt/guest_module_registry.h"
+#include "nt/guest_ptr.h"
 #include "nt/page_provider.h"
 #include "nt/process_registry.h"
 #include "nt/sync_stubs.h"
@@ -111,12 +112,90 @@ NTSTATUS lwk_kernel_execution_context_materialize(LWK_KERNEL_EXECUTION_CONTEXT* 
     return lwk_kernel_execution_context_validate(c);
 }
 
+static int lwk_context_external_graph_ok(const LWK_KERNEL_EXECUTION_CONTEXT* c) {
+    uint64_t value = 0;
+    guest_ptr_result_t result = runtime_guest_to_host(
+        c->kprcb_guest_va + LWK_CONTEXT_KPRCB_CURRENT_THREAD_OFFSET,
+        sizeof(value), GUEST_ACCESS_READ);
+    if (!result.host_ptr) return 0;
+    memcpy(&value, result.host_ptr, sizeof(value));
+    if (value != c->kthread_guest_va) return 0;
+    result = runtime_guest_to_host(
+        c->kthread_guest_va + LWK_CONTEXT_KTHREAD_PROCESS_OFFSET,
+        sizeof(value), GUEST_ACCESS_READ);
+    if (!result.host_ptr) return 0;
+    memcpy(&value, result.host_ptr, sizeof(value));
+    if (value != c->eprocess_guest_va) return 0;
+    result = runtime_guest_to_host(
+        c->ethread_guest_va + LWK_CONTEXT_ETHREAD_KTHREAD_OFFSET,
+        sizeof(value), GUEST_ACCESS_READ);
+    if (!result.host_ptr) return 0;
+    memcpy(&value, result.host_ptr, sizeof(value));
+    return value == c->kthread_guest_va;
+}
+
+NTSTATUS lwk_kernel_execution_context_attach(
+    LWK_KERNEL_EXECUTION_CONTEXT* c, uint64_t kpcr_guest_va,
+    uint64_t kprcb_guest_va, uint64_t gs_base) {
+    if (!c || !kpcr_guest_va || !kprcb_guest_va) return STATUS_INVALID_PARAMETER;
+    if (c->materialized) return lwk_kernel_execution_context_validate(c);
+    if (!c->return_pc_guest_va || !c->cr3) return STATUS_INVALID_PARAMETER;
+    if (lwk_context_alloc(&c->kthread_object, "KernelExecutionContext.KTHREAD") != 0 ||
+        lwk_context_alloc(&c->ethread_object, "KernelExecutionContext.ETHREAD") != 0 ||
+        lwk_context_alloc(&c->eprocess_object, "KernelExecutionContext.EPROCESS") != 0 ||
+        lwk_context_alloc_range(&c->stack_object, LWK_CONTEXT_STACK_SIZE,
+                                "KernelExecutionContext.Stack") != 0)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    memset(&c->processor, 0, sizeof(c->processor));
+    c->kpcr_guest_va = kpcr_guest_va;
+    c->kprcb_guest_va = kprcb_guest_va;
+    c->kthread_guest_va = c->kthread_object.guest_va;
+    c->ethread_guest_va = c->ethread_object.guest_va;
+    c->eprocess_guest_va = c->eprocess_object.guest_va;
+    c->gsbase = gs_base ? gs_base : kpcr_guest_va;
+    c->stack_low = c->stack_object.guest_va;
+    c->stack_high = c->stack_low + c->stack_object.size;
+    c->rsp = c->stack_high - 0x80;
+    c->external_processor = 1;
+    lwk_context_write64(&c->kthread_object, LWK_CONTEXT_KTHREAD_PROCESS_OFFSET,
+                        c->eprocess_guest_va);
+    /* Public x64 KTHREAD stack fields (offsets 0x28/0x30/0x38/0x58). */
+    lwk_context_write64(&c->kthread_object, 0x28, c->stack_high);
+    lwk_context_write64(&c->kthread_object, 0x30, c->stack_low);
+    lwk_context_write64(&c->kthread_object, 0x38, c->stack_high);
+    lwk_context_write64(&c->kthread_object, 0x58, c->rsp);
+    /* ETHREAD.Cid { ProcessId, ThreadId } at 0x478 and a self-linked
+     * ThreadListEntry at 0x4E8. */
+    {
+        uint64_t cid[2] = { c->process_id, c->thread_id };
+        memcpy((uint8_t*)c->ethread_object.host_ptr + 0x478, cid, sizeof(cid));
+        uint64_t list[2] = { c->ethread_guest_va + 0x4E8,
+                             c->ethread_guest_va + 0x4E8 };
+        memcpy((uint8_t*)c->ethread_object.host_ptr + 0x4E8, list, sizeof(list));
+    }
+    lwk_context_write64(&c->ethread_object, LWK_CONTEXT_ETHREAD_KTHREAD_OFFSET,
+                        c->kthread_guest_va);
+    lwk_context_write64(&c->eprocess_object,
+                        LWK_CONTEXT_EPROCESS_DIRECTORY_TABLE_BASE_OFFSET,
+                        c->cr3);
+    memcpy((uint8_t*)c->stack_object.host_ptr + (c->rsp - c->stack_low),
+           &c->return_pc_guest_va, sizeof(uint64_t));
+    guest_ptr_result_t slot = runtime_guest_to_host(
+        kprcb_guest_va + LWK_CONTEXT_KPRCB_CURRENT_THREAD_OFFSET,
+        sizeof(uint64_t), GUEST_ACCESS_WRITE);
+    if (!slot.host_ptr) return STATUS_ACCESS_VIOLATION;
+    memcpy(slot.host_ptr, &c->kthread_guest_va, sizeof(uint64_t));
+    c->materialized = 1;
+    return lwk_kernel_execution_context_validate(c);
+}
+
 NTSTATUS lwk_kernel_execution_context_validate(const LWK_KERNEL_EXECUTION_CONTEXT* c) {
     if (!c || !c->materialized || c->mode > LWK_LOAD_MODE_REPLAY || !c->cr3 ||
         c->gsbase != c->kpcr_guest_va || c->rsp < c->stack_low || c->rsp >= c->stack_high ||
         !c->return_pc_guest_va || c->previous_mode != KernelMode ||
          !c->previous_mode_valid || c->irql != PASSIVE_LEVEL ||
-         !NT_SUCCESS(lwk_processor_state_validate(&c->processor)) ||
+         !(c->external_processor ? lwk_context_external_graph_ok(c)
+                                 : NT_SUCCESS(lwk_processor_state_validate(&c->processor))) ||
         lwk_guest_module_find_base(c->return_pc_guest_va) == 0)
         return STATUS_UNSUCCESSFUL;
     return STATUS_SUCCESS;

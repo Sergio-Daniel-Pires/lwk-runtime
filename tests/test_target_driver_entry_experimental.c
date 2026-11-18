@@ -17,7 +17,9 @@
 #include "runtime/execution_domain.h"
 #include "runtime/native_frames.h"
 #include "nt/guest_ptr.h"
+#include "nt/guest_memory_operand.h"
 #include "nt/sync_stubs.h"
+#include "nt/file_stubs.h"
 #include "nt/kuser_shared_data.h"
 #include "nt/trap_stubs.h"
 #include "nt/object_manager.h"
@@ -35,6 +37,9 @@
 #include "nt/exception_dispatch.h"
 #include "nt/c_specific_handler.h"
 #include "nt/kernel_profile.h"
+#include "nt/kernel_execution_context.h"
+#include "nt/list_entry.h"
+#include "nt/guest_copy.h"
 #include "nt/module_runtime.h"
 #include "nt/guest_address_profile.h"
 #include "nt/amd64_processor_layout.h"
@@ -808,6 +813,7 @@ static uint64_t g_host_backing_leaks_total = 0;
 static uint64_t g_target_host_backing_leaks = 0;
 static unsigned g_host_backing_leak_log_count = 0;
 static unsigned g_host_image_pointer_leak_log_count = 0;
+static uint64_t g_sse_memory_emulations = 0;
 static uint64_t g_single_step_memory_reads = 0;
 static uint64_t g_single_step_memory_writes = 0;
 static uint64_t g_single_step_external_reads = 0;
@@ -2984,8 +2990,43 @@ static void env_json_text_from_guest(FILE* f, const UNICODE_STRING* us) {
     env_json_wtext(f, host, us->Length / sizeof(WCHAR));
 }
 
+/* The GS/KPCR alias is published through the guest_ptr registry (legacy
+ * GUEST_REGION_MEMREGION), while most objects live in the address space.
+ * runtime_guest_to_host is the common lookup. */
+static uint64_t env_guest_u64(uint64_t guest, uint64_t fallback) {
+    guest_ptr_result_t r = runtime_guest_to_host(guest, sizeof(uint64_t),
+                                                 GUEST_ACCESS_READ);
+    return r.host_ptr ? *(const uint64_t*)r.host_ptr : fallback;
+}
+
+static uint32_t env_guest_u32(uint64_t guest, uint32_t fallback) {
+    guest_ptr_result_t r = runtime_guest_to_host(guest, sizeof(uint32_t),
+                                                 GUEST_ACCESS_READ);
+    return r.host_ptr ? *(const uint32_t*)r.host_ptr : fallback;
+}
+
+static uint16_t env_guest_u16(uint64_t guest, uint16_t fallback) {
+    guest_ptr_result_t r = runtime_guest_to_host(guest, sizeof(uint16_t),
+                                                 GUEST_ACCESS_READ);
+    return r.host_ptr ? *(const uint16_t*)r.host_ptr : fallback;
+}
+
+static void env_json_guest_ustring(FILE* f, uint64_t descriptor) {
+    const uint8_t* host =
+        (const uint8_t*)lwk_address_space_translate_read(descriptor, 16);
+    if (!host) { fputc('"', f); fputc('"', f); return; }
+    uint16_t length = *(const uint16_t*)host;
+    uint64_t buffer = *(const uint64_t*)(host + 8);
+    if (!buffer || !length) { fputs("\"\"", f); return; }
+    const WCHAR* text =
+        (const WCHAR*)lwk_address_space_translate_read(buffer, length);
+    env_json_wtext(f, text, length / sizeof(WCHAR));
+}
+
 static void env_snapshot_write(const char* path, const DRIVER_OBJECT* d,
                                const LWK_DRIVER_ENTRY_OBJECTS* o,
+                               const LWK_LOADED_MODULE_LIST* modules,
+                               const LWK_KERNEL_EXECUTION_CONTEXT* context,
                                uint64_t driver_guest, uint64_t image_base,
                                uint64_t image_size) {
     FILE* f = fopen(path, "w");
@@ -3003,9 +3044,17 @@ static void env_snapshot_write(const char* path, const DRIVER_OBJECT* d,
             section_guest, env_bytes_zeroed(kldr, 0x100) ? "true" : "false");
     fprintf(f, " {\"name\":\"DRIVER_EXTENSION\",\"kind\":\"object\",\"base\":\"0x%016" PRIX64 "\",\"size\":40,\"zeroed\":%s},\n",
             extension_guest, env_bytes_zeroed(ext, 0x28) ? "true" : "false");
-    fprintf(f, " {\"name\":\"IMAGE\",\"kind\":\"image\",\"base\":\"0x%016" PRIX64 "\",\"size\":\"0x%016" PRIX64 "\"}\n",
-            image_base, image_size);
-    fprintf(f, "],\n\"objects\":{\n");
+    fprintf(f, " {\"name\":\"IMAGE\",\"kind\":\"image\",\"base\":\"0x%016" PRIX64 "\",\"size\":\"0x%016" PRIX64 "\"}", image_base, image_size);
+    if (modules && modules->head.guest_va)
+        fprintf(f, ",\n {\"name\":\"PS_LOADED_MODULE_LIST\",\"kind\":\"object\",\"base\":\"0x%016" PRIX64 "\",\"size\":16,\"zeroed\":false}", modules->head.guest_va);
+    if (context && context->materialized) {
+        fprintf(f, ",\n {\"name\":\"KPCR\",\"kind\":\"object\",\"base\":\"0x%016" PRIX64 "\",\"size\":4096,\"zeroed\":false}", context->kpcr_guest_va);
+        fprintf(f, ",\n {\"name\":\"KPRCB\",\"kind\":\"object\",\"base\":\"0x%016" PRIX64 "\",\"size\":1792,\"zeroed\":false}", context->kprcb_guest_va);
+        fprintf(f, ",\n {\"name\":\"KTHREAD\",\"kind\":\"object\",\"base\":\"0x%016" PRIX64 "\",\"size\":1072,\"zeroed\":false}", context->kthread_guest_va);
+        fprintf(f, ",\n {\"name\":\"ETHREAD\",\"kind\":\"object\",\"base\":\"0x%016" PRIX64 "\",\"size\":2200,\"zeroed\":false}", context->ethread_guest_va);
+        fprintf(f, ",\n {\"name\":\"EPROCESS\",\"kind\":\"object\",\"base\":\"0x%016" PRIX64 "\",\"size\":2048,\"zeroed\":false}", context->eprocess_guest_va);
+    }
+    fprintf(f, "\n],\n\"objects\":{\n");
     fprintf(f, " \"DRIVER_OBJECT\":{\"base\":\"0x%016" PRIX64 "\",\"fields\":{\n", driver_guest);
     fprintf(f, "  \"Type\":%d,\"Size\":%u,\"Flags\":%u,\n", d->Type, d->Size, d->Flags);
     fprintf(f, "  \"DeviceObject\":\"0x%016" PRIXPTR "\",\"DriverStart\":\"0x%016" PRIXPTR "\",\"DriverSize\":%u,\n",
@@ -3047,9 +3096,96 @@ static void env_snapshot_write(const char* path, const DRIVER_OBJECT* d,
             kldr ? *(const uint16_t*)(kldr + 0x5A) : 0);
     env_json_wtext(f, o->section_base_name.host_ptr,
                    kldr ? (*(const uint16_t*)(kldr + 0x58) / sizeof(WCHAR)) : 0);
-    fprintf(f, "},\n  \"Flags\":%u,\"LoadCount\":%u\n }}\n}}", 
+    fprintf(f, "},\n  \"Flags\":%u,\"LoadCount\":%u\n }}", 
             kldr ? *(const uint32_t*)(kldr + 0x68) : 0,
             kldr ? *(const uint16_t*)(kldr + 0x6C) : 0);
+
+    /* KUSER_SHARED_DATA: the harness shadow at the canonical address. */
+    {
+        uint64_t base = KUSER_SHARED_DATA_ADDRESS;
+        fprintf(f, ",\n \"KUSER_SHARED_DATA\":{\"base\":\"0x%016" PRIX64 "\",\"fields\":{\n", base);
+        fprintf(f, "  \"NtSystemRoot\":");
+        {
+            const WCHAR* root = (const WCHAR*)lwk_address_space_translate_read(
+                base + 0x30, 520);
+            size_t root_chars = 0;
+            while (root && root_chars < 260 && root[root_chars])
+                ++root_chars;
+            env_json_wtext(f, root, root_chars);
+        }
+        fprintf(f, ",\n  \"NtBuildNumber\":%u,\"NtMajorVersion\":%u,\"NtMinorVersion\":%u,\n",
+                env_guest_u32(base + 0x260, 0), env_guest_u32(base + 0x26C, 0),
+                env_guest_u32(base + 0x270, 0));
+        fprintf(f, "  \"KdDebuggerEnabled\":%u,\"ActiveProcessorCount\":%u,\"ActiveGroupCount\":%u,\n",
+                env_guest_u16(base + 0x2D4, 0) & 0xFF,
+                env_guest_u32(base + 0x3C0, 0), env_guest_u16(base + 0x3C4, 0) & 0xFF);
+        fprintf(f, "  \"Cookie\":%u,\"QpcFrequency\":%lld,\n",
+                env_guest_u32(base + 0x330, 0),
+                (long long)env_guest_u64(base + 0x300, 0));
+        fprintf(f, "  \"ProcessorFeatures\":\"");
+        {
+            const uint8_t* pf = (const uint8_t*)lwk_address_space_translate_read(
+                base + 0x274, 64);
+            for (unsigned i = 0; pf && i < 64; ++i) fprintf(f, "%02x", pf[i]);
+        }
+        fprintf(f, "\",\n  \"TickCount\":{\"LowPart\":%u,\"High1Time\":%d,\"High2Time\":%d}\n }}",
+                env_guest_u32(base + 0x320, 0),
+                (int32_t)env_guest_u32(base + 0x324, 0),
+                (int32_t)env_guest_u32(base + 0x328, 0));
+    }
+
+    if (context && context->materialized) {
+        uint64_t kpcr = context->kpcr_guest_va;
+        uint64_t kprcb = context->kprcb_guest_va;
+        fprintf(f, ",\n \"KPCR\":{\"base\":\"0x%016" PRIX64 "\",\"fields\":{\n", kpcr);
+        fprintf(f, "  \"Self\":\"0x%016" PRIX64 "\",\"CurrentPrcb\":\"0x%016" PRIX64 "\",\"Used_Self\":\"0x%016" PRIX64 "\",\n",
+                env_guest_u64(kpcr + 0x18, 0), env_guest_u64(kpcr + 0x20, 0),
+                env_guest_u64(kpcr + 0x30, 0));
+        fprintf(f, "  \"Irql\":%u,\"MajorVersion\":%u,\"MinorVersion\":%u\n }}",
+                env_guest_u16(kpcr + 0x50, 0) & 0xFF,
+                env_guest_u16(kpcr + 0x60, 0), env_guest_u16(kpcr + 0x62, 0));
+        fprintf(f, ",\n \"KPRCB\":{\"base\":\"0x%016" PRIX64 "\",\"fields\":{\n", kprcb);
+        fprintf(f, "  \"CurrentThread\":\"0x%016" PRIX64 "\",\"Number\":%u\n }}",
+                env_guest_u64(kprcb + 0x08, 0), env_guest_u32(kprcb + 0x24, 0));
+        uint64_t kthread = context->kthread_guest_va;
+        fprintf(f, ",\n \"KTHREAD\":{\"base\":\"0x%016" PRIX64 "\",\"fields\":{\n", kthread);
+        fprintf(f, "  \"InitialStack\":\"0x%016" PRIX64 "\",\"StackLimit\":\"0x%016" PRIX64 "\","
+                   "\"StackBase\":\"0x%016" PRIX64 "\",\"KernelStack\":\"0x%016" PRIX64 "\"\n }}",
+                env_guest_u64(kthread + 0x28, 0), env_guest_u64(kthread + 0x30, 0),
+                env_guest_u64(kthread + 0x38, 0), env_guest_u64(kthread + 0x58, 0));
+        uint64_t ethread = context->ethread_guest_va;
+        fprintf(f, ",\n \"ETHREAD\":{\"base\":\"0x%016" PRIX64 "\",\"fields\":{\n", ethread);
+        fprintf(f, "  \"Cid\":{\"UniqueProcess\":\"0x%016" PRIX64 "\",\"UniqueThread\":\"0x%016" PRIX64 "\"},\n",
+                env_guest_u64(ethread + 0x478, 0), env_guest_u64(ethread + 0x480, 0));
+        fprintf(f, "  \"ThreadListEntry\":{\"Flink\":\"0x%016" PRIX64 "\",\"Blink\":\"0x%016" PRIX64 "\"}\n }}",
+                env_guest_u64(ethread + 0x4E8, 0), env_guest_u64(ethread + 0x4F0, 0));
+        uint64_t eprocess = context->eprocess_guest_va;
+        fprintf(f, ",\n \"EPROCESS\":{\"base\":\"0x%016" PRIX64 "\",\"fields\":{\n", eprocess);
+        fprintf(f, "  \"DirectoryTableBase\":\"0x%016" PRIX64 "\"\n }}",
+                env_guest_u64(eprocess + 0x28, 0));
+    }
+
+    if (modules && modules->head.guest_va) {
+        uint64_t head = modules->head.guest_va;
+        size_t count = 0;
+        lwk_driver_entry_validate_module_list(modules, &count);
+        fprintf(f, ",\n \"PS_LOADED_MODULE_LIST\":{\"base\":\"0x%016" PRIX64 "\",\"fields\":{\n", head);
+        fprintf(f, "  \"Flink\":\"0x%016" PRIX64 "\",\"Blink\":\"0x%016" PRIX64 "\",\"Count\":%zu,\n",
+                env_guest_u64(head + 0x00, 0), env_guest_u64(head + 0x08, 0), count);
+        fprintf(f, "  \"Modules\":[");
+        uint64_t current = env_guest_u64(head + 0x00, 0);
+        for (size_t i = 0; i < count && current && current != head; ++i) {
+            fprintf(f, "%s{\"DllBase\":\"0x%016" PRIX64 "\",\"BaseDllName\":",
+                    i ? "," : "", env_guest_u64(current + 0x30, 0));
+            env_json_guest_ustring(f, current + 0x58);
+            fprintf(f, ",\"FullDllName\":");
+            env_json_guest_ustring(f, current + 0x48);
+            fprintf(f, "}");
+            current = env_guest_u64(current + 0x00, 0);
+        }
+        fprintf(f, "]\n }}");
+    }
+    fprintf(f, "\n}}\n");
     fclose(f);
     fprintf(stderr, "[ENV_SNAPSHOT] wrote %s\n", path);
 }
@@ -6654,7 +6790,11 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
     const uint8_t* code = (const uint8_t*)(uintptr_t)regs[REG_RIP];
     size_t off = 0;
     int operand16 = 0;
+    int mandatory_f2 = 0;
+    int mandatory_f3 = 0;
     if (code[off] == 0x66) { operand16 = 1; off++; }
+    if (code[off] == 0xF2) { mandatory_f2 = 1; off++; }
+    else if (code[off] == 0xF3) { mandatory_f3 = 1; off++; }
     int lock_prefix = 0;
     if (code[off] == 0xF0) { lock_prefix = 1; off++; }
     uint8_t rex = 0;
@@ -6668,9 +6808,24 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
     int is_immediate_compare = opcode == 0x80 || opcode == 0x81 || opcode == 0x83;
     int is_movsxd = opcode == 0x63;
     int is_cmpxchg = two_byte && opcode2 == 0xB1;
-    int is_sse_store = two_byte && (opcode2 == 0x11 || opcode2 == 0x29);
+    /* SSE/SSE2 vector moves are the only memory operands a guest memmove uses
+     * for lengths above 0x20 (the CRT large-copy branch).  Classification and
+     * width come from the shared, unit-tested decoder so the runtime cannot
+     * drift from the regression test. */
+    uint64_t arch_regs[16];
+    for (unsigned i = 0; i < 16; ++i) arch_regs[i] = fault_reg_value(regs, i);
+    lwk_mem_operand_t decoded;
+    int decoded_ok = lwk_guest_memory_operand_decode(
+        code, 16, arch_regs, (uint64_t)(uintptr_t)regs[REG_RIP], &decoded) == 0;
+    int is_sse_load = decoded_ok && decoded.sse &&
+                      decoded.access == LWK_MEM_OPERAND_ACCESS_READ;
+    int is_sse_store = decoded_ok && decoded.sse &&
+                       decoded.access == LWK_MEM_OPERAND_ACCESS_WRITE;
+    unsigned sse_width = decoded_ok && decoded.sse ? decoded.width : 16;
+    (void)mandatory_f2;
+    (void)mandatory_f3;
     int is_load = opcode == 0x8A || opcode == 0x8B || is_movsxd || is_compare ||
-        is_immediate_compare || (two_byte &&
+        is_immediate_compare || is_sse_load || (two_byte &&
         (opcode2 == 0xB1 || opcode2 == 0xB6 || opcode2 == 0xB7 ||
          opcode2 == 0xBE || opcode2 == 0xBF));
     int is_store = opcode == 0x88 || opcode == 0x89 || opcode == 0xC6 || opcode == 0xC7 ||
@@ -6741,12 +6896,26 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
                 opcode, opcode2, modrm);
         fault_tx_dump_code();
     }
-    if (opcode2 == 0x29 && (ea & 0x0F) != 0) return 0;
+    if (is_sse_load || is_sse_store) {
+        if (!decoded_ok || (uint64_t)ea != decoded.effective_address) {
+            /* Never emulate a vector move whose effective address the shared
+             * decoder does not reproduce: that would copy the wrong bytes. */
+            if (pool_decode_focus)
+                fprintf(stderr,
+                        "[POOL_DECODE_EMULATE_REJECT] reason=sse_ea"
+                        " fault=0x%016" PRIXPTR " decoded=0x%016" PRIX64
+                        " shared=0x%016" PRIX64 "\n",
+                        (uintptr_t)info->si_addr, ea,
+                        decoded.effective_address);
+            return 0;
+        }
+        if ((ea & 0x0F) != 0 && decoded.sse_alignment_required) return 0;
+    }
 
     unsigned width = operand16 ? 2 : 8;
     unsigned immediate_width = 0;
-    if (is_sse_store)
-        width = 16;
+    if (is_sse_store || is_sse_load)
+        width = sse_width;
     else if (is_cmpxchg)
         width = (rex & 8) ? 8 : (operand16 ? 2 : 4);
     else if (two_byte)
@@ -6856,6 +7025,10 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
         if (!ctx->uc_mcontext.fpregs) return 0;
         memcpy(host, &ctx->uc_mcontext.fpregs->_xmm[reg], width);
         memcpy(&value, host, sizeof(value));
+    } else if (is_sse_load) {
+        if (!ctx->uc_mcontext.fpregs) return 0;
+        memcpy(&ctx->uc_mcontext.fpregs->_xmm[reg], host, width);
+        memcpy(&value, host, width < sizeof(value) ? width : sizeof(value));
     } else if (is_cmpxchg) {
         uint64_t memory_value = 0;
         uint64_t accumulator = fault_reg_value(regs, 0) & fault_width_mask(width);
@@ -6939,6 +7112,17 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
                 (uint64_t)regs[REG_RIP], ea, width, post_value,
                 (uint64_t)regs[REG_RAX], (uint64_t)regs[REG_RCX],
                 (uint64_t)regs[REG_R8], (uint64_t)regs[REG_EFL]);
+    }
+    if (is_sse_load || is_sse_store) {
+        ++g_sse_memory_emulations;
+        if (diagnostic_trace_enabled() && g_sse_memory_emulations <= 8)
+            fprintf(stderr,
+                    "[SSE_MEMORY_EMU] #%llu rip=0x%016" PRIX64 " opcode2=0x%02X"
+                    " access=%s width=%u ea=0x%016" PRIX64 " region=%s\n",
+                    (unsigned long long)g_sse_memory_emulations,
+                    (uint64_t)regs[REG_RIP], opcode2,
+                    is_store ? "WRITE" : "READ", width, ea,
+                    translation.region_name ? translation.region_name : "UNKNOWN");
     }
     record_nt_environment_access(ea, width, is_load || is_compare, is_store,
                                  value);
@@ -11443,6 +11627,8 @@ static void print_report(NTSTATUS status, int crashed) {
                     "steps_captured=%" PRIu64 "\n",
             crashed, (int)g_trace_active, (int)g_trace_done, (int)g_trace_lost,
             g_p33_step);
+    fprintf(stderr, "[SSE_MEMORY_EMULATIONS] count=%" PRIu64 "\n",
+            g_sse_memory_emulations);
     fprintf(stderr, "faults: kernel_va=%" PRIu64 " noncanonical=%" PRIu64 "\n",
             g_kernel_va_faults, g_noncanonical_faults);
     fprintf(stderr, "events: writes=%" PRIu64 " reg_changes=%" PRIu64
@@ -12183,6 +12369,56 @@ int main(void) {
                                         g_nt_kernel_guest_size);
     else if (kernel_image && kernel_image->base_address) {
         (void)lwk_guest_module_register_image("vgk.sys", &image);
+        /* The packer opens and reads its own image after the loader stage.
+         * Serve those reads from the loaded image instead of an empty
+         * in-memory file.  The backing is clamped to the first registered
+         * region so a read can never walk past the mapped bytes. */
+        /* The image backing is a capability, not (yet) a proven default: the
+         * A/B in docs/lwk_copy_and_loader_contracts.md shows the read content
+         * selects the 0x186E691 branch, and the KE currently matches the
+         * "no data" variant.  Enable with LWK_FILE_IMAGE_BACKING=1. */
+        if (getenv("LWK_FILE_IMAGE_BACKING") &&
+            strcmp(getenv("LWK_FILE_IMAGE_BACKING"), "0") != 0) {
+            /* Prefer the loader's file-backed allocation: the guest image is
+             * split into several registered regions, while host_backing spans
+             * the whole file. */
+            void* host_image = image.host_backing;
+            size_t backing_size = image.image_size;
+            if (!host_image) {
+                const LwkGuestRegion* image_region =
+                    lwk_address_space_lookup_guest(image.guest_base);
+                host_image = lwk_address_space_translate_read(
+                    image.guest_base, 1);
+                if (image_region && image_region->size < backing_size)
+                    backing_size = image_region->size;
+            }
+            if (host_image && backing_size &&
+                lwk_file_stub_register_image(
+                    "\\SystemRoot\\System32\\drivers\\vgk.sys",
+                    host_image, backing_size) == 0) {
+                fprintf(stderr, "[FILE_IMAGE_BACKING] module=vgk.sys"
+                                " guest=0x%016" PRIX64 " size=0x%zX\n",
+                        image.guest_base, backing_size);
+            }
+            void* host_kernel = kernel_image->host_backing;
+            size_t kernel_size = kernel_image->image_size;
+            if (!host_kernel) {
+                const LwkGuestRegion* kernel_region =
+                    lwk_address_space_lookup_guest(kernel_image->guest_base);
+                host_kernel = lwk_address_space_translate_read(
+                    kernel_image->guest_base, 1);
+                if (kernel_region && kernel_region->size < kernel_size)
+                    kernel_size = kernel_region->size;
+            }
+            if (host_kernel && kernel_size &&
+                lwk_file_stub_register_image(
+                    "\\SystemRoot\\system32\\ntoskrnl.exe",
+                    host_kernel, kernel_size) == 0) {
+                fprintf(stderr, "[FILE_IMAGE_BACKING] module=ntoskrnl.exe"
+                                " guest=0x%016" PRIX64 " size=0x%zX\n",
+                        kernel_image->guest_base, kernel_size);
+            }
+        }
         const IMPORT_REGISTRY_ENTRY* rtl_pc = import_registry_lookup(
             "ntoskrnl.exe", "RtlPcToFileHeader");
         if (rtl_pc)
@@ -12352,14 +12588,6 @@ int main(void) {
                                                 g_driver_object_guest) != 0) {
             fprintf(stderr,
                     "warning: DriverExtension->DriverObject link failed\n");
-        }
-    }
-    {
-        const char* env_snapshot = getenv("LWK_ENV_SNAPSHOT");
-        if (env_snapshot && *env_snapshot) {
-            env_snapshot_write(env_snapshot, &driver, &entry_loader_objects,
-                               g_driver_object_guest, image.guest_base,
-                               image.image_size);
         }
     }
     exercise_target_guest_code_map();
@@ -12647,6 +12875,64 @@ int main(void) {
         materialize_gs_lock_queue();
         register_gs_objectb_alias();
         audit_guest_host_leaks();
+    }
+
+    /* Compose the pre-entry environment graph *after* the GS/KPCR contract is
+     * established, so the snapshot describes the same objects the guest will
+     * use.  Both builders are the runtime's canonical constructors; the
+     * harness only supplies the KPCR/KPRCB it already owns. */
+    static LWK_LOADED_MODULE_LIST env_module_list;
+    static LWK_KERNEL_EXECUTION_CONTEXT env_thread_context;
+    int env_module_list_ready = 0;
+    int env_thread_ready = 0;
+    if (entry_loader_ready) {
+        if (lwk_driver_entry_build_module_list(&entry_loader_objects, "vgk.sys",
+                                               &env_module_list) == 0) {
+            size_t module_count = 0;
+            (void)lwk_driver_entry_validate_module_list(&env_module_list,
+                                                        &module_count);
+            env_module_list_ready = 1;
+            fprintf(stderr, "[PS_LOADED_MODULE_LIST] head=0x%016" PRIX64
+                            " modules=%zu links=bidirectional\n",
+                    env_module_list.head.guest_va, module_count);
+        } else {
+            fprintf(stderr, "warning: PsLoadedModuleList build failed\n");
+        }
+        LWK_KERNEL_PROFILE env_profile;
+        lwk_kernel_profile_reset();
+        lwk_kernel_profile_get(&env_profile);
+        env_profile.version = LWK_KERNEL_PROFILE_VERSION;
+        env_profile.load_mode = LWK_LOAD_MODE_ANALYSIS;
+        env_profile.cpu.rip = image.guest_entry_point;
+        env_profile.cpu.cr[2] = 0x1000;
+        if (lwk_kernel_execution_context_build(&env_profile,
+                                              &env_thread_context) == 0 &&
+            NT_SUCCESS(lwk_kernel_execution_context_attach(
+                &env_thread_context, g_gs_kpcr_guest,
+                g_gs_kpcr_guest + g_gs_prcb_offset, g_gs_kpcr_guest))) {
+            env_thread_ready = 1;
+            fprintf(stderr, "[THREAD_GRAPH] kpcr=0x%016" PRIX64
+                            " kprcb=0x%016" PRIX64 " kthread=0x%016" PRIX64
+                            " ethread=0x%016" PRIX64 " eprocess=0x%016" PRIX64
+                            " current_thread=ok\n",
+                    env_thread_context.kpcr_guest_va,
+                    env_thread_context.kprcb_guest_va,
+                    env_thread_context.kthread_guest_va,
+                    env_thread_context.ethread_guest_va,
+                    env_thread_context.eprocess_guest_va);
+        } else {
+            fprintf(stderr, "warning: KPRCB/thread graph attach failed\n");
+        }
+    }
+    {
+        const char* env_snapshot = getenv("LWK_ENV_SNAPSHOT");
+        if (env_snapshot && *env_snapshot) {
+            env_snapshot_write(env_snapshot, &driver, &entry_loader_objects,
+                               env_module_list_ready ? &env_module_list : NULL,
+                               env_thread_ready ? &env_thread_context : NULL,
+                               g_driver_object_guest, image.guest_base,
+                               image.image_size);
+        }
     }
 
     if (sigsetjmp(g_crash_jump, 1) == 0) {

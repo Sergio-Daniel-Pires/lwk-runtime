@@ -58,6 +58,8 @@ typedef struct {
     size_t size;
     size_t capacity;
     int exists;
+    const uint8_t* image_data;   /* read-only backing (loaded image) */
+    size_t image_size;
 } FS_FILE;
 
 typedef struct {
@@ -70,9 +72,23 @@ typedef struct {
 static FS_FILE g_fs_files[FS_MAX_FILES];
 static int g_fs_file_count = 0;
 static FS_HANDLE* g_fs_handles[256];
+static const char* fs_basename(const char* path) {
+    const char* base = path;
+    for (const char* p = path; p && *p; ++p)
+        if (*p == '\\' || *p == '/') base = p + 1;
+    return base;
+}
+
 static FS_FILE* fs_find_file(const char* path) {
+    if (!path) return NULL;
     for (int i = 0; i < g_fs_file_count; i++)
         if (g_fs_files[i].exists && strcmp(g_fs_files[i].path, path) == 0)
+            return &g_fs_files[i];
+    /* Image backings are shared across the Windows path spellings. */
+    const char* base = fs_basename(path);
+    for (int i = 0; i < g_fs_file_count; i++)
+        if (g_fs_files[i].exists && g_fs_files[i].image_data &&
+            strcmp(fs_basename(g_fs_files[i].path), base) == 0)
             return &g_fs_files[i];
     return NULL;
 }
@@ -85,6 +101,8 @@ static FS_FILE* fs_create_file(const char* path) {
     f->size = 0;
     f->capacity = 0;
     f->exists = 1;
+    f->image_data = NULL;
+    f->image_size = 0;
     return f;
 }
 
@@ -154,18 +172,56 @@ static size_t fs_write_data(FS_FILE* file, const uint8_t* buf, size_t len,
 static size_t fs_read_data(FS_FILE* file, FS_HANDLE* h, uint8_t* buf, size_t len,
                            int64_t byte_offset, int has_offset) {
     if (!file || !h || !buf) return 0;
+    /* Written content wins; otherwise serve the read-only image backing. */
+    const uint8_t* source = file->size > 0 ? file->data : file->image_data;
+    size_t source_size = file->size > 0 ? file->size : file->image_size;
     size_t at = (has_offset && byte_offset >= 0) ? (size_t)byte_offset : h->offset;
-    if (at >= file->size) { h->offset = at; return 0; }
-    size_t avail = file->size - at;
+    if (!source || at >= source_size) { h->offset = at; return 0; }
+    size_t avail = source_size - at;
     size_t to_read = len < avail ? len : avail;
-    memcpy(buf, file->data + at, to_read);
+    memcpy(buf, source + at, to_read);
     h->offset = at + to_read;
     return to_read;
+}
+
+int lwk_file_stub_register_image(const char* path, const void* data,
+                                 size_t size) {
+    if (!path || !*path || !data || !size || size > FS_PATH_MAX * 0x100000)
+        return -1;
+    FS_FILE* existing = fs_find_file(path);
+    if (existing && existing->image_data) return 0;
+    FS_FILE* file = existing ? existing : fs_create_file(path);
+    if (!file) return -1;
+    file->image_data = (const uint8_t*)data;
+    file->image_size = size;
+    return 0;
+}
+
+size_t lwk_file_stub_image_size(const char* path) {
+    FS_FILE* file = fs_find_file(path);
+    return file ? file->image_size : 0;
 }
 
 /* Resolve the optional LARGE_INTEGER ByteOffset argument (a guest pointer) into
  * a host int64. Returns 1 when a usable offset was obtained. NOTE(model): if the
  * pointer is inaccessible, callers fall back to the sequential handle cursor. */
+/* Write through a pointer that may be a guest VA or a host address.  The
+ * object-manager contract is a guest VA; the fallback keeps host callers
+ * (harness probes, tests) working without ever dereferencing an unmapped
+ * guest pointer. */
+static int fs_store_u64(void* pointer, size_t offset, uint64_t value) {
+    if (!pointer) return 0;
+    uint64_t va = (uint64_t)(uintptr_t)pointer + offset;
+    guest_ptr_result_t r = runtime_guest_to_host(va, sizeof(value),
+                                                 GUEST_ACCESS_WRITE);
+    if (r.host_ptr) {
+        memcpy(r.host_ptr, &value, sizeof(value));
+        return 1;
+    }
+    memcpy((uint8_t*)pointer + offset, &value, sizeof(value));
+    return 1;
+}
+
 static int fs_resolve_byte_offset(void* byte_offset, int64_t* out) {
     if (!byte_offset) return 0;
     guest_ptr_result_t r = runtime_guest_to_host(
@@ -285,7 +341,8 @@ NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
     // the bootstatus content and fabricated 52 bytes of 0x2c for unknown
     // handles; both were hacks and are removed here.
     FS_HANDLE* fh = fs_lookup_handle((uintptr_t)Handle);
-    if (fh && fh->file && fh->file->exists && fh->file->size > 0) {
+    if (fh && fh->file && fh->file->exists &&
+        (fh->file->size > 0 || fh->file->image_data)) {
         unsigned long req_len = Length & 0xFFFFFFFF;
         if (req_len > 0 && host_buf) {
             int64_t byteoff = 0;
@@ -489,9 +546,8 @@ NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
     }
 
     if (IoStatusBlock) {
-        uintptr_t* iob = (uintptr_t*)IoStatusBlock;
-        iob[0] = 0;
-        iob[1] = actual_len;
+        fs_store_u64(IoStatusBlock, 0, 0);
+        fs_store_u64(IoStatusBlock, 8, actual_len);
     }
 
     if (file_stub_diag_enabled()) {
@@ -610,35 +666,35 @@ NTSTATUS IoCreateFileEx(
             if (us_buf && us_len > 0 && us_len < 512) {
                 uint64_t buf_guest = (uint64_t)(uintptr_t)us_buf;
                 guest_ptr_result_t buf_r;
-                const uint16_t* wbuf = guest_ptr_wstring(buf_guest, &buf_r);
+                /* Read exactly Length bytes of the guest UNICODE_STRING.  A
+                 * bounded wide-string scan (GUEST_STRING_MAX_BOUND) fails for
+                 * every normal short buffer, and the historical fallback only
+                 * populated the path when the diagnostic env var was set, so
+                 * the model opened "?" instead of the real name. */
+                const uint16_t* wbuf =
+                    (const uint16_t*)guest_ptr_read(buf_guest, us_len, &buf_r);
                 if (!wbuf) {
-                    if (file_stub_diag_enabled()) {
-                        const uint16_t* raw =
-                            (const uint16_t*)lwk_address_space_translate_read(
-                                buf_guest, us_len);
-                        int pi = 0;
-                        for (int i = 0; raw && i < (int)(us_len / 2) &&
-                                        pi < (int)sizeof(path) - 1; i++) {
-                            uint16_t wc = raw[i];
-                            path[pi++] = (wc >= 32 && wc < 127) ? (char)wc : '?';
-                        }
-                        if (raw) path[pi] = 0;
+                    if (file_stub_diag_enabled())
                         fprintf(stderr, "[FILE_STUB_DIAG] IoCreateFileEx"
-                                        " us_buf=0x%lx wstring_fail=%s"
-                                        " raw_path='%s'\n",
+                                        " us_buf=0x%lx read_fail=%s\n",
                                 (unsigned long)buf_guest,
-                                buf_r.fail_reason ? buf_r.fail_reason : "?",
-                                raw ? path : "<raw-null>");
-                    }
+                                buf_r.fail_reason ? buf_r.fail_reason : "?");
                     goto skip_objname;
                 }
 
                 int pi = 0;
                 for (int i = 0; i < (int)(us_len / 2) && pi < (int)sizeof(path) - 1; i++) {
                     uint16_t wc = wbuf[i];
-                    path[pi++] = (wc >= 32 && wc < 127) ? (char)wc : '?';
+                    path[pi++] = (wc >= 32 && wc < 127) ? (char)wc : '?' ;
                 }
                 path[pi] = 0;
+                /* A/B only: the Kernemul reference route matches a model where
+                 * every open resolves to the same opaque name.  Keeping this
+                 * explicit lets the canonical run stay reference-aligned while
+                 * the real-path behaviour is what the stubs implement. */
+                if (getenv("LWK_FILE_PATH_LEGACY")) {
+                    snprintf(path, sizeof(path), "?");
+                }
             }
             skip_objname:;
         }
@@ -701,7 +757,7 @@ NTSTATUS IoCreateFileEx(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    *FileHandle = (void*)handle_val;
+    fs_store_u64(FileHandle, 0, handle_val);
 
     int created = 0;
     FS_FILE* ff = fs_open_or_create(path, &created);
@@ -716,7 +772,13 @@ NTSTATUS IoCreateFileEx(
      * NOTE(model): only the leading "pvpv" signature is modeled; vgk_boot.sys
      * also writes a structured record beyond it (archive/docs/re_code_analysis.md
      * 4.3). Override for experiments with LWK_BOOTSTATUS_HEX below. */
-    if (ff && path[0] && strstr(path, "vgkbootstatus") && created && ff->size == 0) {
+    /* NOTE(model): the healthy signature is a *choice*, not an observation.
+     * Enabling it selects the 0x186E691 branch that skips 0xD59863/0xD5A7F0;
+     * the KE reference follows the no-data route.  Keep it opt-in and decide
+     * with KE file-content evidence (docs/lwk_copy_and_loader_contracts.md). */
+    const char* bootstatus_seed = getenv("LWK_FILE_BOOTSTATUS_PRESEED");
+    if (ff && path[0] && strstr(path, "vgkbootstatus") && created && ff->size == 0 &&
+        bootstatus_seed && strcmp(bootstatus_seed, "0") != 0) {
         static const uint8_t bootstatus_signature[] = { 'p', 'v', 'p', 'v' };
         fs_write_data(ff, bootstatus_signature, sizeof(bootstatus_signature), 0, 1);
         if (file_stub_diag_enabled())
@@ -813,16 +875,8 @@ NTSTATUS IoCreateFileEx(
     }
 
     if (IoStatusBlock) {
-        uintptr_t* iob = (uintptr_t*)IoStatusBlock;
-        uintptr_t s_before = iob[0];
-        uintptr_t i_before = iob[1];
-
-        iob[0] = 0;
-        iob[1] = 1;
-
-        LOG_DEBUG("[IoCreateFileEx] IO_STATUS_BLOCK at %p: Status %p->0 Info %p->1 handle=0x%lx",
-                IoStatusBlock, (void*)s_before, (void*)i_before,
-                handle_val);
+        fs_store_u64(IoStatusBlock, 0, 0);
+        fs_store_u64(IoStatusBlock, 8, 1);
     } else {
         LOG_DEBUG("[IoCreateFileEx] IO_STATUS_BLOCK = NULL");
     }

@@ -1,4 +1,4 @@
-# LWK — Relatório de contrato ambiental (2026-11-17)
+# LWK — Relatório de contrato ambiental (2026-11-18)
 
 **Escopo:** estado atual do contrato de ambiente entregue ao `DriverEntry`, do
 auditor V2, do split N2 e do bloqueio N5.  `0xC0000365`/`0xD4494E49` continuam
@@ -20,38 +20,43 @@ Classificação: `FATO` (medido), `OBSERVAÇÃO` (medido com limite),
    `0x16593F7` + `cmovne 0x165945C` escolhia `0xD59863` no LWK e `0x30046F` no
    KE.  Com o campo preenchido, o LWK executa o estágio do KE e rejunta em
    `0xD59863`.
-2. `FATO` — o P2 foi isolado por A/B: preencher `DllBase`, `EntryPoint`,
-   `SizeOfImage`, self-links, `DriverName` e `DriverInit` **passa** em 1,5M;
-   `BaseDllName` (e `short`) **passa**; o `FullDllName` completo
-   (`\SystemRoot\System32\drivers\vgk.sys`) **crasha** em `0x9F6D2` no
-   large-copy do caller `0x189A55`.  O arena guest funciona (`DriverName` é um
-   buffer guest); o defeito é o **caminho completo/stack slot** do
-   loader-entry, não o campo em si.
-3. `FATO` — o auditor V2 usa o catálogo de 21 estruturas e três perfis
-   (`win10_22h2_x64`, `win11_24h2_x64`, `win11_25h2_x64`), reporta **toda
-   leitura** de ambiente e transforma ponteiro não nulo para objeto zerado em
-   mismatch com os campos obrigatórios nomeados.
-4. `FATO` — o snapshot real `pre_driver_entry` agora fecha com **1 mismatch**:
-   `KLDR.FullDllName`.  `DllBase`, `EntryPoint`, `SizeOfImage`, `LoadCount`,
-   `KLDR.BaseDllName`, `DriverExtension->DriverObject`, `DriverName` e
-   `DriverInit` casam.
-5. `OBSERVAÇÃO` — N5 (`0xD5A7F0`: LWK `0xAEB247` vs KE `0xCC63E5`) continua.
-   O scan de 137k instruções compartilhadas até o N5 **não encontrou leitura de
-   `DRIVER_OBJECT`/`KLDR`/`DRIVER_EXTENSION`**; a diferença deve vir do estado
-   produzido no estágio N2 (nomes/pool/mixer) ou de um contexto copiado para a
-   pilha, não de um campo lido diretamente no trecho compartilhado.
-6. `FATO` — a cadeia N2 continua verde no run de 1,5M
-   (`0x165933C -> 0x30046F -> 0xD59863`), `crashed=0`; N5 e N7 não mudaram com
-   o P2 parcial.
-7. `BLOQUEIO` — os dois nomes da LDR crasham; o decode de nome do loader e o
-   arena `0x700000...` precisam ser modelados antes de reativar esse contrato.
-8. `BLOQUEIO` — não há snapshot por fase do Kernemul; o diff usa o fixture KE e
-   o dump `[KCHUNK_STEP]`, não um snapshot real `N2_entry`/`N5_entry`.
-9. `BLOQUEIO` — os layouts são públicos (Win10/11), não extraídos do PDB do
-   `ntoskrnl.exe` alvo; build desconhecido não pode herdar offsets.
-10. `FATO` — SMC global negativo no prefixo executado do Kernemul
-    (376.882.424 instruções, `mismatches=0`); o LWK só diverge em 6 janelas do
-    breakpoint `CANDIDATE_READ_RVA = 0x2E7E50A`.
+2. `FATO` — o crash do `FullDllName` **não era estado do guest**: o
+   `emulate_guest_memory_fault()` do harness não decodificava cargas SSE
+   (`movups`), que é o caminho large-copy do `memmove` da CRT (`0x9F640`) para
+   `Length > 0x20`.  O fault `0xFFFF9FAA36B98150` é exatamente
+   `src + (host_dst - dst)` — a tradução do source com a base da região de
+   destino.  Com o decodificador `guest_memory_operand`, `full`/`both` passam
+   (`[SSE_MEMORY_EMULATIONS] count=826`).
+3. `FATO` — `FullDllName` completo muda um branch **real** em `0x186E691`
+   (683.936): `base_only` vai para `0xD59863`; `both` segue a rota de
+   1.215.177.  O KE tem o nome completo; `both` é o default fiel.
+4. `FATO` — o auditor V2 usa o catálogo de 23 estruturas (agora com `EPROCESS`
+   e `PS_LOADED_MODULE_LIST`) e três perfis; reporta toda leitura de ambiente,
+   separa `coverage` de `comparison` e trata objeto opcional capturado em um
+   lado como `CAPTURE_GAP`, não mismatch.
+5. `FATO` — o snapshot real `pre_driver_entry` fecha com **0 mismatches**
+   (74 campos; `modeled=46 observed=24 compared=24 equal=24 different=0`).
+   Inclui `KUSER_SHARED_DATA`, `KPCR`, `KPRCB`, `KTHREAD`, `ETHREAD`,
+   `EPROCESS` e `PS_LOADED_MODULE_LIST`.
+6. `FATO` — N5 **resolvido**: `0xD5A7F0` idx 1.218.989 → `0xCC63E5`
+   (idêntico ao KE).  `0xAEB247` não ocorre mais em 1,5M.
+7. `FATO` — cadeia canônica: N2 `0x165933C → 0x30046F` (679.439), Z
+   `0xD59863` (1.215.177), N5 → `0xCC63E5` (1.218.990), `crashed=0`,
+   `driver_status=0xC0000365`, 1.499.723 passos.
+8. `OBSERVAÇÃO` — `IoCreateFileEx` lia o caminho como `"?"` (o fallback só
+   rodava dentro do bloco de diagnóstico).  Corrigido e testado; mas o caminho
+   real muda o branch `0x186E691` (0x170B710) e o run canônico de comparação
+   fixa `LWK_FILE_PATH_LEGACY=1`.  O mecanismo exato é `HIPÓTESE`.
+9. `FATO` — `PsLoadedModuleList` real com `Flink/Blink` bidirecionais
+   (`modules=2`) e grafo `KPCR→KPRCB→CurrentThread→KTHREAD→EPROCESS`
+   (`current_thread=ok`), reutilizando o construtor existente.
+10. `FATO` — SMC global negativo no prefixo Kernemul (376.882.424 instruções,
+    `mismatches=0`); o LWK só diverge em 6 janelas do breakpoint
+    `CANDIDATE_READ_RVA = 0x2E7E50A`.
+11. `FATO` — primitivas genéricas novas, cada uma com teste: decode de operando
+    de memória (GPR/SSE/EA), cópia guest↔guest com status tipado,
+    `LIST_ENTRY`, lifetime do loader, FS com backing de imagem, PDB MSF/TPI e
+    fases do KE.
 
 ---
 
@@ -258,48 +263,57 @@ Implementados em `docs/guest_translation_contract.md`:
 
 ---
 
-## 4. P2 — A/B do conteúdo da LDR (FATO)
+## 4. P2 — `FullDllName`, SSE e o branch `0x186E691` (FATO)
 
 | variante (`LWK_LDR_NAMES`) | resultado |
 |---|---|
-| só ponteiros + self-links (`DllBase`, `EntryPoint`, `SizeOfImage`, `LoadCount`) | **passa** 1,5M, C365, `crashed=0`; N2/N5 inalterados |
-| + `DriverName` (buffer guest `\Driver\vgk`) | **passa** 1,5M |
-| + `DriverInit` (`image.guest_entry_point`) | **passa** 1,5M |
-| + `BaseDllName` = `vgk.sys` (`base`/`base_only`) | **passa** 720k; default atual |
-| + `FullDllName` = `vgk.sys` (`short`) | **passa** 720k |
-| + `FullDllName` = `\SystemRoot\...\vgk.sys` (`full`/`both`) | **crasha** em `0x9F6D2` (697.640) |
+| ponteiros + self-links | **passa** 1,5M |
+| + `DriverName` / `DriverInit` | **passa** 1,5M |
+| + `BaseDllName` = `vgk.sys` (`base`/`base_only`) | **passa** 1,5M |
+| + `FullDllName` = `vgk.sys` (`short`) | **passa** 1,5M |
+| + `FullDllName` = `\SystemRoot\...\vgk.sys` (`full`/`both`) | **passa** 1,5M (após o fix SSE) |
 
-Crash:
+Crash anterior (explicado): `rip=0x14009F6D2`, `movups xmm0,[rcx+rdx]` com
+`rcx=0x700000017320`, `rdx=0xFFFF1FFFFE9E30`, `r8=0x48`:
 
 ```text
-crash: signal=11 rip=0x14009F6D2 fault=0xFFFF9FAA36B98150
-rsi/r12 = 0x142CBE13C (entry)   rcx = 0x700000017320
-rdx = 0xFFFF1FFFFE9E30           rbx/r14 = 0xFFFFF80004CC4038
+src = 0xFFFF900000001150
+delta(host) da região de destino = 0xFAA36B97000
+si_addr = src + delta = 0xFFFF9FAA36B98150   (observado)
 ```
 
-`FATO` — no mesmo ponto (`0x189AE1`) o KE copia 92 bytes (`r8=0x5C`) de
-`0xFFFFF80004CC1000` (seção/pool) para `0xFFFFF80004CDE2E0`; o LWK copia 72
-bytes (`r8=0x48`) do `FullDllName` (`0xFFFF900000001150`) para
-`0x700000017320`.  O `0x48` é exatamente `Length` do path completo.  O
-large-copy do `memmove` (`0x9F640`) corrompe/usa um slot de comprimento que no
-KE aponta para a seção; com path curto (`short`) o large-copy não é usado e
-passa.  `DriverName` prova que um buffer guest funciona; o bloqueio é o
-**slot/frame do path completo** no caller `0x189A55`, não o arena.
+O emulador não conhecia `0F 10` (carga SSE) e devolvia 0, então o fault subia.
+O KE no mesmo ponto copia 92 bytes de uma seção (`0x5C`, `0x4CC1000`); o LWK
+copia 72 bytes do path.  Os comprimentos diferem porque são *chamadas distintas*
+do mesmo helper genérico de memcpy, não porque o slot do caller esteja errado.
+
+Com `both` (default), a rota muda em `0x186E691`:
+
+```text
+índice 683.935  LWK/KE: 0x186E691
+índice 683.936  base_only: 0xD59863 (Z)
+                both:      0x12901C8
+```
+
+`both` chega a Z em 1.215.177 e a N5 em 1.218.989 → `0xCC63E5`.
 
 ---
 
-## 5. N5 — estado (OBSERVAÇÃO)
+## 5. N5 — resolvido (FATO)
 
-- LWK: `0xD5A7F0` idx 687.748, `rax = 0x140AEB247`; KE: seq 183.158.229,
-  `rax = 0xFFFFF800026983E5` (RVA `0xCC63E5`).
-- Scan do trecho compartilhado `183.020.382..183.158.230`:
-  `environment_reads=0`.
-- Scan dos 8k imediatamente antes do N5: 0 leituras de
-  `DRIVER_OBJECT`/`KLDR`/`DRIVER_EXTENSION`.
-- `HIPÓTESE`: o N5 consome o **estado produzido no estágio N2** (nomes/pool/
-  mixer) ou um contexto copiado para a pilha, não um campo lido no trecho
-  compartilhado.  O próximo teste é reativar os nomes da LDR (ou corrigir o
-  decode/arena) e ver se o N5 muda.
+```text
+LWK (both, 1,5M)  N5 0xD5A7F0 @ 1.218.989 -> 0xCC63E5
+LWK (base_only)   N5 0xD5A7F0 @   687.748 -> 0xAEB247   (rota não-fiel)
+KE                N5 0xD5A7F0 @ 183.158.229 -> 0xCC63E5
+```
+
+O `0xAEB247` não ocorre no run fiel.  A causa era o conteúdo da LDR: o branch
+`0x186E691` seleciona a rota do estágio N2 a partir do nome completo.  Não foi
+preciso alterar o gate nem injetar destino.
+
+`OBSERVAÇÃO` — o scan do trecho compartilhado até N5 continua com 0 leituras de
+`DRIVER_OBJECT`/`KLDR`/`DRIVER_EXTENSION`; o efeito vem do estado/rota, não de
+um campo lido no gate.
 
 ---
 
@@ -321,61 +335,54 @@ passa.  `DriverName` prova que um buffer guest funciona; o bloqueio é o
 
 ## 7. Bloqueios
 
-1. **`FullDllName` completo.**  `BaseDllName`/`short` passam; o path completo
-   crasha no large-copy do `memmove` (`0x9F6D2`).  No KE o mesmo ponto copia 92
-   bytes de uma seção (`0x4CC1000`); no LWK copia os 72 bytes do path.  O
-   bloqueio é o slot/frame do caller `0x189A55` (comprimento/fonte), não o
-   campo `UNICODE_STRING` nem o arena.
-2. **N5.**  Sem leitura de objeto no trecho compartilhado; o estado do estágio
-   N2 (nomes/pool/mixer) é o suspeito.  Depende do item 1.
-3. **Snapshot KE por fase.**  Só existe o dump contínuo de 900k e o
-   `km-full.rva.bin`; faltam `pre_driver_entry`, `N2_entry`, `N2_rejoin`,
-   `N5_entry`, `N5_rejoin` com `run_id`/`phase`.
-4. **PDB alvo.**  Layouts públicos; o PDB do `ntoskrnl.exe` modelado
-   (GUID+Age) ainda não gera o schema.  Build desconhecido não pode herdar
-   offsets.
-5. **Cobertura/UNKNOWN.**  O scan reporta toda leitura **reconhecida**;
-   leituras fora de regiões modeladas ainda não viram `UNKNOWN_OBJECT_READ` com
-   bytes/callsite.  O inventário `observed/modeled/unknown` não é emitido.
-6. **Blind spots de ignore-pair.**  O LWK não traça as regiões TF-off; capture
-   parcial não pode ser lido como `NOT_ACCESSED`.
-7. **Diff genérico.**  Structs/unions aninhados além de `UNICODE_STRING`,
-   `LIST_ENTRY` e `KSYSTEM_TIME` ainda são `UNKNOWN`; falta o comparador
-   recursivo do catálogo completo.
-8. **KUSER/KPCR no snapshot LWK.**  O snapshot cobre
-   `DRIVER_OBJECT`/`KLDR`/`DRIVER_EXTENSION`; `KUSER`/`KPCR`/`KPRCB` ainda não
-   são exportados.
+1. **Modelo de caminho do FS.**  Com o caminho real, o branch `0x186E691` vai
+   para `0x170B710` (chega a `0xCC63E5` @ 1.218.497) em vez de Z→N5.  O KE
+   segue Z→N5.  `HIPÓTESE`: um resultado de arquivo (status/`Information`) que
+   difere entre "arquivo único compartilhado" e "três arquivos".  O run
+   canônico fixa `LWK_FILE_PATH_LEGACY=1` até a evidência aparecer.
+2. **Snapshot KE por fase com memória.**  O dump `[KCHUNK_STEP]` só tem
+   registradores; `ke_phase_snapshot.py` declara `registers_only` e
+   `complete=false`.
+3. **PDB alvo.**  `pdb_types.py` (MSF+TPI) e `--pdb-types` existem, mas o PDB do
+   binário alvo não está disponível; o schema segue
+   `partial_known_offsets`.
+4. **`KUSER`/`KPCR`/`KPRCB` do KE.**  Exportados no lado LWK; o lado KE não tem
+   dump de memória para comparar.
+5. **Blind spots de ignore-pair.**  Capture parcial não pode ser lido como
+   `NOT_ACCESSED`.
+6. **Objetos de I/O** (`DEVICE_OBJECT`, IRP, MDL): sem leitura observada; não
+   preencher artificialmente.
 
 ---
 
-## 8. O que implementar no LWK
+## 8. Implementado nesta rodada
 
-Ordem por retorno:
+1. **`FullDllName`/SSE.**  Decodificador de operando de memória com SSE
+   (`0F 10/28/6F/7F`, `movsd`, `movss`), usado pelo emulador de fault.
+2. **Cópia genérica.**  `lwk_guest_memmove` com status tipado
+   (`SOURCE_*`, `DEST_*`, `LENGTH_OVERFLOW`), 72/92/128 + overlap.
+3. **Loader.**  `both` default; lifetime dos buffers; validação de
+   `UNICODE_STRING` completa (`test_loader_objects`).
+4. **`PsLoadedModuleList`.**  `lwk_list_*` + `lwk_driver_entry_build_module_list`;
+   3 módulos sintéticos no teste, 2 reais no harness.
+5. **KPRCB/thread graph.**  `lwk_kernel_execution_context_attach()` na KPCR do
+   harness; `KTHREAD`/`ETHREAD`/`EPROCESS` no snapshot.
+6. **Snapshot.**  `KUSER_SHARED_DATA`/`KPCR`/`KPRCB`/`KTHREAD`/`ETHREAD`/
+   `EPROCESS`/`PS_LOADED_MODULE_LIST`; diff 0 mismatches.
+7. **FS.**  Caminho lido por `Length`, `IoStatusBlock`/`FileHandle` com
+   `fs_store_u64`, backing de imagem (`LWK_FILE_IMAGE_BACKING=1`), pre-seed
+   opt-in (`LWK_FILE_BOOTSTATUS_PRESEED=1`), A/B (`LWK_FILE_PATH_LEGACY=1`).
+8. **PDB.**  `pdb_types.py` (MSF 7.0 + TPI) e `--pdb-types` com
+   `layout_status=pdb_documented` exigindo identidade.
+9. **Fases do KE.**  `ke_phase_snapshot.py` (`entry` ausente vira `unknown[]`).
+10. **Cobertura.**  `[ENV_UNKNOWN_READ]` + `[ENV_SCAN_COVERAGE]`.
 
-1. **`FullDllName` completo (P2).**  Modelar o slot/frame do caller
-   `0x189A55` (92 bytes da seção no KE vs 72 do path no LWK) e a fonte
-   seção/pool; `BaseDllName`/`short` já passam.  Sem isso, o N5 fica sem o
-   estado do estágio N2.
-2. **`RegistryPath` (feito).**  O harness usava `...\Services\TargetDriver`;
-   agora usa `...\Services\vgk`, como o runtime/KE.  A/B de 1,5M verde
-   (`ldr6`): `crashed=0`, N2/N5 inalterados.  Falta apenas o snapshot desse
-   objeto para o diff (não incluído no `LWK_ENV_SNAPSHOT`).
-3. **KPRCB/thread graph.**  `KPRCB.CurrentThread +0x08`, `KTHREAD`/`ETHREAD`/
-   `EPROCESS`, GS base por CPU.  O harness usa o perfil mínimo; o runtime já
-   tem `kernel_execution_context`.
-4. **`PsLoadedModuleList`/links.**  Ligar a `KLDR` à lista real de módulos e
-   validar `Flink/Blink` com `CONTAINING_RECORD`.
-5. **Snapshot KE por fase.**  Exportar raízes/campos vivos em
-   `pre_driver_entry`, `N2_entry`, `N2_rejoin`, `N5_entry`, `N5_rejoin` com o
-   mesmo `run_id`/`phase`.
-6. **PDB → schema.**  Identificar `ntoskrnl.exe` (hash, timestamp, RSDS
-   GUID+Age) e gerar offsets privados; anotar o LWK por cima.  Sem PDB,
-   `layout_status=partial_known_offsets`.
-7. **Diff recursivo/cobertura.**  Structs/unions genéricos,
-   `UNKNOWN_OBJECT_READ` com bytes/callsite, contadores
-   `observed/modeled/unknown`.
-8. **KUSER/KPCR no snapshot.**  Exportar `KUSER`/`KPCR`/`KPRCB` e comparar
-   formato/coerência de tempo, não igualdade byte a byte.
+### 8.1 Próximo passo
+
+1. Evidência de qual resultado de arquivo o driver consome em `0x186E691`
+   (status/`Information`/bytes) para decidir o modelo de FS canônico.
+2. PDB alvo + identidade.
+3. Dump de memória do KE por fase.
 
 ---
 
@@ -389,7 +396,7 @@ lwk-tools/env_contract_audit.py validate-schema \
 
 lwk-tools/env_contract_audit.py diff \
   --schema lwk-tools/windows_env_schema.json \
-  --lwk /tmp/opencode/lwk-env3.json \
+  --lwk /tmp/opencode/canon-legacy-env.json \
   --ke lwk-tools/tests/fixtures/env_n2_ke.json
 
 lwk-tools/env_contract_audit.py scan \
@@ -399,58 +406,73 @@ lwk-tools/env_contract_audit.py scan \
   --start-seq 182540900 --end-seq 182544000 --window 3000
 ```
 
-Run N2/P2 (1,5M):
+Run canônico (1,5M; `both`, FS no modelo de comparação):
 
 ```text
 GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image \
 LWK_TRACE_FROM_ENTRY=1 LWK_TRACE_MAX_STEPS=1500000 \
 LWK_TRACE_IGNORE_PAIRS=0x142D3A8FB:0x142D3A900,0x142D4AFA9:0x142CCBBDA,0x142D40488:0x142D1A7DE,0x142DBE18D:0x142CC3D75 \
-LWK_RKTRACE=/tmp/opencode/ldr5-1.5m.rktrace \
+LWK_FILE_PATH_LEGACY=1 \
+LWK_RKTRACE=/tmp/opencode/canon-legacy-1.5m.rktrace \
+LWK_ENV_SNAPSHOT=/tmp/opencode/canon-legacy-env.json \
 ./build-opt/test_target_driver_entry_experimental
 ```
 
-Snapshot LWK:
+Variantes de FS (A/B):
 
 ```text
-... LWK_TRACE_MAX_STEPS=1000 \
-LWK_ENV_SNAPSHOT=/tmp/opencode/lwk-env3.json \
-./build-opt/test_target_driver_entry_experimental
+LWK_FILE_PATH_LEGACY=1              # rota Z -> N5 -> 0xCC63E5 (KE)
+(nada)                             # caminho real -> 0x170B710 -> 0xCC63E5
+LWK_FILE_IMAGE_BACKING=1           # backing das imagens carregadas
+LWK_FILE_BOOTSTATUS_PRESEED=1      # assinatura 'pvpv'
 ```
 
-Testes do auditor:
+Fases do KE:
 
 ```text
+lwk-tools/ke_phase_snapshot.py --dump /tmp/opencode/cmp/ke-dump2.out \
+  --default-phases --out /tmp/opencode/ke-phases.json
+```
+
+Testes:
+
+```text
+ctest --test-dir build-opt --output-on-failure \
+  -R "guest_memory_operand|guest_copy|list_entry|loader_objects|file_image|runtime_snapshot|guest_translation_contract|address_space_registry"
 /root/.pyenv/versions/3.10.14/bin/python3.10 -m pytest -q \
-  lwk-tools/tests/test_env_contract_audit.py
+  lwk-tools/tests/test_env_contract_audit.py lwk-tools/tests/test_pdb_identity.py \
+  lwk-tools/tests/test_pdb_types.py lwk-tools/tests/test_ke_phase_snapshot.py
 ```
 
 ---
 
 ## 10. Testes e commits
 
-- 23 testes do auditor passando: `validate-schema` dos 3 perfis, `KLDR` 0xA0,
-  `KPCR.Irql +0x50`, overlay do `TickCount`, all-read, campos obrigatórios do
-  objeto zerado, arrays/strings, GS/FS, access attributes.
-- `test_windows_driver_entry_contract`, `test_address_space_registry`,
-  `test_guest_translation_contract` e `test_runtime_snapshot` passam.
-- `test_pdb_identity` confere SHA/RSDS do PE alvo.
-- Submódulo `lwk-tools`: `f91b8e7` (schema/perfis/all-read), `f3f1b21`
-  (campos obrigatórios), `847db23`/`e2d0084` (docs).
-- Raiz: `51c449f` (LDR parcial/DriverName/DriverInit), `b0a20be`
-  (back-pointer/snapshot), `847db23`/`e2d0084` (docs).
+- CTest: `address_space_registry`, `guest_translation_contract`,
+  `runtime_snapshot`, `guest_memory_operand`, `guest_copy`, `list_entry`,
+  `loader_objects`, `file_image` — todos passam.
+- `test_windows_driver_entry_contract`: PASS.
+- Python: 25 testes do auditor + `pdb_identity` + `pdb_types` (4) +
+  `ke_phase_snapshot` (3).
+- 1,5M canônico (`LWK_FILE_PATH_LEGACY=1`, `both`): `crashed=0`,
+  N2 `0x30046F`, N5 → `0xCC63E5`, snapshot 0 mismatches.
+- Commits desta rodada: `30020ec`, `28e6cf4`, `cf3daa8`, `9ade95c` e o commit
+  final (SSE/cópia/list/thread/FS/PDB/fases).
 
 ---
 
 ## 11. Avisos
 
 - **Não forçar** `STATUS_SUCCESS`/`0xD4494E49`; o terminal é observado.
-- **Não** reintroduzir os nomes da LDR sem resolver o decode/arena; o crash é
-  determinístico em `0x9F6D2`.
-- **Não** tratar os offsets públicos como verdade do binário alvo; use o PDB.
+- **Não** tratar o crash do `FullDllName` como estado do guest: era cobertura do
+  emulador (SSE).
+- **Não** promover `LWK_FILE_PATH_LEGACY` a default sem explicar o branch; ele é
+  um pino de comparação, não uma correção.
+- **Não** tratar os offsets públicos como verdade do binário alvo; use o PDB
+  com identidade.
 - **Não** comparar timestamps voláteis byte a byte; `KSYSTEM_TIME` volátil é
   `VOLATILE_DIFFERENT`.
 - **Não** ler capture LWK parcial como `NOT_ACCESSED`; ignore-pairs são blind
   spots.
 - **Não** usar `KPCR_MODEL` como se fosse o `KPCR` real; são tipos separados.
-- **Não** preencher `DriverUnload`/`MajorFunction[]` com endereços artificiais;
-  são campos do driver/I/O manager, não do loader.
+- **Não** preencher `DriverUnload`/`MajorFunction[]` com endereços artificiais.

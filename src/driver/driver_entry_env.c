@@ -4,6 +4,9 @@
 #include "nt/guest_ptr.h"
 #include "nt/guest_module_registry.h"
 #include "nt/page_provider.h"
+#include "nt/list_entry.h"
+#include "nt/guest_copy.h"
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,6 +34,8 @@ typedef struct __attribute__((packed)) {
     uint16_t load_count;           /* +0x6c */
     uint16_t pad_6e;               /* +0x6e */
 } LWK_KLDR_DATA_TABLE_ENTRY;
+
+#define LWK_KLDR_IN_LOAD_ORDER_LINKS 0x00u
 
 static uint64_t g_next_object;
 
@@ -151,10 +156,13 @@ int lwk_driver_entry_build_guest_objects(const char* module_name,
         kldr->size_of_image = (uint32_t)module.guest_size;
         kldr->load_count = 1;
 
-        /* Diagnostic A/B: LWK_LDR_NAMES=none|full|base|both|full_only|base_only|short.
-         * Default is none (pointer fields only).  Names are loader-owned. */
+        /* Loader identity.  The Windows loader publishes both names, and the
+         * packer branches on the full path (0x186E691): a base-only model is
+         * not a faithful environment even though it executes.  Default is
+         * therefore both; LWK_LDR_NAMES=none|base|base_only|short|full|
+         * full_only|both remains available as an explicit A/B. */
         const char* names = getenv("LWK_LDR_NAMES");
-        if (!names || !*names) names = "base_only";
+        if (!names || !*names) names = "both";
         if (strcmp(names, "none") != 0) {
             int want_full = strcmp(names, "full") == 0 ||
                             strcmp(names, "both") == 0 ||
@@ -203,6 +211,160 @@ int lwk_driver_entry_build_guest_objects(const char* module_name,
         return -1;
     }
     return 0;
+}
+
+
+static int build_kldr_names(LWK_LOADED_MODULE_LIST* list,
+                            uint8_t* kldr_host,
+                            const char* base_text,
+                            const char* full_text) {
+    if (!list || !kldr_host || !base_text || !full_text) return -1;
+    struct {
+        size_t offset;
+        const char* text;
+    } fields[2] = {{0x58u, base_text}, {0x48u, full_text}};
+    for (unsigned i = 0; i < 2; ++i) {
+        size_t chars = strlen(fields[i].text);
+        if (list->name_buffer_count >=
+            sizeof(list->name_buffers) / sizeof(list->name_buffers[0]))
+            return -1;
+        LWK_GUEST_OBJECT* buffer =
+            &list->name_buffers[list->name_buffer_count];
+        if (lwk_guest_kernel_alloc((chars + 1) * sizeof(WCHAR), 2,
+                                   "PsLoadedModuleList.Name", buffer) != 0)
+            return -1;
+        ++list->name_buffer_count;
+        lwk_utf16_from_ascii((WCHAR*)buffer->host_ptr, chars + 1,
+                             fields[i].text);
+        uint8_t* descriptor = kldr_host + fields[i].offset;
+        *(uint16_t*)(descriptor + 0) = (uint16_t)(chars * sizeof(WCHAR));
+        *(uint16_t*)(descriptor + 2) = (uint16_t)((chars + 1) * sizeof(WCHAR));
+        *(uint64_t*)(descriptor + 8) = buffer->guest_va;
+    }
+    return 0;
+}
+
+static int build_synthetic_kldr(LWK_LOADED_MODULE_LIST* list,
+                                const LWK_MODULE* module) {
+    if (!list || !module || list->block_count >= LWK_LOADED_MODULE_MAX)
+        return -1;
+    LWK_GUEST_OBJECT* block = &list->blocks[list->block_count];
+    if (lwk_guest_kernel_alloc(0x100, 0x10, "PsLoadedModuleList.Entry",
+                               block) != 0)
+        return -1;
+    ++list->block_count;
+    uint8_t* kldr = (uint8_t*)block->host_ptr;
+    *(uint64_t*)(kldr + 0x00) = block->guest_va;   /* InLoadOrderLinks.Flink */
+    *(uint64_t*)(kldr + 0x08) = block->guest_va;   /* InLoadOrderLinks.Blink */
+    *(uint64_t*)(kldr + 0x30) = module->guest_base;
+    *(uint64_t*)(kldr + 0x38) = module->entry_guest_va;
+    *(uint32_t*)(kldr + 0x40) = (uint32_t)module->guest_size;
+    *(uint16_t*)(kldr + 0x6C) = 1;
+
+    /* The full name mirrors the Windows loader convention. */
+    char full[128];
+    if (strncmp(module->name, "ntoskrnl", 8) == 0)
+        snprintf(full, sizeof(full), "\\SystemRoot\\system32\\%s", module->name);
+    else
+        snprintf(full, sizeof(full), "\\SystemRoot\\System32\\drivers\\%s",
+                 module->name);
+    if (build_kldr_names(list, kldr, module->name, full) != 0) return -1;
+    return 0;
+}
+
+static void module_list_debug(const char* step, int value) {
+    if (getenv("LWK_MODULE_LIST_DEBUG"))
+        fprintf(stderr, "[MODULE_LIST_DEBUG] step=%s value=%d\n", step, value);
+}
+
+int lwk_driver_entry_build_module_list(LWK_DRIVER_ENTRY_OBJECTS* objects,
+                                       const char* driver_module_name,
+                                       LWK_LOADED_MODULE_LIST* out) {
+    if (!out || !driver_module_name) return -1;
+    memset(out, 0, sizeof(*out));
+    if (lwk_guest_kernel_alloc(0x10, 0x10, "PsLoadedModuleList", &out->head) != 0) {
+        module_list_debug("head_alloc", -1);
+        return -1;
+    }
+    module_list_debug("modules", (int)lwk_guest_module_count());
+    if (lwk_list_init(out->head.guest_va) != LWK_LIST_OK) {
+        module_list_debug("list_init", -1);
+        lwk_driver_entry_free_module_list(out);
+        return -1;
+    }
+
+    size_t module_count = lwk_guest_module_count();
+    uint64_t linked[LWK_LOADED_MODULE_MAX];
+    size_t linked_count = 0;
+    for (size_t index = 0; index < module_count &&
+                           out->module_count < LWK_LOADED_MODULE_MAX; ++index) {
+        LWK_MODULE module;
+        if (lwk_guest_module_get(index, &module) != 0) continue;
+        uint64_t entry = 0;
+        if (getenv("LWK_MODULE_LIST_DEBUG"))
+            fprintf(stderr, "[MODULE_LIST_DEBUG] module[%zu]=%s base=0x%016" PRIX64
+                            "\n", index, module.name, module.guest_base);
+        if (strcmp(module.name, driver_module_name) == 0 && objects &&
+            objects->driver_section.guest_va) {
+            entry = objects->driver_section.guest_va +
+                    LWK_KLDR_IN_LOAD_ORDER_LINKS;
+        } else {
+            if (build_synthetic_kldr(out, &module) != 0) {
+                module_list_debug("synthetic_kldr", -1);
+                lwk_driver_entry_free_module_list(out);
+                return -1;
+            }
+            entry = out->blocks[out->block_count - 1].guest_va +
+                    LWK_KLDR_IN_LOAD_ORDER_LINKS;
+        }
+        int duplicate = 0;
+        for (size_t k = 0; k < linked_count; ++k)
+            if (linked[k] == entry) duplicate = 1;
+        if (duplicate) continue;   /* the registry may hold aliases */
+        if (lwk_list_insert_tail(out->head.guest_va, entry) != LWK_LIST_OK) {
+            module_list_debug("insert_tail", -1);
+            lwk_driver_entry_free_module_list(out);
+            return -1;
+        }
+        linked[linked_count++] = entry;
+        ++out->module_count;
+    }
+    if (lwk_driver_entry_validate_module_list(out, NULL) != 0) {
+        size_t seen = 0;
+        lwk_list_status_t status = lwk_list_validate(out->head.guest_va,
+                                                     LWK_LOADED_MODULE_MAX,
+                                                     &seen);
+        if (getenv("LWK_MODULE_LIST_DEBUG"))
+            fprintf(stderr, "[MODULE_LIST_DEBUG] validate=%s seen=%zu"
+                            " expected=%zu\n", lwk_list_status_name(status),
+                    seen, out->module_count);
+        lwk_driver_entry_free_module_list(out);
+        return -1;
+    }
+    return 0;
+}
+
+int lwk_driver_entry_validate_module_list(const LWK_LOADED_MODULE_LIST* list,
+                                          size_t* count) {
+    if (count) *count = 0;
+    if (!list || !list->head.guest_va) return -1;
+    size_t seen = 0;
+    if (lwk_list_validate(list->head.guest_va, LWK_LOADED_MODULE_MAX,
+                          &seen) != LWK_LIST_OK)
+        return -1;
+    if (seen != list->module_count) return -1;
+    if (count) *count = seen;
+    return 0;
+}
+
+void lwk_driver_entry_free_module_list(LWK_LOADED_MODULE_LIST* list) {
+    if (!list) return;
+    for (size_t i = 0; i < list->name_buffer_count; ++i)
+        lwk_driver_entry_free_object(&list->name_buffers[i]);
+    for (size_t i = 0; i < list->block_count; ++i)
+        lwk_driver_entry_free_object(&list->blocks[i]);
+    lwk_driver_entry_free_object(&list->head);
+    memset(list, 0, sizeof(*list));
 }
 
 int lwk_guest_unicode_string_build(LWK_GUEST_UNICODE_STRING64* out,
