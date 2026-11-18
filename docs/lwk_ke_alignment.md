@@ -465,3 +465,48 @@ existe dos dois lados:
 
 - LWK: `LWK_RKTRACE` (registradores por passo) + `lwk-tools/terminal_origin.py`;
 - KE: `KERNEMUL_CHUNK_DUMP_RVA` + `DUMP_REGS` (patch local acima).
+
+### 8.3 O que o chunk analyzer diz hoje (e por que para no primeiro buraco)
+
+Rodado com os dois lados em CV1 (`full14.chunk` gerado de
+`full-14m.rktrace` e `keA.kchunk` da execução do KE):
+
+```text
+chunk_verify.py /tmp/opencode/full14.chunk /tmp/opencode/keA.kchunk \
+  --flow-only --allow-profile-mismatch \
+  --ignore-pairs 0x142D3A8FB:0x142D3A900,0x142D4AFA9:0x142CCBBDA,\
+0x142D40488:0x142D1A7DE,0x142DBE18D:0x142CC3D75 \
+  --left-base 0x140000000 --right-base 0xFFFFF800019D2000 \
+  --left-image-size 0x32EE000 --right-image-size 0x32EE000 → status DIVERGED
+```
+
+```text
+Compared: 145  Aligned: 144  Realignments: 0
+First mismatch: chunk 144   class CONTROL_FLOW_OR_INDIRECT_TARGET
+First divergent RVA: 0x2D76FE6
+Last equal anchor: 0x2F1B223 (chunk 143)
+```
+
+`FATO` — esse primeiro hit **é o buraco do `LWK_TRACE_IGNORE_PAIRS`**, não o
+driver.  O par `0x2D3A8FB:0x2D3A900` começa exatamente na instrução seguinte a
+`0x2D3A8F7` (`sub rsp,0x28`):
+
+```text
+0x2D3A8F7  sub rsp,0x28       ; último record do LWK antes do par
+0x2D3A8FB  call 0x2D0C4C1     ; início do par: TF desligado, não é gravado
+0x2D3A900  jmp rax            ; fim do par
+```
+
+O LWK desliga o TF ali e só volta a gravar em `0x2D6438E` (o próximo trap); o KE
+grava `0x2D3A8FB` e `0x2D0C4C1`.  Logo o digest do chunk 144 difere por
+**instrumentação**, e o verificador não consegue avançar porque a partir desse
+ponto os índices de record deixam de ser comparáveis.
+
+`REGRA` — o `chunk_verify` só é conclusivo com captura **completa** (sem
+ignore-pairs).  Para captura parcial, use alinhamento por RVA
+(`lwk-tools/subsequence_align.py`) ou compare janelas entre buracos.
+
+`FATO` — a primeira divergência **semântica** (mesma instrução, arestas
+diferentes, nenhum par por perto) é o `jmp rax` em `0xFF90DD`: LWK
+`0x30082F`, KE `0x300857` (§8).  Os dois lados gravam a instrução; só o
+sucessor muda — não é buraco.
