@@ -371,3 +371,50 @@ print(np.count_nonzero(m==0x16CE597))"
 perdem a cauda: com 14M o arquivo tem 13.414.871 registros e
 `steps_captured=13.617.952`, ou seja ~200k instruções finais não escritas.
 Para o retorno, use teto ≥ 20M ou `LWK_RKTRACE_RAW_BIN`.
+
+## 8. O ponto que decide o C7A: `jmp rax` em `0xFF90DD`
+
+`FATO` (2026-11-18) — o primeiro ponto de divergência atribuível ao terminal
+C7A não é o handler que calcula o status: é **uma seleção de entrada numa
+tabela de saltos**, numa instrução que os dois runs executam.
+
+```text
+idx 11.954.198   0xFF90DD   jmp rax
+  LWK: rax = 0x14030082F  ->  0x30082F  ->  jmp 0x141689510
+  KE : (mesma instrução)  ->  0x300857  ->  jmp 0x14272F8A8   (índice +8)
+```
+
+`FATO` — `0x30082F` e `0x300857` são entradas de uma tabela de stubs
+`jmp rel32` de 5 bytes em `.grfn1` (`0x30082F + 0x28 = 0x300857`, oito entradas
+de diferença).  Cada entrada leva a um handler distinto:
+
+| run | entrada | handler |
+|---|---|---|
+| LWK | `0x30082F` | `0x141689510` |
+| KE | `0x300857` | `0x14272F8A8` |
+
+O handler do LWK segue por `0x1689510 … 0x2737CF … 0x27381B → 0x16CBB04`
+(3.334 instruções, só no LWK) e produz `0xC000007A`; o do KE não entra nesse
+bloco e o run termina em `0xC0000022`.
+
+`FATO` — o alvo não é um ponteiro carregado diretamente: ele é montado por
+aritmética antes do salto (`not`/`and`/`lea`), aparecendo como
+`~0x14030082F = 0xFFFFFFFEBFCFF7D0` na cadeia.  Portanto a diferença é de
+**estado da VM** (o índice/operando que seleciona a entrada), não de um branch
+condicional direto.
+
+### 8.1 Consequência para a investigação
+
+- O C7A é uma **decisão de despacho** da camada de proteção: um índice de tabela
+  oito posições antes do que o KE escolhe.
+- Isso descarta as hipóteses de loader, import table e resolução de nome: o LWK
+  não executa nenhuma comparação de nome nesta rodada (`strcmp` 0, `hash`
+  `0x7B964` 0, probe de cabeçalho `0x7CDA0` 0), enquanto o KE executa 2.479
+  `strcmp` e 236 probes.
+- O próximo dado necessário é o **estado no instante do `0xFF90DD`**.  Do lado
+  do LWK já sabemos: `rax=0x14030082F`, `rcx=0x42`, `rdx=0x14030082F`,
+  `r8=0xFFFFFFF9BF0FD715`, `rsp=0x6000007FD840`.  Do lado do KE só existe o
+  RVA (`idx 303.152.320`, entrada `0x300857`); falta uma captura de
+  registradores nesse índice.
+- Enquanto isso não existe, a comparação honesta é: **mesma instrução, índice
+  diferente** — e o índice é o que se rastreia (não o status).

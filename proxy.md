@@ -98,6 +98,11 @@ recusado antes de qualquer cópia, `FILE_OVERWRITE*`/`SUPERSEDE` sem escrita →
    diferentes: LWK `r9=0xC000007A` (`rax=0x30666F0F`, `r12=0x142CBE13C`),
    KE `0xC0000022` (STATUS_ACCESS_DENIED).
 5. O status viaja em **r9**, não em `rax`, até o dispatch.
+6. **A decisão é um índice de tabela.**  Em `0xFF90DD` (`jmp rax`) os dois runs
+   executam a mesma instrução mas escolhem entradas diferentes de uma tabela de
+   stubs `jmp rel32` em `.grfn1`: LWK `0x30082F` → `0x141689510`; KE `0x300857`
+   → `0x14272F8A8` (oito entradas depois).  O handler do LWK leva ao bloco que
+   calcula o C7A.  Detalhes em `docs/lwk_ke_alignment.md` §8.
 
 ### 3.2 Por que o status continua `0xC000007A`
 
