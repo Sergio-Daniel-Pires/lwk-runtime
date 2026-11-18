@@ -124,6 +124,12 @@ Achar o `mov` identificou o **produtor**, não a **causa**.  O que mudou:
 - Corolário: se um dia o status mudar sem que o lookup mude, isso é sinal de
   manipulação, não de progresso.
 
+`FATO` (medido depois) — o KE **também falha**, mas em `0xC0000022`
+(STATUS_ACCESS_DENIED), e **nunca executa** esse resolver (§10).  Então o
+critério de alinhamento não é "o LWK chegar em 0xC000007A" nem "chegar em
+sucesso": é chegar no **mesmo caminho e no mesmo status do KE** — o que hoje
+não acontece, pelos dois lados.
+
 ### 3.3 Classificação
 
 - `FATO` — o valor é produzido por código guest do driver.
@@ -262,3 +268,99 @@ Consequências:
   `STATUS_PROCEDURE_NOT_FOUND`.
 - `92b2a52` — FS NT e terminal observado (seção 12 da versão anterior).
 - `b02dfef` — núcleo de FS NT, string span, CR/DR.
+
+---
+
+## 10. O KE nunca executa o resolver de exports (FATO, 2026-11-18)
+
+Varredura do stream completo do Kernemul
+(`/tmp/opencode/cmp/km-full.rva.bin`, 376.882.424 instruções, entradas u64)
+contra os RVAs do caminho de resolução dinâmica:
+
+| RVA | papel | ocorrências no KE |
+|---|---|---:|
+| `0x18AD30` | dispatch final | 1 (índice 376.821.508) |
+| `0xD59863` (Z) | rejoin do split #1 | 2 (183.016.569; 376.357.550) |
+| `0xD5A7F0` (N5) | split #2 | 2 (183.020.381; 376.361.362) |
+| `0xCC63E5` | destino do N5 | 1 (183.020.382) |
+| `0xAEB247` | desvio do LWK no N5 | 0 |
+| `0x7C9DC` | **resolver de exports** | **0** |
+| `0x7C900` | wrapper (tail, monta a string) | **0** |
+| `0x7C99E` | chamada do wrapper ao resolver | **0** |
+| `0x7CC9E` | `mov eax,0xC000007A` | **0** |
+| `0x7CB18` / `0x7CC34` | laço de nomes / cálculo de comprimento | **0** |
+
+O KE executa, na mesma vizinhança, 236 iterações de um bloco de 29 RVAs
+(`0x7CDA0..0x7CE1A`) que é um **probe de cabeçalho PE**
+(`cmp WORD PTR [rdx],0x5A4D`, checagem "MZ"), não o resolver.
+
+**Terminal do KE**: `target_driver.sys returned, status=0xC0000022`
+(STATUS_ACCESS_DENIED), de `/tmp/opencode/cmp/km-full.out`.  Ou seja: os dois
+ambientes falham, mas com status **diferentes** — `0xC0000022` no KE e
+`0xC000007A` no LWK.  O KE também mostra o mesmo comportamento de FS (mesmas
+escritas de log e o `vgkbootstatus.dat` criado/escrito duas vezes), então o FS
+não é o que separa os desfechos.
+
+**Nome por nome**: o KE chama o thunk de `strcmp` do driver (`0x8E9C0`, IAT
+`0xA3078`) **2.479 vezes**, sempre a partir do mesmo ponto do stream executado
+(`0x10B182`), com pares do tipo
+`strcmp('PsThreadType','RtlAddAccessFilterAce')` no log do Kernemul.  Esses
+nomes não existem como string no arquivo do driver (estão cifrados) e não são
+imports — a comparação é feita pelo driver em runtime.
+
+`OBSERVAÇÃO` — `0x10B182` está numa região com **instruções sobrepostas**
+(anti-disassembly): os RVAs do stream não coincidem com a decodificação linear
+do arquivo (ex.: `0x10B187`, endereço de retorno observado, cai no meio do
+encoding de `0x10B182`).  Portanto não se pode concluir a estrutura dessa
+rotina só pela desmontagem linear; o que é fato é que o KE faz as comparações
+por um caminho de código diferente do resolver `0x7C9DC`.
+
+Consequência: o driver tem **pelo menos dois caminhos de resolução por nome**;
+o KE usa o de `0x10B182` (2.479 `strcmp`), o LWK usa o de `0x7C9DC` (0 no KE).
+A divergência é a *seleção* entre eles — feita pela camada de proteção — e não
+o valor do status.
+
+Consequência: o `0xC000007A` **não é um ponto onde o KE se desalinha** — o KE
+não entra no caminho que o produz, em nenhuma das 376,9M instruções (incluindo
+as ~61k posteriores ao dispatch).  A divergência é *anterior*: algum input de
+ambiente faz o LWK selecionar a resolução dinâmica que o KE nunca faz.
+
+### 10.1 Quem chama o `mov` (análise estática)
+
+- O `mov` está no bloco de falha `0x7CC9D`, alcançado por **dois** desvios
+  internos: `test rbx,rbx; je 0x7CC9D` (sem diretório/base) e
+  `cmp edi,[rbx+0x18]; jge 0x7CC9D` (laço de nomes esgotado).
+- O resolver `0x7C9DC` tem **um único chamador direto**: `0x7C99E`, dentro do
+  wrapper que termina em `0x7C900` (monta a string, aceita sintaxe
+  `#<ordinal>` — `cmp BYTE PTR [rbx],0x23` — e chama o resolver via
+  `call r14` indireto).
+- O wrapper **não tem referência estática**: nenhum `e8/e9`, nenhum `lea`
+  rip-relativo e nenhum ponteiro absoluto para `0x7C900`/`0x7C9DC` no arquivo.
+  Ele é alcançado pelo dispatch da camada de proteção, não por chamada direta —
+  é por isso que "quem chama" não fecha estaticamente.
+- O wrapper só chega ao resolver se o `call r14` (lookup de módulo) devolver
+  não-nulo (`test rax,rax; je`).  Logo, no LWK o módulo foi encontrado e o
+  **nome** não estava na tabela de exports que ele percorreu.
+
+### 10.2 Contexto de virtualização
+
+A camada `.riot1`/`.grfn1`, o hash de endereços no gate Z/N5 (§4) e o despacho
+indireto do wrapper são compatíveis com a ofuscação por virtualização descrita
+na literatura (RE//verse 2026 — taxonomia de ofuscador real com demonstração em
+`vgk.sys`; `libgriffin`; Loki).  `HIPÓTESE`, não fato: ainda não identificamos
+formalmente VPC, bytecode ou handlers.  O que é `FATO`: o caminho que produz
+`0xC000007A` é código guest do driver e o KE nunca o executa.
+
+### 10.3 Próximo passo (medível)
+
+1. Stream completo do LWK (≈13,6M, sem ignore-pairs) e
+   `lwk-tools/subsequence_align.py` contra `km-full.rva.bin` a partir do
+   dispatch: a primeira sequência LWK-only que leva ao resolver `0x7C9DC` é a
+   divergência a investigar.
+2. Comparar a contagem do probe `0x7CDA0` (KE = 236) com a do LWK: se diferir,
+   o input que muda a seleção está antes dele.
+3. Só depois decidir se o símbolo ausente é dependência real do driver (caso
+   issue #87) ou falha do nosso walk (diretório de exports ilegível no guest).
+4. Usar o **terminal do KE (`0xC0000022`)** como critério de alinhamento, além
+   do dispatch `0x18AD30`: o LWK teria de chegar ao mesmo status que o KE, e
+   hoje chega a `0xC000007A` por um caminho que o KE nunca executa.
