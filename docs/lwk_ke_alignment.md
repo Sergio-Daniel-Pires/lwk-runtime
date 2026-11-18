@@ -418,3 +418,50 @@ condicional direto.
   registradores nesse índice.
 - Enquanto isso não existe, a comparação honesta é: **mesma instrução, índice
   diferente** — e o índice é o que se rastreia (não o status).
+
+### 8.2 Os dois lados medidos no `jmp rax` (KE rodando)
+
+`FATO` — o KE **roda** com o driver alvo e o coletor de chunks aceita um dump
+de registradores disparado por RVA.  Patch local (em
+`/tmp/opencode/kernemul`, não é upstream): `KERNEMUL_CHUNK_DUMP_RVA=<rva>` arma
+o dump quando a instrução casa; combinado com `DUMP_STEPS`, `DUMP_REGS`,
+`DUMP_TEXT` e `STOP_AFTER_DUMP`, para a execução logo depois da janela.
+
+```text
+KERNEMUL_VCPUS=1 KERNEMUL_DETERMINISM=1 KERNEMUL_RDTSC_VALUE=0x186529B8A004E0 \
+KERNEMUL_CHUNK_OUT=/tmp/opencode/keE.kchunk KERNEMUL_CHUNK_KIND=insn \
+KERNEMUL_CHUNK_EVERY=4096 KERNEMUL_CHUNK_IGNORE_OPCODES=9C,9D \
+KERNEMUL_CHUNK_IMAGE_SIZE=0x32EE000 \
+KERNEMUL_CHUNK_DUMP_RVA=0xFF90A1 KERNEMUL_CHUNK_DUMP_STEPS=40 \
+KERNEMUL_CHUNK_DUMP_REGS=1 KERNEMUL_CHUNK_DUMP_TEXT=1 \
+KERNEMUL_CHUNK_STOP_AFTER_DUMP=1 \
+./build-x64/kernemul target_driver.sys
+```
+
+Mesma sequência de RVAs nos dois lados (`0xFF90A1 → … → 0xFF90DD`), logo **é o
+mesmo caminho de código**; o que difere são valores:
+
+| registrador | LWK (idx 11.954.178) | KE (seq 303.290.155) | leitura |
+|---|---|---|---|
+| `rax` | `0x14030082F` (RVA `0x30082F`) | `0xFFFFF80001CD2857` (RVA `0x300857`) | **alvo da tabela: +8 entradas** |
+| `rcx` | `0` | `0` | igual |
+| `rdx` | `0` | `0` | igual |
+| `r8` | `0xFFFFFFF9BF0FD712` | `0x000027FFF6FE364A` | **difere** |
+| `rsi` | `0xFFFF900000003000` (RegistryPath) | `0x000037FFF363E59C` | difere |
+| `rbp` | `0xEB5FEFFFFFFFFFFF` | `0x14A018017EF6FFFF` | difere |
+
+No `jmp rax` (`0xFF90DD`) os dois já restauram os mesmos objetos lógicos
+(`rdi` = driver object, `rbx`/`rsi` = RegistryPath), com `rcx=0x42` idêntico.
+
+`FATO` — **o alvo já está em `rax` na entrada do bloco `0xFF90A1`**, nos dois
+lados.  Ou seja: o bloco `0xFF90A1..0xFF90DD` não decide nada; ele *re-deriva*
+por MBA (`not`/`and`/`lea`, com o ponteiro guardado negado:
+`~0x14030082F = 0xFFFFFFFEBFCFF7D0` em `rcx`) um valor escolhido **antes**.
+
+Consequência: o próximo passo é andar para trás com a mesma técnica — dump do
+KE disparado em `0xFF9053` (onde o `rcx` negado entra em cena) e nos pontos
+anteriores, comparando registrador a registrador.  A ferramenta para isso já
+existe dos dois lados:
+
+- LWK: `LWK_RKTRACE` (registradores por passo) + `lwk-tools/terminal_origin.py`;
+- KE: `KERNEMUL_CHUNK_DUMP_RVA` + `DUMP_REGS` (patch local acima).

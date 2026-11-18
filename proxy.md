@@ -102,7 +102,11 @@ recusado antes de qualquer cópia, `FILE_OVERWRITE*`/`SUPERSEDE` sem escrita →
    executam a mesma instrução mas escolhem entradas diferentes de uma tabela de
    stubs `jmp rel32` em `.grfn1`: LWK `0x30082F` → `0x141689510`; KE `0x300857`
    → `0x14272F8A8` (oito entradas depois).  O handler do LWK leva ao bloco que
-   calcula o C7A.  Detalhes em `docs/lwk_ke_alignment.md` §8.
+   calcula o C7A.  O KE foi executado com dump de registradores por RVA: no
+   `jmp rax` os dois restauram os mesmos objetos (`rdi`=driver object,
+   `rbx`/`rsi`=RegistryPath, `rcx=0x42`) e diferem em `r8` e no alvo; o alvo já
+   está em `rax` **antes** do bloco `0xFF90A1`, que só o re-deriva por MBA.
+   Detalhes em `docs/lwk_ke_alignment.md` §8.
 
 ### 3.2 Por que o status continua `0xC000007A`
 
