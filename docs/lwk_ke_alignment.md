@@ -986,3 +986,30 @@ derivados de endereços: o estado da VM do packer é ofuscado a partir de
 ponteiros de objeto/pool, que ainda caem em faixas diferentes (LWK
 `0xFFFF9000…`/`0x7000…` vs KE `0xFFFFF80001…`).  Alinhar isso exigiria mover as
 alocações de um dos dois runtimes; não é regra de classificação.
+
+### 8.14 O que sobrou depois de 75,7%: avaliação dos 938 chunks
+
+`FATO` — classificando a **primeira** store divergente de cada chunk com a
+mesma tabela dos emissores, os 938 restantes (par com pilha pinada em
+`0x600000000000`) se distribuem assim:
+
+| classe | chunks | evidência | veredito |
+|---|---:|---|---|
+| valor escalar grande/médio | 648 | `0xFFFF9FFFFF80293F` vs `0xFFFF9FFFFFFF0A1F`; `0x6FFFFFFFCFFF` vs `0x7FFFE627FFF` | estado da VM ofuscado a partir de endereço — ambiente |
+| escalar pequeno | 206 | pares `0x297`/`0x293` (Δ=0x4), `0x206`/`0x202` (Δ=0x4), `0x2B05`/`0x2B09` (Δ=0xC) | **flags** (PF/AF) de comparações com endereço — ambiente |
+| `class_6_vs_2` | 6 | LWK `0xFFFFF800000007F0` (KPCR+0x7F0, `[GS_KPCR_LOCK_ARRAY]`) vs KE `0xFFFFF800019D1000` | KPCR do KE vive no pool, não na página GS — layout (em aberto) |
+| `module_payload` | 3 | LWK `+0x28020C0` (`.grfn1`) vs KE `+0x2CB00C0` (`.riot1`) | ponteiro de dispatch vindo do estado da VM — downstream |
+| `class_7_vs_0`, `class_2_vs_4`, `class_8_vs_0` | 4 | valores ofuscados / objeto diferente | ambiente |
+
+`FATO` (achado por essa avaliação) — a categoria `class_1_vs_0` (9 chunks) era
+**bug do harness**, não ambiente: o registrador `r10` chegava sujo na primeira
+instrução do guest.  Primeiro com o endereço de entrada (efeito do salto via
+`r10` introduzido em `14f8990`), depois com o `rsp` inicial (herdado do
+`movq %rdx,%r10` do trampolim).  O packer salva `r10` no contexto da VM e a
+store aparecia como `0x142CBE13C`/`0x6000007FDFD8` contra `0` do KE.
+`dc4214a` salta por memória (`jmp *lwk_guest_entry_target(%rip)`) e zera `r10`.
+
+`MEDIÇÃO` — 3041/3904 (77,9%) de `writes_sym` após `dc4214a`, contra 2173
+(55,7%) no início do dia; `flow` continua 3904/3904.  Dos 863 que restam,
+857 são valores derivados de endereço (nenhum é lógica do driver) e 6 são a
+questão do KPCR acima.
