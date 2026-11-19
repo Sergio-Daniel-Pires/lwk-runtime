@@ -645,3 +645,34 @@ classificador.  Custa segundos.
 - **470M completos** (~2 h): só depois que a classificação estabilizar.
 
 Nunca itere a classificação em cima da captura completa.
+
+## Regra de controle: um domínio só vale se for reprodutível no mesmo lado
+
+`FATO` (2026-11-19) — duas execuções do LWK com **a mesma configuração**
+(`LWK_CHUNK_EVERY=256`, mesmas regras, mesmos ignores) produziram `writes64`
+diferentes nos chunks 0, 1, 2, 7, 15, 19, 20, 22, 26, com `flow64` **idêntico**
+em todos.  A causa é o conteúdo das escritas: o log do chunk 0 mostra valores
+como `0x0000561367F76400` (endereço de host) e `0xFFFF900000003000` (objeto do
+guest), que mudam de execução para execução.
+
+Consequência: `writes64` **não** pode ser usado como sinal cross-environment
+enquanto o valor não for normalizado — ele não passa nem no controle
+LWK × LWK.  O mesmo teste deve ser aplicado a qualquer domínio novo:
+
+```text
+capture o MESMO lado duas vezes com os MESMOS parâmetros
+→ todo domínio que você pretende comparar tem de ser idêntico nos dois runs
+→ só depois compare LWK × KE
+```
+
+`cpu_raw64`/`cpu_sym64` passam nesse controle no que diz respeito a `flow` e a
+`cpu_sym` (o `rsp` é classificado como STACK e o payload é descartado), mas
+`cpu_raw64` reprova por construção (carrega endereços).
+
+`FATO` (mesma data) — o KE é reprodutível: dois runs com a mesma configuração
+deram `flow64` e `writes64` idênticos nos chunks 0–19.
+
+Próximo passo para `writes` ser útil: um `writes_sym64` que classifique o
+**valor** com a mesma tabela de regras do `cpu_sym64` (ponteiro → classe,
+payload zero) e a **EA** relativa à região (RVA quando na imagem), para que
+escritas de ponteiros deixem de ser ruído.
