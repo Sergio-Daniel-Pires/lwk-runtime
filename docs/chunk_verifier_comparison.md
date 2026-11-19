@@ -973,3 +973,50 @@ Só o **layout de objetos/pool**: enquanto o LWK alocar em `0xFFFF9000…`/`0x70
 e o KE em `0xFFFFF80001…`, todo valor que o packer deriva desses ponteiros
 difere.  Não é corrigível por regra de classificação; exigiria mover as
 alocações de um dos dois runtimes.
+
+### A familia dominante: RSP de entrada diferente (corrigido por ambiente)
+
+`FATO` — depois de alinhar kernel/TSC/base de pilha, o `rsp` nos boundaries
+ainda diferia por **exatamente `0xE0` em todos os 3904 chunks** (medido nos
+`regs` dos checkpoints: `LWK 0x6000007FD728` vs `KE 0x6000007FD648`, e assim
+por diante até o fim).  A causa é a profundidade do frame inicial: o harness do
+LWK escreve 5 qwords (`top-0x28`), o startup do KE empilha `0x9B8`.
+
+Consequência: todo valor que o packer deriva de `rsp` (offsets, paridade das
+flags PF/AF/SF, tamanhos) sai deslocado — era a família `scalar_small` (43
+chunks) mais parte da `scalar_other`.
+
+`REGRA` — alinhar o **RSP inicial**, não só a base:
+
+```text
+LWK: topo da pilha = 0x6000007FE000, entrada em top-0x28  (fixo no harness)
+KE : KERNEMUL_STACK_BASE = <topo> - 0x9B8 + 0x28 - 0x...  -> 0x6000007EE0E0
+     (a base pode ser desalinhada; o mapeamento arredonda a página)
+```
+
+Verificação: `rsp` nos 3904 boundaries com delta **0**.
+
+`FATO` — **não** funciona forçar o RSP do lado do LWK
+(`LWK_STACK_ENTRY_PAD`, tentativa revertida): o trampolim de clean-stack do
+harness depende de `top-0x28` e o alvo passa a falhar em `0xC0000005` no
+primeiro chunk.  O ajuste tem de ser na base do KE.
+
+| configuração | `flow` | `writes_sym` | chunks divergentes |
+|---|---:|---:|---:|
+| mesmo kernel, mesma base de pilha | 3904 | 3284 (84,1%) | 620 |
+| **+ mesmo RSP inicial (`0x6000007EE0E0`)** | **3904** | **3405 (87,2%)** | **499** |
+
+Taxonomia depois do alinhamento de RSP:
+
+```text
+scalar_other    475   valor ofuscado a partir de ponteiro de objeto/pool
+class_6_vs_2     11   fila do KPCR (LWK KPCR+0x7F0 vs KE no pool)
+scalar_small      9   (era 43)
+class_7_vs_0      3
+class_2_vs_4      1
+```
+
+Ou seja: a família "flags/offsets derivados de RSP" foi eliminada; o que resta
+é a família "valor derivado de ponteiro de **objeto**", que só fecha alinhando
+o alocador de objetos (`0xFFFF9000…`/`0x7000…` do LWK vs `0xFFFFF800019D…` do
+KE).

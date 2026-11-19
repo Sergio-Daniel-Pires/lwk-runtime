@@ -638,7 +638,8 @@ kernel do KE agora começam com IF=1 (`add65a1`), restando só `0x80` (SF).
 | + pilha pinada nos dois lados | **3904** | **2955 (75,7%)** |
 | + topo de pilha igual (`0x6000007EE000` no KE) | 3904 | 3028 (77,6%) |
 | + entrada sem registrador sujo (`dc4214a`) | 3904 | 3041 (77,9%) |
-| **+ mesmo kernel nos dois lados (`kernemul/run-lwkernel`)** | **3904** | **3284 (84,1%)** |
+| + mesmo kernel nos dois lados (`kernemul/run-lwkernel`) | 3904 | 3284 (84,1%) |
+| **+ mesmo RSP inicial (`KERNEMUL_STACK_BASE=0x6000007EE0E0`)** | **3904** | **3405 (87,2%)** |
 
 Receita completa de ambiente (kernel, TSC, relógio, base de módulo, base de
 pilha, classe privada) em `docs/lwk_ke_alignment.md` §8.13.  Os 938 chunks
