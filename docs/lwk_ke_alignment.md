@@ -821,3 +821,88 @@ precisa de janela ainda mais larga ou do domínio de CPU.
 leva ~10 min para pular 38M registros).  É a terceira vez que a investigação
 para em "valor que veio de antes da janela"; o domínio de CPU/memória nos
 checkpoints continua sendo o que fecha a classe.
+
+### 8.11 Raiz do `0xB7` vs `0xF7`: registrador de host na entrada do guest (corrigido)
+
+`FATO` (2026-11-19) — o primeiro desvio real de **dado** entre LWK e KE no
+chunk 13 vinha de um registrador de host herdado pelo guest, não de lógica do
+driver.  A cadeia completa, medida com `LWK_STACK_WATCH_EA` + RKTRACE:
+
+```text
+step 72   0x2D30F94  mov [rsp+0x98],r15   r15=0x562B8AC86B40  <- HOST (ASLR)
+                    (é o RtlCaptureContext montando o CONTEXT na pilha)
+seq 545   0x3284F1B  mov rax,[rdi]        rdi=0x6000007FDD88 -> rax=0x562B8AC86B40
+seq 546   0x3284F1E  mov [rsp+0x80],rax   spill do host pointer
+seq 1868  0x32866F8  not rcx              ~0x562B8AC86B40 = 0xFFFFA9D4753794BF
+seq 1869  0x32866FB  mov [rsp+0x68],rcx   spill invertido
+seq 3366  0x3287DFF  mov rax,[rsp+0x68]   lê de volta
+          0x3287E06  and edx,0xF7         0xBF -> 0xB7 (LWK) | 0xFF -> 0xF7 (KE)
+```
+
+`FATO` — no `seq 0` (entrada do `DriverEntry`) os registradores já eram:
+
+```text
+rbx=0x562B8AC86400  rdi=0x562B8AC86B40  r15=0x562B8AC86B40   <- endereços HOST (PIE)
+r12=0x142CBE13C (entry)  r13=0xFFFF900000002000  rbp=0xFFFF900000003000 (guest)
+rcx/rdx = argumentos (guest), rax/r8/r9/r11 = 0
+```
+
+`CAUSA` — `lwk_enter_guest_native` (`src/runtime/native_stack.S`) salvava os
+registradores callee-saved do host no `LWK_NATIVE_CONTEXT` para poder retornar
+ao host, mas **não zerava os registradores vivos** antes do `jmp *%rsi`.  O
+guest começava, portanto, com ponteiros de host em RBX/RDI/R15 (e o RDI era o
+próprio `&g_native_context`).  O KE não tem esse caminho: ele cria a thread e
+define só `arg0`/`arg1` (RCX/RDX) num vcpu zerado.
+
+`CORREÇÃO` (commit `14f8990`) — zerar RBX, RBP, RDI, RSI, R12–R15 antes de
+entrar no guest; o contexto salvo continua com os valores do host, então o
+retorno não muda.  Contrato resultante: **só RAX, RCX, RDX, R8, R9, R11 e RSP
+são definidos na entrada do guest; o resto é zero.**
+
+`VERIFICAÇÃO` (mesmos parâmetros, 1M steps):
+
+| medida | antes | depois |
+|---|---|---|
+| writer do slot `[rsp+0x98]` no step 72 | `0x562B8AC86B40` (host) | não existe |
+| wlog do chunk 13 (`0x7FD830` / `0x7FD800`) | `0xB7` / `0x40` | `0xF7` / `0x00` = KE |
+| `writes_sym64` do chunk 13 | MISMATCH | **MATCH** (`0xE406EA2280BC4316`) |
+| chunks 0–39 com `writes_sym` divergente vs KE | 272/400 (0–400) | 187/400 |
+
+`OBSERVAÇÃO` — `[HOST_LEAK_AUDIT]` só varre três páginas GS
+(`GS_KPCR`, `GS_OBJECT_A/B`), então essa classe (ponteiro de host em pilha ou
+pool do guest) **não tinha guarda**.  Um auditor que varra a pilha do guest
+contra os mappings de host detectaria o caso sozinho; fica como próximo
+endurecimento.
+
+`OBSERVAÇÃO` — `LWK_MUT_REG_AT=0x2CBE13C:R15:0:1` (o RVA da primeira
+instrução) reporta `[MUT_REG_AT_PATH]` mas **não altera** o valor que a
+execução vê; use uma instrução posterior quando for testar causalidade na
+entrada.
+
+### 8.12 Determinismo do LWK: registradores de host + relógio
+
+`FATO` (2026-11-19) — com a correção acima, dois runs LWK **sem**
+`LWK_DETERMINISM` ainda divergiam entre si: primeiro chunk 40, valores
+`0x0A9026F0` vs `0x0A906706` (delta constante `0x4016`).  A origem é a leitura
+de `KUSER_SHARED_DATA+0x320` (`TickCount`) em `0x2F7D0A4` (`mov r8,[rax+rcx]`,
+`rcx=0xFFFFF78000000320`), que o LWK preenche do relógio do host.
+
+`REGRA` — para comparar LWK×KE é preciso fixar o tempo dos dois lados, como já
+se faz com o kernel:
+
+```text
+LWK: LWK_DETERMINISM=1 LWK_RDTSC_PIN=0x186529B8A004E0
+KE : KERNEMUL_DETERMINISM=1 KERNEMUL_RDTSC_VALUE=0x186529B8A004E0
+```
+
+`VERIFICAÇÃO` — dois runs LWK com esses dois flags deram `flow64`,
+`cpu_sym64` e `writes_sym64` **idênticos nos 400 chunks** comparados (antes:
+80/400 e 56/400 divergentes).  Sem `LWK_DETERMINISM`, qualquer diferença de
+`writes_sym` a partir do chunk 40 é ruído de relógio, não de código.
+
+`OBSERVAÇÃO` — o domínio `cpu_sym64` é acumulado **por instrução** (não só no
+boundary): valores derivados de `rsp` que caem fora da faixa configurada viram
+SCALAR com payload diferente, então `cpu_sym` continua divergindo em 400/400
+chunks contra o KE mesmo com tudo alinhado.  Para decisão use `flow` +
+`writes_sym`; `cpu_sym` serve para detectar divergência *dentro* da mesma
+configuração (controle LWK×LWK), onde ele é exato.

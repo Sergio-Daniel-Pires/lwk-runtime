@@ -672,6 +672,22 @@ capture o MESMO lado duas vezes com os MESMOS parâmetros
 `FATO` (mesma data) — o KE é reprodutível: dois runs com a mesma configuração
 deram `flow64` e `writes64` idênticos nos chunks 0–19.
 
+`FATO` (2026-11-19) — o LWK também fica reprodutível, mas só com **dois**
+flags: `LWK_DETERMINISM=1` (relógio/KUSER) e `LWK_RDTSC_PIN=<valor>`.  Com
+eles, dois runs deram `flow64`/`cpu_sym64`/`writes_sym64` idênticos nos 400
+chunks comparados; sem eles o primeiro desvio aparecia no chunk 40, num
+`TickCount` lido de `KUSER_SHARED_DATA+0x320` (delta constante ≈ `0x4016`,
+proporcional ao tempo entre os runs).  Antes disso, o run LWK também espalhava
+endereços de host na pilha do guest (registradores de entrada — ver
+`docs/lwk_ke_alignment.md §8.11`), o que quebrava a reprodutibilidade desde o
+chunk 0.
+
+`OBSERVAÇÃO` — `cpu_sym64` é acumulado a cada instrução, não apenas no
+boundary do chunk.  Isso o torna sensível a escalares derivados de `rsp`
+(offset de pilha diferente entre runtimes), então ele **não** é um bom sinal
+cross-environment; use `flow64` + `writes_sym64` para decidir e reserve
+`cpu_sym64` para o controle do mesmo lado.
+
 Próximo passo para `writes` ser útil: um `writes_sym64` que classifique o
 **valor** com a mesma tabela de regras do `cpu_sym64` (ponteiro → classe,
 payload zero) e a **EA** relativa à região (RVA quando na imagem), para que

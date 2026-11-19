@@ -555,3 +555,41 @@ Artefatos (`/tmp/opencode`): `stackwatch.log` + `stackwatch-1m.rktrace`
 `LWK_STUB_STACK_TRACE=1`, 202 capturas/4186 diffs), `stubtrace4.log`
 (probe de EA em `0x142CBE13C`/`0x143287DFF`), `stubtrace-nostep.log`
 (referência `LWK_NO_SINGLE_STEP=1`, `crashed=0`).
+
+## 12. Causa: registrador de host na entrada do guest (corrigido, 2026-11-19)
+
+`FATO` — subindo a cadeia com `LWK_STACK_WATCH_EA` (um nível por run), o
+escritor original do slot é a própria entrada do guest:
+
+```text
+step 72  0x2D30F94  mov [rsp+0x98],r15     r15=0x562B8AC86B40  <- ponteiro HOST
+seq 0               rbx/rdi/r15 já eram 0x56… na entrada do DriverEntry
+```
+
+`CAUSA` — `lwk_enter_guest_native` salvava os callee-saved do host no contexto
+(para o retorno) mas não zerava os registradores vivos antes do `jmp`.  O guest
+começava com endereços de host em RBX/RDI/R15 (RDI era o próprio
+`&g_native_context`), o `RtlCaptureContext` do packer os copiava para um
+CONTEXT na pilha, e daí vinham `0xB7` (LWK) vs `0xF7` (KE) no chunk 13.
+
+`CORREÇÃO` — `14f8990`: zerar RBX/RBP/RDI/RSI/R12–R15 antes de entrar no guest
+(o contexto salvo mantém os valores do host para o retorno).  Contrato: só
+RAX/RCX/RDX/R8/R9/R11/RSP são definidos na entrada.
+
+`VERIFICAÇÃO` — o writer do step 72 desaparece; o wlog do chunk 13 passa a
+`0xF7`/`0x00` e `writes_sym64` do chunk 13 fica **igual ao KE**
+(`0xE406EA2280BC4316`).
+
+`FATO` — com isso, dois runs LWK ainda divergiam no chunk 40 por
+`KUSER_SHARED_DATA+0x320` (`TickCount`, lido em `0x2F7D0A4`): delta constante
+`0x4016` = tempo entre runs.  Com `LWK_DETERMINISM=1` +
+`LWK_RDTSC_PIN=0x186529B8A004E0` os dois runs ficam **idênticos nos 400
+chunks** (flow/cpu_sym/writes_sym).  O KE equivalente é
+`KERNEMUL_DETERMINISM=1` + `KERNEMUL_RDTSC_VALUE`.
+
+Detalhes em `docs/lwk_ke_alignment.md` §8.11–§8.12 e
+`docs/chunk_domains.md` (reprodutibilidade).
+
+Artefatos: `out/scrub/` (1M com a correção: `lwk.lchunk`, `lwk-b/e/f.lchunk`,
+`lwk-noss.log`), `out/domblk/` (par pré-correção), `out/mutr15/` (tentativa de
+mutação na entrada).
