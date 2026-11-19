@@ -179,6 +179,24 @@ flags semânticas diferentes, `idx=0`: LWK `0x207`, KE `0x86`).  O desvio em
 origem dessa diferença não é localizável com FLOW apenas, porque os checkpoints
 CV1 não têm domínio de CPU (`CPU_RAW`/`CPU_SYMBOLIC` = UNKNOWN).
 
+`FATO` — o ZF daquele `jne` **não é flag de CPU nem vazamento do TF**: o valor
+de flags é sintetizado pela própria VM (`shl r15,6; or rax,r15; or r9,rax` em
+`0x2DC0703..0x2DC0716`), com o bit 6 vindo de um booleano do frame
+(`mov r15,[rsp+0x280]` em `0x2DC00CB`) e o bit 9 (IF) do slot salvo — IF é a
+diferença de modelagem conhecida e o `jne` não a usa.
+
+Testes (só flags de ambiente, sem mudar código):
+
+| teste | resultado |
+|---|---|
+| TF **off** sobre o bloco (`LWK_TRACE_IGNORE_PAIRS=0x142CC3D4C:0x142CC3D7B`) | salta igual: 4.575/4.777 para `0x3084000` — não é o `popfq` virtualizado |
+| KE, stream completo | 4.668/4.876 para `0x3084000` — distribuição equivalente (~95,7%) |
+| mutação `force_flag:0x2CC3D75:0x40:0x0:chunk=1996` (FORÇA ZF=0) | alinhamento vai de 1996 → **1999**; próxima divergência `0x2DBF224` |
+| allow-pair (`LWK_TRACE_ALLOW_PAIRS`) | 200.117 passos, terminal `0xC000007A`, bloco nunca executado — nativo não reproduz o single-step |
+
+Leitura: é um único passo, numa única iteração, onde o booleano calculado pelo
+guest difere — não inversão sistemática nem artefato do TF.
+
 ---
 
 ## 4. Rota no palco Z/N5 — depende do layout do build
@@ -305,8 +323,12 @@ out/ke-reference/keB.log, keC.log       janelas por índice (não reprodutíveis
 Dumps da divergência do chunk 1996:
 
 ```text
-/tmp/opencode/ke-1996d.err              dump do KE, 200.000 passos com registradores
-/tmp/opencode/ctx1996.txt               saída do chunk_divergence_dump (contexto 2700)
+out/nopairs-470m/slice-1996.txt         slice estático + traço dos dois lados
+out/nopairs-470m/tests/lwk-tfoff.*      TF off sobre o bloco (raw RVAs + log)
+out/nopairs-470m/tests/lwk-allow.*      allow-pair (raw RVAs + log)
+out/ke-reference/ke-mut.kchunk          KE com force_flag ZF=0 no chunk 1996
+out/nopairs-470m/tests/ke-1996d.err     dump do KE com registradores (200k passos)
+out/nopairs-470m/tests/ctx1996.txt      saída do chunk_divergence_dump (contexto 2700)
 ```
 
 O clone do Kernemul também saiu de `/tmp`: o fork (branch `lwk-rip-trace`,

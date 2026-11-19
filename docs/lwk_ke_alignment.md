@@ -592,3 +592,63 @@ por `DUMP_TEXT`) e o argumento da imagem.  Corrigido em
 `tests/test_chunk_divergence_dump.py`; o `--plan` agora também emite
 `KERNEMUL_CHUNK_STOP_AFTER_DUMP=1` e usa o `.kchunk` original na etapa de
 análise (o rerun para dentro do chunk e não grava o record completo dele).
+
+### 8.6 O ZF é sintetizado pela VM, não é vazamento do TF
+
+`FATO` — o bloco que produz a "imagem de flags" é este (mesmo RVA nos dois
+lados; slice completo em `out/nopairs-470m/slice-1996.txt`):
+
+```text
+0x2DC0703  shl   r15, 6            ; bit 0 de r15 -> bit 6 (ZF)
+0x2DC0707  mov   rax, [rsp+0x100]  ; flags salvas (pushfq/pop do bloco anterior)
+0x2DC070F  and   rax, ~0x7F        ; preserva SF/IF, limpa CF/PF/AF/ZF
+0x2DC0713  or    rax, r15
+0x2DC0716  or    r9, rax           ; r9 = 0x286 (LWK) / 0xC6 (KE)
+0x2DC0733  mov   [rax], r9         ; grava no slot que o popfq vai restaurar
+```
+
+`FATO` — o bit 6 (**ZF**) não vem de instrução nenhuma: vem de `r15 << 6`, e
+`r15` é carregado de `mov r15, [rsp+0x280]` em `0x2DC00CB`, ou seja, de um
+booleano guardado no frame da VM.  O bit 9 (**IF**) vem do slot
+`[rsp+0x100]`, escrito por `pushfq; pop [rsp+0x100]` — é a diferença de
+modelagem conhecida (LWK lógico `IF=1`, KE `IF=0`) e o `jne` não a consome.
+
+`FATO` — teste de vazamento: rodando o LWK com o TF **desligado** sobre o bloco
+(`LWK_TRACE_IGNORE_PAIRS=0x142CC3D4C:0x142CC3D7B`), o `jne` continua saltando:
+
+```text
+LWK (TF off no bloco)   4.777 execuções de 0x2CC3D75   4.575 -> 0x3084000   202 -> 0x2CC3D7B
+KE (stream completo)    4.876 execuções de 0x2CC3D75   4.668 -> 0x3084000   208 -> 0x2CC3D7B
+```
+
+Se o `popfq` virtualizado do harness estivesse produzindo o ZF, desligar o TF
+no bloco teria mudado o destino.  Não muda: o valor vem do estado do guest.  A
+distribuição dos dois lados é praticamente a mesma (~95,7% de salto), logo não
+é inversão sistemática — é **uma** iteração em ~4.800 onde o booleano calculado
+difere.
+
+`FATO` — teste de mutação (só env, sem tocar código):
+
+```text
+KERNEMUL_MUTATIONS=force_flag:0x2CC3D75:0x40:0x0:chunk=1996   (força ZF=0)
+→ chunk_verify: Aligned 1999 (era 1996), próxima divergência no chunk 1999,
+  RVA 0x2DBF224; terminal segue 0xC0000022.
+```
+
+Ou seja, o ZF era o **único** bloqueio naquele ponto: forçado o mesmo destino do
+LWK, o fluxo segue igual por mais 3 chunks (12.288 instruções) e só então
+diverge de novo.
+
+`OBSERVAÇÃO` — o teste inverso (allow-pair) mostra o limite do modo nativo:
+
+```text
+LWK_TRACE_ALLOW_PAIRS=0x142CC3D4C:0x142CC3D7B
+→ 200.117 passos, driver_status=0xC000007A, 56.315 entradas [FAULT_ENTRY]
+  com single_step_disabled=1, e o bloco nunca é alcançado (0 ocorrências).
+```
+
+Com execução nativa fora da região, o driver chega ao terminal em 200k passos
+em vez dos 470M do single-step — o caminho nativo não reproduz o caminho
+single-stepped, exatamente a classe de vazamento que o `AGENTS.md` manda
+checar.  Não é conclusivo sobre *este* bloco (ele nem é executado), mas diz que
+allow-pair não serve como A/B de flags aqui.
