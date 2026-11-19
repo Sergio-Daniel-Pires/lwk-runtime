@@ -141,6 +141,7 @@ typedef struct {
     int cpu_enabled;
     uint64_t cpu_raw_hash;
     uint64_t cpu_sym_hash;
+    uint64_t writes_sym_hash;
     LWK_CHUNK_RANGE cpu_stack[CHUNK_MAX_CPU_RANGES];
     int cpu_stack_count;
     LWK_CHUNK_RANGE cpu_pool[CHUNK_MAX_CPU_RANGES];
@@ -152,6 +153,9 @@ typedef struct {
 static LWK_CHUNK_STATE g_chunk;
 
 static void load_cpu_rules(void);
+static void cpu_classify(uint64_t value, uint8_t* cls, uint64_t* payload);
+static uint64_t writes_sym_update(uint64_t hash, uint64_t ea,
+                                  uint64_t value, uint8_t width);
 static void run_cpu_probe(const char* text);
 
 static uint64_t parse_u64(const char* value, uint64_t fallback) {
@@ -308,6 +312,7 @@ static void chunk_init(void) {
     g_chunk.active = 1;
     g_chunk.flow = CHUNK_FNV_OFFSET;
     g_chunk.writes_hash = CHUNK_FNV_OFFSET;
+    g_chunk.writes_sym_hash = CHUNK_FNV_OFFSET;
     g_chunk.ctrl_hash = CHUNK_FNV_OFFSET;
     g_chunk.cpu_raw_hash = CHUNK_FNV_OFFSET;
     g_chunk.cpu_sym_hash = CHUNK_FNV_OFFSET;
@@ -602,6 +607,9 @@ static void record_write(const LWK_CHUNK_STORE* store, uint64_t insn_seq) {
     g_chunk.writes_hash = writes_hash_update(g_chunk.writes_hash,
                                              write_ea_token(store->ea),
                                              store->value, store->width);
+    g_chunk.writes_sym_hash = writes_sym_update(g_chunk.writes_sym_hash,
+                                                store->ea, store->value,
+                                                store->width);
     ++g_chunk.writes_count;
     if (!g_chunk.write_log_cap) return;
     if (g_chunk.write_log_count < g_chunk.write_log_cap) {
@@ -782,6 +790,25 @@ static uint64_t fnv_u64(uint64_t hash, uint64_t value) {
 static uint64_t fnv_u8(uint64_t hash, uint8_t value) {
     hash ^= value;
     return hash * CHUNK_FNV_PRIME;
+}
+
+/* writes_sym64: the store's EA and value go through the same rule table as
+ * cpu_sym64, so pointer stores stop being cross-environment noise. */
+static uint64_t writes_sym_update(uint64_t hash, uint64_t ea, uint64_t value,
+                                  uint8_t width) {
+    uint8_t ea_cls = CHUNK_CPU_SCALAR, val_cls = CHUNK_CPU_SCALAR;
+    uint64_t ea_payload = 0, val_payload = 0;
+    cpu_classify(ea, &ea_cls, &ea_payload);
+    cpu_classify(value, &val_cls, &val_payload);
+    hash = fnv_u8(hash, ea_cls);
+    hash = fnv_u64(hash, ea_payload);
+    hash = fnv_u8(hash, width);
+    /* Narrow stores carry pointer fragments: the low half of an address is
+     * indistinguishable from a scalar and changes with ASLR, so only full
+     * 64-bit values are hashed.  EA and width still discriminate. */
+    if (width < 8) return hash;
+    hash = fnv_u8(hash, val_cls);
+    return fnv_u64(hash, val_payload);
 }
 
 static void cpu_classify(uint64_t value, uint8_t* cls, uint64_t* payload) {
@@ -994,6 +1021,8 @@ static void write_record(int final, uint64_t rip, uint64_t rflags,
     if (g_chunk.writes_enabled) {
         fprintf(g_chunk.stream, ",\"writes64\":");
         write_hex(g_chunk.stream, g_chunk.writes_hash);
+        fprintf(g_chunk.stream, ",\"writes_sym64\":");
+        write_hex(g_chunk.stream, g_chunk.writes_sym_hash);
         fprintf(g_chunk.stream, ",\"writes_skipped\":%llu",
                 (unsigned long long)g_chunk.writes_skipped);
         if (g_chunk.write_log_cap && g_chunk.write_log_count) {
@@ -1043,6 +1072,7 @@ static void start_chunk(void) {
     g_chunk.blocks = 0;
     g_chunk.last_was_boundary = 0;
     g_chunk.writes_hash = CHUNK_FNV_OFFSET;
+    g_chunk.writes_sym_hash = CHUNK_FNV_OFFSET;
     g_chunk.writes_count = 0;
     g_chunk.writes_skipped = 0;
     g_chunk.write_log_count = 0;
