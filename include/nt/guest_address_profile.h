@@ -16,7 +16,12 @@
 
 /* Build/profile defaults for the currently selected ntoskrnl image. */
 #define LWK_DEFAULT_NT_MM_PHYSICAL_MEMORY_BLOCK_RVA UINT64_C(0x00FC0CB0)
-#define LWK_DEFAULT_NT_GS_LOCK_FIELD_RVA UINT64_C(0x00D23880)
+/* nt!NonPagedPoolLock in the pinned image-mode kernel
+ * (cache key 71be168d..., md5 e42eb072...).  Kernemul resolves the same symbol
+ * from the PDB and gets RVA 0xFCA5C8; 0xD23880 addressed a different object, so
+ * KPCR.LockArray pointed at a different lock on each side.  Override with
+ * LWK_NT_GS_FIELD_RVA when pinning a different kernel. */
+#define LWK_DEFAULT_NT_GS_LOCK_FIELD_RVA UINT64_C(0x00FCA5C8)
 #define LWK_DEFAULT_NT_KPCR_ARENA_PROBE_OFFSET UINT64_C(0x3008)
 
 /* Synthetic model dimensions/layout, not claimed to describe a real PE. */

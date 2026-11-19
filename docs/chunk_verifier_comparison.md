@@ -899,3 +899,77 @@ divergence (both sides jump to a module RVA) instead of being buried under the
 raw environmental differences at chunk 0. The domain answers "em que chunk
 começa a ficar errado" in behavioural terms: **165**, with chunk 156 being pure
 placement noise.
+
+## 2026-11-19: LWK × KE em 1M — taxonomia das diferenças de valor
+
+Comparação: `out/uni8/lwk.lchunk` (LWK, `LWK_DETERMINISM=1` +
+`LWK_RDTSC_PIN=0x186529B8A004E0`) contra `out/uni7/ke.kchunk` (KE a partir de
+`kernemul/run-lwkernel/` — **o mesmo ntoskrnl.exe**, `KERNEMUL_DETERMINISM=1`,
+`KERNEMUL_RDTSC_VALUE` igual, `KERNEMUL_IMAGE_BASE=0x140000000`,
+`KERNEMUL_STACK_BASE=0x6000007EE000`), 3904 chunks.
+
+### Progressão medida
+
+| configuração | `flow` | `writes_sym` |
+|---|---:|---:|
+| entry scrub apenas | 3904 | 2173 (55,7%) |
+| + decoder completo (SSE, push/pop [mem]) + classe única | 3904 | 2176 |
+| + KE inicia thread de kernel com IF=1 | 3904 | 2277 |
+| + pilha pinada na mesma base | 3904 | 2955 |
+| + topo de pilha igual | 3904 | 3028 |
+| + entrada sem registrador sujo (`dc4214a`) | 3904 | 3041 |
+| **+ mesmo kernel nos dois lados** | **3904** | **3284 (84,1%)** |
+
+O pulo de 3041 para 3284 mostra que boa parte do resíduo era **kernel
+diferente**: os runs do KE estavam usando `fs_x86_64/` (ntoskrnl `0dde8a85`)
+quando o LWK roda `e42eb072`.  Endereços de globais do kernel apareciam com
+RVAs distintos (`NonPagedPoolLock` em `0xD23888` vs `0xFCA5C8`).
+
+### Taxonomia do primeiro write divergente (863 → 620 chunks)
+
+| classe | chunks | causa medida |
+|---|---:|---|
+| escalar grande/médio | 564 | valor ofuscado pelo packer a partir de endereço |
+| escalar pequeno | 43 | flags (PF/AF) e tamanhos derivados de endereço |
+| `class_6_vs_2` | 6 | fila do `KPCR.LockArray`: LWK `KPCR+0x7F0`, KE aloca no pool (`0xFFFFF800019DA000`) |
+| `module_payload` | 3 | ponteiro de dispatch (`.grfn1` vs `.riot1`) vindo do estado da VM |
+| `class_7_vs_0`, `class_2_vs_4`, `class_8_vs_0` | 4 | valor ofuscado / objeto distinto |
+
+### Chunk 2 (primeiro divergente): não é bug
+
+RVA `0x3284E74`.  A primeira diferença é `0x1000` (LWK) vs `0x20000` (KE) em
+`[rsp+0x190]`, produzida por:
+
+```text
+0x3285246  mov rdi,[rsp+0x1c8]   ; DriverObject
+0x328524e  mov rdx,rdi
+0x3285251  not rdx
+0x3285254  mov rsi,[rsp+0x290]   ; RegistryPath
+0x3285259  mov rcx,rsi
+0x328525c  not rcx
+0x3285262  mov r10,rsi
+0x3285265  and r10,rdx           ; RegistryPath & ~DriverObject
+0x3285268  mov [rsp+0x190],r10
+```
+
+É o packer misturando os **dois argumentos do DriverEntry**; como cada runtime
+constrói esses objetos em endereços próprios (`0xFFFF9000…` vs
+`0xFFFFF800019D…`), o E lógico sai diferente por construção.
+
+### Bugs de harness encontrados por esta análise
+
+1. `rep movs/stos` sem contabilização (a chamada não existia) — `d6b6447`.
+2. Stores SSE e `push/pop [mem]` fora do log — `63a0c44` / `c541fea`.
+3. `r10` sujo na entrada do guest (endereço de entrada e depois `rsp`) —
+   `dc4214a`.
+4. `KPCR.LockArray` do LWK apontando para um RVA obsoleto (`0xD23880`) em vez
+   de `nt!NonPagedPoolLock` (`0xFCA5C8`) — default corrigido em
+   `include/nt/guest_address_profile.h` (`LWK_NT_GS_FIELD_RVA` continua como
+   override).
+
+### O que falta para 100%
+
+Só o **layout de objetos/pool**: enquanto o LWK alocar em `0xFFFF9000…`/`0x7000…`
+e o KE em `0xFFFFF80001…`, todo valor que o packer deriva desses ponteiros
+difere.  Não é corrigível por regra de classificação; exigiria mover as
+alocações de um dos dois runtimes.
