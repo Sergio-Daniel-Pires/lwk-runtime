@@ -652,3 +652,60 @@ em vez dos 470M do single-step — o caminho nativo não reproduz o caminho
 single-stepped, exatamente a classe de vazamento que o `AGENTS.md` manda
 checar.  Não é conclusivo sobre *este* bloco (ele nem é executado), mas diz que
 allow-pair não serve como A/B de flags aqui.
+
+### 8.7 Mini provenance do ZF: o ponteiro aponta para dentro do kernel, e os kernels são diferentes
+
+`FATO` — cadeia medida (ferramentas canônicas: `triton_trace_semantics.py`
+com janela `--start-idx/--end-idx`, depois `trace_provenance.py
+--at-idx ... --explain-slot 370`; o lado KE vem do `[KCHUNK_STEP]`):
+
+1. `[rsp+0x280]` (o slot que o `popfq` restaura) **não é a causa**: é escrito
+   por `mov [rsp+0x280], r8` em `0x2DBF7C6` com o **mesmo** valor nos dois
+   lados (`r8 = 0x45B98BF83EEBA72F`).
+2. O bit que o `jne` consome nasce em `0x2DC07F0`:
+   `cmp byte ptr [rax], 0` seguido de `sete r15b` (`41 0F 94 C7`); portanto
+   `r15 = (byte == 0)`.
+3. `rax` vem de `mov rax, [rsp+0x370]` (`0x2DC07E8`) e é um **ponteiro para
+   dentro da imagem do kernel**.
+
+| | ponteiro | RVA no kernel | byte lido | resultado |
+|---|---|---|---|---|
+| LWK | `0xFFFFF8001016EEC2` | `0x16EEC2` | `0x43` (`"Check\0DbgB"`) | ≠0 → ZF=0 → `r15=0` |
+| KE | `0xFFFFF8000015BD46` | `0x15BD46` | `0x00` (`"\0CsanRead6"`) | =0 → ZF=1 → `r15=1` |
+
+A janela de eventos confirma que o ponteiro já existia antes dela
+(`trace_provenance` classifica o valor do slot `0x6000007FD288` como
+`PREWINDOW`/`TRACE_BOUNDARY_ROOT`), ou seja, é calculado bem antes do bloco.
+
+`FATO` — **os dois ambientes rodam kernels diferentes**:
+
+```text
+LWK  /root/.cache/lwk/windows/ntoskrnl/71be16.../ntoskrnl.exe
+     13.921.664 bytes   SizeOfImage 0x1459000   37 seções   TimeDateStamp 0x85C858F3
+KE   fs_x86_64/Windows/System32/ntoskrnl.exe
+     13.104.632 bytes   SizeOfImage 0x1450000   36 seções   TimeDateStamp 0x5ADFD5D6
+```
+
+`FATO` — teste direto (só ambiente, sem tocar código): rodar o KE com o
+**mesmo** `ntoskrnl.exe` do LWK.
+
+```text
+chunk_verify LWK.lchunk x KE(kernel do LWK)
+  Aligned: 9281 chunks   (38.014.976 instruções de fluxo idêntico)
+  antes, com o kernel original do KE: 1996 chunks (8.175.616)
+  terminal do KE: 0xC00000022 (inalterado)
+  primeira divergência agora: chunk 9281
+```
+
+`CONSEQUÊNCIA` — a divergência do chunk 1996 **não era** defeito de emulação
+de flags nem do `popfq` virtualizado: era assimetria de ambiente (build do
+kernel diferente), que muda a string que o guest varre e portanto o booleano.
+Alinhar a imagem do kernel moveu o primeiro desvio por 30 milhões de
+instruções.  O kernel do KE foi restaurado depois do teste
+(md5 `0dde8a85...`).
+
+`PRÓXIMO` — com as imagens alinhadas, a nova primeira divergência é o chunk
+9281.  É esse que vale investigar agora; e a lição operacional é que qualquer
+comparação LWK×KE precisa registrar o hash do `ntoskrnl.exe` dos dois lados
+(o `[NT_KERNEL_PE]` do LWK já imprime o caminho; do KE vem do log
+`mapped ntoskrnl.exe at ...`).

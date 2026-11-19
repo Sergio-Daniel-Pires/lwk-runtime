@@ -197,6 +197,19 @@ Testes (só flags de ambiente, sem mudar código):
 Leitura: é um único passo, numa única iteração, onde o booleano calculado pelo
 guest difere — não inversão sistemática nem artefato do TF.
 
+**Causa encontrada (§8.7 do `docs/lwk_ke_alignment.md`).** Mini provenance
+canônico (`triton_trace_semantics` em janela + `trace_provenance
+--explain-slot 370`): o booleano é `sete` de `cmp byte [rax],0`, com
+`rax = [rsp+0x370]` apontando para dentro da imagem do kernel — LWK lê `'C'`
+(RVA `0x16EEC2`), KE lê `0x00` (RVA `0x15BD46`).  E os dois rodam **builds
+diferentes** de `ntoskrnl.exe` (TimeDateStamp `0x85C858F3` × `0x5ADFD5D6`,
+SizeOfImage `0x1459000` × `0x1450000`).
+
+Teste: rodando o KE com o mesmo kernel do LWK, o `chunk_verify` alinha
+**9.281 chunks (38.014.976 instruções)** em vez de 1.996, e o primeiro desvio
+passa para o chunk 9281 — mesmo terminal `0xC0000022`.  O kernel do KE foi
+restaurado depois.
+
 ---
 
 ## 4. Rota no palco Z/N5 — depende do layout do build
@@ -271,10 +284,9 @@ Consequências:
    (`jmp rax`, data-driven) que escolheu esse handler.  Como os dois runs já
    chegam ao mesmo dispatch, a comparação tem de ser **por valor** (índice/
    ponteiro do handler), não por presença de RVA.
-2. **Causa do ZF em `0x2CC3D75`.**  O primeiro desvio de fluxo da captura
-   completa (§3.2) é um ZF restaurado por `popfq` de um slot de flags.  Falta
-   o domínio de CPU nos checkpoints para achar onde o valor nasceu; hoje só se
-   sabe que as flags já diferem no início do chunk.
+2. **Causa do ZF em `0x2CC3D75`.**  Resolvida como assimetria de ambiente
+   (§3.2/§8.7): os dois lados rodavam builds diferentes de `ntoskrnl.exe`.
+   Com a imagem alinhada, a primeira divergência vai para o **chunk 9281**.
 2. **Registradores do KE no dispatch.**  Só existe o RVA (`376.821.508`); sem
    eles não se compara `r9` (C7A vs C22) no mesmo ponto.  `ke_phase_snapshot`
    tem apenas 4 fases iniciais (`registers_only`).
@@ -327,6 +339,10 @@ out/nopairs-470m/slice-1996.txt         slice estático + traço dos dois lados
 out/nopairs-470m/tests/lwk-tfoff.*      TF off sobre o bloco (raw RVAs + log)
 out/nopairs-470m/tests/lwk-allow.*      allow-pair (raw RVAs + log)
 out/ke-reference/ke-mut.kchunk          KE com force_flag ZF=0 no chunk 1996
+out/ke-reference/ke-lwkernel.kchunk     KE rodando com o ntoskrnl.exe do LWK
+out/ke-reference/ke-lwkernel.log        terminal + base mapeada do kernel
+out/nopairs-470m/prov-1996/             janela semântica do chunk (7.000 eventos,
+                                        trace_provenance --explain-slot 370)
 out/nopairs-470m/tests/ke-1996d.err     dump do KE com registradores (200k passos)
 out/nopairs-470m/tests/ctx1996.txt      saída do chunk_divergence_dump (contexto 2700)
 ```
