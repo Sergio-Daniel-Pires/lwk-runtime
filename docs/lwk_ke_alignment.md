@@ -920,3 +920,69 @@ SCALAR com payload diferente, então `cpu_sym` continua divergindo em 400/400
 chunks contra o KE mesmo com tudo alinhado.  Para decisão use `flow` +
 `writes_sym`; `cpu_sym` serve para detectar divergência *dentro* da mesma
 configuração (controle LWK×LWK), onde ele é exato.
+
+### 8.13 Cobertura do log de escrita, classe única e ambiente de pilha (2026-11-19)
+
+`FATO` — o log de escrita não era autoritativo.  `decode_store` modelava só
+`MOV r/m`, `push reg` (50-57) e `call rel32`; ficavam de fora **stores SSE**
+(`0F 11/13/17/29/7F/D6`, com as formas F3/F2), `push r/m64` (`FF /6`, inclusive
+`push rax` com mod=11) e `pop r/m64` (`8F /0`).  Um chunk podia executar uma
+store que nunca aparecia no log.  Dois emissores ganharam
+`decode_other_store`: a store é registrada como **opaca** (EA e largura reais,
+valor 0 nos dois lados), porque o conteúdo está num registrador XMM ou em
+memória; o digest continua comparando *onde*, *quanto* e *em que ordem*.
+
+`FATO` — `writes_block` estava sempre 0: o commit que introduziu a contagem de
+`rep movs/stos` não inseriu a chamada.  Corrigido; com o mesmo build nos dois
+lados, a contagem de escritas por chunk ficou **idêntica nos 3904 chunks**
+(`writes_block` 100 = 100, zero chunks com contagem divergente).
+
+`REGRA` — classe única de memória privada.  O KE aloca objetos e stacks do
+mesmo pool (objetos em `0xFFFFF800019D…`, pilha em `0xFFFFF800019E…`), então
+nenhuma faixa separa "objeto" de "stack" do lado dele.  A comparação usa
+**uma** classe (2) para tudo que é memória privada do runtime:
+
+```text
+LWK: 2:0x600000000000:0x800000 (pilha inteira), 2:0x700000000000:0x10000000 (pool),
+     2:0xFFFF900000000000:0x100000000 (objetos)
+KE : 2:0xFFFFF80001460000:0x0EBA0000 (pool + objetos + stacks)
+```
+
+`FATO` — o `+0x200` que separava `0x202` de `0x82` era o **`pushfq`
+virtualizado**: o LWK empilha a imagem lógica de flags (igual à nativa, com TF
+mascarado) e o KE empilhava as flags emuladas, que começavam em `0x2` (sem
+IF).  Uma thread de kernel do Windows roda com IF=1; o KE passou a iniciar
+assim (`add65a1`).  O valor virou `0x202` vs `0x282`: o IF bateu, sobrou `0x80`
+(SF).
+
+`FATO` — o SF restante é **geométrico**, não de código: a pilha do KE estava em
+`0xFFFFF800…` (bit 63 = 1), então `sub rsp, N` seta SF; a do LWK em `0x6000…`
+(bit 63 = 0), SF claro.  Pinar a pilha no mesmo endereço resolve.  O KE aceita
+`KERNEMUL_STACK_BASE` e o LWK `LWK_STACK_BASE`.
+
+`MEDIÇÃO` (1M passos, mesmo kernel, `LWK_DETERMINISM=1`+`LWK_RDTSC_PIN`,
+`KERNEMUL_DETERMINISM=1`+`KERNEMUL_RDTSC_VALUE`; 3904 chunks comparados):
+
+| configuração | `flow` | `writes_sym` | `value_class` |
+|---|---:|---:|---:|
+| antes de hoje (só entry scrub) | 3904 | 2173 (55,7%) | 640 |
+| + decoder completo + classe única | 3904 | 2176 (55,7%) | 631 |
+| + KE com IF=1 | 3904 | 2277 (58,3%) | — |
+| + pilha pinada em `0x600000000000` | **3904** | **2955 (75,7%)** | **11** |
+
+`REGRA` — receita de ambiente para comparar LWK×KE (todas obrigatórias):
+
+```text
+mesmo kernel (hash)            LWK_NT_MODE=image / KERNEMUL (mesmo ntoskrnl.exe)
+mesmo TSC                      LWK_RDTSC_PIN / KERNEMUL_RDTSC_VALUE
+relógio determinístico         LWK_DETERMINISM=1 / KERNEMUL_DETERMINISM=1
+mesma base de módulo           LWK module 0x140000000 / KERNEMUL_IMAGE_BASE=0x140000000
+mesma base de pilha            LWK_STACK_BASE / KERNEMUL_STACK_BASE = 0x600000000000
+classe privada única           tabela de regras acima dos dois lados
+```
+
+`OBSERVAÇÃO` — os 938 chunks restantes (24%) diferem em valores escalares
+derivados de endereços: o estado da VM do packer é ofuscado a partir de
+ponteiros de objeto/pool, que ainda caem em faixas diferentes (LWK
+`0xFFFF9000…`/`0x7000…` vs KE `0xFFFFF80001…`).  Alinhar isso exigiria mover as
+alocações de um dos dois runtimes; não é regra de classificação.

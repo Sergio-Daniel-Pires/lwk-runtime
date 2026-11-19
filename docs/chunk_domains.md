@@ -682,6 +682,25 @@ endereços de host na pilha do guest (registradores de entrada — ver
 `docs/lwk_ke_alignment.md §8.11`), o que quebrava a reprodutibilidade desde o
 chunk 0.
 
+### Cobertura do log de escrita
+
+`FATO` (2026-11-19) — o log só era autoritativo para uma parte das stores.
+Cobertura atual, igual nos dois emissores:
+
+| forma | tratamento |
+|---|---|
+| `MOV r/m, r` (88/89), `MOV r/m, imm` (C7 /0) | valor real |
+| `PUSH r64` (50-57, FF /6 com mod=11) | valor real |
+| `CALL rel32` (E8) | endereço de retorno |
+| `rep movs/stos` (A4/A5/AA/AB com F3) | bloco: `width=0`, valor = bytes |
+| SSE store (`0F 11/13/17/29/7F/D6`, F3/F2) | **opaca**: EA e largura reais, valor 0 |
+| `push [mem]` (FF /6 mod≠3), `pop [mem]` (8F /0) | opaca |
+
+Fora do log: `xchg`, `cmpxchg`, `movnti`, stores AVX/EVEX, `fxsave`/descritores
+de sistema.  Qualquer conclusão do tipo "nenhuma escrita com esse valor" vale
+só dentro dessa cobertura — foi assim que a contagem de `rep movs` ficou
+quebrada sem ninguém notar (a chamada não existia).
+
 `OBSERVAÇÃO` — `cpu_sym64` é acumulado a cada instrução, não apenas no
 boundary do chunk.  Isso o torna sensível a escalares derivados de `rsp`
 (offset de pilha diferente entre runtimes), então ele **não** é um bom sinal
