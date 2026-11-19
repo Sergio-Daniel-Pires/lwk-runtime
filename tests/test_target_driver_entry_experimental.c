@@ -922,7 +922,14 @@ static unsigned g_mut_route_r15_applied = 0;
  *   LWK_MUT_REG_AT="<rva-hex>:<REG>:<value-hex>[:<occurrence>]"
  * Applies on the Nth execution of that RVA (default 1), before the step is
  * snapshotted, so both the guest and the trace see the overridden value.
- * Inactive unless the variable is set. */
+ * Inactive unless the variable is set.
+ *
+ * Two delivery paths share one occurrence counter (g_mut_reg_at_seen):
+ *   - single-step path: the trap handler observes rip == target when TF is on
+ *     (global single-step, or an allow-pair region covering the target);
+ *   - native path: an execute HWBP (perf_event HW_BREAKPOINT_X) fires at the
+ *     target even with TF off, as in LWK_NO_SINGLE_STEP=1 runs.
+ * Exactly one path is armed per run, so a dynamic execution is counted once. */
 static int g_mut_reg_at_enabled = 0;
 static uint64_t g_mut_reg_at_rva = 0;
 static int g_mut_reg_at_reg = -1;
@@ -930,6 +937,12 @@ static uint64_t g_mut_reg_at_value = 0;
 static unsigned g_mut_reg_at_target = 1;
 static unsigned g_mut_reg_at_seen = 0;
 static unsigned g_mut_reg_at_applied = 0;
+/* Native execute HWBP used when the target RVA is not single-stepped. */
+#define MUT_REG_AT_SIGNAL (SIGRTMIN + 13)
+static int g_mut_reg_at_hwbp_fd = -1;
+static uintptr_t g_mut_reg_at_hwbp_addr = 0;
+static int g_mut_reg_at_hwbp_armed = 0;
+static int g_mut_reg_at_hwbp_action_installed = 0;
 static uint64_t g_mut_cookie_jcc_offset = 0;
 static unsigned g_mut_cookie_jcc_applied = 0;
 static CMOV_GATE_OCCURRENCE* g_pending_gate = NULL;
@@ -6596,17 +6609,164 @@ static void parse_reg_at_mutation(void) {
             g_mut_reg_at_target, g_mut_reg_at_enabled);
 }
 
-static void apply_reg_at_mutation(greg_t* raw, uintptr_t rip) {
-    if (!g_mut_reg_at_enabled || !raw) return;
-    if (rip != g_image_base + (uintptr_t)g_mut_reg_at_rva) return;
+/* Shared hit accounting for LWK_MUT_REG_AT.  Both delivery paths call this so
+ * the Nth execution of the target RVA is counted exactly once per run.
+ * Returns 1 when the override was applied on this hit. */
+static int mut_reg_at_observe(greg_t* raw, uintptr_t rip, const char* via) {
+    if (!g_mut_reg_at_enabled || !raw) return 0;
+    if (rip != g_image_base + (uintptr_t)g_mut_reg_at_rva) return 0;
     ++g_mut_reg_at_seen;
-    if (g_mut_reg_at_seen != g_mut_reg_at_target) return;
+    if (g_mut_reg_at_seen != g_mut_reg_at_target) return 0;
     raw[g_mut_reg_at_reg] = (greg_t)g_mut_reg_at_value;
     ++g_mut_reg_at_applied;
     fprintf(stderr, "[MUTATION] reg_at applied rip=0x%016" PRIXPTR
-                    " value=0x%016" PRIX64 " applied=%u step=%" PRIu64 "\n",
+                    " value=0x%016" PRIX64 " applied=%u step=%" PRIu64
+                    " via=%s\n",
             rip, (uint64_t)raw[g_mut_reg_at_reg], g_mut_reg_at_applied,
-            (uint64_t)g_p33_step);
+            (uint64_t)g_p33_step, via ? via : "?");
+    return 1;
+}
+
+/* Single-step path: called from the trap handler next to the other RVA-scoped
+ * mutations.  When the native execute HWBP owns the target, the step handler
+ * must not count the same hit again. */
+static void apply_reg_at_mutation(greg_t* raw, uintptr_t rip) {
+    if (!g_mut_reg_at_enabled || !raw) return;
+    if (g_mut_reg_at_hwbp_armed) return;
+    (void)mut_reg_at_observe(raw, rip, "single_step");
+}
+
+/* True when the target RVA is observed by the single-step handler: either TF is
+ * on globally, or the target lies inside a configured allow-pair region where
+ * the tracer turns TF on. */
+static int mut_reg_at_under_single_step(uintptr_t target) {
+    if (!g_single_step_disabled) return 1;
+    for (unsigned i = 0; i < g_trace_allow_count; ++i) {
+        const TRACE_ALLOW_REGION* region = &g_trace_allow_regions[i];
+        if (target >= region->start_rip && target <= region->exit_rip)
+            return 1;
+    }
+    return 0;
+}
+
+static int open_mut_reg_at_hwbp(uintptr_t address, pid_t tid) {
+    struct perf_event_attr attr;
+    if (!address) return -1;
+    memset(&attr, 0, sizeof(attr));
+    attr.type = PERF_TYPE_BREAKPOINT;
+    attr.size = sizeof(attr);
+    attr.bp_type = HW_BREAKPOINT_X;
+    attr.bp_addr = address;
+    attr.bp_len = sizeof(long);
+    attr.sample_period = 1;
+    attr.sample_type = PERF_SAMPLE_IP;
+    attr.wakeup_events = 1;
+    attr.disabled = 1;
+    attr.exclude_kernel = 1;
+    attr.exclude_hv = 1;
+    int fd = (int)syscall(SYS_perf_event_open, &attr, tid, -1, -1,
+                          PERF_FLAG_FD_CLOEXEC);
+    if (fd < 0) {
+        fprintf(stderr, "[MUT_REG_AT_HWBP_SETUP] perf_event_open failed"
+                        " rip=0x%016" PRIXPTR " errno=%d\n", address, errno);
+        return -1;
+    }
+    struct f_owner_ex owner = { .type = F_OWNER_TID, .pid = tid };
+    int file_flags = fcntl(fd, F_GETFL);
+    if (file_flags < 0 || fcntl(fd, F_SETFL, file_flags | O_ASYNC | O_NONBLOCK) != 0 ||
+        fcntl(fd, F_SETOWN_EX, &owner) != 0 ||
+        fcntl(fd, F_SETSIG, MUT_REG_AT_SIGNAL) != 0 ||
+        ioctl(fd, PERF_EVENT_IOC_RESET, 0) != 0) {
+        fprintf(stderr, "[MUT_REG_AT_HWBP_SETUP] configure failed errno=%d\n", errno);
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void disarm_mut_reg_at_hwbp(void) {
+    if (g_mut_reg_at_hwbp_fd < 0) return;
+    (void)ioctl(g_mut_reg_at_hwbp_fd, PERF_EVENT_IOC_DISABLE, 0);
+    close(g_mut_reg_at_hwbp_fd);
+    g_mut_reg_at_hwbp_fd = -1;
+    g_mut_reg_at_hwbp_addr = 0;
+    if (g_mut_reg_at_hwbp_armed) {
+        g_mut_reg_at_hwbp_armed = 0;
+        bp_slot_release("mut_reg_at");
+    }
+    fprintf(stderr, "[MUT_REG_AT_HWBP] disarmed seen=%u applied=%u\n",
+            g_mut_reg_at_seen, g_mut_reg_at_applied);
+}
+
+/* Native path: the execute HWBP fires with RIP == the target before the
+ * instruction retires, so the override lands in the same register state the
+ * single-step path would have seen.  Guest execution continues without TF. */
+static void mut_reg_at_hwbp_handler(int signal_number, siginfo_t* info,
+                                    void* context_ptr) {
+    (void)signal_number;
+    if (!context_ptr || !info) return;
+    if (g_mut_reg_at_hwbp_fd < 0 || info->si_fd != g_mut_reg_at_hwbp_fd)
+        return;
+    ucontext_t* context = (ucontext_t*)context_ptr;
+    greg_t* raw = context->uc_mcontext.gregs;
+    uintptr_t rip = (uintptr_t)raw[REG_RIP];
+    if (rip != g_mut_reg_at_hwbp_addr) return;
+    if (mut_reg_at_observe(raw, rip, "hwbp"))
+        disarm_mut_reg_at_hwbp(); /* occurrence consumed: free the slot */
+}
+
+/* Arm the native execute HWBP only when the single-step handler cannot observe
+ * the target (native execution with TF off, or the target outside every
+ * allow-pair region).  Uses one of the four debug slots; released on apply and
+ * on cleanup. */
+static void install_mut_reg_at_hwbp(void) {
+    if (!g_mut_reg_at_enabled || !g_image_base) return;
+    uintptr_t target = g_image_base + (uintptr_t)g_mut_reg_at_rva;
+    if (target < g_image_base || target >= g_image_end) {
+        fprintf(stderr, "[MUT_REG_AT_HWBP_SETUP] rva=0x%016" PRIX64
+                        " ignored reason=outside_image\n", g_mut_reg_at_rva);
+        return;
+    }
+    if (mut_reg_at_under_single_step(target)) {
+        fprintf(stderr, "[MUT_REG_AT_PATH] mode=single_step rip=0x%016"
+                        PRIXPTR " single_step_disabled=%d allow_regions=%u\n",
+                target, (int)g_single_step_disabled, g_trace_allow_count);
+        return;
+    }
+    if (bp_slot_free() <= 0) {
+        fprintf(stderr, "[MUT_REG_AT_HWBP_SETUP] rip=0x%016" PRIXPTR
+                        " denied reason=no_debug_slot\n", target);
+        return;
+    }
+    if (!g_mut_reg_at_hwbp_action_installed) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = mut_reg_at_hwbp_handler;
+        sa.sa_flags = SA_SIGINFO | SA_RESTART;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(MUT_REG_AT_SIGNAL, &sa, NULL) != 0) {
+            fprintf(stderr, "[MUT_REG_AT_HWBP_SETUP] sigaction failed errno=%d\n",
+                    errno);
+            return;
+        }
+        g_mut_reg_at_hwbp_action_installed = 1;
+    }
+    int fd = open_mut_reg_at_hwbp(target, (pid_t)syscall(SYS_gettid));
+    if (fd < 0) return;
+    if (ioctl(fd, PERF_EVENT_IOC_ENABLE, 0) != 0) {
+        fprintf(stderr, "[MUT_REG_AT_HWBP_SETUP] enable failed errno=%d\n", errno);
+        close(fd);
+        return;
+    }
+    g_mut_reg_at_hwbp_fd = fd;
+    g_mut_reg_at_hwbp_addr = target;
+    g_mut_reg_at_hwbp_armed = 1;
+    (void)bp_slot_acquire("mut_reg_at", 0);
+    fprintf(stderr, "[MUT_REG_AT_HWBP_SETUP] rip=0x%016" PRIXPTR
+                    " rva=0x%016" PRIX64 " fd=%d sig=%d occurrence=%u"
+                    " mode=native\n",
+            target, g_mut_reg_at_rva, fd, MUT_REG_AT_SIGNAL,
+            g_mut_reg_at_target);
 }
 
 static void apply_sgm_mutation(greg_t* raw, uintptr_t rip) {
@@ -11201,6 +11361,7 @@ static void cleanup_runtime(struct sigaction* old_segv,
 
     cleanup_phase("allow_disarm");
     disarm_trace_allow_regions();
+    disarm_mut_reg_at_hwbp();
     fprintf(stderr, "[BP_SLOTS] summary used=%d free=%d\n",
             g_bp_slot_used, bp_slot_free());
 
@@ -12795,6 +12956,9 @@ int main(void) {
             fprintf(stderr, "[ALLOW_ARM_MODE] regions=0 (parse failed)\n");
         }
     }
+    /* LWK_MUT_REG_AT outside single-step (LWK_NO_SINGLE_STEP=1, or an RVA not
+     * covered by an allow-pair region) needs its own native execute HWBP. */
+    if (g_mut_reg_at_enabled) install_mut_reg_at_hwbp();
     if (getenv("LWK_CMOV_PROBE")) {
         static const uintptr_t probe_offsets[4] = {
             UINT64_C(0x25BD776), UINT64_C(0x25BD77C),

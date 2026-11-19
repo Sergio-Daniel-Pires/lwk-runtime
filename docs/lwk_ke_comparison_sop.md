@@ -158,6 +158,21 @@ snapshot do passo, então guest e trace veem o valor.  O log
 `[MUTATION] reg_at applied ... step=` diz onde caiu; se o `step` não for o do
 chunk investigado, ajuste a ocorrência.
 
+Dois caminhos de entrega, um único contador de ocorrência:
+
+| contexto | caminho | evidência |
+|---|---|---|
+| single-step global (`g_single_step_disabled=0`) | handler de passo | `[MUT_REG_AT_PATH] mode=single_step`, `via=single_step` |
+| `LWK_TRACE_ALLOW_PAIRS` e RVA **dentro** de uma região | handler de passo | idem |
+| `LWK_NO_SINGLE_STEP=1`, ou RVA **fora** das regiões | execute HWBP nativo (`HW_BREAKPOINT_X`, `perf_event_open`) | `[MUT_REG_AT_HWBP_SETUP] ... mode=native`, `via=hwbp` |
+
+O caminho nativo é armado antes da entrada no guest, ocupa um dos 4 slots de
+debug (`owner=mut_reg_at`, liberado na aplicação e no cleanup) e não mexe no
+TF.  Em run nativo `step=0` (o contador de passos não avança): use só para
+provar causalidade de valor, não para localizar a instrução no trace.  Como
+exatamente um caminho fica armado por run, a execução N não é contada duas
+vezes.
+
 Critério de sucesso: `chunk_verify` passa do chunk K para K+n.  Se o terminal
 não muda, o branch **não** é a causa do status — registre isso, porque é a
 informação mais útil do teste.

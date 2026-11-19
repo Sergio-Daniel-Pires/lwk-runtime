@@ -288,6 +288,10 @@ to `710206` events; these are different counts.
 - `tests/test_target_driver_entry_experimental.c`:
   `LWK_MUT_REG_AT=<rva>:<REG>:<value>[:<occurrence>]` overrides one register at
   an RVA before the step snapshot, for causality tests; inactive when unset.
+  When the RVA is not single-stepped (native run, or an RVA outside every
+  allow-pair region) the harness arms its own execute HWBP so the override also
+  lands with `LWK_NO_SINGLE_STEP=1`; `[MUT_REG_AT_PATH]`/`via=` report which
+  path delivered it.
 - `lwk-tools/loop_inventory.py`: list every loop in an LWK RKTRACE by taken
   back-edge (`(source, target)` groups, iteration count, median body length,
   static span); the index in `docs/skipped_loops.md` comes from this.
