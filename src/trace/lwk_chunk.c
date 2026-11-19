@@ -633,6 +633,88 @@ static int decode_block_copy(const uint8_t* opcode, size_t length,
     return 1;
 }
 
+/* Stores that decode_store does not model: SSE register->memory moves, push
+ * [mem] and pop [mem].  The value being written lives in an XMM register or in
+ * memory, so it is recorded as opaque (real EA and width, value 0).  Both
+ * emitters do the same, so the digest still compares where, how wide and in
+ * what order each unmodelled store went without pretending to know its bytes. */
+static int decode_other_store(const uint8_t* opcode, size_t length,
+                              const uint64_t gprs[16], uint64_t rip,
+                              LWK_CHUNK_STORE* store) {
+    if (!opcode || !gprs || !length) return 0;
+    size_t index = 0;
+    unsigned rex = 0;
+    int addr32 = 0, prefix_f2 = 0, prefix_f3 = 0;
+    while (index < length) {
+        const uint8_t byte = opcode[index];
+        if (byte == 0x2E || byte == 0x36 || byte == 0x3E || byte == 0x26 ||
+            byte == 0x64 || byte == 0x65 || byte == 0x66 || byte == 0x67 ||
+            byte == 0xF0 || byte == 0xF2 || byte == 0xF3) {
+            if (byte == 0x67) addr32 = 1;
+            if (byte == 0xF2) prefix_f2 = 1;
+            if (byte == 0xF3) prefix_f3 = 1;
+            ++index;
+            continue;
+        }
+        if (byte >= 0x40 && byte <= 0x4F) {
+            rex = byte;
+            ++index;
+            continue;
+        }
+        break;
+    }
+    if (index >= length) return 0;
+    const uint8_t op = opcode[index++];
+    const int rex_b = (rex & 0x01) ? 8 : 0;
+    const int rex_x = (rex & 0x02) ? 8 : 0;
+
+    if (op == 0x0F) {                       /* SSE store */
+        if (index >= length) return 0;
+        const uint8_t op2 = opcode[index++];
+        uint8_t width;
+        switch (op2) {
+            case 0x11: width = prefix_f3 ? 4 : (prefix_f2 ? 8 : 16); break;
+            case 0x13: case 0x17: case 0xD6: width = 8; break;
+            case 0x29: case 0x7F: width = 16; break;
+            default: return 0;
+        }
+        uint64_t ea = 0;
+        const int decoded = read_modrm_ea(opcode, length, &index, gprs, rex_b,
+                                          rex_x, addr32, rip, 0, &ea);
+        if (decoded <= 0) return decoded;
+        store->ea = ea;
+        store->width = width;
+        store->value = 0;
+        return 1;
+    }
+
+    if (op == 0xFF || op == 0x8F) {         /* push r/m64, pop r/m64 */
+        if (index >= length) return 0;
+        const uint8_t modrm = opcode[index];
+        const unsigned group = (modrm >> 3) & 7;
+        const unsigned mod = modrm >> 6;
+        if (op == 0xFF && group != 6) return 0;
+        if (op == 0x8F && group != 0) return 0;
+        if (mod == 3) {
+            if (op != 0xFF) return 0;       /* pop reg: no store */
+            const unsigned reg = (modrm & 7) + (unsigned)rex_b;
+            store->ea = gprs[4] - 8;
+            store->width = 8;
+            store->value = gprs[reg & 15];
+            return 1;
+        }
+        uint64_t ea = 0;
+        const int decoded = read_modrm_ea(opcode, length, &index, gprs, rex_b,
+                                          rex_x, addr32, rip, 0, &ea);
+        if (decoded <= 0) return decoded;
+        store->ea = (op == 0x8F) ? ea : gprs[4] - 8;
+        store->width = 8;
+        store->value = 0;
+        return 1;
+    }
+    return 0;
+}
+
 static void record_block_write(uint64_t ea, uint64_t bytes, uint64_t insn_seq) {
     ++g_chunk.writes_block;
     if (!g_chunk.write_log_cap) return;
@@ -1186,8 +1268,11 @@ void lwk_chunk_observe(uint64_t rip, uint64_t rflags,
             ++g_chunk.writes_skipped;
         else {
             uint64_t block_ea = 0, block_bytes = 0;
+            LWK_CHUNK_STORE other;
             if (decode_block_copy(opcode, 15, gprs, &block_ea, &block_bytes))
                 record_block_write(block_ea, block_bytes, g_chunk.sequence);
+            else if (decode_other_store(opcode, 15, gprs, rip, &other) > 0)
+                record_write(&other, g_chunk.sequence);
         }
     }
     if (g_chunk.ctrl_enabled && opcode && gprs) {
