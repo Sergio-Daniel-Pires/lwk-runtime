@@ -1,5 +1,11 @@
 #if defined(__x86_64__)
     .text
+    /* Jump target of the next lwk_enter_guest_native call.  Holding it in a
+     * register would leave that register dirty at the guest's first
+     * instruction, and a driver that snapshots its context would save it (the
+     * packer does).  Memory keeps every GPR at its documented value. */
+    .local lwk_guest_entry_target
+    .comm lwk_guest_entry_target,8,8
     .globl lwk_enter_guest_native
 lwk_enter_guest_native:
     /* SysV: RDI=context, RSI=entry, RDX=guest_rsp, RCX/R8=guest args. */
@@ -34,8 +40,8 @@ lwk_enter_guest_native:
     movq 312(%rdi), %r11
     movq 320(%rdi), %rcx
     movq 328(%rdi), %rdx
+    movq %rsi, lwk_guest_entry_target(%rip)
     movq %r10, %rsp
-    movq %rsi, %r10
     /* The host callee-saved registers (and RDI, which is this context pointer)
      * are still live here: they were saved above for the host return, but the
      * guest must never observe them.  A driver that captures a CONTEXT (for
@@ -51,7 +57,8 @@ lwk_enter_guest_native:
     xorl %r13d, %r13d
     xorl %r14d, %r14d
     xorl %r15d, %r15d
-    jmp *%r10
+    xorl %r10d, %r10d
+    jmp *lwk_guest_entry_target(%rip)
 
     .globl lwk_resume_guest_native
 lwk_resume_guest_native:
