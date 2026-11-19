@@ -35,7 +35,23 @@ lwk_enter_guest_native:
     movq 320(%rdi), %rcx
     movq 328(%rdi), %rdx
     movq %r10, %rsp
-    jmp *%rsi
+    movq %rsi, %r10
+    /* The host callee-saved registers (and RDI, which is this context pointer)
+     * are still live here: they were saved above for the host return, but the
+     * guest must never observe them.  A driver that captures a CONTEXT (for
+     * example when the packer snapshots its VM state) would otherwise spill
+     * ASLR host addresses into the guest stack, where they change every run and
+     * diverge from any other runtime.  Zero every register that is not part of
+     * the explicit guest entry contract (RAX, RCX, RDX, R8, R9, R11, RSP). */
+    xorl %ebx, %ebx
+    xorl %ebp, %ebp
+    xorl %edi, %edi
+    xorl %esi, %esi
+    xorl %r12d, %r12d
+    xorl %r13d, %r13d
+    xorl %r14d, %r14d
+    xorl %r15d, %r15d
+    jmp *%r10
 
     .globl lwk_resume_guest_native
 lwk_resume_guest_native:
