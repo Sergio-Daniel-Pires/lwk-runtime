@@ -498,3 +498,60 @@ formalmente VPC, bytecode ou handlers.  O que é `FATO`: o caminho que produz
    teria de chegar ao mesmo status, e hoje chega a `0xC000007A`.
 4. Capturar o retorno com teto ≥ 20M (ou `LWK_RKTRACE_RAW_BIN`): com 14M faltam
    ~200k instruções finais no arquivo.
+
+---
+
+## 11. Escrita em slot de pilha por stub: descartada com dado (2026-11-19)
+
+Pergunta: o driver lê `[rsp+0x68]` em `0x3287DFF` (chunk 13, ~3.300 instruções)
+e encontra um valor tipo ponteiro (`0xFFFFA9..`/`0xFFFFAA..`, muda por execução);
+no KE o mesmo slot tem `-1`.
+
+Instrumento novo, env-gated (default off), em
+`tests/test_target_driver_entry_experimental.c`:
+
+- `LWK_STUB_STACK_TRACE=1` — no despacho de API do guest com host binding,
+  salva `guest_va`, `rsp` e 512 bytes de pilha (`[rsp, rsp+0x200)`) e, no
+  primeiro trap de passo seguinte, imprime cada qword alterado como
+  `[STUB_STACK_DIFF] stub=… off=… ea=… old=… new=…` (1 flush por stub, ≤64
+  palavras). Resumo: `[STUB_STACK_SUMMARY] captures=… stubs_with_writes=…`.
+- `LWK_STACK_WATCH_EA=<ea>` — vigia um único qword por *estado* a cada passo e
+  imprime `[STACK_WATCH] step=… ea=… old=… new=… rip=… prev_rip=… rsp=…`
+  (≤16 linhas). É o que atribui o escritor quando o store não é observável pelo
+  watchpoint de escrita.
+
+`FATO` — nenhum stub escreveu `0x6000007FD790` antes da leitura. No run de 1M
+o primeiro despacho de stub em pilha guest ocorre em `step≈1870`+
+(`guest_va=0xFFFFF800102F01F0`, EA `0x7FD7C8`) e o primeiro
+`[STUB_STACK_DIFF]` naquele slot só aparece muito depois
+(`stub=0xFFFFF800102A7110 off=0x098`), ou seja, depois da leitura em `step=3366`.
+
+`FATO` — a escrita é código guest de `.riot1`:
+
+```text
+step=298   prev_rip=0x3284AEC  mov [rsp+0x68],rbp   (rsp=0x60000007FD728)
+           0x0000000000000000 -> 0xFFFF9FFFFF80230F
+step=1869  prev_rip=0x32866FB  mov [rsp+0x68],rcx  com 0x32866F0: mov rcx,[rsp+0x80]
+           0x32866F8: not rcx                          (rsp=0x60000007FD728)
+           0xFFFF9FFFFF80230F -> 0xFFFFAA78272874BF
+step=3366  0x3287DFF  mov rax,[rsp+0x68]   <- le exatamente esse valor
+```
+
+`FATO` — o valor é um spill invertido da própria VM: `slot = ~[rsp+0x80]`, e
+`[rsp+0x80]` contém um ponteiro de objeto **do host** (a faixa `0x55…`, a mesma
+de `rdi`/`r15` em DriverEntry).  Por isso o valor "muda por execução": é o
+complemento de um endereço dependente de ASLR, não um ponteiro canônico
+(`0xFFFFA9..` não é canônico).
+
+`OBSERVAÇÃO` — o watchpoint de escrita por perf (`LWK_HWWRITE_EA`) armado no
+probe de entrada (step 0) não registrou nenhum hit dentro da janela traçada;
+todos os hits reportam `step=999744`.  `HIPÓTESE`: com TF ligado o #DB de
+single-step e o #DB do breakpoint de dados caem na mesma instrução e o sample
+de perf se perde.  Para atribuir escritor dentro de região single-stepped,
+usar `LWK_STACK_WATCH_EA` (estado), não `LWK_HWWRITE_EA`.
+
+Artefatos (`/tmp/opencode`): `stackwatch.log` + `stackwatch-1m.rktrace`
+(1M, `LWK_STACK_WATCH_EA=0x6000007FD790`), `stubtrace.log` (1M com
+`LWK_STUB_STACK_TRACE=1`, 202 capturas/4186 diffs), `stubtrace4.log`
+(probe de EA em `0x142CBE13C`/`0x143287DFF`), `stubtrace-nostep.log`
+(referência `LWK_NO_SINGLE_STEP=1`, `crashed=0`).

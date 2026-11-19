@@ -1049,6 +1049,32 @@ static uint64_t g_hwwrite_slot_offset = 0;
 static int g_hwwrite_slot_off_enable = 0;
 static uintptr_t g_hwwrite_at_rip = 0;
 
+/* Stub stack writes (env LWK_STUB_STACK_TRACE=1).  A guest-API import binding
+ * executes host code, so anything it stores into the guest stack is invisible
+ * to the instruction decoder, to the single-step stack probe and to the
+ * `rep movs/stos` counters.  Capture a window of the guest stack at dispatch
+ * (guest_va, rsp, 512 bytes) and diff it at the first step-trap after the
+ * stub returns: every changed qword is printed as [STUB_STACK_DIFF]. */
+#define STUB_STACK_WINDOW 512
+#define STUB_STACK_MAX_WORDS 64
+static int g_stub_stack_trace = 0;
+static uint64_t g_stub_stack_va = 0;
+static uintptr_t g_stub_stack_rsp = 0;
+static uint8_t g_stub_stack_snapshot[STUB_STACK_WINDOW];
+static int g_stub_stack_pending = 0;
+static uint64_t g_stub_stack_stubs = 0;
+static uint64_t g_stub_stack_diff_stubs = 0;
+
+/* Focused companion watch (env LWK_STACK_WATCH_EA=<ea>): report the step and
+ * the instruction after which a single guest qword changes value.  The write
+ * watch (LWK_HWWRITE_EA) only sees user-mode stores; this state watch also
+ * covers a value that appears without any store the CPU breakpoint can see. */
+#define STACK_WATCH_MAX_LINES 16
+static uintptr_t g_stack_watch_ea = 0;
+static uint64_t g_stack_watch_prev = 0;
+static int g_stack_watch_armed = 0;
+static uint64_t g_stack_watch_reports = 0;
+
 /* BreakpointManager (design §7 patch 04): the 4 x86 debug slots are a shared
  * resource across exec and write breakpoints.  Accounting is advisory for the
  * existing breakpoints and enforced for the semi-automatic allow path. */
@@ -9006,6 +9032,83 @@ static void deep_search_setup(void) {
             DF_SIGNAL, g_df_root_entry, g_df_root_return, g_df_expand_valid);
 }
 
+/* Translate a guest range that must be fully readable; NULL when the window
+ * is not (partially) registered, so the caller can skip silently. */
+static uint8_t* stub_stack_host(uintptr_t guest_ea, size_t length) {
+    guest_ptr_result_t t = runtime_guest_to_host((uint64_t)guest_ea, length,
+                                                 GUEST_ACCESS_READ);
+    if (t.status != LWK_TRANSLATE_OK || !t.host_ptr ||
+        t.available_bytes < length)
+        return NULL;
+    return (uint8_t*)t.host_ptr;
+}
+
+/* Diff the pending window against the current guest stack.  One flush per
+ * stub, at most STUB_STACK_MAX_WORDS lines. */
+static void stub_stack_diff_flush(void) {
+    if (!g_stub_stack_pending) return;
+    g_stub_stack_pending = 0;
+    uint8_t* host = stub_stack_host(g_stub_stack_rsp, STUB_STACK_WINDOW);
+    if (!host) return;
+    unsigned words = 0;
+    for (unsigned off = 0; off < STUB_STACK_WINDOW; off += 8) {
+        uint64_t old_value = 0;
+        uint64_t new_value = 0;
+        memcpy(&old_value, g_stub_stack_snapshot + off, sizeof(old_value));
+        memcpy(&new_value, host + off, sizeof(new_value));
+        if (old_value == new_value) continue;
+        if (words >= STUB_STACK_MAX_WORDS) break;
+        ++words;
+        fprintf(stderr,
+                "[STUB_STACK_DIFF] stub=0x%016" PRIX64 " off=0x%03X"
+                " ea=0x%016" PRIXPTR
+                " old=0x%016" PRIX64 " new=0x%016" PRIX64 "\n",
+                g_stub_stack_va, off, g_stub_stack_rsp + (uintptr_t)off,
+                old_value, new_value);
+    }
+    if (words) ++g_stub_stack_diff_stubs;
+}
+
+/* Called at guest-API dispatch before control is redirected to host code. */
+static void stub_stack_capture(uint64_t guest_va, uintptr_t guest_rsp) {
+    if (!g_stub_stack_trace) return;
+    /* A pending window here means the previous stub already returned: save its
+     * diff before overwriting the snapshot. */
+    stub_stack_diff_flush();
+    uint8_t* host = stub_stack_host(guest_rsp, STUB_STACK_WINDOW);
+    if (!host) return;
+    memcpy(g_stub_stack_snapshot, host, STUB_STACK_WINDOW);
+    g_stub_stack_va = guest_va;
+    g_stub_stack_rsp = guest_rsp;
+    g_stub_stack_pending = 1;
+    ++g_stub_stack_stubs;
+}
+
+/* One-qword state watch: prints the first step at which the value changes and
+ * the instruction that produced it (g_prev_rip is the last executed RIP). */
+static void stack_watch_step(const greg_t* raw) {
+    if (!g_stack_watch_ea || !raw) return;
+    uint64_t value = load_memory_value(g_stack_watch_ea, 8);
+    if (!g_stack_watch_armed) {
+        g_stack_watch_prev = value;
+        g_stack_watch_armed = 1;
+        return;
+    }
+    if (value == g_stack_watch_prev) return;
+    if (g_stack_watch_reports < STACK_WATCH_MAX_LINES) {
+        ++g_stack_watch_reports;
+        fprintf(stderr,
+                "[STACK_WATCH] step=%" PRIu64 " ea=0x%016" PRIXPTR
+                " old=0x%016" PRIX64 " new=0x%016" PRIX64
+                " rip=0x%016" PRIXPTR " prev_rip=0x%016" PRIXPTR
+                " rsp=0x%016" PRIX64 " n=%" PRIu64 "\n",
+                g_p33_step, g_stack_watch_ea, g_stack_watch_prev, value,
+                (uintptr_t)raw[REG_RIP], g_prev_rip, (uint64_t)raw[REG_RSP],
+                g_stack_watch_reports);
+    }
+    g_stack_watch_prev = value;
+}
+
 static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) {
     (void)signal_number;
     if (!context_ptr) return;
@@ -9019,6 +9122,10 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
     ucontext_t* ctx = (ucontext_t*)context_ptr;
     greg_t* raw = ctx->uc_mcontext.gregs;
     int trap_code = info ? info->si_code : 0;
+    /* First guest boundary after a host binding: report what the stub wrote
+     * into the guest stack window captured at dispatch. */
+    if (g_stub_stack_pending) stub_stack_diff_flush();
+    if (g_stack_watch_ea) stack_watch_step(raw);
     g_debug_flags_audit_rip = (uint64_t)(uintptr_t)raw[REG_RIP];
     if (g_tf_slot_watch_armed == -1 && g_tf_slot_watch_ea &&
         g_p33_step >= g_tf_slot_watch_arm_step) {
@@ -10486,6 +10593,8 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                     (uint64_t)regs[REG_R9], rsp, stack_word);
             fprintf(stderr, "[GUEST_API_EXEC] kind=%s guest_va=0x%lX host_target=%p\n",
                     target_kind, (unsigned long)(uintptr_t)info->si_addr, host_target);
+            if (host_binding && g_stub_stack_trace)
+                stub_stack_capture((uint64_t)(uintptr_t)info->si_addr, rsp);
             ctx->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)host_target;
             if (host_binding) {
                 /* Host bindings must run atomically with respect to the guest
@@ -12492,6 +12601,19 @@ int main(void) {
     g_mut_route_r15_bit54 = getenv("LWK_MUT_ROUTE_R15_BIT54") != NULL;
     fprintf(stderr, "mut_route_r15_bit54=%d\n", g_mut_route_r15_bit54);
     parse_reg_at_mutation();
+    const char* stub_stack_env = getenv("LWK_STUB_STACK_TRACE");
+    g_stub_stack_trace =
+        stub_stack_env && *stub_stack_env && strcmp(stub_stack_env, "0") != 0;
+    if (g_stub_stack_trace)
+        fprintf(stderr, "[STUB_STACK_TRACE] window=%d max_words=%d\n",
+                STUB_STACK_WINDOW, STUB_STACK_MAX_WORDS);
+    const char* stack_watch_env = getenv("LWK_STACK_WATCH_EA");
+    if (stack_watch_env && *stack_watch_env) {
+        g_stack_watch_ea = (uintptr_t)strtoull(stack_watch_env, NULL, 0);
+        if (g_stack_watch_ea)
+            fprintf(stderr, "[STACK_WATCH_EA] ea=0x%016" PRIXPTR "\n",
+                    g_stack_watch_ea);
+    }
 
     const char* nt_path = getenv("LWK_NTOSKRNL_PATH");
     const char* nt_mode = getenv("LWK_NT_MODE");
@@ -13325,6 +13447,13 @@ int main(void) {
     int continuation_exit = print_continuation_contract();
     fprintf(stderr, "[STUB_CALL_COUNTS] total=%" PRIu64 " unique=%" PRIu64 "\n",
             runtime_trace_stub_call_count(), runtime_trace_stub_unique_count());
+    if (g_stub_stack_trace) {
+        stub_stack_diff_flush();
+        fprintf(stderr, "[STUB_STACK_SUMMARY] captures=%" PRIu64
+                        " stubs_with_writes=%" PRIu64 " pending=%d\n",
+                g_stub_stack_stubs, g_stub_stack_diff_stubs,
+                g_stub_stack_pending);
+    }
     if (g_hwwrite_ea)
         fprintf(stderr, "[HWWRITE_SUMMARY] ea=0x%016" PRIXPTR " armed=%d hits=%" PRIu64
                         " logged=%" PRIu64 " decoded=%" PRIu64 " done=%d\n",
