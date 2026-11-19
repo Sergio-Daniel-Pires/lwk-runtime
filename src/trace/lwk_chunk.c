@@ -13,6 +13,7 @@
 #define CHUNK_MAX_WATCH 16
 #define CHUNK_MAX_MBA 16
 #define CHUNK_MAX_CPU_RANGES 4
+#define CHUNK_MAX_CPU_RULES 16
 
 /* cpu_sym64 value classes.  Deliberately NOT the CTRL target classes: this
  * classifier is a property of one register value, not of a transfer target. */
@@ -68,6 +69,19 @@ typedef struct {
     uint64_t value;
     uint8_t width;
 } LWK_CHUNK_STORE;
+
+/* One ordered cpu_sym64 classification rule.  The first match wins; values
+ * that match no rule are SCALAR.  ``payload_mode`` is 0 to hash the offset
+ * inside the region and 1 to hash zero (the address is not guest state).
+ * Rules come from LWK_CHUNK_REGION_RULES ("kind:base:size:mode;...") and from
+ * the legacy LWK_CHUNK_STACK/LWK_CHUNK_POOL sugar, so a new edge case is a new
+ * line of data, not a rebuild of the classifier's semantics. */
+typedef struct {
+    uint8_t kind;
+    uint8_t payload_mode;
+    uint64_t base;
+    uint64_t size;
+} LWK_CHUNK_CPU_RULE;
 
 /* One decoded indirect control transfer, kept only when CTRL is enabled. */
 typedef struct {
@@ -131,9 +145,14 @@ typedef struct {
     int cpu_stack_count;
     LWK_CHUNK_RANGE cpu_pool[CHUNK_MAX_CPU_RANGES];
     int cpu_pool_count;
+    LWK_CHUNK_CPU_RULE cpu_rules[CHUNK_MAX_CPU_RULES];
+    int cpu_rule_count;
 } LWK_CHUNK_STATE;
 
 static LWK_CHUNK_STATE g_chunk;
+
+static void load_cpu_rules(void);
+static void run_cpu_probe(const char* text);
 
 static uint64_t parse_u64(const char* value, uint64_t fallback) {
     if (!value || !*value) return fallback;
@@ -274,12 +293,14 @@ static void chunk_init(void) {
     /* Per-step CPU digests are on by default; the escape hatch exists only to
      * measure emitter cost and is a debug switch, not a comparison mode. */
     g_chunk.cpu_enabled = parse_u64(getenv("LWK_CHUNK_NO_CPU"), 0) == 0;
+    load_cpu_rules();
     g_chunk.cpu_stack_count = parse_ranges(getenv("LWK_CHUNK_STACK"),
                                            g_chunk.cpu_stack,
                                            CHUNK_MAX_CPU_RANGES);
     g_chunk.cpu_pool_count = parse_ranges(getenv("LWK_CHUNK_POOL"),
                                           g_chunk.cpu_pool,
                                           CHUNK_MAX_CPU_RANGES);
+    run_cpu_probe(getenv("LWK_CHUNK_REGION_PROBE"));
 
     g_chunk.stream = fopen(path, "wb");
     if (!g_chunk.stream) return;
@@ -770,20 +791,81 @@ static void cpu_classify(uint64_t value, uint8_t* cls, uint64_t* payload) {
         *payload = value - g_chunk.base;
         return;
     }
-    if (range_list_contains(g_chunk.cpu_stack, g_chunk.cpu_stack_count,
-                            value)) {
-        *cls = CHUNK_CPU_STACK;
-        *payload = 0;
-        return;
-    }
-    if (range_list_contains(g_chunk.cpu_pool, g_chunk.cpu_pool_count,
-                            value)) {
-        *cls = CHUNK_CPU_POOL;
-        *payload = 0;
-        return;
+    for (int i = 0; i < g_chunk.cpu_rule_count; ++i) {
+        const LWK_CHUNK_CPU_RULE* rule = &g_chunk.cpu_rules[i];
+        if (rule->size && value - rule->base < rule->size) {
+            *cls = rule->kind;
+            *payload = rule->payload_mode ? 0 : (value - rule->base);
+            return;
+        }
     }
     *cls = CHUNK_CPU_SCALAR;
     *payload = value;
+}
+
+static void cpu_rule_add(uint8_t kind, uint8_t payload_mode, uint64_t base,
+                         uint64_t size) {
+    if (!size || g_chunk.cpu_rule_count >= CHUNK_MAX_CPU_RULES) return;
+    LWK_CHUNK_CPU_RULE* rule = &g_chunk.cpu_rules[g_chunk.cpu_rule_count++];
+    rule->kind = kind;
+    rule->payload_mode = payload_mode;
+    rule->base = base;
+    rule->size = size;
+}
+
+/* LWK_CHUNK_REGION_RULES="kind:base:size:mode;..." (mode 0 = hash offset,
+ * 1 = hash zero).  This is the extension point: a new edge case is one more
+ * rule, ordered before the broader ones, with no change to the classifier. */
+static void load_cpu_rules(void) {
+    const char* text = getenv("LWK_CHUNK_REGION_RULES");
+    if (text && *text) {
+        char copy[1024];
+        snprintf(copy, sizeof(copy), "%s", text);
+        char* save = NULL;
+        for (char* item = strtok_r(copy, ";", &save);
+             item;
+             item = strtok_r(NULL, ";", &save)) {
+            unsigned kind = 0, mode = 1;
+            unsigned long long base = 0, size = 0;
+            if (sscanf(item, "%u:%llx:%llx:%u", &kind, &base, &size, &mode) < 3)
+                continue;
+            cpu_rule_add((uint8_t)kind, (uint8_t)(mode ? 1 : 0),
+                         (uint64_t)base, (uint64_t)size);
+        }
+    }
+    /* Legacy sugar: the dedicated variables append rules with kind STACK/POOL
+     * and a zero payload, exactly as before the rule list existed. */
+    LWK_CHUNK_RANGE ranges[CHUNK_MAX_CPU_RANGES];
+    int count = parse_ranges(getenv("LWK_CHUNK_STACK"), ranges,
+                             CHUNK_MAX_CPU_RANGES);
+    for (int i = 0; i < count; ++i)
+        cpu_rule_add(CHUNK_CPU_STACK, 1, ranges[i].base, ranges[i].size);
+    count = parse_ranges(getenv("LWK_CHUNK_POOL"), ranges,
+                         CHUNK_MAX_CPU_RANGES);
+    for (int i = 0; i < count; ++i)
+        cpu_rule_add(CHUNK_CPU_POOL, 1, ranges[i].base, ranges[i].size);
+}
+
+/* LWK_CHUNK_REGION_PROBE="0x...,0x..." prints the classification of fixed
+ * probe values so the C and C++ classifiers can be diffed without a capture. */
+static void run_cpu_probe(const char* text) {
+    if (!text || !*text) return;
+    const char* cursor = text;
+    while (*cursor) {
+        while (*cursor == ',' || *cursor == ' ') ++cursor;
+        if (!*cursor) break;
+        char* end = NULL;
+        const uint64_t value = strtoull(cursor, &end, 0);
+        if (end == cursor) break;
+        uint8_t cls = CHUNK_CPU_SCALAR;
+        uint64_t payload = 0;
+        cpu_classify(value, &cls, &payload);
+        fprintf(stderr, "[CPU_CLASS] value=0x%016llX kind=%u payload=0x%016llX\n",
+                (unsigned long long)value, (unsigned)cls,
+                (unsigned long long)payload);
+        cursor = end;
+        while (*cursor && *cursor != ',') ++cursor;
+    }
 }
 
 static uint64_t cpu_raw_update(uint64_t hash, uint64_t rflags,

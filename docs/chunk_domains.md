@@ -584,3 +584,64 @@ them in its JSON summary and captures in-memory evidence, but CVCP has no slot
 for raw state.  A `.chunk` file therefore cannot carry normalization evidence
 today; normalization-aware comparison of `.chunk` files would need a new
 sidecar format.
+
+## cpu_sym64: classificação por regras (dados, não código)
+
+O `cpu_sym64` digere, por GPR, `(kind:u8, payload:u64)`.  Quem decide o `kind`
+é uma **lista ordenada de regras**, igual nos dois emissores:
+
+```text
+<kind>:<base>:<size>:<mode>[;<kind>:<base>:<size>:<mode>...]
+   kind  número pequeno combinado entre os dois lados (0 é reservado a SCALAR)
+   mode  0 = hashear o offset dentro da região
+         1 = hashear zero (o endereço não é estado do guest)
+```
+
+- LWK: `LWK_CHUNK_REGION_RULES`
+- KE: `KERNEMUL_CHUNK_REGION_RULES`
+- primeira regra que casa vence; valor fora de todas é `SCALAR` com payload = valor;
+- o módulo do alvo (base + image_size) é sempre a primeira regra (kind 1, offset);
+- `LWK_CHUNK_STACK` / `LWK_CHUNK_POOL` (e os equivalentes do KE) continuam
+  valendo como açúcar: anexam regras `2` e `3` com payload zero.
+
+Convenção usada até agora (não é obrigatória, é só o combinado entre os runs):
+
+| kind | região |
+|---:|---|
+| 0 | escalar (implícito) |
+| 1 | imagem do driver (implícito, payload = RVA) |
+| 2 | stack |
+| 3 | pool |
+| 4 | imagem do kernel |
+| 5 | objetos do guest |
+| 6 | alias GS / KUSER |
+
+### Por que assim
+
+Cada edge case novo (uma região que ainda vira ruído) é **uma linha de env**,
+não uma alteração de semântica nos dois emissores.  A ordem é o mecanismo de
+precedência: regra específica antes da genérica.
+
+### Teste de conformidade (sem captura)
+
+Os dois binários aceitam uma lista de valores de prova:
+
+```text
+LWK_CHUNK_REGION_PROBE=0x140000000,0x6000007FD728,0xFFFFF8001016EEC2
+KERNEMUL_CHUNK_REGION_PROBE=0x140000000,0x6000007FD728,0xFFFFF8001016EEC2
+```
+
+e imprimem `[CPU_CLASS] value=... kind=N payload=...` no stderr.  Rodando os
+dois com as **mesmas** regras e os **mesmos** probes, `diff` das linhas tem de
+sair vazio — é o que garante que os dois classificadores são o mesmo
+classificador.  Custa segundos.
+
+### Custo de iteração
+
+- **2M passos** (~100 s LWK, ~5 s KE depois do boot): valida a classificação nos
+  primeiros ~480 chunks.
+- **40M passos** (~10 min LWK, ~1 min KE): cobre os primeiros ~9.700 chunks,
+  inclusive o chunk 9281.
+- **470M completos** (~2 h): só depois que a classificação estabilizar.
+
+Nunca itere a classificação em cima da captura completa.
