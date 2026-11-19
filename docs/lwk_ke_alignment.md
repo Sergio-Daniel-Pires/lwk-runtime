@@ -870,9 +870,23 @@ são definidos na entrada do guest; o resto é zero.**
 
 `OBSERVAÇÃO` — `[HOST_LEAK_AUDIT]` só varre três páginas GS
 (`GS_KPCR`, `GS_OBJECT_A/B`), então essa classe (ponteiro de host em pilha ou
-pool do guest) **não tinha guarda**.  Um auditor que varra a pilha do guest
-contra os mappings de host detectaria o caso sozinho; fica como próximo
-endurecimento.
+pool do guest) **não tinha guarda**.  Foi adicionado
+`audit_guest_stack_host_leaks()` (`destroy_driver_stack()`): varre a pilha do
+guest e reporta todo qword que cai num mapping do processo mas **não** resolve
+para uma região guest, emitindo `[HOST_LEAK_AUDIT_STACK] bytes=… leaks=N
+source=stub_frames` (detalhe só com `LWK_VERBOSE_DIAGNOSTICS=1`).
+
+`FATO` (mesma data) — com a guarda, o run pós-correção ainda acusa **80**
+qwords de host na pilha (96 antes da correção: os 16 extras eram exatamente os
+spills dos registradores de entrada).  Os 80 restantes são **frames de host
+deixados por stubs que rodam na pilha do guest**: o despacho de API troca só
+o RIP, então a função de host empilha endereços de retorno e literais da PIE
+nas mesmas posições (valores `0x55…C44/C20/C42/C37`, determinísticos entre
+runs).  Eles ficam em espaço morto (abaixo do `rsp` do chamador), mas são
+legíveis pelo guest — é a mesma classe de contrato, ainda aberta.  Uma
+correção exigiria um trampolim de upcall para uma pilha de host; fica
+registrado como item, não como bloqueio (o valor não foi lido pelo alvo até
+1M).
 
 `OBSERVAÇÃO` — `LWK_MUT_REG_AT=0x2CBE13C:R15:0:1` (o RVA da primeira
 instrução) reporta `[MUT_REG_AT_PATH]` mas **não altera** o valor que a

@@ -11424,8 +11424,69 @@ static int call_driver_entry_on_clean_stack(PDRIVER_INITIALIZE entry,
     return swapcontext(&g_main_context, &g_driver_context);
 }
 
+/* A qword in guest memory that lands inside one of this process's own mappings
+ * but resolves to no guest region is a host pointer: the guest cannot
+ * dereference it, and its value changes with ASLR.  The entry register state
+ * used to leak exactly this way (see docs/lwk_ke_alignment.md §8.11), so the
+ * stack the guest ran on is audited too, not only the modeled GS pages. */
+static unsigned audit_guest_stack_host_leaks(void) {
+    if (!g_guest_stack.registered || !g_guest_stack.host_base ||
+        !g_guest_stack.size)
+        return 0;
+    struct host_range { uint64_t begin, end; };
+    struct host_range ranges[64];
+    unsigned nranges = 0;
+    FILE* maps = fopen("/proc/self/maps", "r");
+    if (!maps) return 0;
+    char line[256];
+    while (nranges < sizeof(ranges) / sizeof(ranges[0]) &&
+           fgets(line, sizeof(line), maps)) {
+        unsigned long long begin = 0, end = 0;
+        if (sscanf(line, "%llx-%llx", &begin, &end) == 2 && end > begin) {
+            ranges[nranges].begin = begin;
+            ranges[nranges].end = end;
+            ++nranges;
+        }
+    }
+    fclose(maps);
+
+    unsigned leaks = 0, printed = 0;
+    const uint8_t* base = (const uint8_t*)g_guest_stack.host_base;
+    for (size_t offset = 0; offset + sizeof(uint64_t) <= g_guest_stack.size;
+         offset += sizeof(uint64_t)) {
+        uint64_t value = 0;
+        memcpy(&value, base + offset, sizeof(value));
+        if (value < UINT64_C(0x10000) || value >= UINT64_C(0x0000800000000000))
+            continue;                       /* not a user-space host address */
+        if (lwk_address_space_lookup_guest(value)) continue;
+        unsigned inside = 0;
+        for (unsigned i = 0; i < nranges; ++i) {
+            if (value >= ranges[i].begin && value < ranges[i].end) {
+                inside = 1;
+                break;
+            }
+        }
+        if (!inside) continue;
+        if (printed < 8 && diagnostic_trace_enabled()) {
+            fprintf(stderr, "[HOST_LEAK] region=GUEST_STACK offset=0x%zX"
+                            " value=0x%016" PRIX64 " backing=HOST_MAP\n",
+                    offset, value);
+            ++printed;
+        }
+        ++leaks;
+    }
+    /* These are stale host frames left by stub code that ran on the guest
+     * stack (upcalls).  They are deterministic, so a change in the count is
+     * what matters; the detail lines need LWK_VERBOSE_DIAGNOSTICS=1. */
+    fprintf(stderr, "[HOST_LEAK_AUDIT_STACK] bytes=0x%zX leaks=%u"
+                    " source=stub_frames\n",
+            g_guest_stack.size, leaks);
+    return leaks;
+}
+
 static void destroy_driver_stack(void) {
     if (!g_driver_stack) return;
+    (void)audit_guest_stack_host_leaks();
     stack_write_trace_disable();
     stack_snapshot_destroy();
     (void)lwk_guest_return_gate_destroy(&g_native_gate);

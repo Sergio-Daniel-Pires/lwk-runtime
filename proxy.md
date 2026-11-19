@@ -590,6 +590,19 @@ chunks** (flow/cpu_sym/writes_sym).  O KE equivalente é
 Detalhes em `docs/lwk_ke_alignment.md` §8.11–§8.12 e
 `docs/chunk_domains.md` (reprodutibilidade).
 
+`FATO` — o `[HOST_LEAK_AUDIT]` não cobria a pilha do guest (só 3 páginas GS).
+Foi adicionado `audit_guest_stack_host_leaks()` (chamado em
+`destroy_driver_stack()`), que varre a pilha e reporta qwords que caem em
+mappings do processo mas não resolvem para região guest:
+`[HOST_LEAK_AUDIT_STACK] bytes=0x7FE000 leaks=N source=stub_frames`.
+
+Com a guarda: **96** vazamentos antes da correção → **80** depois (os 16
+extras eram os spills dos registradores de entrada).  Os 80 restantes são
+frames de host deixados pelos **stubs que rodam na pilha do guest**
+(`0x55…C44/C20/C42/C37`, determinísticos), em espaço morto abaixo do `rsp` do
+chamador — mesma classe de contrato, ainda aberta: a correção exigiria um
+trampolim de upcall para pilha de host.  Até 1M o alvo não leu nenhum deles.
+
 Artefatos: `out/scrub/` (1M com a correção: `lwk.lchunk`, `lwk-b/e/f.lchunk`,
 `lwk-noss.log`), `out/domblk/` (par pré-correção), `out/mutr15/` (tentativa de
-mutação na entrada).
+mutação na entrada), `out/leakguard/{post,neg}.log` (guarda: 80 vs 96).
