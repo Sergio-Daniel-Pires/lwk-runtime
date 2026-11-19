@@ -709,3 +709,57 @@ instruções.  O kernel do KE foi restaurado depois do teste
 comparação LWK×KE precisa registrar o hash do `ntoskrnl.exe` dos dois lados
 (o `[NT_KERNEL_PE]` do LWK já imprime o caminho; do KE vem do log
 `mapped ntoskrnl.exe at ...`).
+
+### 8.8 Com os kernels fixados: o desvio seguinte é um índice de estado (`mod 6`)
+
+`FATO` — com o KE rodando o **mesmo** `ntoskrnl.exe` do LWK
+(`md5 e42eb072be6969d562edd7af25d50008`, mapeado em
+`0xFFFFF80000000000`, `SizeOfImage 0x1459000`), o `chunk_verify` alinha
+**9.281 chunks / 38.014.976 instruções** e a primeira divergência passa a ser
+o chunk 9281, passo 1854:
+
+```text
+0x2D3204C  cmp r12d, 5
+0x2D32050  je  0x2D3254B
+   LWK  r12=4 → não salta → 0x2D32056
+   KE   r12=5 → salta    → 0x2D3254B
+```
+
+`FATO` — `r12` é o **resto de uma divisão por 6** em `0x2D12E03`
+(`div ecx`, `ecx=6`):
+
+| | dividendo (`eax` na `div`) | `mod 6` | `r12` |
+|---|---:|---:|---:|
+| LWK | `0x235A890C` = 593.135.884 | **4** | 4 |
+| KE | `0x449C074D` = 1.151.076.173 | **5** | 5 |
+
+O `div` é precedido por uma cadeia MBA; o `trace_provenance --explain-reg r12`
+sobre a janela do chunk (`out/nopairs-470m/prov-9281/`) devolve o slice
+completo, sem frontier:
+
+```text
+#502 CMOVE  r12 <- cmove r12d, edx          (0x2D31DE8)
+#500 MOV    rdx <- [rsp+0x48]               (0x2D31DDB)
+#491 MEM_READ 0x6000007FCB78 size=4
+#488 DIV    rdx <- div ecx                  (0x2D12E03, ecx=6)
+#473 MOV    rax <- [rsp+0x70]               (0x2D12DF6)
+#462 MOV    rax <- [rsp+rax+0xd0]           (0x30DFA37)
+#95  IMUL   rax <- imul eax, ecx, 0xE10A1AD0
+... (imul/and/not/add) ...
+#4   EXTERNAL_MEM_INPUT 0x6000007FCA48 size=4   (PREWINDOW)
+```
+
+`OBSERVAÇÃO` — os dois lados executam 38 milhões de instruções com fluxo
+idêntico, então o dividendo é um **valor** que já divergia antes do branch: a
+cadeia MBA transforma diferenças pequenas em dividendos completamente
+diferentes (593M × 1.151M), e o `mod 6` cai em índices de estado vizinhos
+(4 × 5).  O slice é `COMPLETE` dentro da janela, mas as folhas são leituras de
+memória classificadas `PREWINDOW` — estender a janela para trás é o único
+caminho com o ferramental atual.
+
+`REGRA` — o terminal do KE continua `0xC0000022` com o kernel fixado, e o LWK
+segue `0xC000007A`; nenhum dos dois muda por alinhar este branch.  O valor
+deste resultado é metodológico: com FLOW apenas, cada divergência custa uma
+janela semântica + walk manual, e a causa raiz (o primeiro valor que difere)
+fica sempre fora do alcance — é exatamente o buraco que o domínio de
+CPU/memória nos checkpoints fecharia.

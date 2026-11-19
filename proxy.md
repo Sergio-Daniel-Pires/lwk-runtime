@@ -210,6 +210,15 @@ Teste: rodando o KE com o mesmo kernel do LWK, o `chunk_verify` alinha
 passa para o chunk 9281 — mesmo terminal `0xC0000022`.  O kernel do KE foi
 restaurado depois.
 
+**Chunk 9281 (kernels fixados).** `cmp r12d,5` em `0x2D3204C`: LWK `r12=4`
+(cai), KE `r12=5` (salta para `0x2D3254B`).  `r12` é o **resto de `div ecx`
+com `ecx=6`** em `0x2D12E03`: dividendo `0x235A890C` (mod 6 = 4) no LWK e
+`0x449C074D` (mod 6 = 5) no KE.  O `trace_provenance --explain-reg r12`
+resolve o slice inteiro (503 nós, sem frontier): `r12 ← cmove ← [rsp+0x48] ←
+div ← [rsp+0x70] ← cadeia MBA ← leituras `PREWINDOW`.  Ou seja, mais uma
+divergência de **valor** que só apareceu como fluxo; a causa fica antes da
+janela.
+
 ---
 
 ## 4. Rota no palco Z/N5 — depende do layout do build
@@ -287,6 +296,10 @@ Consequências:
 2. **Causa do ZF em `0x2CC3D75`.**  Resolvida como assimetria de ambiente
    (§3.2/§8.7): os dois lados rodavam builds diferentes de `ntoskrnl.exe`.
    Com a imagem alinhada, a primeira divergência vai para o **chunk 9281**.
+3. **Chunk 9281.**  `r12 = dividendo mod 6`: LWK `4`, KE `5`.  O slice do
+   `trace_provenance` termina em leituras `PREWINDOW`; falta decidir se
+   estendemos a janela para trás ou implementamos o domínio de CPU/memória
+   nos checkpoints (que resolveria este caso e o anterior de uma vez).
 2. **Registradores do KE no dispatch.**  Só existe o RVA (`376.821.508`); sem
    eles não se compara `r9` (C7A vs C22) no mesmo ponto.  `ke_phase_snapshot`
    tem apenas 4 fases iniciais (`registers_only`).
