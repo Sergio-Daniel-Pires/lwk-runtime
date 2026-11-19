@@ -123,6 +123,7 @@ typedef struct {
     uint64_t writes_hash;
     uint64_t writes_count;
     uint64_t writes_skipped;
+    uint64_t writes_block;
     uint64_t write_log_cap;
     uint64_t write_log_count;
     int write_log_truncated;
@@ -603,6 +604,49 @@ static uint64_t writes_hash_update(uint64_t hash, uint64_t ea,
     return hash;
 }
 
+/* rep movs/stos write memory without a ModRM store, so decode_store cannot see
+ * them and the write log silently misses them.  Record the destination range
+ * as a block entry (width 0, value = bytes copied) so the log cannot lie. */
+static int decode_block_copy(const uint8_t* opcode, size_t length,
+                             const uint64_t gprs[16], uint64_t* ea,
+                             uint64_t* bytes) {
+    size_t i = 0;
+    int rep = 0, rex_w = 0;
+    while (i < length) {
+        const uint8_t b = opcode[i];
+        if (b == 0xF3) { rep = 1; ++i; }
+        else if (b == 0x66 || b == 0x67 || b == 0x2E || b == 0x36 ||
+                 b == 0x3E || b == 0x26 || b == 0x64 || b == 0x65) ++i;
+        else if (b >= 0x40 && b <= 0x4F) { if (b & 8) rex_w = 1; ++i; }
+        else break;
+    }
+    if (!rep || i >= length) return 0;
+    const uint8_t op = opcode[i];
+    uint64_t size;
+    if (op == 0xA4 || op == 0xAA) size = 1;          /* movsb / stosb */
+    else if (op == 0xA5 || op == 0xAB) size = rex_w ? 8 : 4;
+    else return 0;
+    const uint64_t count = gprs[1];                  /* rcx */
+    if (!count) return 0;
+    *ea = gprs[7];                                   /* rdi */
+    *bytes = count * size;
+    return 1;
+}
+
+static void record_block_write(uint64_t ea, uint64_t bytes, uint64_t insn_seq) {
+    ++g_chunk.writes_block;
+    if (!g_chunk.write_log_cap) return;
+    if (g_chunk.write_log_count < g_chunk.write_log_cap) {
+        LWK_CHUNK_WRITE* entry = &g_chunk.write_log[g_chunk.write_log_count++];
+        entry->insn_seq = insn_seq;
+        entry->ea = ea;
+        entry->value = bytes;
+        entry->width = 0;
+    } else {
+        g_chunk.write_log_truncated = 1;
+    }
+}
+
 static void record_write(const LWK_CHUNK_STORE* store, uint64_t insn_seq) {
     g_chunk.writes_hash = writes_hash_update(g_chunk.writes_hash,
                                              write_ea_token(store->ea),
@@ -1023,7 +1067,9 @@ static void write_record(int final, uint64_t rip, uint64_t rflags,
         write_hex(g_chunk.stream, g_chunk.writes_hash);
         fprintf(g_chunk.stream, ",\"writes_sym64\":");
         write_hex(g_chunk.stream, g_chunk.writes_sym_hash);
-        fprintf(g_chunk.stream, ",\"writes_skipped\":%llu",
+        fprintf(g_chunk.stream, ",\"writes_block\":%llu,"
+                "\"writes_skipped\":%llu",
+                (unsigned long long)g_chunk.writes_block,
                 (unsigned long long)g_chunk.writes_skipped);
         if (g_chunk.write_log_cap && g_chunk.write_log_count) {
             fprintf(g_chunk.stream, ",\"wlog\":[");
@@ -1075,6 +1121,7 @@ static void start_chunk(void) {
     g_chunk.writes_sym_hash = CHUNK_FNV_OFFSET;
     g_chunk.writes_count = 0;
     g_chunk.writes_skipped = 0;
+    g_chunk.writes_block = 0;
     g_chunk.write_log_count = 0;
     g_chunk.write_log_truncated = 0;
     g_chunk.ctrl_hash = CHUNK_FNV_OFFSET;
