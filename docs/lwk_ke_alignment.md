@@ -763,3 +763,61 @@ deste resultado é metodológico: com FLOW apenas, cada divergência custa uma
 janela semântica + walk manual, e a causa raiz (o primeiro valor que difere)
 fica sempre fora do alcance — é exatamente o buraco que o domínio de
 CPU/memória nos checkpoints fecharia.
+
+### 8.9 O desvio do chunk 9281 re-alinha a cada iteração (delta de 120)
+
+`FATO` — medido nos dois streams a partir do passo da divergência:
+
+```text
+rejoin em 0x2D32B74:
+   LWK  +912 passos
+   KE  +1032 passos            (LWK 120 instruções mais curto)
+depois do rejoin: 1428 instruções idênticas
+próxima divergência: LWK 0x2D32056 / KE 0x2D3254B   (o mesmo cmp r12d,5)
+```
+
+O ciclo é: código comum → `cmp r12d,5` → LWK copia por qword (912 passos),
+KE por `rep movsb` (1032) → ambos chegam a `0x2D32B74` → 1428 instruções
+idênticas → mesmo `cmp`.  O `rep movsb` gasta ~1 passo por byte (1024 bytes),
+o laço de qword gasta ~128×7, daí os ~120 de diferença por volta.
+
+`CONSEQUÊNCIA` — o `chunk_verify` **não** recupera (`Realignments: 0`) porque
+re-alinha por índice de chunk (4096 passos fixos) e a fase desliza 120 por
+iteração.  O conteúdo volta a coincidir; o índice não.  Prova formal disso é
+`lwk-tools/subsequence_align.py --resync` sobre streams de RVA
+(`LWK_RKTRACE_RAW_BIN` / `KERNEMUL_CHUNK_DUMP_BIN`), que reporta
+divergência/detour/rejoin.
+
+### 8.10 Raiz do `r12`: um índice de buffer vindo de `V / 0x04000000`
+
+`FATO` — o `trace_provenance` com a janela de 20k instruções
+(`out/nopairs-470m/prov-9281b/`) resolve o dividendo até uma leitura de
+buffer:
+
+```text
+r12   <- cmove <- [rsp+0x48] <- div 6     <- [rsp+0x70]
+[rsp+0x70] <- [rsp+0x38] <- [rsp+rax+0xd0] <- [rsp+0x...]
+          <- mov eax, [r11 + rdx*4 + 0x90]    (0x2D35311)
+          <- rdx = movsxd(index) <- idiv ebx  (0x2CC3710)
+          <- ebx = 0x04000000
+```
+
+Ou seja: **`index = V / 0x04000000`** (divisão por 64 MB), e o "dividendo" é
+`buffer[r11 + index*4 + 0x90]`.
+
+| | `V` no `idiv` | `V / 0x04000000` | `r11` (base do buffer) |
+|---|---:|---:|---|
+| LWK | `0x51CE5931` | **20** (`0x14`) | `0x142C29000` (dentro da imagem) |
+| KE | `0x4478E32B` | **17** (`0x11`) | `0xFFFFF80004604000` (pool) |
+
+`OBSERVAÇÃO` — duas diferenças ao mesmo tempo: a **base** do buffer (imagem
+vs pool) e o **índice** (20 vs 17).  A base é ambiental (onde a alocação caiu);
+o índice é valor, e vem de `V`, montado por `add rax, rbx` sobre leituras de
+frame (`0x2E434BF`, `[rsp+0x2d8]`, `[rsp+0xf8]`).  Seguindo mais um nível, a
+cadeia cai em `INPUT_REG` (valor popado da pilha) — ou seja, o próximo passo
+precisa de janela ainda mais larga ou do domínio de CPU.
+
+`REGRA` — cada nível dessa cadeia custa uma janela semântica nova (a de 20k
+leva ~10 min para pular 38M registros).  É a terceira vez que a investigação
+para em "valor que veio de antes da janela"; o domínio de CPU/memória nos
+checkpoints continua sendo o que fecha a classe.

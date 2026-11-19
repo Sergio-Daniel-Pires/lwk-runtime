@@ -226,6 +226,16 @@ uma cópia de memória**.  `3` = dword (`shr ecx,2`), `4` = qword (`shr ecx,3`),
 diferente.  Pseudo-C completo em `docs/riot1_copy_modes.md` e no Anexo A do
 `docs/lwk_ke_comparison_sop.md`.
 
+`FATO` — o desvio **re-alinha a cada iteração**: os dois chegam a `0x2D32B74`
+(LWK +912 passos, KE +1032), executam **1428 instruções idênticas** e divergem
+de novo no mesmo `cmp`.  O `chunk_verify` não recupera porque re-alinha por
+índice de chunk e a fase desliza 120 instruções por volta (§8.9).
+
+`FATO` — a raiz do índice: `r12` sai de `buffer[r11 + index*4 + 0x90]`, com
+`index = V / 0x04000000`.  LWK `V=0x51CE5931` → índice 20, base do buffer
+`0x142C29000` (dentro da imagem); KE `V=0x4478E32B` → índice 17, base
+`0xFFFFF80004604000` (pool).  Base é ambiente; índice é valor (§8.10).
+
 ---
 
 ## 4. Rota no palco Z/N5 — depende do layout do build
