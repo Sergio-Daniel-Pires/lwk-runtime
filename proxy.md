@@ -637,7 +637,8 @@ kernel do KE agora começam com IF=1 (`add65a1`), restando só `0x80` (SF).
 | + KE IF=1 | 3904 | 2277 (58,3%) |
 | + pilha pinada nos dois lados | **3904** | **2955 (75,7%)** |
 | + topo de pilha igual (`0x6000007EE000` no KE) | 3904 | 3028 (77,6%) |
-| + entrada sem registrador sujo (`dc4214a`) | **3904** | **3041 (77,9%)** |
+| + entrada sem registrador sujo (`dc4214a`) | 3904 | 3041 (77,9%) |
+| **+ mesmo kernel nos dois lados (`kernemul/run-lwkernel`)** | **3904** | **3284 (84,1%)** |
 
 Receita completa de ambiente (kernel, TSC, relógio, base de módulo, base de
 pilha, classe privada) em `docs/lwk_ke_alignment.md` §8.13.  Os 938 chunks
@@ -646,3 +647,27 @@ ainda caem em faixas diferentes nos dois runtimes.
 
 Artefatos: `out/uni/` (par com decoder+classe), `out/uni2/` (KE com IF=1),
 `out/uni3/` (KE com pilha pinada).
+
+## 14. Taxonomia do resíduo (2026-11-19)
+
+Depois de alinhar kernel + TSC + base/topo de pilha + registradores de entrada,
+restam **620 chunks** (15,9%) em `writes_sym`, todos de valor:
+
+| classe | chunks | causa |
+|---|---:|---|
+| escalar grande/médio | 564 | valor ofuscado pelo packer a partir de endereço |
+| escalar pequeno | 43 | flags PF/AF e tamanhos derivados de endereço |
+| `class_6_vs_2` | 6 | fila do `KPCR.LockArray`: LWK `KPCR+0x7F0`, KE no pool |
+| `module_payload` | 3 | ponteiro de dispatch vindo do estado da VM |
+| demais | 4 | objeto/valor ofuscado |
+
+Primeiro divergente (chunk 2, RVA `0x3284E74`): `RegistryPath & ~DriverObject`
+— o packer mistura os dois argumentos, que cada runtime coloca em endereços
+próprios.  Não é bug.
+
+Bugs de harness encontrados nesta rodada: `rep movs` sem contagem, stores SSE
+fora do log, `r10` sujo na entrada e `KPCR.LockArray` apontando para um RVA
+obsoleto (`0xD23880` → `nt!NonPagedPoolLock` em `0xFCA5C8`).  Tudo corrigido.
+
+Detalhe completo em `docs/chunk_verifier_comparison.md` (§ "2026-11-19:
+LWK × KE em 1M — taxonomia das diferenças de valor").
