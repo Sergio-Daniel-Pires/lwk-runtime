@@ -12,6 +12,18 @@
 
 #define CHUNK_MAX_WATCH 16
 #define CHUNK_MAX_MBA 16
+#define CHUNK_MAX_CPU_RANGES 4
+
+/* cpu_sym64 value classes.  Deliberately NOT the CTRL target classes: this
+ * classifier is a property of one register value, not of a transfer target. */
+#define CHUNK_CPU_SCALAR 0
+#define CHUNK_CPU_MODULE 1
+#define CHUNK_CPU_STACK  2
+#define CHUNK_CPU_POOL   3
+
+/* Same architectural subset the boundary record already compares; TF/DF/RF
+ * are tracer- or runtime-owned and are not part of guest state equality. */
+#define CHUNK_CPU_FLAGS_MASK UINT64_C(0xCD5)
 #define CHUNK_MAX_WRITE_LOG 256
 #define CHUNK_DEFAULT_WRITE_LOG 0
 #define CHUNK_MAX_CTRL_LOG 64
@@ -112,6 +124,13 @@ typedef struct {
     LWK_CHUNK_RANGE ctrl_stack;
     LWK_CHUNK_RANGE ctrl_thunk;
     LWK_CHUNK_RANGE ctrl_pool;
+    int cpu_enabled;
+    uint64_t cpu_raw_hash;
+    uint64_t cpu_sym_hash;
+    LWK_CHUNK_RANGE cpu_stack[CHUNK_MAX_CPU_RANGES];
+    int cpu_stack_count;
+    LWK_CHUNK_RANGE cpu_pool[CHUNK_MAX_CPU_RANGES];
+    int cpu_pool_count;
 } LWK_CHUNK_STATE;
 
 static LWK_CHUNK_STATE g_chunk;
@@ -170,6 +189,25 @@ static LWK_CHUNK_RANGE parse_range(const char* text) {
     range.base = strtoull(text, NULL, 0);
     range.size = strtoull(colon + 1, NULL, 0);
     return range;
+}
+
+/* ``<base>:<size>[,<base>:<size>...]`` (also accepts ``;``); returns the count
+ * actually stored, capped at ``capacity``. */
+static int parse_ranges(const char* text, LWK_CHUNK_RANGE* ranges,
+                        int capacity) {
+    int count = 0;
+    if (!text || !*text) return 0;
+    char copy[512];
+    snprintf(copy, sizeof(copy), "%s", text);
+    char* save = NULL;
+    for (char* item = strtok_r(copy, ",;", &save);
+         item && count < capacity;
+         item = strtok_r(NULL, ",;", &save)) {
+        const LWK_CHUNK_RANGE range = parse_range(item);
+        if (range.size == 0) continue;
+        ranges[count++] = range;
+    }
+    return count;
 }
 
 static void parse_mba(const char* text) {
@@ -233,6 +271,16 @@ static void chunk_init(void) {
     g_chunk.ctrl_thunk = parse_range(getenv("LWK_CHUNK_CTRL_THUNK"));
     g_chunk.ctrl_pool = parse_range(getenv("LWK_CHUNK_CTRL_POOL"));
 
+    /* Per-step CPU digests are on by default; the escape hatch exists only to
+     * measure emitter cost and is a debug switch, not a comparison mode. */
+    g_chunk.cpu_enabled = parse_u64(getenv("LWK_CHUNK_NO_CPU"), 0) == 0;
+    g_chunk.cpu_stack_count = parse_ranges(getenv("LWK_CHUNK_STACK"),
+                                           g_chunk.cpu_stack,
+                                           CHUNK_MAX_CPU_RANGES);
+    g_chunk.cpu_pool_count = parse_ranges(getenv("LWK_CHUNK_POOL"),
+                                          g_chunk.cpu_pool,
+                                          CHUNK_MAX_CPU_RANGES);
+
     g_chunk.stream = fopen(path, "wb");
     if (!g_chunk.stream) return;
     setvbuf(g_chunk.stream, NULL, _IOFBF, 1 << 20);
@@ -240,6 +288,8 @@ static void chunk_init(void) {
     g_chunk.flow = CHUNK_FNV_OFFSET;
     g_chunk.writes_hash = CHUNK_FNV_OFFSET;
     g_chunk.ctrl_hash = CHUNK_FNV_OFFSET;
+    g_chunk.cpu_raw_hash = CHUNK_FNV_OFFSET;
+    g_chunk.cpu_sym_hash = CHUNK_FNV_OFFSET;
     atexit(lwk_chunk_finish);
 }
 
@@ -669,6 +719,92 @@ static void record_ctrl(const LWK_CHUNK_CTRL* decoded, uint64_t rip_rva) {
     }
 }
 
+/* ---------------------------------------------------------------------------
+ * Per-step CPU digests (CPU_RAW / CPU_SYMBOLIC).
+ *
+ * Every observed step contributes, in execution order:
+ *   cpu_raw64  - 8 bytes little-endian of each of the 16 GPRs, then RFLAGS.
+ *   cpu_sym64  - for each GPR ``class:u8`` then ``payload:u64`` little-endian:
+ *                  module [base, base+image_size) -> 1, payload = value-base
+ *                  configured stack range         -> 2, payload = 0
+ *                  configured pool range          -> 3, payload = 0
+ *                  anything else                  -> 0, payload = value
+ *                RFLAGS always as class 0 (SCALAR) with payload = rflags.
+ * RFLAGS is masked to the architectural subset the boundary record already
+ * compares (0xCD5), so a tracer-owned TF cannot make every step differ.
+ * The exact same rule lives in Kernemul's src/chunk_emitter.hpp.
+ * ------------------------------------------------------------------------- */
+
+static int range_list_contains(const LWK_CHUNK_RANGE* ranges, int count,
+                               uint64_t value) {
+    for (int i = 0; i < count; ++i)
+        if (range_contains(ranges[i], value)) return 1;
+    return 0;
+}
+
+static uint64_t fnv_bytes(uint64_t hash, const uint8_t* bytes,
+                          size_t length) {
+    for (size_t i = 0; i < length; ++i) {
+        hash ^= bytes[i];
+        hash *= CHUNK_FNV_PRIME;
+    }
+    return hash;
+}
+
+static uint64_t fnv_u64(uint64_t hash, uint64_t value) {
+    uint8_t bytes[8];
+    for (unsigned i = 0; i < 8; ++i)
+        bytes[i] = (uint8_t)(value >> (i * 8));
+    return fnv_bytes(hash, bytes, sizeof(bytes));
+}
+
+static uint64_t fnv_u8(uint64_t hash, uint8_t value) {
+    hash ^= value;
+    return hash * CHUNK_FNV_PRIME;
+}
+
+static void cpu_classify(uint64_t value, uint8_t* cls, uint64_t* payload) {
+    if (g_chunk.base && g_chunk.image_size &&
+        value - g_chunk.base < g_chunk.image_size) {
+        *cls = CHUNK_CPU_MODULE;
+        *payload = value - g_chunk.base;
+        return;
+    }
+    if (range_list_contains(g_chunk.cpu_stack, g_chunk.cpu_stack_count,
+                            value)) {
+        *cls = CHUNK_CPU_STACK;
+        *payload = 0;
+        return;
+    }
+    if (range_list_contains(g_chunk.cpu_pool, g_chunk.cpu_pool_count,
+                            value)) {
+        *cls = CHUNK_CPU_POOL;
+        *payload = 0;
+        return;
+    }
+    *cls = CHUNK_CPU_SCALAR;
+    *payload = value;
+}
+
+static uint64_t cpu_raw_update(uint64_t hash, uint64_t rflags,
+                               const uint64_t gprs[16]) {
+    for (unsigned i = 0; i < 16; ++i) hash = fnv_u64(hash, gprs[i]);
+    return fnv_u64(hash, rflags & CHUNK_CPU_FLAGS_MASK);
+}
+
+static uint64_t cpu_sym_update(uint64_t hash, uint64_t rflags,
+                               const uint64_t gprs[16]) {
+    for (unsigned i = 0; i < 16; ++i) {
+        uint8_t cls = CHUNK_CPU_SCALAR;
+        uint64_t payload = 0;
+        cpu_classify(gprs[i], &cls, &payload);
+        hash = fnv_u8(hash, cls);
+        hash = fnv_u64(hash, payload);
+    }
+    hash = fnv_u8(hash, CHUNK_CPU_SCALAR);
+    return fnv_u64(hash, rflags & CHUNK_CPU_FLAGS_MASK);
+}
+
 static void write_hex(FILE* stream, uint64_t value) {
     fprintf(stream, "\"0x%016llX\"", (unsigned long long)value);
 }
@@ -698,6 +834,8 @@ static void write_header(void) {
                 (unsigned)g_chunk.mba[i].reg);
     }
     fprintf(g_chunk.stream, "],\"flow_hash\":\"fnv1a64\"");
+    if (g_chunk.cpu_enabled)
+        fprintf(g_chunk.stream, ",\"cpu\":\"fnv1a64\"");
     if (g_chunk.writes_enabled) {
         fprintf(g_chunk.stream, ",\"writes\":\"fnv1a64\",\"write_log\":%llu",
                 (unsigned long long)g_chunk.write_log_cap);
@@ -724,6 +862,12 @@ static void write_record(int final, uint64_t rip, uint64_t rflags,
             (unsigned long long)g_chunk.steps,
             (unsigned long long)g_chunk.blocks);
     write_hex(g_chunk.stream, g_chunk.flow);
+    if (g_chunk.cpu_enabled) {
+        fprintf(g_chunk.stream, ",\"cpu_raw64\":");
+        write_hex(g_chunk.stream, g_chunk.cpu_raw_hash);
+        fprintf(g_chunk.stream, ",\"cpu_sym64\":");
+        write_hex(g_chunk.stream, g_chunk.cpu_sym_hash);
+    }
     fprintf(g_chunk.stream, ",\"final\":%s", final ? "true" : "false");
     if (final && gprs) {
         fprintf(g_chunk.stream, ",\"rip\":");
@@ -826,6 +970,8 @@ static void start_chunk(void) {
     g_chunk.ctrl_skipped = 0;
     g_chunk.ctrl_log_count = 0;
     g_chunk.ctrl_log_truncated = 0;
+    g_chunk.cpu_raw_hash = CHUNK_FNV_OFFSET;
+    g_chunk.cpu_sym_hash = CHUNK_FNV_OFFSET;
     for (int i = 0; i < g_chunk.mba_count; ++i)
         g_chunk.mba[i].seen = 0;
 }
@@ -891,6 +1037,12 @@ void lwk_chunk_observe(uint64_t rip, uint64_t rflags,
     g_chunk.last_seq = g_chunk.sequence++;
     g_chunk.last_rva = rva;
     g_chunk.flow = fnv_step(g_chunk.flow, rva, opcode, 15);
+    if (g_chunk.cpu_enabled && gprs) {
+        g_chunk.cpu_raw_hash = cpu_raw_update(g_chunk.cpu_raw_hash, rflags,
+                                              gprs);
+        g_chunk.cpu_sym_hash = cpu_sym_update(g_chunk.cpu_sym_hash, rflags,
+                                              gprs);
+    }
     ++g_chunk.steps;
     g_chunk.last_was_boundary = is_boundary(opcode, 15);
     if (g_chunk.last_was_boundary) ++g_chunk.blocks;

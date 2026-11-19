@@ -8,7 +8,8 @@
  *
  * Called once per retired instruction with the PRE_STATE of that instruction.
  * The chunk boundary state is therefore the PRE_STATE of the next instruction,
- * matching the CV1 PRE_STATE rule.  Output is JSON Lines (lchunk-v1) and is
+ * matching the CV1 PRE_STATE rule.  Output is JSON Lines (lchunk-v1, with
+ * "cpu":"fnv1a64" and per-record cpu_raw64/cpu_sym64) and is
  * consumed by lwk-tools/chunk_checkpoint.py.
  *
  * Enable with LWK_CHUNK_OUT.  Optional:
@@ -18,6 +19,10 @@
  *   LWK_CHUNK_IGNORE_OPCODES=9C,9D
  *   LWK_CHUNK_MODULE=target_driver.sys
  *   LWK_CHUNK_IMAGE_SIZE=0x...
+ *   LWK_CHUNK_STACK=<base>:<size>[,...]       (cpu_sym64 stack classification)
+ *   LWK_CHUNK_POOL=<base>:<size>[,...]        (cpu_sym64 pool classification)
+ *   LWK_CHUNK_NO_CPU=1                        (debug: disable the per-step
+ *                                              CPU digests, emit lchunk-v1)
  *   LWK_CHUNK_WATCH=name:address:size,...     (guest bytes at each boundary)
  *   LWK_CHUNK_MBA=name:rva:register,...
  *   LWK_CHUNK_WRITES=1                        (ordered write digest)
@@ -48,6 +53,14 @@
  * read, and undecodable indirect forms (retf, iret, far call/jmp) are counted
  * in ct_skipped.  Classes: 0 image/RVA, 1 stack, 2 pool/other,
  * 3 thunk/other-module, 4 unread.
+ *
+ * cpu_raw64 / cpu_sym64 are per-chunk FNV-1a 64 digests accumulated over every
+ * observed step: raw hashes the 16 GPRs then RFLAGS; symbolic replaces each
+ * register by (class, payload) so a stack/pool placement difference does not
+ * make an otherwise identical chunk differ.  Classes: 0 scalar (payload =
+ * value), 1 module (payload = RVA), 2 stack (payload 0), 3 pool (payload 0).
+ * RFLAGS is always scalar and is masked with 0xCD5, the same architectural
+ * subset the boundary record already compares.
  */
 
 void lwk_chunk_observe(uint64_t rip, uint64_t rflags,
