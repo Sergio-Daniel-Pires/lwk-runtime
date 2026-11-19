@@ -203,3 +203,52 @@ informação mais útil do teste.
 - `docs/chunk_verifier_comparison.md` → detalhes do `chunk_verify` e do
   `chunk_divergence_dump`.
 - `docs/lwk_ke_alignment.md` → mapa de divergências e casos resolvidos.
+
+---
+
+## Anexo A — exemplo real completo (chunk 9281, `r12 = X mod 6`)
+
+Serve como gabarito do §5/§6: o desvio não era flag, era **modo de cópia**.
+Detalhes e tabela de casos em `docs/riot1_copy_modes.md`.
+
+Seletor (bloco anterior ao branch):
+
+```c
+/* 0x30DF8DD..0x30DFA37: hash MBA sobre o frame */
+uint32_t h = ((*(u32*)(rsp+0x218) & *(u32*)(rsp+0x128)) & *(u32*)(rsp+0x1e0))
+           * 0x1C746407u;
+h = ~(h + r8d) & *(u32*)(rsp+0x38);
+h = ~h;
+h = h * r11d + esi + r8d;
+uint64_t slot = *(u64*)(rsp + (h * 0xE10A1AD0u) + 0xd0);
+
+/* 0x2D12DF6: divisão que produz o índice */
+uint32_t dividend = *(u32*)(rsp + 0x70);
+uint32_t divisor  = *(u32*)(rsp + 0x1c8);   /* 6 */
+uint32_t rem      = dividend % divisor;
+*(u64*)(rsp + 0x128) = rem;
+
+/* 0x2D31DDB: cmov obfuscado entrega o resto em r12 (0..5) */
+```
+
+Sucessores medidos:
+
+```c
+/* caso 5 (KE): 0x2D3254B */
+memcpy_byte((u8*)(rsp+0x80), (u8*)rax, *(u64*)(rsp+0x28)); /* rep movsb */
+*(u32*)(rsp+0x20) = 5; goto 0x2D31D74;
+
+/* caso 4 (LWK): 0x2D3215C */
+n = ecx >> 3; rdx = 0; r10 = *(u64*)(rsp+0x30);
+if (rcx == rdx) goto 0x2D3289E; else goto 0x2D322B7;  /* laço de qword */
+```
+
+Números: dividendo LWK `0x235A890C` (mod 6 = 4) × KE `0x449C074D` (mod 6 = 5);
+caso 4 = qword × caso 5 = `rep movsb`; mesmo destino, mesma fonte, mesmo
+tamanho.  Mutação `force_flag:0x2D3204C:...` no KE alinhou 3 chunks e **não**
+mudou o terminal — sinal de que a escolha é estratégia, não semântica.
+
+Lição para o próximo caso: antes de caçar a raiz de um índice, olhe **o que o
+switch faz com ele**.  Se todos os casos convergem no mesmo efeito, o desvio é
+ruído de caminho e a pergunta certa passa a ser "por que a classe mudou"
+(alinhamento/tamanho/ambiente), não "por que o valor mudou".

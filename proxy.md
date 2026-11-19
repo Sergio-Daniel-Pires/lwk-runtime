@@ -219,6 +219,13 @@ div ← [rsp+0x70] ← cadeia MBA ← leituras `PREWINDOW`.  Ou seja, mais uma
 divergência de **valor** que só apareceu como fluxo; a causa fica antes da
 janela.
 
+`FATO` — o switch que consome `r12` **não é estado da VM**: é a **largura de
+uma cópia de memória**.  `3` = dword (`shr ecx,2`), `4` = qword (`shr ecx,3`),
+`5`/default = `rep movsb`, todos de `rax` para `[rsp+0x80]` com o tamanho em
+`[rsp+0x28]`.  LWK escolheu qword, KE escolheu byte — mesmo dado, caminho
+diferente.  Pseudo-C completo em `docs/riot1_copy_modes.md` e no Anexo A do
+`docs/lwk_ke_comparison_sop.md`.
+
 ---
 
 ## 4. Rota no palco Z/N5 — depende do layout do build
