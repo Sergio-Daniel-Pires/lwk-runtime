@@ -151,6 +151,36 @@ recusado antes de qualquer cópia, `FILE_OVERWRITE*`/`SUPERSEDE` sem escrita →
 
 ---
 
+## 3.2 Primeiro desvio de fluxo com captura completa (chunk 1996)
+
+`FATO` — o run completo sem `LWK_TRACE_IGNORE_PAIRS` terminou em
+`driver_status=0xC000007A`, `crashed=0`, `steps_captured=470.298.439`.  Com ele
+o `chunk_verify` alinha **1.996 chunks / 8.175.616 instruções** de fluxo
+idêntico ao KE e para no chunk 1996 (antes parava no 144, por buraco de
+instrumentação — §3.1 de `docs/lwk_ke_alignment.md` §8.3).
+
+O passo exato (`rktrace_chunk_map.py` + `chunk_divergence_dump.py`, um rerun do
+KE):
+
+```text
+chunk 1996, step 2686:  0x2CC3D75  jne 0x143084000
+  LWK  rflags=0x286 (ZF=0)  → 0x3084000   (salta)
+  KE   rflags=0xC6  (ZF=1)  → 0x2CC3D7B  (cai)
+```
+
+`FATO` — o ZF vem do `popfq` em `0x2CC3D58` (`push [rsp+0xa0]` / `popfq`), que
+restaura um slot de flags salvo pelo guest: `mov [rax],r9` em `0x2DC0733`, com
+`r9` = flags.  Nos dois lados o valor gravado difere **só no IF** (LWK `0x286`,
+KE `0x86`), mas o valor **lido** difere no IF e no ZF (LWK `0x286`, KE `0xC6`).
+
+`OBSERVAÇÃO` — as flags já divergem no início do chunk (663 de 2.687 passos com
+flags semânticas diferentes, `idx=0`: LWK `0x207`, KE `0x86`).  O desvio em
+`0x2CC3D75` é a primeira vez que uma diferença de valor **muda o fluxo**; a
+origem dessa diferença não é localizável com FLOW apenas, porque os checkpoints
+CV1 não têm domínio de CPU (`CPU_RAW`/`CPU_SYMBOLIC` = UNKNOWN).
+
+---
+
 ## 4. Rota no palco Z/N5 — depende do layout do build
 
 Quatro execuções, todas com `both`, caminho real, os mesmos ignore-pairs, 1,5M:
@@ -223,6 +253,10 @@ Consequências:
    (`jmp rax`, data-driven) que escolheu esse handler.  Como os dois runs já
    chegam ao mesmo dispatch, a comparação tem de ser **por valor** (índice/
    ponteiro do handler), não por presença de RVA.
+2. **Causa do ZF em `0x2CC3D75`.**  O primeiro desvio de fluxo da captura
+   completa (§3.2) é um ZF restaurado por `popfq` de um slot de flags.  Falta
+   o domínio de CPU nos checkpoints para achar onde o valor nasceu; hoje só se
+   sabe que as flags já diferem no início do chunk.
 2. **Registradores do KE no dispatch.**  Só existe o RVA (`376.821.508`); sem
    eles não se compara `r9` (C7A vs C22) no mesmo ponto.  `ke_phase_snapshot`
    tem apenas 4 fases iniciais (`registers_only`).
@@ -266,6 +300,13 @@ out/ke-reference/keA.rva.bin            stream do Kernemul (376.791.844 u64)
 out/ke-reference/keA.kchunk             chunks do KE (91.991 chunks)
 out/ke-reference/keD.log, keE.log       registradores em 0xFF90DD / 0xFF90A1
 out/ke-reference/keB.log, keC.log       janelas por índice (não reprodutíveis)
+```
+
+Dumps da divergência do chunk 1996:
+
+```text
+/tmp/opencode/ke-1996d.err              dump do KE, 200.000 passos com registradores
+/tmp/opencode/ctx1996.txt               saída do chunk_divergence_dump (contexto 2700)
 ```
 
 O clone do Kernemul também saiu de `/tmp`: o fork (branch `lwk-rip-trace`,

@@ -510,3 +510,85 @@ ignore-pairs).  Para captura parcial, use alinhamento por RVA
 diferentes, nenhum par por perto) é o `jmp rax` em `0xFF90DD`: LWK
 `0x30082F`, KE `0x300857` (§8).  Os dois lados gravam a instrução; só o
 sucessor muda — não é buraco.
+
+### 8.4 O primeiro desvio de fluxo sem buracos: `jne` em `0x2CC3D75` (ZF)
+
+`FATO` — o run completo do LWK **sem** `LWK_TRACE_IGNORE_PAIRS` terminou com
+`driver_status=0xC000007A`, `crashed=0`, `steps_captured=470.298.439`
+(`out/nopairs-470m/full-nopairs.rktrace`, 17,43 GB; `.lchunk` CV1 no mesmo
+diretório).  É a primeira captura em que o `chunk_verify` não bate em buraco de
+instrumentação:
+
+```text
+chunk_verify.py out/nopairs-470m/full-nopairs.lchunk out/ke-reference/keA.kchunk \
+  --flow-only --allow-profile-mismatch --lookahead 64
+→ DIVERGED
+  Compared: 1997   Aligned: 1996   Realignments: 0
+  First mismatch: chunk 1996
+  First divergent RVA: 0x2DBFDA3
+  Last equal anchor: 0x2DC015D (chunk 1995)
+```
+
+Ou seja, **8.175.616 instruções com fluxo idêntico** ao KE antes do primeiro
+desvio (contra 144 chunks da captura parcial, §8.3).
+
+O passo exato saiu do par canônico `rktrace_chunk_map.py` +
+`chunk_divergence_dump.py` (um único rerun do KE com janela só do chunk 1996):
+
+```text
+[CHUNK_DUMP] chunk=1996 n_steps=4096 status=DIVERGED
+[CHUNK_DUMP] compared=2687
+[CHUNK_DUMP] first divergence at step 2686 (kind=RVA)
+[DIFF] lwk rva=0x03084000
+[DIFF] km  rva=0x2CC3D7B
+[SUMMARY] status=DIVERGED chunk=1996 first_divergent_step=2686 kind=RVA compared=2687
+```
+
+`FATO` — os dois lados executam a mesma instrução no passo 2685,
+`0x2CC3D75  jne 0x143084000`, e divergem no sucessor:
+
+| | LWK | KE |
+|---|---|---|
+| `rflags` em `0x2CC3D75` | `0x286` (ZF=0, IF=1) | `0xC6` (ZF=1, IF=0) |
+| sucessor | `0x3084000` (salta) | `0x2CC3D7B` (cai) |
+
+`FATO` — o ZF consumido ali vem do `popfq` em `0x2CC3D58`, no idioma
+`push qword [rsp+0xa0]` / `popfq` que restaura um *slot* de flags salvo:
+
+```text
+[TF_POPFQ_PRE] rip=0x142CC3D58 logical_before=0x202 rsp=0x6000007FD6B8 \
+    stack_flags=0x286 guest_tf_before=0 stack_tf=0 physical_tf=1
+```
+
+No KE o mesmo `popfq` restaura `0xC6`.  Modulo o IF (diferença de modelagem já
+conhecida: o LWK carrega IF=1 nas flags lógicas, o KE roda com IF=0), o valor
+restaurado é `0x86` no LWK e `0xC6` no KE — **exatamente o bit ZF**.
+
+`FATO` — o slot é escrito por `mov [rax],r9` em `0x2DC0733`, com `r9` = as
+flags salvas pelo guest.  No mesmo passo os dois lados gravam valores que
+diferem **só no IF**: LWK `0x286`, KE `0x86`.
+
+`OBSERVAÇÃO` — as flags já divergem desde o início do chunk: comparando
+`rflags` semânticas (CF/PF/AF/ZF/SF/OF) passo a passo na janela de 2.687
+passos, **963 passos diferem**, e no `idx=0` o LWK está em `0x207` e o KE em
+`0x86`.  As diferenças de endereço de stack e de estado da VM entre os dois
+ambientes produzem flags distintas o tempo todo; o desvio em `0x2CC3D75` é a
+primeira vez que uma dessas diferenças **muda o fluxo**.
+
+`CONSEQUÊNCIA` — comparar só FLOW acha a primeira *consequência* de fluxo, não
+a primeira *causa* de valor.  Os checkpoints CV1 atuais reportam
+`CPU_RAW=UNKNOWN` / `CPU_SYMBOLIC=UNKNOWN`, logo a origem da diferença de ZF
+não é localizável com eles.  Localizar exige um domínio de CPU (ou um walk de
+valores) que ainda não existe nos dois emissores.
+
+### 8.5 Correção no `chunk_divergence_dump.py --plan`
+
+`FATO` — o comando impresso pelo `--plan` não funcionava: faltavam
+`KERNEMUL_RIP_TRACE=1` (o emissor só é alimentado pelo hook instalado pelo RIP
+tracer), `KERNEMUL_CHUNK_IMAGE_SIZE` (sem ele `region_allows()` descarta todos
+os passos), `KERNEMUL_CHUNK_DUMP_TEXT=1` (o dump que o analisador lê é gated
+por `DUMP_TEXT`) e o argumento da imagem.  Corrigido em
+`lwk-tools/chunk_divergence_dump.py`, com teste em
+`tests/test_chunk_divergence_dump.py`; o `--plan` agora também emite
+`KERNEMUL_CHUNK_STOP_AFTER_DUMP=1` e usa o `.kchunk` original na etapa de
+análise (o rerun para dentro do chunk e não grava o record completo dele).
