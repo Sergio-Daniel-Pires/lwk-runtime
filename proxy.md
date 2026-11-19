@@ -253,20 +253,38 @@ Os três terminais observados e as regras de validação estão em
 
 ## 9. Artefatos e commits
 
+`FATO` — as capturas caras que antes viviam em `/tmp/opencode` foram movidas
+para `out/` (que é ignorado pelo git), porque `/tmp` não sobrevive a reboot.
+
+```text
+out/nopairs-470m/full-nopairs.rktrace   run COMPLETO do LWK, sem ignore-pairs
+                                        470.298.439 passos, 17,43 GB, driver_status=0xC000007A
+out/nopairs-470m/full-nopairs.lchunk    CV1 do mesmo run (insn/4096, 9C,9D, +WRITES/CTRL)
+out/nopairs-470m/full-nopairs.map.json  chunk -> record (até chunk 2026)
+out/nopairs-470m/full-nopairs.blocks.npy índice de blocos (459.122)
+out/ke-reference/keA.rva.bin            stream do Kernemul (376.791.844 u64)
+out/ke-reference/keA.kchunk             chunks do KE (91.991 chunks)
+out/ke-reference/keD.log, keE.log       registradores em 0xFF90DD / 0xFF90A1
+out/ke-reference/keB.log, keC.log       janelas por índice (não reprodutíveis)
+```
+
+O clone do Kernemul também saiu de `/tmp`: o fork (branch `lwk-rip-trace`,
+`ec66a3c`) agora é `/root/workplace/kernemul`, com `build-x64/kernemul` e
+`fs_x86_64/`. O clone upstream que existia em `/root/workplace/kernemul` foi
+removido.
+
 ```text
 /tmp/opencode/audit2-1.5m.rktrace     run canônico de 1,5M
 /tmp/opencode/audit2-1.5m.log
 /tmp/opencode/audit2-env.json         snapshot (74 campos, 0 mismatches)
 /tmp/opencode/audit2-nostep.log       referência sem single-step
-/tmp/opencode/full-14m.rktrace        run completo do LWK (13,4M registros)
-/tmp/opencode/full-14m.log            terminal + steps_captured
 /tmp/opencode/cmp/km-full.rva.bin     stream do Kernemul (376,9M, u64 LE)
 /tmp/opencode/count-ignore.log        contagem completa: 13.617.952 passos
 ```
 
 Capturas antigas (builds A/B/C, `lwk-400m`, `ldr*`, `names-*`, slices) foram
-removidas de `/tmp` em 2026-11-18; os números delas continuam registrados
-abaixo e em `docs/lwk_ke_alignment.md` §7.
+removidas de `/tmp` em 2026-11-18, e o `full-14m.rktrace` em 2026-11-19; os
+números delas continuam registrados abaixo e em `docs/lwk_ke_alignment.md` §7.
 
 - `00b20eb` — docs: KE nunca executa o resolver; terminal do KE.
 - `876e7a9` — pe/fs: auditoria de contrato; correção de
