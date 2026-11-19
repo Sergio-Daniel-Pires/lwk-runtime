@@ -606,3 +606,41 @@ trampolim de upcall para pilha de host.  Até 1M o alvo não leu nenhum deles.
 Artefatos: `out/scrub/` (1M com a correção: `lwk.lchunk`, `lwk-b/e/f.lchunk`,
 `lwk-noss.log`), `out/domblk/` (par pré-correção), `out/mutr15/` (tentativa de
 mutação na entrada), `out/leakguard/{post,neg}.log` (guarda: 80 vs 96).
+
+## 13. Log de escrita, classe única e ambiente (2026-11-19)
+
+`FATO` — o log de escrita não era autoritativo: `decode_store` só modelava
+`MOV r/m`, `push reg` e `call rel32`.  Foram adicionados, nos dois emissores,
+`decode_other_store` (SSE stores `0F 11/13/17/29/7F/D6`, `push [mem]` FF /6,
+`pop [mem]` 8F /0), registrados como **opacos** (EA/largura reais, valor 0).
+Também faltava a **chamada** da contagem de `rep movs/stos` (commit anterior
+ficou pela metade): corrigido, `writes_block` 100 = 100 e contagem por chunk
+idêntica nos 3904 chunks.
+
+`FATO` — classe única de memória privada: o KE aloca objetos e stacks no mesmo
+pool, então "objeto" e "stack" não são separáveis por faixa do lado dele.  A
+comparação usa classe 2 para pilha/pool/objetos dos dois lados.
+
+`FATO` — o `+0x200` (`0x202` vs `0x82`) era o `pushfq`: o LWK empilha a imagem
+lógica (TF mascarado), o KE empilhava as flags emuladas sem IF.  Threads de
+kernel do KE agora começam com IF=1 (`add65a1`), restando só `0x80` (SF).
+
+`FATO` — o SF restante era geométrico: a pilha do KE em `0xFFFFF800…` (bit 63
+= 1) faz `sub rsp, N` setar SF.  Com `KERNEMUL_STACK_BASE=0x600000000000`
+(mesma base do LWK), o alinhamento sobe de 58,3% para **75,7%** e
+`value_class` cai de 631 para 11.
+
+| configuração (1M, mesmos parâmetros) | `flow` | `writes_sym` |
+|---|---:|---:|
+| entry scrub apenas | 3904 | 2173 (55,7%) |
+| + decoder + classe única | 3904 | 2176 (55,7%) |
+| + KE IF=1 | 3904 | 2277 (58,3%) |
+| + pilha pinada nos dois lados | **3904** | **2955 (75,7%)** |
+
+Receita completa de ambiente (kernel, TSC, relógio, base de módulo, base de
+pilha, classe privada) em `docs/lwk_ke_alignment.md` §8.13.  Os 938 chunks
+restantes diferem em escalares derivados de endereços de objeto/pool, que
+ainda caem em faixas diferentes nos dois runtimes.
+
+Artefatos: `out/uni/` (par com decoder+classe), `out/uni2/` (KE com IF=1),
+`out/uni3/` (KE com pilha pinada).
