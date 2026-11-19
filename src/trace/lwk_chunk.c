@@ -1184,6 +1184,11 @@ void lwk_chunk_observe(uint64_t rip, uint64_t rflags,
             record_write(&store, g_chunk.sequence);
         else if (decoded < 0)
             ++g_chunk.writes_skipped;
+        else {
+            uint64_t block_ea = 0, block_bytes = 0;
+            if (decode_block_copy(opcode, 15, gprs, &block_ea, &block_bytes))
+                record_block_write(block_ea, block_bytes, g_chunk.sequence);
+        }
     }
     if (g_chunk.ctrl_enabled && opcode && gprs) {
         LWK_CHUNK_CTRL target;
