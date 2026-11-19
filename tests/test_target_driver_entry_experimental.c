@@ -918,6 +918,18 @@ static FILE* g_jump_log = NULL;
 static int g_invert_zf_at_gate = 0;
 static int g_mut_route_r15_bit54 = 0;
 static unsigned g_mut_route_r15_applied = 0;
+/* Generic RVA-scoped register override for causality tests:
+ *   LWK_MUT_REG_AT="<rva-hex>:<REG>:<value-hex>[:<occurrence>]"
+ * Applies on the Nth execution of that RVA (default 1), before the step is
+ * snapshotted, so both the guest and the trace see the overridden value.
+ * Inactive unless the variable is set. */
+static int g_mut_reg_at_enabled = 0;
+static uint64_t g_mut_reg_at_rva = 0;
+static int g_mut_reg_at_reg = -1;
+static uint64_t g_mut_reg_at_value = 0;
+static unsigned g_mut_reg_at_target = 1;
+static unsigned g_mut_reg_at_seen = 0;
+static unsigned g_mut_reg_at_applied = 0;
 static uint64_t g_mut_cookie_jcc_offset = 0;
 static unsigned g_mut_cookie_jcc_applied = 0;
 static CMOV_GATE_OCCURRENCE* g_pending_gate = NULL;
@@ -6524,6 +6536,79 @@ static void prepare_current_instruction(uintptr_t rip,
     /* Never write the instrumentation TF bit into guest-visible stack data. */
 }
 
+static int mutation_register_index(const char* name) {
+    static const struct {
+        const char* name;
+        int index;
+    } registers[] = {
+        {"RAX", REG_RAX}, {"RBX", REG_RBX}, {"RCX", REG_RCX},
+        {"RDX", REG_RDX}, {"RSI", REG_RSI}, {"RDI", REG_RDI},
+        {"RBP", REG_RBP}, {"RSP", REG_RSP}, {"R8", REG_R8},
+        {"R9", REG_R9}, {"R10", REG_R10}, {"R11", REG_R11},
+        {"R12", REG_R12}, {"R13", REG_R13}, {"R14", REG_R14},
+        {"R15", REG_R15}, {"RFLAGS", REG_EFL},
+    };
+    if (!name) return -1;
+    for (size_t i = 0; i < sizeof(registers) / sizeof(registers[0]); ++i) {
+        const char* candidate = registers[i].name;
+        size_t j = 0;
+        while (candidate[j]) {
+            char left = name[j];
+            if (left >= 'a' && left <= 'z') left = (char)(left - 'a' + 'A');
+            if (left != candidate[j]) break;
+            ++j;
+        }
+        if (!candidate[j] && !name[j]) return registers[i].index;
+    }
+    return -1;
+}
+
+static void parse_reg_at_mutation(void) {
+    const char* env = getenv("LWK_MUT_REG_AT");
+    if (!env || !*env) return;
+    char spec[192];
+    snprintf(spec, sizeof(spec), "%s", env);
+    char* fields[4] = {0};
+    unsigned count = 0;
+    char* cursor = spec;
+    while (count < 4) {
+        fields[count++] = cursor;
+        char* colon = strchr(cursor, ':');
+        if (!colon) break;
+        *colon = '\0';
+        cursor = colon + 1;
+    }
+    if (count < 3) {
+        fprintf(stderr, "[MUTATION] LWK_MUT_REG_AT=%s ignored: expected RVA:REG:VALUE[:N]\n",
+                env);
+        return;
+    }
+    g_mut_reg_at_rva = strtoull(fields[0], NULL, 16);
+    g_mut_reg_at_reg = mutation_register_index(fields[1]);
+    g_mut_reg_at_value = strtoull(fields[2], NULL, 16);
+    g_mut_reg_at_target = (count >= 4 && fields[3] && *fields[3])
+        ? (unsigned)strtoul(fields[3], NULL, 10) : 1;
+    if (g_mut_reg_at_target == 0) g_mut_reg_at_target = 1;
+    g_mut_reg_at_enabled = g_mut_reg_at_reg >= 0;
+    fprintf(stderr, "[MUTATION] reg_at rva=0x%016" PRIX64 " reg=%s"
+                    " value=0x%016" PRIX64 " occurrence=%u enabled=%d\n",
+            g_mut_reg_at_rva, fields[1], g_mut_reg_at_value,
+            g_mut_reg_at_target, g_mut_reg_at_enabled);
+}
+
+static void apply_reg_at_mutation(greg_t* raw, uintptr_t rip) {
+    if (!g_mut_reg_at_enabled || !raw) return;
+    if (rip != g_image_base + (uintptr_t)g_mut_reg_at_rva) return;
+    ++g_mut_reg_at_seen;
+    if (g_mut_reg_at_seen != g_mut_reg_at_target) return;
+    raw[g_mut_reg_at_reg] = (greg_t)g_mut_reg_at_value;
+    ++g_mut_reg_at_applied;
+    fprintf(stderr, "[MUTATION] reg_at applied rip=0x%016" PRIXPTR
+                    " value=0x%016" PRIX64 " applied=%u step=%" PRIu64 "\n",
+            rip, (uint64_t)raw[g_mut_reg_at_reg], g_mut_reg_at_applied,
+            (uint64_t)g_p33_step);
+}
+
 static void apply_sgm_mutation(greg_t* raw, uintptr_t rip) {
     uintptr_t entry = TARGET_VA(sgm_entry_rva);
     if (!raw || rip != entry) return;
@@ -9568,6 +9653,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
     apply_sgm_mutation(raw, current.rip);
     apply_bcd_source_mutation(raw, current.rip);
     apply_cookie_jcc_mutation(raw, current.rip);
+    apply_reg_at_mutation(raw, current.rip);
     force_one_predicate(raw, current.rip);
     if (g_env_force_reducer_inputs &&
         current.rip == g_image_base + UINT64_C(0x2F606DF)) {
@@ -12244,6 +12330,7 @@ int main(void) {
     fprintf(stderr, "invert_zf_at_cmov=%d\n", g_invert_zf_at_gate);
     g_mut_route_r15_bit54 = getenv("LWK_MUT_ROUTE_R15_BIT54") != NULL;
     fprintf(stderr, "mut_route_r15_bit54=%d\n", g_mut_route_r15_bit54);
+    parse_reg_at_mutation();
 
     const char* nt_path = getenv("LWK_NTOSKRNL_PATH");
     const char* nt_mode = getenv("LWK_NT_MODE");

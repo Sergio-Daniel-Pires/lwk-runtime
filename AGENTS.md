@@ -201,6 +201,12 @@ For a concrete register or stack-slot writer, use the provenance tool with
 block reducer as the primary writer-provenance tool; that reducer is for block
 semantics and MemorySSA-oriented block analysis.
 
+For any LWK x Kernemul divergence, follow
+`docs/lwk_ke_comparison_sop.md`: pin the environment (kernel hash on both
+sides), compare chunks, open a KE window for the failing chunk, classify the
+condition, then use a windowed semantic trace plus `trace_provenance` before
+proposing a cause.
+
 The Windows reference is `real-800k.htrace` with exactly `800000` HTRACE V1
 records. A corresponding mock capture used an `800000`-step cap and expanded
 to `710206` events; these are different counts.
@@ -279,6 +285,9 @@ to `710206` events; these are different counts.
   RKTRACE (status/carrier at the dispatch, first carrier value, the `.grfn1`
   handler blocks, milestone anchors); `--pe` classifies the sections.  Tests in
   `lwk-tools/tests/test_terminal_origin.py`.
+- `tests/test_target_driver_entry_experimental.c`:
+  `LWK_MUT_REG_AT=<rva>:<REG>:<value>[:<occurrence>]` overrides one register at
+  an RVA before the step snapshot, for causality tests; inactive when unset.
 - `lwk-tools/loop_inventory.py`: list every loop in an LWK RKTRACE by taken
   back-edge (`(source, target)` groups, iteration count, median body length,
   static span); the index in `docs/skipped_loops.md` comes from this.
