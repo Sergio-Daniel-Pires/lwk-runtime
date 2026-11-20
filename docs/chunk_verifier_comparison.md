@@ -1052,3 +1052,55 @@ chunk 3913 (RVA `0x2DBEC87`), um valor ofuscado a partir de pilha
 
 O LWK paga um trap por instrução (single-step); o KE roda Unicorn com hook.  O
 par de 3M inteiro leva ~70 s.
+
+### 2026-11-20: 99,1% — tempo, base do kernel e fila do lock
+
+Depois do RSP, o resíduo (499 chunks em 1M) foi decomposto pelos **deltas** dos
+valores divergentes, não por inspeção:
+
+```text
+delta = +3.600.000 (0x36EE80)  em 260 chunks   uptime do KUSER difere em 1 hora
+delta = -0x10000000            em 152 chunks   base do kernel (LWK +0x10000000)
+                              em valor mascarado/deslocado
+```
+
+Causa 1: `LWK_DETERMINISM=1` usa **1 hora** de uptime
+(`tick_base_ms = 3600000`); o Kernemul começa com uptime 0.  Perfil
+`tests/profiles/determinism-ke.json` (uptime 0, mesmo
+`system_time_base_100ns`, mesmo incremento).
+
+Causa 2: o kernel do LWK estava em `0xFFFFF80010000000` e o do KE em
+`0xFFFFF80000000000`.  Valores derivados que **mascaram/deslocam** o ponteiro
+(em vez de guardá-lo inteiro) carregam a base e viram escalares diferentes.  O
+harness aceita `LWK_NT_GUEST_BASE`/`LWK_KPCR_GUEST_BASE`; alinhando kernel e
+KPCR ao layout do KE, 152 chunks fecham.
+
+Causa 3 (residual): a fila do `KPCR.LockArray` — LWK em `KPCR+0x7F0`, KE no
+pool (`0xFFFFF800019DA000`).  `LWK_GS_LOCK_QUEUE_OFFSET=0x8E80` coloca a fila
+no mesmo endereço.
+
+| configuração | `flow` | `writes_sym` |
+|---|---:|---:|
+| kernel/base/RSP alinhados | 3904 | 3405 (87,2%) |
+| + perfil de tempo (uptime 0) | 3904 | 3693 (94,6%) |
+| + base de kernel/KPCR iguais | 3904 | 3853 (98,7%) |
+| + fila do lock no mesmo endereço | **3904** | **3869 (99,1%)** |
+
+Sobram **35 chunks**, todos de valor derivado dos objetos de argumento do
+`DriverEntry` (chunk 2: `RegistryPath & ~DriverObject`), de 3 valores ofuscados
+de pilha e de 1 identidade de objeto — nenhum de fluxo.
+
+Receita final (todas as variáveis):
+
+```text
+kernel     mesmo ntoskrnl.exe (kernemul/run-lwkernel)
+módulo     LWK_CHUNK_BASE = KERNEMUL_IMAGE_BASE = 0x140000000
+kernel va  LWK_NT_GUEST_BASE = 0xFFFFF80000000000
+KPCR       LWK_KPCR_GUEST_BASE = 0xFFFFF800019D1000
+lock queue LWK_GS_LOCK_QUEUE_OFFSET = 0x8E80
+pilha      LWK topo 0x6000007FE000  |  KERNEMUL_STACK_BASE = 0x6000007EE0E0
+tempo      LWK_DETERMINISM_PROFILE=tests/profiles/determinism-ke.json
+           LWK_RDTSC_PIN = KERNEMUL_RDTSC_VALUE = 0x186529B8A004E0
+           LWK_DETERMINISM=1 / KERNEMUL_DETERMINISM=1
+regras     classe 2 única para memória privada (pilha, pool, objetos, KPCR)
+```

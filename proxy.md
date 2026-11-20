@@ -682,3 +682,16 @@ Primeiro divergente depois de 3904: chunk 3913 (valor ofuscado de pilha).
 
 Custo por passo medido: LWK 20,5 µs vs KE 3,6 µs (KE ~5,7x mais rápido; o LWK
 paga um trap por instrução).  O par de 3M roda em ~70 s.
+
+## 16. 99,1% no 1M (2026-11-20)
+
+O resíduo caiu de 499 para **35 chunks** ao alinhar três coisas que apareceram
+nos *deltas* dos valores divergentes: uptime do KUSER (1 h no LWK vs 0 no KE),
+base do kernel (`0xFFFFF80010000000` vs `0xFFFFF80000000000`, que vaza em
+valores mascarados) e o endereço da fila do `KPCR.LockArray`.  Perfil de tempo
+versionado em `tests/profiles/determinism-ke.json`; receita completa em
+`docs/chunk_verifier_comparison.md`.
+
+Progressão do dia: 55,7% → 58,3% (IF) → 75,7% (pilha) → 77,9% (RSP sujo) →
+84,1% (kernel) → 87,2% (RSP) → 94,6% (tempo) → 98,7% (base do kernel) →
+**99,1%** (fila do lock).  `flow` 100% em todas as janelas até 12M.

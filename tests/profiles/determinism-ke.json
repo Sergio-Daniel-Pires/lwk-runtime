@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "comment": "Determinism profile that matches Kernemul's defaults for LWK x KE comparison. Kernemul starts its clock at 0x01DC000000000000 with uptime 0; the LWK default is the same base with one hour of uptime, which shows up as a 3,600,000 ms delta in every KUSER_SHARED_DATA tick the packer mixes into its VM state.",
+  "system_time_base_100ns": 864000000000000000,
+  "boot_time_100ns": 864000000000000000,
+  "tick_base_ms": 0,
+  "clock_increment_100ns": 10000
+}
