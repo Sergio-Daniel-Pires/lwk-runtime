@@ -695,3 +695,11 @@ versionado em `tests/profiles/determinism-ke.json`; receita completa em
 Progressão do dia: 55,7% → 58,3% (IF) → 75,7% (pilha) → 77,9% (RSP sujo) →
 84,1% (kernel) → 87,2% (RSP) → 94,6% (tempo) → 98,7% (base do kernel) →
 **99,1%** (fila do lock).  `flow` 100% em todas as janelas até 12M.
+
+## 17. 12M com a receita final: 99,9% (2026-11-20)
+
+`out/deep12m2/` vs `out/deep12m/`: 46.838 chunks, `flow` **100%**,
+`writes_sym` **99,9%** (35 divergentes).  Todos os 35 estão entre os chunks 2 e
+2746; do 2747 ao 46838 (44.092 chunks, ~11,3M instruções) os valores são
+idênticos.  Composição: 24 escalares dos objetos de argumento, 7
+flags/tamanhos, 3 valores ofuscados de pilha, 1 identidade de objeto.

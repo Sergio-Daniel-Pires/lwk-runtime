@@ -1104,3 +1104,39 @@ tempo      LWK_DETERMINISM_PROFILE=tests/profiles/determinism-ke.json
            LWK_DETERMINISM=1 / KERNEMUL_DETERMINISM=1
 regras     classe 2 única para memória privada (pilha, pool, objetos, KPCR)
 ```
+
+### 2026-11-20: janela de 12M com a receita final — 99,9%
+
+Par `out/deep12m2/lwk.lchunk` (LWK, 11.992.482 passos, receita completa) contra
+`out/deep12m/ke.kchunk` (mesmo kernel/base de pilha), **46.838 chunks**:
+
+| métrica | valor |
+|---|---:|
+| `flow` | **46.838 / 46.838 (100%)** |
+| `writes_sym` | **46.803 / 46.838 (99,9%)** |
+| divergentes < 3904 | 35 |
+| divergentes 3904–11709 | **0** |
+| divergentes ≥ 11710 | **0** |
+
+`FATO` — os 35 chunk divergentes estão todos entre o chunk 2 e o 2746; **do
+chunk 2747 ao 46838 (44.092 chunks, ~11,3M instruções) os dois runtimes
+escrevem exatamente os mesmos valores**.  A composição dos 35:
+
+```text
+scalar_other   24   valores derivados dos objetos de argumento (chunk 2 =
+                    RegistryPath & ~DriverObject) e tamanhos/offsets
+scalar_small    7   flags/tamanhos pequenos
+class_7_vs_0    3   valor ofuscado de pilha
+class_2_vs_4    1   identidade de objeto (arena do LWK vs global do kernel no KE)
+```
+
+IDs: 2, 3, 5, 7, 73, 2428, 2429, 2445, 2490, 2492, 2495, 2499, 2500, 2501,
+2504, 2505, 2508, 2512, 2524, 2526, 2529, 2549, 2676, 2681, 2682, 2685, 2690,
+2692, 2693, 2727, 2734, 2740, 2744, 2745, 2746.
+
+`CONCLUSÃO` — com o ambiente alinhado (kernel, TSC, relógio, base de módulo,
+base/topo/RSP de pilha, base de kernel/KPCR, fila do lock e uma classe privada
+única), LWK e Kernemul são indistinguíveis por domínio de checkpoint em 12M de
+passos, exceto por 35 chunks iniciais cujos valores vêm dos objetos de
+argumento do `DriverEntry`, que cada harness constrói com tamanhos/layouts
+próprios.
