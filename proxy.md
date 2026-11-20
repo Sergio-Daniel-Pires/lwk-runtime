@@ -672,3 +672,13 @@ obsoleto (`0xD23880` → `nt!NonPagedPoolLock` em `0xFCA5C8`).  Tudo corrigido.
 
 Detalhe completo em `docs/chunk_verifier_comparison.md` (§ "2026-11-19:
 LWK × KE em 1M — taxonomia das diferenças de valor").
+
+## 15. Janela de 3M (2026-11-20)
+
+Par `out/deep3m2/`: 11.710 chunks, `flow` 100%, `writes_sym` 87,4%, taxa de
+divergência constante (12,8% antes de 3904, 12,5% depois).  O **chunk 9281**
+(seletor de modo do memcpy) agora casa — era artefato de kernel diferente.
+Primeiro divergente depois de 3904: chunk 3913 (valor ofuscado de pilha).
+
+Custo por passo medido: LWK 20,5 µs vs KE 3,6 µs (KE ~5,7x mais rápido; o LWK
+paga um trap por instrução).  O par de 3M roda em ~70 s.

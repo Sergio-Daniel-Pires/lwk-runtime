@@ -1020,3 +1020,35 @@ Ou seja: a família "flags/offsets derivados de RSP" foi eliminada; o que resta
 é a família "valor derivado de ponteiro de **objeto**", que só fecha alinhando
 o alocador de objetos (`0xFFFF9000…`/`0x7000…` do LWK vs `0xFFFFF800019D…` do
 KE).
+
+### Janela de 3M: o chunk 9281 deixou de divergir (2026-11-20)
+
+Par completo em `out/deep3m2/` (LWK 2.998.370 passos; KE para no dump de 3M),
+**11.710 chunks**, mesmo kernel/TSC/pilha/RSP e regras completas.
+
+| métrica | valor |
+|---|---:|
+| `flow` | **11.710 / 11.710 (100%)** |
+| `writes_sym` | 10.237 (87,4%) |
+| divergência 0–3903 | 12,8% |
+| divergência 3904–11709 | 12,5% |
+
+`FATO` — o **chunk 9281** (seletor de modo do `memcpy`, `r12 = X mod 6`), que
+era o primeiro divergente na captura antiga de 14M, agora casa em `flow` e
+`writes` (`writes_block` 0/0 nos dois lados).  Ele era consequência do kernel
+diferente, não do driver.
+
+`FATO` — a taxa de divergência **não cresce** ao avançar (12,8% → 12,5%): não
+aparece família nova mais fundo.  O primeiro divergente depois de 3904 é o
+chunk 3913 (RVA `0x2DBEC87`), um valor ofuscado a partir de pilha
+(`0x7FFE…` vs `0x7FFF…`, Δ `0x100000`).
+
+`MEDIÇÃO` (custo por passo, mesmo ambiente):
+
+| runtime | passos | parede | por passo |
+|---|---:|---:|---:|
+| Kernemul | 3.000.000 | 10,78 s | 3,6 µs |
+| LWK | 200.000 | 4,10 s | 20,5 µs |
+
+O LWK paga um trap por instrução (single-step); o KE roda Unicorn com hook.  O
+par de 3M inteiro leva ~70 s.
