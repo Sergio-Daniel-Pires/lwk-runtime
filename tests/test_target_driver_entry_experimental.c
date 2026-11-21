@@ -1074,6 +1074,10 @@ static uintptr_t g_stack_watch_ea = 0;
 static uint64_t g_stack_watch_prev = 0;
 static int g_stack_watch_armed = 0;
 static uint64_t g_stack_watch_reports = 0;
+/* LWK_STACK_WATCH_FROM=<step>: only report changes at or after this step, so a
+ * watch can target a deep writer instead of exhausting its line budget in the
+ * first thousand instructions. */
+static uint64_t g_stack_watch_from = 0;
 
 /* BreakpointManager (design §7 patch 04): the 4 x86 debug slots are a shared
  * resource across exec and write breakpoints.  Accounting is advisory for the
@@ -9095,7 +9099,8 @@ static void stack_watch_step(const greg_t* raw) {
         return;
     }
     if (value == g_stack_watch_prev) return;
-    if (g_stack_watch_reports < STACK_WATCH_MAX_LINES) {
+    if (g_p33_step >= g_stack_watch_from &&
+        g_stack_watch_reports < STACK_WATCH_MAX_LINES) {
         ++g_stack_watch_reports;
         fprintf(stderr,
                 "[STACK_WATCH] step=%" PRIu64 " ea=0x%016" PRIXPTR
@@ -12671,9 +12676,13 @@ int main(void) {
     const char* stack_watch_env = getenv("LWK_STACK_WATCH_EA");
     if (stack_watch_env && *stack_watch_env) {
         g_stack_watch_ea = (uintptr_t)strtoull(stack_watch_env, NULL, 0);
+        const char* watch_from = getenv("LWK_STACK_WATCH_FROM");
+        if (watch_from && *watch_from)
+            g_stack_watch_from = strtoull(watch_from, NULL, 0);
         if (g_stack_watch_ea)
-            fprintf(stderr, "[STACK_WATCH_EA] ea=0x%016" PRIXPTR "\n",
-                    g_stack_watch_ea);
+            fprintf(stderr, "[STACK_WATCH_EA] ea=0x%016" PRIXPTR
+                            " from=%" PRIu64 "\n",
+                    g_stack_watch_ea, g_stack_watch_from);
     }
 
     const char* nt_path = getenv("LWK_NTOSKRNL_PATH");

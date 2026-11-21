@@ -703,3 +703,11 @@ Progressão do dia: 55,7% → 58,3% (IF) → 75,7% (pilha) → 77,9% (RSP sujo) 
 2746; do 2747 ao 46838 (44.092 chunks, ~11,3M instruções) os valores são
 idênticos.  Composição: 24 escalares dos objetos de argumento, 7
 flags/tamanhos, 3 valores ofuscados de pilha, 1 identidade de objeto.
+
+## 18. 24M: primeira divergência nova no chunk 59531 (2026-11-21)
+
+93.593 chunks: `flow` **100%**, `writes_sym` 98,01%.  Zero divergências entre
+os chunks 3904 e 46837; a primeira nova é o chunk **59531** (passo ~15,24M), um
+*tamanho* de pilha (`0x346` vs `0x246`, Δ `0x100`) escrito por código guest em
+RVA `0x31845F0`.  Cascata a partir do chunk 86.474 (~22,1M, ~18% de densidade),
+sempre em valores — nenhum desvio de fluxo.

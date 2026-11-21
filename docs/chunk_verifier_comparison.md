@@ -1140,3 +1140,39 @@ base/topo/RSP de pilha, base de kernel/KPCR, fila do lock e uma classe privada
 passos, exceto por 35 chunks iniciais cujos valores vêm dos objetos de
 argumento do `DriverEntry`, que cada harness constrói com tamanhos/layouts
 próprios.
+
+### 2026-11-21: janela de 24M — primeira divergência nova no chunk 59531
+
+Par `out/deep24m/` (LWK 23.975.712 passos; KE para no dump de 24M),
+**93.593 chunks**:
+
+| métrica | valor |
+|---|---:|
+| `flow` | **93.593 / 93.593 (100%)** |
+| `writes_sym` | 91.729 (98,01%) |
+| < 3904 | 35 (0,90%) |
+| 3904–11709 | **0** |
+| 11710–46837 | **0** |
+| ≥ 46838 | **1.829 (3,91%)** |
+
+`FATO` — a primeira divergência de valor depois de 12M está no **chunk 59531**
+(passo 15.239.996 no contador do emissor; 15.236.132 no `LWK_STACK_WATCH_EA`),
+num slot de pilha (`0x60000007FD760`):
+
+```text
+LWK  0x346        KE  0x246        delta = 0x100
+(chunk 59532: 0x302 vs 0x202, mesmo delta)
+```
+
+`FATO` — o escritor é código guest em RVA **`0x31845F0`**
+(`[STACK_WATCH] step=15236132 ... prev_rip=0x1431845F0`), e o valor tem forma de
+*tamanho* (838 vs 582 bytes).  Nada de fluxo muda.
+
+`FATO` — dos 1.829 chunks novos, só 2 são esse tamanho; os outros 1.827 são
+cascata e aparecem a partir do **chunk 86.474** (~22,1M), com densidade ~18% até
+o fim da janela (valores ofuscados do estado da VM; `flow` continua igual).
+
+`PRÓXIMO` — atribuir o `+0x100`: instrumentar as chamadas de stub com o passo
+(`[GUEST_API_EXEC] step=...`) e comparar os retornos dos dois lados na janela
+15,23M–15,24M; o valor tem cara de tamanho devolvido por API (arquivo/
+registro/buffer) ou de constante de cabeçalho somada a ele.
