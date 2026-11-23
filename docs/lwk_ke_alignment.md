@@ -1067,3 +1067,29 @@ completo: as 5 chunks com a imagem `0x346` (2490, 2492, 2734, 2745, 2746) e as
 ambiente abaixo de 2.747 e 1.827 chunks a partir de 86.474, cujo primeiro valor
 divergente é o **ponteiro de poço** `0x700000010040` (LWK) vs
 `0xFFFFF800019E3000` (KE).  Não há divergência entre 2.747 e 86.473.
+
+### 8.16 Família de 86.474: endereço da alocação de pool (2026-11-23)
+
+`FATO` (SOP `docs/lwk_ke_comparison_sop.md`, janela do KE em
+`out/tffix24m/ke-dump-86474.err`, mesmo kernel `71be168d…` e mesmo driver
+`68735b29…`): o primeiro valor divergente da família é o retorno de
+`ExAllocatePoolWithTag(flags=0x42, size=24832, tag='Stub')` em
+`0x2D4ACF6` (`call [rsp+0x48]`).  O KE devolve `0xFFFFF800019E3000`; o LWK
+devolve `0x700000010040`.  O valor é empilhado em `0x2D21D7D` (`push rax`,
+EA `0x7FD8E0`) e copiado para `[rsp+0xD8]` em `0x2D0FB03` (EA `0x7FD798`);
+tudo depois disso é o estado ofuscado do packer derivado do ponteiro.
+
+`FATO` — o pedido é idêntico: a alocação seguinte do LWK começa em
+`0x700000016140`, ou seja `0x6100 = 24832` bytes depois.  A diferença é só o
+endereço: LWK `pool_base 0x700000000000 + header 0x10000 + 0x40`; KE
+`0xFFFFF800019E3000`, `0x582FC0` dentro da faixa de pool dele porque o pool do
+KE já serviu `0x582FC0` em alocações anteriores do próprio runtime.
+
+`CLASSIFICAÇÃO` — `ENVIRONMENT_TARGET` (layout de alocador), não divergência de
+código: `flow` idêntico, mesmo call site, mesmo tamanho; nenhuma condição ou
+flag envolvida.
+
+`HIPÓTESE DE ALINHAMENTO` — `LWK_POOL_GUEST_BASE=0xFFFFF80001460000` +
+`LWK_POOL_HEADER_SIZE=0x582FC0` deslocam a primeira alocação do LWK para
+`0xFFFFF800019E2FC0` e esta para `0xFFFFF800019E3000`.  Não validado; exige um
+rerun de 24M.

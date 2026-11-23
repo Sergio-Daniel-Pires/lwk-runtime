@@ -774,3 +774,20 @@ atribuição anterior estava errada): o primeiro valor divergente é o ponteiro 
 poço `0x700000010040` (LWK) vs `0xFFFFF800019E3000` (KE).  É a família de
 layout de poço de `docs/lwk_ke_alignment.md §8.13/§8.14`, que exige mover
 alocações de um dos runtimes.  Entre 2.747 e 86.473 não há divergência alguma.
+
+## 24. SOP: família de 86.474 é endereço de alocação de pool (2026-11-23)
+
+Janela do KE no chunk 86.474 (`out/tffix24m/ke-dump-86474.err`): em
+`0x2D4ACF6` (`call [rsp+0x48]`) o stub `ExAllocatePoolWithTag(flags=0x42,
+size=24832, tag='Stub')` devolve `0xFFFFF800019E3000` no KE e
+`0x700000010040` no LWK; o `push rax` em `0x2D21D7D` grava em `0x7FD8E0` e o
+`mov [rsp+0xD8],rax` em `0x2D0FB03` em `0x7FD798`.  Mesmo call site, mesmo
+tamanho (`0x6100`), mesma ordem de alocação; só o endereço difere.
+
+`CLASSIFICAÇÃO` — `ENVIRONMENT_TARGET` (layout do alocador), não código: flow
+idêntico e nenhuma condição/flag envolvida.  O pool do KE já consumiu
+`0x582FC0` antes (KPCR/objetos do runtime).
+
+`HIPÓTESE` — `LWK_POOL_GUEST_BASE=0xFFFFF80001460000` +
+`LWK_POOL_HEADER_SIZE=0x582FC0` alinhariam esta alocação; exige rerun de 24M
+para validar.

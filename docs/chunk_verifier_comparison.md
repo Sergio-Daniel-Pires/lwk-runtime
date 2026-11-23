@@ -1433,3 +1433,69 @@ derivado desse ponteiro.
 
 Todas abaixo de 2.747 (30 chunks) ou a partir de 86.474 (1.827); nada entre
 2.747 e 86.473.
+
+### SOP: a família de 86.474 é o endereço da alocação de pool (2026-11-23)
+
+Ambiente pinado: mesmo kernel (`sha256 71be168d…`, LWK `[NT_KERNEL_PE]` e
+`fs_x86_64/Windows/System32/ntoskrnl.exe` do KE), mesmo driver
+(`md5 68735b29…`), mesmo TSC, mesma pilha, chunk `insn/256`, `9C,9D`.
+
+`1. Janela do KE` (chunk 86.474, `first_seq=22.175.481`, 256 passos, `DUMP_REGS=1`;
+`out/tffix24m/ke-dump-86474.err`, rerun `KERNEMUL_CHUNK_STOP_AFTER_DUMP=1`):
+
+```text
+seq=22175539 rva=0x2D4ACF6 op=FF542448…   call qword [rsp+0x48]      ; import stub
+seq=22175540 rva=0x2D4ACFA rax=0xFFFFF800019E3000                    ; retorno
+seq=22175543 rva=0x2D21D7D op=FFF0488D…   push rax                   ; EA 0x7FD8E0
+seq=22175553 rva=0x2D0FB03 op=48898424D8000000  mov [rsp+0xD8],rax   ; EA 0x7FD798
+```
+
+O KE registra a origem: `ExAllocatePoolWithTag(flags=0x42, size=24832,
+tag='Stub') -> 0xFFFFF800019E3000`.
+
+`2. Lado LWK, mesma posição` (chunk 86.474, `first_rva=0x3219691` — igual ao KE;
+flow do chunk idêntico):
+
+```text
+store #4 (igual)  ea=0x7FD8E8  0x142D4AD71        ; retorno do call 0x2D4ACF6
+store #5 (DIFF)   ea=0x7FD8E0  0x0000700000010040 ; push rax (0x2D21D7D)
+store #6 (DIFF)   ea=0x7FD798  0x0000700000010040 ; [rsp+0xD8] (0x2D0FB03)
+store #7 (DIFF)   ea=0x7FD7A8  0x29 vs 0x200      ; flags derivadas
+```
+
+Origem do valor no LWK (`out/tffix24m/run.log`):
+
+```text
+guest_pointer producer=ExAllocatePoolWithTag guest=0x0000700000010000
+guest_pointer producer=ExAllocatePoolWithTag guest=0x0000700000010040
+guest_pointer producer=ExAllocatePoolWithTag guest=0x0000700000016140   (+0x6100)
+```
+
+`0x16140 - 0x10040 = 0x6100 = 24832`: o LWK atendeu **o mesmo pedido, do mesmo
+call site, com o mesmo tamanho**; só o endereço devolvido difere.
+
+`3. Classificação` (SOP §5):
+
+| pergunta | resposta |
+|---|---|
+| sucessor muda por condição/alvo indireto? | não — `flow` do chunk (e dos 93.593) é idêntico |
+| depende de flags? | não |
+| flags de CPU ou sintetizadas? | nenhuma: o valor é retorno de stub |
+| veio de `pushfq`/`popfq`? | não |
+| distribuição de branch difere? | não há divergência de branch |
+
+`CONDIÇÃO` — `ENVIRONMENT_TARGET` (layout/endereço de alocação), não
+`CODE_TARGET_DIVERGENCE`.  O LWK devolve `0x700000010040` =
+`pool_base 0x700000000000 + header 0x10000 + 0x40` da alocação anterior
+(`src/nt/pool_stubs.c: kernel_pool_alloc` devolve `g_pool_next`); o KE devolve
+`0xFFFFF800019E3000`, `0x582FC0` dentro da faixa de pool dele, porque o pool do
+KE já consumiu `0x582FC0` em alocações anteriores (KPCR/objetos do próprio
+runtime).  Todos os 1.827 chunks seguintes são o estado ofuscado da VM do packer
+derivado desse ponteiro.
+
+`PRÓXIMO (hipótese, não aplicada)` — alinhar o pool do LWK ao ponto de alocação
+do KE com os knobs existentes: `LWK_POOL_GUEST_BASE=0xFFFFF80001460000` e
+`LWK_POOL_HEADER_SIZE=0x582FC0` colocam a primeira alocação em
+`0xFFFFF800019E2FC0` e a segunda (esta) em `0xFFFFF800019E3000`.  Exige rerun de
+24M para validar e é calibração de ambiente por configuração (como pinar pilha
+e TSC), não regra de comparação.
