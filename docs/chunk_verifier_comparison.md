@@ -1176,3 +1176,49 @@ o fim da janela (valores ofuscados do estado da VM; `flow` continua igual).
 (`[GUEST_API_EXEC] step=...`) e comparar os retornos dos dois lados na janela
 15,23M–15,24M; o valor tem cara de tamanho devolvido por API (arquivo/
 registro/buffer) ou de constante de cabeçalho somada a ele.
+
+### O que são as 1.829 divergências novas (detalhe)
+
+`FATO` — não são 1.829 causas: a primeira diferença (a store mais cedo que
+difere em cada chunk) cai em **140 slots** de pilha, com três dominantes:
+
+```text
+0x60000007FD6B0  572 chunks
+0x60000007FD800  225
+0x60000007FD628  203
+0x60000007FD5C0   66
+0x60000007FD410   65
+```
+
+`FATO` — por valor, 1.733 dos 1.829 deltas são "grandes" (estado ofuscado da
+VM); os demais são 67× `11459`, 4× `8`, 3× `256`, e alguns poucos pequenos.
+
+`FATO` — no tempo: 2 chunks em 59.531–59.532 (passo 15.239.996), nada até
+86.474 (passo 22.137.344) e daí 1.827 chunks espalhados até 93.586
+(passo 23.958.016), com início em RVAs de 0x2C9C699 a 0x32A27F4.
+
+### A raiz: o bit TF do tracer chega ao guest
+
+`FATO` (com `LWK_REGDUMP_RVA`, novo instrumento) — no store que origina a
+divergência (RVA `0x31845F0`, passo 15.236.131):
+
+```text
+rflags (físico) = 0x346     rbx = 0x346     guest_flags (imagem do harness) = 0x246
+```
+
+`0x346 ^ 0x246 = 0x100` = **TF**.  Ou seja: o packer guardou na pilha uma
+imagem de flags que é *exatamente* o RFLAGS físico — com o TF que o tracer usa
+para single-step — enquanto a imagem guest-visible que o harness mantém está
+correta (`0x246`, idêntica ao KE).  O guest obteve as flags por um caminho que
+não passa pelo `pushfq` virtualizado (o mesmo tipo de vazamento de estado do
+tracer já corrigido em §8.11 para os registradores de entrada).
+
+`CONSEQUÊNCIA` — os dois chunks de 15,24M guardam `0x346` em vez de `0x246`; a
+partir do passo 22,1M a VM passa a *usar* esse campo (hash/derivação do estado)
+e o bit se espalha pelos slots derivados — daí 1.827 chunks depois, sempre em
+valor, nunca em fluxo.
+
+`PRÓXIMO` — instrumentar o `virtualize_pushfq`/`popfq` na janela
+15,235.000–15,237.000 e qualquer cópia de flags para memória do guest; a
+correção é mascarar TF em *toda* imagem de flags observável pelo guest, não só
+na `pushfq` (o valor de referência é o `guest_flags`, que já está certo).

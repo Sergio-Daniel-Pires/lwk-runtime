@@ -9114,6 +9114,41 @@ static void stack_watch_step(const greg_t* raw) {
     g_stack_watch_prev = value;
 }
 
+/* LWK_REGDUMP_RVA=<rva> [LWK_REGDUMP_FROM=<step>] [LWK_REGDUMP_LIMIT=<n>]:
+ * print every GPR and RFLAGS the first <n> times the instruction at that image
+ * RVA is reached at or after <step>.  A deep divergence needs the register
+ * values at the exact instruction, and a full trace that depth is far too
+ * expensive; this is the focused equivalent. */
+static uintptr_t g_regdump_rva = 0;
+static uint64_t g_regdump_from = 0;
+static uint64_t g_regdump_limit = 0;
+static uint64_t g_regdump_hits = 0;
+
+static void regdump_step(const greg_t* raw) {
+    if (!g_regdump_rva || !raw || !g_image_base) return;
+    if ((uintptr_t)raw[REG_RIP] != g_image_base + g_regdump_rva) return;
+    if (g_p33_step < g_regdump_from) return;
+    if (g_regdump_hits >= g_regdump_limit) return;
+    ++g_regdump_hits;
+    fprintf(stderr,
+            "[REGDUMP] step=%" PRIu64 " rip=0x%016" PRIXPTR " rflags=0x%016" PRIX64
+            " rax=0x%016" PRIX64 " rbx=0x%016" PRIX64 " rcx=0x%016" PRIX64
+            " rdx=0x%016" PRIX64 " rsi=0x%016" PRIX64 " rdi=0x%016" PRIX64
+            " rbp=0x%016" PRIX64 " rsp=0x%016" PRIX64 " r8=0x%016" PRIX64
+            " r9=0x%016" PRIX64 " r10=0x%016" PRIX64 " r11=0x%016" PRIX64
+            " r12=0x%016" PRIX64 " r13=0x%016" PRIX64 " r14=0x%016" PRIX64
+            " r15=0x%016" PRIX64 " guest_flags=0x%016" PRIX64 "\n",
+            g_p33_step, (uintptr_t)raw[REG_RIP], (uint64_t)raw[REG_EFL],
+            (uint64_t)raw[REG_RAX], (uint64_t)raw[REG_RBX], (uint64_t)raw[REG_RCX],
+            (uint64_t)raw[REG_RDX], (uint64_t)raw[REG_RSI], (uint64_t)raw[REG_RDI],
+            (uint64_t)raw[REG_RBP], (uint64_t)raw[REG_RSP], (uint64_t)raw[REG_R8],
+            (uint64_t)raw[REG_R9], (uint64_t)raw[REG_R10], (uint64_t)raw[REG_R11],
+            (uint64_t)raw[REG_R12], (uint64_t)raw[REG_R13], (uint64_t)raw[REG_R14],
+            (uint64_t)raw[REG_R15],
+            g_debug_flags_initialized
+                ? lwk_debug_flags_guest_visible(&g_debug_flags) : 0);
+}
+
 static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) {
     (void)signal_number;
     if (!context_ptr) return;
@@ -9131,6 +9166,7 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
      * into the guest stack window captured at dispatch. */
     if (g_stub_stack_pending) stub_stack_diff_flush();
     if (g_stack_watch_ea) stack_watch_step(raw);
+    if (g_regdump_rva) regdump_step(raw);
     g_debug_flags_audit_rip = (uint64_t)(uintptr_t)raw[REG_RIP];
     if (g_tf_slot_watch_armed == -1 && g_tf_slot_watch_ea &&
         g_p33_step >= g_tf_slot_watch_arm_step) {
@@ -12683,6 +12719,20 @@ int main(void) {
             fprintf(stderr, "[STACK_WATCH_EA] ea=0x%016" PRIXPTR
                             " from=%" PRIu64 "\n",
                     g_stack_watch_ea, g_stack_watch_from);
+    }
+
+    {
+        const char* dump_rva = getenv("LWK_REGDUMP_RVA");
+        if (dump_rva && *dump_rva) {
+            const char* from = getenv("LWK_REGDUMP_FROM");
+            const char* limit = getenv("LWK_REGDUMP_LIMIT");
+            g_regdump_rva = (uintptr_t)strtoull(dump_rva, NULL, 0);
+            g_regdump_from = from && *from ? strtoull(from, NULL, 0) : 0;
+            g_regdump_limit = limit && *limit ? strtoull(limit, NULL, 0) : 4;
+            fprintf(stderr, "[REGDUMP_CONFIG] rva=0x%016" PRIXPTR " from=%" PRIu64
+                            " limit=%" PRIu64 "\n",
+                    g_regdump_rva, g_regdump_from, g_regdump_limit);
+        }
     }
 
     const char* nt_path = getenv("LWK_NTOSKRNL_PATH");
