@@ -1242,11 +1242,28 @@ Isto é a checagem anti-tamper do próprio PE (`MZ`), que **guarda as flags do
 rflags físico = 0x346   rbx = 0x346   guest_flags (imagem do harness) = 0x246
 ```
 
-`FATO` — o `pushfq` de `0x2D54E50` **não está** entre as 27.092 linhas
-`[VIRTUALIZE] kind=PUSHFQ` do run de 24M, e o slot `0x7FD760` **não aparece**
-em nenhuma linha `[FLAGS_SLOT_ORIGIN]` (que registra 19.854 slots de flags
-rastreados).  Ou seja: esse `pushfq` executou sem a virtualização, o guest leu
-o RFLAGS físico (com o TF do tracer) e o guardou no estado da VM.
+`FATO` — o caminho real é o *thunk* de flags do próprio packer, não o `cmp`
+acima.  Desmontando a seção (`.riot1`, plaintext nesse trecho):
+
+```text
+0x2D1C9C0  9C                     pushfq
+0x2D1C9C1  8F 84 24 B8 01 00 00   pop qword [rsp+0x1B8]
+0x2D1C9D4  FF 74 24 40            push qword [rsp+0x40]   ; flags salvas antes
+0x2D1C9D8  9D                     popfq                   ; restaura
+0x2D1C9E8  9C 8F 84 24 A0 01 00 00  pushfq; pop [rsp+0x1A0]
+```
+
+O audit do harness registra a promoção em `0x2D1C9D9`
+(`reason=guest_restore old=0x246 new=0x346 physical=0x346 tracer_mask=0x100`),
+e o slot `0x7FD760` não aparece em nenhum `[FLAGS_SLOT_ORIGIN]`: o valor
+restaurado já estava na memória do packer, com TF.
+
+`TENTATIVA` — `LWK_POPFQ_VIRTUALIZE=1` **não** é correção: pular a instrução muda
+o fluxo do anti-trace (59.610 chunks alinhados por RVA, só 10,79% iguais, 267
+com `flow` diferente).  `LWK_POPFQ_OWNERSHIP=1` (fallback) também não mudou o
+valor.  O que ficou: a regra de propriedade de TF passou a ser **padrão**
+(`LWK_POPFQ_OWNERSHIP=0` desativa) — 1M continua `flow` 100% e `writes`
+3869/3904 (99,10%), sem regressão.
 
 `HIPÓTESE` (a confirmar) — o caminho que deveria virtualizar todo `pushfq` é
 `virtualize_resume_sensitive_instruction`, chamado no resume do single-step e no

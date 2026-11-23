@@ -1526,11 +1526,15 @@ static void print_continuation_writer_enter(const GPR_SNAPSHOT* regs) {
     fputc('\n', stderr);
 }
 
-/* Ownership policy for the non-virtualized POPFQ/IRETQ fallback paths.  Opt-in
- * via LWK_POPFQ_OWNERSHIP=1; off by default so the reference run is unchanged. */
+/* Ownership policy for the non-virtualized POPFQ/IRETQ fallback paths.
+ *
+ * On by default: a TF the guest did not already own is the tracer's single-step
+ * bit, and letting it into guest-visible state is always a modeling error (the
+ * target's packer stores such a flags image in its VM state).  Set
+ * LWK_POPFQ_OWNERSHIP=0 only for an explicit A/B against the old behaviour. */
 static int popfq_ownership_enabled(void) {
     const char* v = getenv("LWK_POPFQ_OWNERSHIP");
-    return v && strcmp(v, "1") == 0;
+    return !(v && strcmp(v, "0") == 0);
 }
 
 static void observe_guest_debug_flags(greg_t* raw, const GPR_SNAPSHOT* current) {
@@ -2002,6 +2006,12 @@ static void rktrace_raw_flush(void) {
  * bytes and all GPRs.  A deep divergence needs the exact instruction that moved
  * the wrong value into a register, and a window of a few hundred steps is
  * cheap while a full trace at that depth is not. */
+/* LWK_PUSHFQ_LEAK_LOG=1: report every PUSHFQ that *executed* (the tracer
+ * virtualizes them by skipping the instruction, so an executed 0x9C is a leak
+ * of the physical RFLAGS, TF included, into guest-visible memory). */
+static int g_pushfq_leak_log = 0;
+static uint64_t g_pushfq_leak_count = 0;
+
 static uint64_t g_stepdump_from = UINT64_MAX;
 static uint64_t g_stepdump_to = 0;
 
@@ -2028,6 +2038,22 @@ static void stepdump_emit(const GPR_SNAPSHOT* regs) {
 }
 
 static void rktrace_emit_pre(const GPR_SNAPSHOT* regs) {
+    if (g_pushfq_leak_log && g_prev_regs.rip && g_prev_rip) {
+        const uint8_t* prev = (const uint8_t*)(uintptr_t)g_prev_regs.rip;
+        if (prev[0] == 0x9C && g_pushfq_leak_count < 64) {
+            ++g_pushfq_leak_count;
+            fprintf(stderr,
+                    "[PUSHFQ_LEAK] step=%" PRIu64 " rip=0x%016" PRIX64
+                    " physical=0x%016" PRIX64 " guest=0x%016" PRIX64
+                    " tracer_mask=0x%016" PRIX64 "\n",
+                    g_p33_step, (uint64_t)g_prev_regs.rip,
+                    (uint64_t)g_prev_regs.rflags,
+                    g_debug_flags_initialized
+                        ? lwk_debug_flags_guest_visible(&g_debug_flags) : 0,
+                    g_debug_flags_initialized
+                        ? g_debug_flags.tracer_forced_mask : 0);
+        }
+    }
     if (regs && g_image_base &&
         regs->rip >= g_image_base && regs->rip < g_image_end) {
         uint64_t prof_chunk = STEP_PROFILE_BEGIN();
@@ -12752,6 +12778,7 @@ int main(void) {
     }
 
     {
+        g_pushfq_leak_log = getenv("LWK_PUSHFQ_LEAK_LOG") != NULL;
         const char* sd_from = getenv("LWK_STEPDUMP_FROM");
         const char* sd_to = getenv("LWK_STEPDUMP_TO");
         if (sd_from && *sd_from && sd_to && *sd_to) {

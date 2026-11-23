@@ -721,3 +721,14 @@ aparece entre as 27.092 virtualizações do run nem em nenhum
 `[FLAGS_SLOT_ORIGIN]` — executou fora da virtualização e o guest viu o RFLAGS
 físico.  Mascarar TF no caminho do IRET não resolveu (revertido).  Instrumentos
 novos: `LWK_REGDUMP_RVA` e `LWK_STEPDUMP_FROM/TO`.
+
+## 20. TF por padrão e o allow-pair (2026-11-23)
+
+A regra "TF que o guest não tinha é do tracer" agora é **padrão**
+(`LWK_POPFQ_OWNERSHIP=0` desativa).  1M: `flow` 100%, `writes` 3869/3904
+(99,10%) — sem regressão.  O caminho do vazamento é o thunk de flags do packer
+(`pushfq`/`pop [slot]` em `0x2D1C9C0`, `push [rsp+0x40]; popfq` em `0x2D1C9D8`)
+e o valor `0x346` já está na memória dele.  `LWK_POPFQ_VIRTUALIZE=1` muda o
+fluxo do anti-trace (267 chunks) e não serve.  `LWK_TRACE_ALLOW_PAIRS` arma mas
+aborta neste alvo (`entered=0 abort=1`), então a comparação por chunk continua
+exigindo single-step.
