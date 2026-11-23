@@ -1013,3 +1013,40 @@ store aparecia como `0x142CBE13C`/`0x6000007FDFD8` contra `0` do KE.
 (55,7%) no início do dia; `flow` continua 3904/3904.  Dos 863 que restam,
 857 são valores derivados de endereço (nenhum é lógica do driver) e 6 são a
 questão do KPCR acima.
+
+### 8.15 TF do tracer nunca chega à memória do guest (2026-11-23)
+
+`FATO` — o resíduo de TF do 24M não era fidelidade do Kernemul: era o harness.
+Quando uma instrução de guest falha (aqui `cmp word [rax],0x5A4D` em
+`0x2D14BE5`, lendo VA de kernel não mapeada), `emulate_guest_memory_fault()`
+a emula e retoma no RIP seguinte.  Esse RIP (`0x2D14BEA`) é um `pushfq`;
+o caminho de retomada do SIGSEGV não chamava
+`virtualize_resume_sensitive_instruction()`, então o `pushfq` executava nativo
+e empilhava o RFLAGS físico **com o TF do tracer** (`0x346`).  O `pop [rsp+0xF8]`
+seguinte guardava essa imagem no estado spilled do packer, e a cascata de
+22,1M a consumia.
+
+`CORREÇÃO` — dois pontos, ambos em `tests/test_target_driver_entry_experimental.c`:
+
+- a retomada de fault emulado passa por
+  `virtualize_resume_sensitive_instruction(ctx)` antes de emitir o PRE (mesma
+  virtualização de `pushfq`/`popfq` do caminho de trap; também cobre
+  `emulate_privileged_register`, que retorna pelo mesmo bloco);
+- `virtualize_resume_sensitive_instruction()` chama
+  `observe_guest_debug_flags()` antes de montar a imagem, para o `pushfq`
+  carregar os flags da instrução emulada (o `cmp`) e não um passo atrasado.
+
+`MEDIDO`:
+
+| run | flow | writes_sym | observação |
+|---|---:|---:|---|
+| 645k + `LWK_WRITE_RIP` | -- | -- | 0 stores na pilha com TF (antes 4) |
+| 1M vs `out/uni10` | 100% | 3874/3904 = 99,23% | antes do patch: 99,10% |
+| 3M vs `out/deep3m` | 100% | 11680/11710 = 99,74% | receita antiga: 87,4% |
+| 1M `LWK_NO_SINGLE_STEP=1` | -- | -- | `crashed=0` |
+
+`RESÍDUO` — 30 chunks, todos na família de `§8.11` (ponteiro
+`0xFFFFF80000FCA5D0` vs `0xFFFFF80000FCA5C8`, diferença de 8 na base de
+pilha).  Nenhum diff com XOR de forma TF (`0x100`).  A regra de propriedade
+de TF continua: `observe` e `guest_restore` mascaram TF enquanto o tracer é
+dono, e agora nenhuma retomada consegue executar um `pushfq` com TF físico.

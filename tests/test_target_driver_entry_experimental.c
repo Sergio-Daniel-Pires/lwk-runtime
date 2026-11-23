@@ -8061,6 +8061,12 @@ static int virtualize_resume_sensitive_instruction(ucontext_t* ctx) {
     greg_t* raw = ctx->uc_mcontext.gregs;
     GPR_SNAPSHOT current;
     snapshot_regs(raw, &current);
+    /* PUSHFQ's image is sourced from guest-visible flags, so the model must
+     * have consumed the flags of the instruction that just retired.  The trap
+     * path observes them before calling here; the fault-emulation resume path
+     * does not, and an emulated CMP/MOV writes arithmetic flags that would
+     * otherwise arrive one instruction late.  Observing twice is idempotent. */
+    if (g_debug_flags_initialized) observe_guest_debug_flags(raw, &current);
     if (!virtualize_flags_instruction(raw, &current)) return 0;
 
     GPR_SNAPSHOT next;
@@ -10848,13 +10854,27 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
             if (g_trace_active && guest_instruction) {
                 /* A faulted guest instruction has no hardware PRE event. Emit
                  * the resumed instruction here, suppressing the duplicate PRE
-                 * when that continuation immediately faults again. */
+                 * when that continuation immediately faults again.
+                 *
+                 * The resumed instruction can itself be TF-sensitive: a CMP
+                 * that faults on an unmapped kernel VA is followed by PUSHFQ
+                 * in the target's own flags-save idiom, and resuming straight
+                 * into it executes it natively with the tracer's TF set.  The
+                 * PUSHFQ then materializes 0x346 (physical flags) instead of
+                 * 0x246 into the guest stack, and the packer stores that image
+                 * in its spilled VM state.  Route the resume through the same
+                 * virtualization the trap path uses. */
                 if (g_emulated_resume_rip == fault_rip)
                     g_emulated_resume_rip = 0;
-                GPR_SNAPSHOT resumed;
-                snapshot_regs(ctx->uc_mcontext.gregs, &resumed);
-                rktrace_emit_pre(&resumed);
-                g_emulated_resume_rip = resume_rip;
+                if (virtualize_resume_sensitive_instruction(ctx)) {
+                    g_emulated_resume_rip =
+                        (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP];
+                } else {
+                    GPR_SNAPSHOT resumed;
+                    snapshot_regs(ctx->uc_mcontext.gregs, &resumed);
+                    rktrace_emit_pre(&resumed);
+                    g_emulated_resume_rip = resume_rip;
+                }
             }
             if (diagnostic_trace_enabled()) fprintf(stderr,
                     "[GUEST_MEMORY_RESUME] rip_before=0x%016" PRIXPTR

@@ -740,3 +740,18 @@ restaura, `#DB` com `DR6.BS` — log do LWK no passo 637.578).  O Kernemul remov
 TF por decisão de backend (`src/emu/x86/whp.cpp:148`), então grava 0x246.  Não é
 vazamento do harness nem divergência de código: é fidelidade de emulação.  Fecha
 a explicação dos 1.829 chunks do 24M (flow 100% nos dois).
+
+## 22. TF corrigido: retomada de fault emulado (2026-11-23)
+
+`OBSOLETO` §21: o `0x346` **era** vazamento do harness.  O `cmp word [rax]`
+em `0x2D14BE5` falha e o handler emula; a retomada em `0x2D14BEA` é um
+`pushfq` que executava nativo com o TF do tracer, porque o caminho do SIGSEGV
+não chamava `virtualize_resume_sensitive_instruction()`.  Corrigido: a
+retomada de fault emulado agora passa pela mesma virtualização do caminho de
+trap, e a virtualização observa os flags físicos antes de montar a imagem.
+
+`FATO`: 645k → 0 stores na pilha com TF (antes 4); `pushfq` em `0x2D14BEA`
+materializa `0x246`.  1M: flow 100%, writes 3874/3904 (99,23%; antes 99,10%).
+3M: flow 100%, writes 11680/11710 (99,74%; receita antiga 87,4%).  Resíduo de
+30 chunks é a família de pilha de `docs/lwk_ke_alignment.md §8.11`, sem
+nenhum diff com forma de TF.  Run de referência sem single-step: `crashed=0`.

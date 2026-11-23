@@ -1317,3 +1317,50 @@ passa a usar esse campo (22,1M), 1.827 chunks derivam em valor; `flow` segue
 onde o Kernemul descarta o TF do guest (`popfq` do unicorn vs emulação própria)
 e decidir: honrar TF (fidelidade) ou registrar a diferença como limitação
 conhecida do backend.
+
+### CORREÇÃO (2026-11-23): o `0x346` era nosso, não do guest
+
+A classificação acima está **SUPERSEDIDA**.  A janela no passo do fault mostrou
+o elo que faltava, e ele é um vazamento do harness:
+
+`FATO` (RKTRACE `stackwatch-1m.rktrace`, registros 637.578–637.583):
+
+```text
+seq 637579 rva=0x2D14BDC  popfq; mov rax,[rsp+0x1E0]; cmp word [rax],0x5A4D; pushfq
+seq 637580 rva=0x2D14BE5  cmp word [rax],0x5A4D   <- SEGV, si_addr=0xFFFFF80000000000
+seq 637582 rva=0x2D14BEA  pushfq                  <- retomada do fault, raw=0x10346
+seq 637583 rva=0x2D14BEB  pop qword [rsp+0xF8]    <- grava 0x346 no slot da VM
+```
+
+O `cmp` falha, `emulate_guest_memory_fault()` o emula e retoma em `0x2D14BEA`,
+que é um `pushfq`.  O caminho de retomada do **SIGSEGV** não passava por
+`virtualize_resume_sensitive_instruction()` (só o caminho do SIGTRAP passava),
+então esse `pushfq` executava **nativo** e empilhava o RFLAGS físico com o TF do
+tracer (`0x346`).  O `pop [rsp+0xF8]` seguinte guardava essa imagem no estado
+spilled do packer; 22M depois a cascata a consumia.
+
+`CORREÇÃO` (`tests/test_target_driver_entry_experimental.c`):
+
+1. a retomada de fault emulado passa a chamar
+   `virtualize_resume_sensitive_instruction(ctx)` antes de emitir o PRE, então
+   um `pushfq`/`popfq` no RIP de retomada é virtualizado como no caminho de trap;
+2. `virtualize_resume_sensitive_instruction()` observa primeiro os flags físicos
+   (`observe_guest_debug_flags`) para que a imagem do `pushfq` venha do estado
+   já atualizado pela instrução emulada (o `cmp`), e não um passo atrasado.
+
+`MEDIDO`:
+
+```text
+645k, LWK_WRITE_RIP:  stores na pilha carregando TF = 0   (antes: 4)
+                      pushfq em 0x2D14BEA materializa 0x246 (antes: nativo 0x346)
+1M   (KE out/uni10):  flow 3904/3904 = 100%   writes 3874/3904 = 99,23%
+                      (antes deste patch: 3869/3904 = 99,10%)
+3M   (KE out/deep3m): flow 11710/11710 = 100% writes 11680/11710 = 99,74%
+                      (receita antiga: 87,4%)
+no-single-step 1M:    crashed=0
+```
+
+`RESÍDUO` — os 30 chunks restantes são a família já documentada em
+`docs/lwk_ke_alignment.md §8.11` (ponteiro de pilha/entrada diferindo por 8,
+`0xFFFFF80000FCA5D0` vs `0xFFFFF80000FCA5C8`); histograma de XOR dos valores
+divergentes não tem nenhum caso com forma de TF (`0x100`).
