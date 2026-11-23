@@ -61,7 +61,15 @@ void lwk_debug_flags_guest_restore(LWK_DEBUG_FLAGS_STATE* state, uint64_t guest_
     uint64_t old_guest = state->guest_rflags;
     /* Guest TF ownership and tracer single-step are independent.  A guest
      * flags restore changes architectural state only; it must not stop the
-     * tracer from single-stepping.  The physical TF is their OR at resume. */
+     * tracer from single-stepping.  The physical TF is their OR at resume.
+     *
+     * While the tracer owns TF, no restore may put it into the guest image --
+     * not even one that was already carrying it.  A guest POPFQ/IRET that
+     * restores a flags image containing TF would otherwise re-arm it, the next
+     * PUSHFQ would materialize it, and the packer's spilled VM state would
+     * carry the tracer's bit (observed as a 0x100 delta 15M instructions in). */
+    if (state->tracer_forced_mask & LWK_X86_EFLAGS_TF)
+        guest_rflags &= ~LWK_X86_EFLAGS_TF;
     state->guest_rflags = guest_rflags;
     state->physical_rflags = lwk_debug_flags_resume(state);
     audit_guest_tf_transition("guest_restore", old_guest, state->guest_rflags,
