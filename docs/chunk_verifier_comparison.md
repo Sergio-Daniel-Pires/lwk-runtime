@@ -1387,3 +1387,49 @@ default (virtualização + rede):      flow 100%, writes 3874/3904 = 99,23%
 Ou seja: o resultado correto não depende de acertar todos os caminhos de
 retomada; se algum for esquecido, a rede remove o bit antes de ele virar estado
 do guest.
+
+### Resultado do 24M depois da correção (2026-11-23)
+
+Run novo com a receita canônica: `out/tffix24m/lwk.lchunk` (93.670 chunks,
+`steps_captured=23981668`, `driver_status=0xC000007A`, `crashed=0`), comparado
+com `out/deep24m/ke.kchunk` (93.593 chunks — todo o horizonte do KE foi coberto).
+
+```text
+flow   93593/93593 = 100%
+writes 91736/93593 = 98,016%   (1857 chunks divergentes)
+```
+
+`CORREÇÃO DE REGISTRO` — a atribuição anterior ("a cascata de 1.829 chunks a
+partir de 86.474 é o TF") estava **errada**.  Comparando as listas antes/depois:
+
+```text
+sumiram: 2490 2492 2734 2745 2746 59531 59532
+apareceram: (nenhum)
+```
+
+- `2490, 2492, 2734, 2745, 2746`: as 5 chunks que carregavam a imagem `0x346`
+  no estado do packer;
+- `59531, 59532`: os 2 chunks `0x346`/`0x302` vs `0x246`/`0x202` (xor = `0x100`).
+
+Nenhuma divergência com xor `0x100` sobrou.  Os **1.827 chunks a partir de
+86.474 continuam divergindo** e **não** são TF: o primeiro valor divergente é
+`0x700000010040` (LWK, poço do kernel) vs `0xFFFFF800019E3000` (KE), o mesmo
+objeto em bases de poço diferentes (a família de `§8.13/§8.14` de
+`docs/lwk_ke_alignment.md`).  A cascata é o estado ofuscado da VM do packer
+derivado desse ponteiro.
+
+`DISTRIBUIÇÃO` dos 1.857 chunks (primeira store divergente, classe LWK→KE):
+
+| LWK | KE | chunks |
+|---|---|---:|
+| pequeno/mascarado | kernel VA | 847 |
+| outro | outro | 483 |
+| poço (`0x7000…`) | kernel VA | 339 |
+| pequeno | pequeno | 89 |
+| pequeno | outro | 58 |
+| outro | pequeno | 28 |
+| kernel VA | kernel VA | 11 |
+| GS alias (`0xFFFF9000…`) | kernel VA | 2 |
+
+Todas abaixo de 2.747 (30 chunks) ou a partir de 86.474 (1.827); nada entre
+2.747 e 86.473.

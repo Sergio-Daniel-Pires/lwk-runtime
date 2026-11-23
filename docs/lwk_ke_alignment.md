@@ -1058,3 +1058,12 @@ vira `[PUSHFQ_TF_SCRUB]` (0 num run saudável).  A/B que isola a rede, com todo
 `pushfq` executando nativo: `LWK_TRACE_HIDE_TF_PUSHFQ=0` + rede = 99,23% de
 `writes`; sem rede = 79,79%.  Logo o alinhamento não depende de nenhum caminho
 de retomada específico estar correto.
+
+`24M MEDIDO` (2026-11-23, `out/tffix24m` × `out/deep24m`, 93.593 chunks):
+`flow` 100%, `writes_sym` 91.736/93.593 = 98,016%.  O TF desapareceu por
+completo: as 5 chunks com a imagem `0x346` (2490, 2492, 2734, 2745, 2746) e as
+2 de `59531/59532` deixaram de divergir; nenhuma divergência restante tem xor
+`0x100`.  O resíduo é exatamente a família de `§8.13/§8.14`: 30 chunks de
+ambiente abaixo de 2.747 e 1.827 chunks a partir de 86.474, cujo primeiro valor
+divergente é o **ponteiro de poço** `0x700000010040` (LWK) vs
+`0xFFFFF800019E3000` (KE).  Não há divergência entre 2.747 e 86.473.

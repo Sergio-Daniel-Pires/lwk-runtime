@@ -760,3 +760,17 @@ Rede de segurança permanente: `[PUSHFQ_TF_SCRUB]` remove o TF do tracer de
 qualquer `pushfq` nativo aposentado antes de o valor virar estado do guest
 (contagem 0 no run saudável).  A/B isolando a rede (`LWK_TRACE_HIDE_TF_PUSHFQ=0`,
 todo `pushfq` nativo): 99,23% com rede vs 79,79% sem.
+
+## 23. 24M depois do fix de TF (2026-11-23)
+
+`out/tffix24m/lwk.lchunk` (93.670 chunks, `crashed=0`, `0xC000007A`) ×
+`out/deep24m/ke.kchunk`: `flow` 93.593/93.593 = 100%, `writes_sym`
+91.736/93.593 = **98,016%**.  Sumiram 7 chunks: 2490, 2492, 2734, 2745, 2746
+(imagem `0x346`) e 59531, 59532 (`0x346` vs `0x246`, xor `0x100`).  Nenhum xor
+`0x100` restante.
+
+`CORREÇÃO` — a cascata de 1.827 chunks a partir de 86.474 **não** era TF (a
+atribuição anterior estava errada): o primeiro valor divergente é o ponteiro de
+poço `0x700000010040` (LWK) vs `0xFFFFF800019E3000` (KE).  É a família de
+layout de poço de `docs/lwk_ke_alignment.md §8.13/§8.14`, que exige mover
+alocações de um dos runtimes.  Entre 2.747 e 86.473 não há divergência alguma.
