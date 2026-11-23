@@ -96,6 +96,12 @@ void lwk_debug_flags_observe(LWK_DEBUG_FLAGS_STATE* state, uint64_t physical_rfl
      * A physical TF that the guest did not own is instrumentation and is never
      * promoted into guest_rflags. */
     uint64_t guest_tf = state->guest_rflags & LWK_X86_EFLAGS_TF;
+    /* While the tracer owns TF, a TF in the physical image is instrumentation:
+     * never promote it, and never keep a stale one either.  A guest image that
+     * carries TF is observable (the target's packer stores flags images in its
+     * VM state), so the ownership has to hold on every observation, not only at
+     * the #DB boundary. */
+    if (state->tracer_forced_mask & LWK_X86_EFLAGS_TF) guest_tf = 0;
     state->physical_rflags = physical_rflags;
     state->guest_rflags = (physical_rflags & ~LWK_X86_EFLAGS_TF) | guest_tf;
     audit_guest_tf_transition("observe", old_guest, state->guest_rflags,
