@@ -1998,10 +1998,40 @@ static void rktrace_raw_flush(void) {
     g_rktrace_raw_len = 0;
 }
 
+/* LWK_STEPDUMP_FROM/TO=<step>: print every step in the window with its opcode
+ * bytes and all GPRs.  A deep divergence needs the exact instruction that moved
+ * the wrong value into a register, and a window of a few hundred steps is
+ * cheap while a full trace at that depth is not. */
+static uint64_t g_stepdump_from = UINT64_MAX;
+static uint64_t g_stepdump_to = 0;
+
+static void stepdump_emit(const GPR_SNAPSHOT* regs) {
+    if (!regs || !g_image_base) return;
+    if (g_p33_step < g_stepdump_from || g_p33_step > g_stepdump_to) return;
+    uint8_t opcode[12];
+    memcpy(opcode, (const void*)(uintptr_t)regs->rip, sizeof(opcode));
+    fprintf(stderr,
+            "[STEPDUMP] step=%" PRIu64 " rva=0x%08" PRIX64 " op=",
+            g_p33_step, (uint64_t)(regs->rip - g_image_base));
+    for (unsigned i = 0; i < sizeof(opcode); ++i) fprintf(stderr, "%02X", opcode[i]);
+    fprintf(stderr,
+            " rflags=0x%016" PRIX64 " rax=0x%016" PRIX64 " rcx=0x%016" PRIX64
+            " rdx=0x%016" PRIX64 " rbx=0x%016" PRIX64 " rsp=0x%016" PRIX64
+            " rbp=0x%016" PRIX64 " rsi=0x%016" PRIX64 " rdi=0x%016" PRIX64
+            " r8=0x%016" PRIX64 " r9=0x%016" PRIX64 " r10=0x%016" PRIX64
+            " r11=0x%016" PRIX64 " r12=0x%016" PRIX64 " r13=0x%016" PRIX64
+            " r14=0x%016" PRIX64 " r15=0x%016" PRIX64 "\n",
+            regs->rflags, regs->gpr[0], regs->gpr[1], regs->gpr[2], regs->gpr[3],
+            regs->gpr[4], regs->gpr[5], regs->gpr[6], regs->gpr[7],
+            regs->gpr[8], regs->gpr[9], regs->gpr[10], regs->gpr[11],
+            regs->gpr[12], regs->gpr[13], regs->gpr[14], regs->gpr[15]);
+}
+
 static void rktrace_emit_pre(const GPR_SNAPSHOT* regs) {
     if (regs && g_image_base &&
         regs->rip >= g_image_base && regs->rip < g_image_end) {
         uint64_t prof_chunk = STEP_PROFILE_BEGIN();
+        if (g_stepdump_to) stepdump_emit(regs);
         if (lwk_chunk_active()) {
             uint8_t opcode[15];
             memcpy(opcode, (const void*)(uintptr_t)regs->rip, sizeof(opcode));
@@ -12721,6 +12751,16 @@ int main(void) {
                     g_stack_watch_ea, g_stack_watch_from);
     }
 
+    {
+        const char* sd_from = getenv("LWK_STEPDUMP_FROM");
+        const char* sd_to = getenv("LWK_STEPDUMP_TO");
+        if (sd_from && *sd_from && sd_to && *sd_to) {
+            g_stepdump_from = strtoull(sd_from, NULL, 0);
+            g_stepdump_to = strtoull(sd_to, NULL, 0);
+            fprintf(stderr, "[STEPDUMP_CONFIG] from=%" PRIu64 " to=%" PRIu64 "\n",
+                    g_stepdump_from, g_stepdump_to);
+        }
+    }
     {
         const char* dump_rva = getenv("LWK_REGDUMP_RVA");
         if (dump_rva && *dump_rva) {

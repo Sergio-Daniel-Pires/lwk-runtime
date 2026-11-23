@@ -1222,3 +1222,42 @@ valor, nunca em fluxo.
 15,235.000–15,237.000 e qualquer cópia de flags para memória do guest; a
 correção é mascarar TF em *toda* imagem de flags observável pelo guest, não só
 na `pushfq` (o valor de referência é o `guest_flags`, que já está certo).
+
+### O mecanismo do vazamento de TF (medido passo a passo)
+
+Com `LWK_STEPDUMP_FROM/TO` (novo: dump por passo com opcode e 16 GPRs) na janela
+15.236.000–15.236.140:
+
+```text
+step 15236085  rva=0x2D54E45  4C8B7C2478 6641813F4D5A   mov r15,[rsp+0x78]; cmp word [r15],0x5A4D
+step 15236087  rva=0x2D54E50  9C 8F8424D0000000              pushfq; pop [rsp+0xD0]
+step 15236106  rva=0x3184572  488B5C0C18                     mov rbx,[rsp+rcx+0x18]
+step 15236131  rva=0x31845F0  4A895C0418                     mov [rsp+rax+0x18],rbx
+```
+
+Isto é a checagem anti-tamper do próprio PE (`MZ`), que **guarda as flags do
+`cmp` no estado da VM**.  No passo 15.236.131:
+
+```text
+rflags físico = 0x346   rbx = 0x346   guest_flags (imagem do harness) = 0x246
+```
+
+`FATO` — o `pushfq` de `0x2D54E50` **não está** entre as 27.092 linhas
+`[VIRTUALIZE] kind=PUSHFQ` do run de 24M, e o slot `0x7FD760` **não aparece**
+em nenhuma linha `[FLAGS_SLOT_ORIGIN]` (que registra 19.854 slots de flags
+rastreados).  Ou seja: esse `pushfq` executou sem a virtualização, o guest leu
+o RFLAGS físico (com o TF do tracer) e o guardou no estado da VM.
+
+`HIPÓTESE` (a confirmar) — o caminho que deveria virtualizar todo `pushfq` é
+`virtualize_resume_sensitive_instruction`, chamado no resume do single-step e no
+retorno de #DB; alguma dessas transições (o `cmp word [r15],0x5A4D` logo antes
+sugere uma leitura de página/`#PF` na janela) resume no `pushfq` sem passar por
+ele.
+
+`TENTATIVA` — mascarar TF em `lwk_debug_flags_guest_restore` (caminho do IRET)
+não mudou o valor (`0x346` continua): não é por ali.  Revertida.
+
+`PRÓXIMO` — instrumentar "pushfq visto e não virtualizado" (opcode `0x9C` no
+RIP de resume sem `virtualize_flags_instruction` bem-sucedido) com passo/RIP; a
+correção é garantir que todo `pushfq` passe pela virtualização, como acontece
+nos outros 27.092 casos.

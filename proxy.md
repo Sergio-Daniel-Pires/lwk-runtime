@@ -711,3 +711,13 @@ os chunks 3904 e 46837; a primeira nova é o chunk **59531** (passo ~15,24M), um
 *tamanho* de pilha (`0x346` vs `0x246`, Δ `0x100`) escrito por código guest em
 RVA `0x31845F0`.  Cascata a partir do chunk 86.474 (~22,1M, ~18% de densidade),
 sempre em valores — nenhum desvio de fluxo.
+
+## 19. Vazamento de TF no 24M: mecanismo (2026-11-23)
+
+A divergência de 15,24M vem da checagem anti-tamper `MZ` (`0x2D54E45`), que faz
+`pushfq; pop [rsp+0xD0]` e guarda as flags no estado da VM: no passo 15.236.131
+o LWK grava `0x346` e o KE `0x246` (Δ = TF).  O `pushfq` de `0x2D54E50` **não**
+aparece entre as 27.092 virtualizações do run nem em nenhum
+`[FLAGS_SLOT_ORIGIN]` — executou fora da virtualização e o guest viu o RFLAGS
+físico.  Mascarar TF no caminho do IRET não resolveu (revertido).  Instrumentos
+novos: `LWK_REGDUMP_RVA` e `LWK_STEPDUMP_FROM/TO`.
