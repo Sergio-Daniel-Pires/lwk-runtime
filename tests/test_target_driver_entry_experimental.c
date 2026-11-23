@@ -2061,6 +2061,7 @@ static void rktrace_emit_pre(const GPR_SNAPSHOT* regs) {
         if (lwk_chunk_active()) {
             uint8_t opcode[15];
             memcpy(opcode, (const void*)(uintptr_t)regs->rip, sizeof(opcode));
+            lwk_chunk_set_write_rip((uint64_t)regs->rip);
             lwk_chunk_observe(regs->rip, regs->rflags,
                               (const uint64_t*)regs->gpr, opcode, g_image_base);
         }

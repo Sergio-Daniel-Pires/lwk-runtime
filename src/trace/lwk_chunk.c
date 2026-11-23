@@ -7,6 +7,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* LWK_WRITE_RIP=<file>: log the writer RIP of every recorded store, so a value
+ * that reaches a spill slot can be attributed to the instruction that produced
+ * it.  Separate from the chunk stream: the digest must not depend on it. */
+static FILE* g_write_rip_stream;
+static uint64_t g_write_rip_count;
+static uint64_t g_write_rip_cap;
+static uint64_t g_write_rip_rip;
+
+void lwk_chunk_set_write_rip(uint64_t rip) { g_write_rip_rip = rip; }
+
+
 #define CHUNK_FNV_OFFSET UINT64_C(0xCBF29CE484222325)
 #define CHUNK_FNV_PRIME  UINT64_C(0x100000001B3)
 
@@ -315,6 +326,14 @@ static void chunk_init(void) {
     g_chunk.writes_hash = CHUNK_FNV_OFFSET;
     g_chunk.writes_sym_hash = CHUNK_FNV_OFFSET;
     g_chunk.ctrl_hash = CHUNK_FNV_OFFSET;
+    {
+        const char* path = getenv("LWK_WRITE_RIP");
+        if (path && *path) {
+            g_write_rip_stream = fopen(path, "w");
+            const char* cap = getenv("LWK_WRITE_RIP_CAP");
+            g_write_rip_cap = cap && *cap ? strtoull(cap, NULL, 0) : 200000;
+        }
+    }
     g_chunk.cpu_raw_hash = CHUNK_FNV_OFFSET;
     g_chunk.cpu_sym_hash = CHUNK_FNV_OFFSET;
     atexit(lwk_chunk_finish);
@@ -730,6 +749,14 @@ static void record_block_write(uint64_t ea, uint64_t bytes, uint64_t insn_seq) {
 }
 
 static void record_write(const LWK_CHUNK_STORE* store, uint64_t insn_seq) {
+    if (g_write_rip_stream && g_write_rip_count < g_write_rip_cap) {
+        ++g_write_rip_count;
+        fprintf(g_write_rip_stream, "%llu %llu %llu %llu %llu\n",
+                (unsigned long long)insn_seq, (unsigned long long)store->ea,
+                (unsigned long long)store->width,
+                (unsigned long long)store->value,
+                (unsigned long long)g_write_rip_rip);
+    }
     g_chunk.writes_hash = writes_hash_update(g_chunk.writes_hash,
                                              write_ea_token(store->ea),
                                              store->value, store->width);

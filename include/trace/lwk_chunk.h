@@ -63,6 +63,7 @@
  * subset the boundary record already compares.
  */
 
+void lwk_chunk_set_write_rip(uint64_t rip);
 void lwk_chunk_observe(uint64_t rip, uint64_t rflags,
                        const uint64_t gprs[16],
                        const uint8_t opcode[15], uint64_t image_base);
