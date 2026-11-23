@@ -1537,8 +1537,54 @@ static int popfq_ownership_enabled(void) {
     return !(v && strcmp(v, "0") == 0);
 }
 
+/* Invariant guard: the tracer's TF never reaches guest-visible memory.
+ *
+ * Every PUSHFQ is supposed to be virtualized before it executes (trap resume,
+ * emulated-fault resume, guest #DB resume).  This is the backstop for a resume
+ * path that is missed: if the instruction that just retired was a native
+ * PUSHFQ and it ran while the tracer owned TF, the image it wrote to [RSP]
+ * carries instrumentation.  Strip that single bit in place, which turns it
+ * into exactly the guest-visible image.  A missed path then costs nothing
+ * instead of leaking a flags image into the packer's spilled VM state (seen
+ * 22M instructions later as a 0x100-only value divergence from Kernemul). */
+static uint64_t g_pushfq_tf_scrubs;
+static void scrub_tracer_tf_from_native_pushfq(greg_t* raw) {
+    if (!raw || !g_debug_flags_initialized || !g_prev_rip) return;
+    if (!(g_debug_flags.tracer_forced_mask & LWK_X86_EFLAGS_TF)) return;
+    if (g_debug_flags.guest_rflags & LWK_X86_EFLAGS_TF) return;
+    int in_image = g_image_base &&
+        g_prev_rip >= g_image_base && g_prev_rip + 2 <= g_image_end;
+    int in_host_image = g_host_image_base &&
+        g_prev_rip >= g_host_image_base &&
+        g_prev_rip + 2 <= g_host_image_base + (g_image_end - g_image_base);
+    if (!in_image && !in_host_image) return;
+    const uint8_t* op = (const uint8_t*)(uintptr_t)g_prev_rip;
+    unsigned width;
+    if (op[0] == 0x9C) width = 8;
+    else if (op[0] == 0x66 && op[1] == 0x9C) width = 2;
+    else return;
+    uintptr_t slot = (uintptr_t)raw[REG_RSP];
+    uint64_t image = 0;
+    memcpy(&image, (const void*)slot, width);
+    if (width == 2) image = (uint64_t)(uint16_t)image;
+    if (!(image & LWK_X86_EFLAGS_TF)) return;
+    uint64_t corrected = image & ~LWK_X86_EFLAGS_TF;
+    uint16_t short_image = (uint16_t)corrected;
+    if (width == 2) memcpy((void*)slot, &short_image, sizeof(short_image));
+    else memcpy((void*)slot, &corrected, sizeof(corrected));
+    ++g_pushfq_tf_scrubs;
+    if (g_pushfq_tf_scrubs <= 8)
+        fprintf(stderr,
+                "[PUSHFQ_TF_SCRUB] count=%llu rip=0x%016" PRIXPTR
+                " rsp=0x%016" PRIXPTR " width=%u old=0x%016" PRIX64
+                " new=0x%016" PRIX64 "\n",
+                (unsigned long long)g_pushfq_tf_scrubs, g_prev_rip,
+                slot, width, image, corrected);
+}
+
 static void observe_guest_debug_flags(greg_t* raw, const GPR_SNAPSHOT* current) {
     if (!raw || !current || !g_debug_flags_initialized) return;
+    scrub_tracer_tf_from_native_pushfq(raw);
     if (g_pending_popfq_width) {
         uint64_t restored = 0;
         memcpy(&restored, (const void*)g_pending_popfq_rsp, g_pending_popfq_width);
@@ -10874,6 +10920,10 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                     snapshot_regs(ctx->uc_mcontext.gregs, &resumed);
                     rktrace_emit_pre(&resumed);
                     g_emulated_resume_rip = resume_rip;
+                    /* The next trap must attribute the retired instruction to
+                     * this resume RIP; the learn-on-trap backstop
+                     * (scrub_tracer_tf_from_native_pushfq) depends on it. */
+                    g_prev_rip = resume_rip;
                 }
             }
             if (diagnostic_trace_enabled()) fprintf(stderr,

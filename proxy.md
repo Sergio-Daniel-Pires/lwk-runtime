@@ -755,3 +755,8 @@ materializa `0x246`.  1M: flow 100%, writes 3874/3904 (99,23%; antes 99,10%).
 3M: flow 100%, writes 11680/11710 (99,74%; receita antiga 87,4%).  Resíduo de
 30 chunks é a família de pilha de `docs/lwk_ke_alignment.md §8.11`, sem
 nenhum diff com forma de TF.  Run de referência sem single-step: `crashed=0`.
+
+Rede de segurança permanente: `[PUSHFQ_TF_SCRUB]` remove o TF do tracer de
+qualquer `pushfq` nativo aposentado antes de o valor virar estado do guest
+(contagem 0 no run saudável).  A/B isolando a rede (`LWK_TRACE_HIDE_TF_PUSHFQ=0`,
+todo `pushfq` nativo): 99,23% com rede vs 79,79% sem.

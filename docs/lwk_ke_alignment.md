@@ -1050,3 +1050,11 @@ seguinte guardava essa imagem no estado spilled do packer, e a cascata de
 pilha).  Nenhum diff com XOR de forma TF (`0x100`).  A regra de propriedade
 de TF continua: `observe` e `guest_restore` mascaram TF enquanto o tracer é
 dono, e agora nenhuma retomada consegue executar um `pushfq` com TF físico.
+
+`REDE DE SEGURANÇA` — `scrub_tracer_tf_from_native_pushfq()`, chamada no início
+de `observe_guest_debug_flags()`: se a instrução aposentada foi um `pushfq`
+nativo e o TF físico é do tracer, o bit é removido no slot da pilha e o evento
+vira `[PUSHFQ_TF_SCRUB]` (0 num run saudável).  A/B que isola a rede, com todo
+`pushfq` executando nativo: `LWK_TRACE_HIDE_TF_PUSHFQ=0` + rede = 99,23% de
+`writes`; sem rede = 79,79%.  Logo o alinhamento não depende de nenhum caminho
+de retomada específico estar correto.

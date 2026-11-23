@@ -1364,3 +1364,26 @@ no-single-step 1M:    crashed=0
 `docs/lwk_ke_alignment.md §8.11` (ponteiro de pilha/entrada diferindo por 8,
 `0xFFFFF80000FCA5D0` vs `0xFFFFF80000FCA5C8`); histograma de XOR dos valores
 divergentes não tem nenhum caso com forma de TF (`0x100`).
+
+### Rede de segurança (sempre ativa): `scrub_tracer_tf_from_native_pushfq`
+
+Além de consertar o caminho, o harness agora **não depende** de nenhum caminho
+estar correto: a cada trap, se a instrução que acabou de aposentar foi um
+`pushfq` nativo e o TF físico é do tracer (o guest não o possui), o bit TF é
+removido **no próprio slot da pilha** (`observe_guest_debug_flags` →
+`scrub_tracer_tf_from_native_pushfq`).  O evento é contado e reportado como
+`[PUSHFQ_TF_SCRUB]`; num run saudável a contagem é 0.
+
+`MEDIDO` (A/B que isola a rede: desligar a virtualização de `pushfq` faz todo
+`pushfq` executar nativo, então **só** a rede pode proteger):
+
+```text
+LWK_TRACE_HIDE_TF_PUSHFQ=0 + rede:   flow 100%, writes 3874/3904 = 99,23%
+LWK_TRACE_HIDE_TF_PUSHFQ=0 sem rede: flow 100%, writes 3115/3904 = 79,79%
+default (virtualização + rede):      flow 100%, writes 3874/3904 = 99,23%
+                                     [PUSHFQ_TF_SCRUB] count = 0
+```
+
+Ou seja: o resultado correto não depende de acertar todos os caminhos de
+retomada; se algum for esquecido, a rede remove o bit antes de ele virar estado
+do guest.
