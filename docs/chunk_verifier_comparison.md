@@ -1278,3 +1278,42 @@ não mudou o valor (`0x346` continua): não é por ali.  Revertida.
 RIP de resume sem `virtualize_flags_instruction` bem-sucedido) com passo/RIP; a
 correção é garantir que todo `pushfq` passe pela virtualização, como acontece
 nos outros 27.092 casos.
+
+### Classificação SOP: o resíduo é fidelidade de emulação do TF (não do harness)
+
+`FATO` (log do LWK, passo 637.578, `out/deep24m/lwk.log`):
+
+```text
+[TF_POPFQ_PRE] rip=0x142D57FD0 logical_before=0x246 rsp=0x7FD658
+              stack_flags=0x346 guest_tf_before=0 stack_tf=1 physical_tf=1
+[FLAGS_SLOT_ORIGIN] slot=0x7FD658 writer_rip=0x142D53459 writer_kind=PUSHFQ
+                    logical_flags_at_writer=0x297 ...
+[GUEST_TF_0_TO_1] n=1 reason=guest_restore rip=0x142D57FD1
+                  old=0x246 new=0x346 physical=0x346 tracer_mask=0x100
+[GUEST_FLAGS_RESTORE] source=POPFQ rsp=0x7FD658 flags=0x346
+[GUEST_DEBUG_TRAP] count=1 rip=0x142D57FD9 ... dr6=0x4000
+[GUEST_DB_ENTER] trap_rip=0x142D57FD9 dr6_bs=1
+```
+
+O `pushfq` salvou `0x297` (sem TF); o slot foi depois **modificado para `0x346`**
+e restaurado por `popfq` → TF=1 → `#DB` com `DR6.BS`.  Isto é o **anti-trace do
+próprio packer**: ele arma TF, espera o trap e inspeciona `DR6`.
+
+`FATO` — o Kernemul remove TF por decisão de backend
+(`src/emu/x86/whp.cpp:148`: *“RFLAGS.TF ... has to be kept out of every rflags
+the host reads or writes”*), e o valor que ele grava em `0x31845F0` é `0x246`
+(sem TF).  O LWK executa nativamente e honra TF.
+
+`CLASSIFICAÇÃO` — não é `CODE_TARGET_DIVERGENCE` nem vazamento do harness: é
+**fidelidade de emulação** (o guest arma TF e um dos runtimes o descarta).  A
+regra de propriedade de TF que o harness aplica (agora padrão) continua correta
+para o *tracer*, mas não muda este caso, porque aqui o TF é do guest.
+
+`CONSEQUÊNCIA` — 2 chunks em 15,24M guardam `0x346` vs `0x246` e, quando a VM
+passa a usar esse campo (22,1M), 1.827 chunks derivam em valor; `flow` segue
+100% porque o `#DB` é entregue dos dois lados.
+
+`PRÓXIMO` (lado KE, por SOP) — janela no passo equivalente (~638k) para achar
+onde o Kernemul descarta o TF do guest (`popfq` do unicorn vs emulação própria)
+e decidir: honrar TF (fidelidade) ou registrar a diferença como limitação
+conhecida do backend.

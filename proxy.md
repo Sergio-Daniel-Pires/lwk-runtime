@@ -732,3 +732,11 @@ e o valor `0x346` já está na memória dele.  `LWK_POPFQ_VIRTUALIZE=1` muda o
 fluxo do anti-trace (267 chunks) e não serve.  `LWK_TRACE_ALLOW_PAIRS` arma mas
 aborta neste alvo (`entered=0 abort=1`), então a comparação por chunk continua
 exigindo single-step.
+
+## 21. Resíduo do 24M: anti-trace do packer × TF no Kernemul (2026-11-23)
+
+O packer arma TF de propósito (`pushfq` salva 0x297, slot vira 0x346, `popfq`
+restaura, `#DB` com `DR6.BS` — log do LWK no passo 637.578).  O Kernemul remove
+TF por decisão de backend (`src/emu/x86/whp.cpp:148`), então grava 0x246.  Não é
+vazamento do harness nem divergência de código: é fidelidade de emulação.  Fecha
+a explicação dos 1.829 chunks do 24M (flow 100% nos dois).
