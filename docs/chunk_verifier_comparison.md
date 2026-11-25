@@ -1562,3 +1562,30 @@ de registradores/pilha em volta do stub de import**, não o alocador.
 `PRÓXIMO` — a família de 86.474 é o contrato de chamada do stub de import
 (argumentos e retorno preservados no estado da VM do packer), com o ponteiro de
 pool já alinhado.  O knob fica fora da receita canônica (ganho de 5 chunks).
+
+### Sonda pós-24M com ignore-pairs: não comparável (2026-11-25)
+
+Para ver o fluxo depois dos 24M, LWK e KE foram rodados com os três pares
+documentados (`0x142D4AFA9:0x142CCBBDA`, `0x142D40488:0x142D1A7DE`,
+`0x142DBE18D:0x142CC3D75`) e `KERNEMUL_TRACE_PAIR_MAX=0`:
+
+```text
+LWK (out/post24m): 3.903 chunks, 998.974 passos, completa o driver,
+                   driver_status=0xC000007A, sem TRACE_MAX_STOP
+KE  (out/post24m/ke2): 1.471.217 chunks (~376M instruções),
+                   status=0xC0000022
+compare: FLOW alinhado em 2.757 chunks, diverge no 2.757 (RVA 0x3058898)
+```
+
+`FATO` — o KE cortava o par frame-14 com o default `PAIR_MAX=8.388.608`
+("did not reach its exit after 8388609 steps; resuming"); com `PAIR_MAX=0` ele
+vai até o exit.  Mesmo assim o stream do KE tem ~376M instruções fora dos
+pares, contra 999k do LWK.
+
+`CAUSA` — nos trechos ignorados o LWK roda com TF off: sem trap não há pin de
+RDTSC nem virtualização de `pushfq`, e o packer (que é anti-trace) muda o
+caminho.  O stream deixa de ser o mesmo fluxo; a sonda "só pra ver" mostra que o
+LWK chega ao retorno, mas não serve para comparar o terminal.
+
+`CONSEQUÊNCIA` — comparar o fluxo de terminal exige TF ligado do começo ao fim:
+~398M passos single-step (≈5h a 47s/1M).  Esse é o custo, não um bug.
