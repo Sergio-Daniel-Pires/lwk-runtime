@@ -6230,6 +6230,19 @@ static int allow_step_over_call_return(uintptr_t prev_rip, uintptr_t rsp,
 /* Callee returned: record the return-address instruction's pre-state (the
  * following single-step trap records the instruction after it), then resume
  * single-stepping the region. */
+/* Import redirect semantics (Kernemul parity): an import call changes only
+ * RAX.  The LWK runs the real ms_abi host function on the guest stack, so the
+ * compiler's volatile-register clobbers would otherwise leak into the guest's
+ * saved VM state (observed: RDX held the call's return address instead of the
+ * caller's size argument, and RCX/R8/R9 were zeroed in the packer's spill
+ * slots).  Stash the volatile argument registers at dispatch and put them back
+ * when the return address is reached. */
+static struct {
+    int active;
+    uintptr_t return_address;
+    greg_t rcx, rdx, r8, r9, r10, r11;
+} g_import_redirect;
+
 static void trace_allow_return_handler(int signal_number, siginfo_t* info,
                                        void* context_ptr) {
     (void)signal_number;
@@ -6239,6 +6252,19 @@ static void trace_allow_return_handler(int signal_number, siginfo_t* info,
     ucontext_t* context = (ucontext_t*)context_ptr;
     greg_t* raw = context->uc_mcontext.gregs;
     if ((uintptr_t)raw[REG_RIP] != g_trace_allow_return_addr) return;
+    /* Import redirect: restore the volatile registers the host stub clobbered,
+     * so the guest sees the same post-call state as the Kernemul redirect
+     * (only RAX changes). */
+    if (g_import_redirect.active &&
+        g_import_redirect.return_address == (uintptr_t)raw[REG_RIP]) {
+        raw[REG_RCX] = g_import_redirect.rcx;
+        raw[REG_RDX] = g_import_redirect.rdx;
+        raw[REG_R8] = g_import_redirect.r8;
+        raw[REG_R9] = g_import_redirect.r9;
+        raw[REG_R10] = g_import_redirect.r10;
+        raw[REG_R11] = g_import_redirect.r11;
+        g_import_redirect.active = 0;
+    }
     GPR_SNAPSHOT current;
     snapshot_regs(raw, &current);
     current.rip = g_trace_allow_return_addr;
@@ -10745,6 +10771,16 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                     target_kind, (unsigned long)(uintptr_t)info->si_addr, host_target);
             if (host_binding && g_stub_stack_trace)
                 stub_stack_capture((uint64_t)(uintptr_t)info->si_addr, rsp);
+            if (host_binding) {
+                g_import_redirect.active = 1;
+                g_import_redirect.return_address = (uintptr_t)stack_word;
+                g_import_redirect.rcx = regs[REG_RCX];
+                g_import_redirect.rdx = regs[REG_RDX];
+                g_import_redirect.r8 = regs[REG_R8];
+                g_import_redirect.r9 = regs[REG_R9];
+                g_import_redirect.r10 = regs[REG_R10];
+                g_import_redirect.r11 = regs[REG_R11];
+            }
             ctx->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)host_target;
             if (host_binding) {
                 /* Host bindings must run atomically with respect to the guest
