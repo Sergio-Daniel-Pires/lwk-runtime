@@ -847,3 +847,14 @@ checa o `sha256` do kernel (`71be168d…`) antes de cada lado e aplica:
 import (`0xFFFFF8001F000000`/`0xFFFFF8002F000000`) e o emissor
 `insn/256/9C,9D/0x32EE000/writes/write_log=256`.  Overrides por variável de
 ambiente.  Testado com smoke runs dos dois lados.
+
+## 27. Sonda pós-24M: ignore-pairs não comparam o terminal (2026-11-25)
+
+`out/post24m` (LWK, 3 pares de ignore, 999k passos, completa, `0xC000007A`) vs
+`out/post24m/ke2` (KE, mesmos pares, `KERNEMUL_TRACE_PAIR_MAX=0`, 1,47M chunks,
+`0xC0000022`): FLOW alinha 2.757 chunks e diverge no 2.757 (RVA `0x3058898`).
+Com TF off nos trechos ignorados o LWK perde o pin de RDTSC e a virtualização
+de `pushfq`, e o packer anti-trace muda de caminho — a sonda mostra que o
+terminal é alcançável, mas não o compara.  Comparar o fluxo final exige TF on
+em ~398M passos (~5h).  O default `KERNEMUL_TRACE_PAIR_MAX=8.4M` truncava o par
+frame-14; usar `0` quando o par precisar ir até o exit.
