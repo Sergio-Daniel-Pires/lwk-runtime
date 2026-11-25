@@ -1119,3 +1119,25 @@ depende do layout (o pool do KE tem `0x582FC0` de histórico de alocação que o
 LWK não reproduz; forçar só a base muda valores derivados).  Conclusão: a
 família de 86.474 continua classificada como `ENVIRONMENT_TARGET` e o resultado
 canônico segue **98,016%**.
+
+`INVÁLIDO (2026-11-25)` — este A/B foi refeito e o resultado abaixo **não se
+sustenta**.  Naquele dia o cache de kernels ganhou uma entrada nova
+(`182020eb…`, `current.json` atualizado às 14:05) e `LWK_NT_MODE=image` sem
+`LWK_NTOSKRNL_PATH` passou a usar **outro ntoskrnl** que o do KE
+(`71be168d…`).  Com o kernel pinado no arquivo do KE, o mesmo knob dá
+**exatamente as 30 divergências do baseline** no 1M.  Ver `docs/chunk_verifier_comparison.md`, "Kernel pin".
+
+`KERNEL PIN (2026-11-25)` — `current.json` do cache de ntoskrnl mudou no meio do
+dia (`182020eb…`), então `LWK_NT_MODE=image` sem `LWK_NTOSKRNL_PATH` rodou com
+kernel diferente do KE (`71be168d…`): 445 diffs no 1M e 25.367 no 24M, com a
+primeira divergência em `nt+0x1B4` (`0x1B9B4` vs `0x1B999`, Size do diretório
+de export).  Com o caminho pinado no ntoskrnl do KE, o 1M volta a 30 diffs e o
+knob de pool e o `pc_value_delta=0` dão os mesmos 30 (nenhum efeito).
+
+`KNOB COM KERNEL PINADO (2026-11-25)` — `out/poolpin24m`: `writes_sym`
+91.741/93.593 = 98,021% (baseline 98,016%); 1.852 chunks (baseline 1.857); no
+1M, 30 diffs (igual ao baseline).  As stores do ponteiro de pool no chunk
+86.474 passam a bater; o resíduo do chunk é o estado da VM em volta da chamada
+(`0x6100`/`'Stub'` no KE vs `0x142D4ACFA` — o retorno do call — no LWK).  Ou
+seja: alinhar a base do pool não basta; o próximo contrato é o do stub de
+import (argumentos/retorno no estado do packer).

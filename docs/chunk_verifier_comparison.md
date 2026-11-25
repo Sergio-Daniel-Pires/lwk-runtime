@@ -1499,3 +1499,66 @@ do KE com os knobs existentes: `LWK_POOL_GUEST_BASE=0xFFFFF80001460000` e
 `0xFFFFF800019E2FC0` e a segunda (esta) em `0xFFFFF800019E3000`.  Exige rerun de
 24M para validar e é calibração de ambiente por configuração (como pinar pilha
 e TSC), não regra de comparação.
+
+`INVÁLIDO (2026-11-25)` — este A/B foi refeito e o resultado abaixo **não se
+sustenta**.  Naquele dia o cache de kernels ganhou uma entrada nova
+(`182020eb…`, `current.json` atualizado às 14:05) e `LWK_NT_MODE=image` sem
+`LWK_NTOSKRNL_PATH` passou a usar **outro ntoskrnl** que o do KE
+(`71be168d…`).  Com o kernel pinado no arquivo do KE, o mesmo knob dá
+**exatamente as 30 divergências do baseline** no 1M.  Ver a seção
+"Kernel pin" abaixo.
+
+### Kernel pin: `LWK_NT_MODE=image` não é reprodutível sozinho (2026-11-25)
+
+`FATO` — `/root/.cache/lwk/windows/ntoskrnl/current.json` é um ponteiro móvel.
+Em 2026-11-25 14:05 ele passou a apontar para
+`182020eb…` (novo download); o KE e todos os artefatos de referência usam
+`71be168d…`.  Sem `LWK_NTOSKRNL_PATH`, o LWK roda com outro kernel:
+
+```text
+1M  com 182020eb…: 445 chunks divergentes
+1M  com 71be168d… (LWK_NTOSKRNL_PATH=fs_x86_64/.../ntoskrnl.exe do KE): 30
+24M com 182020eb…: 25.367 divergentes (72,896%)
+```
+
+A primeira divergência é `[ntoskrnl+0x1B4]` (Size do diretório de export):
+`0x1B9B4` no kernel novo vs `0x1B999` no de referência.  `REGRA` — toda
+comparação LWK×KE deve exportar
+`LWK_NTOSKRNL_PATH=/root/workplace/kernemul/run-lwkernel/fs_x86_64/Windows/System32/ntoskrnl.exe`
+(e conferir o `sha256` contra o `fs_x86_64` do KE).  Sem isso, o resultado mede
+a diferença entre kernels, não entre runtimes.
+
+`MEDIDO` (1M, kernel pinado): baseline 30 diffs; knob de pool 30 diffs (idêntico);
+`pc_value_delta=0` 30 diffs (idêntico) — o Δ=8 dos 24 chunks não vem do PcValue.
+
+### Knob de pool com kernel pinado: +5 chunks, e o que sobra em 86.474 (2026-11-25)
+
+`out/poolpin24m` (24M, `LWK_NTOSKRNL_PATH` pinado em `71be168d…`,
+`LWK_POOL_GUEST_BASE=0xFFFFF80001460000`, `LWK_POOL_HEADER_SIZE=0x582FC0`):
+
+```text
+flow 93.593/93.593 = 100%   writes 91.741/93.593 = 98,021%
+1852 chunks divergentes (baseline: 1857); sumiram 86480, 87323, 87349, 87374, 87385
+1M: 30 diffs, idêntico ao baseline
+```
+
+`FATO` — com o knob, as duas stores do ponteiro no chunk 86.474 passam a bater
+(`0x7FD8E0` e `0x7FD798` = `0xFFFFF800019E3000`, igual ao KE).  O que continua
+divergindo no mesmo chunk é o estado do packer em volta da chamada:
+
+```text
+ea=0x7FD7A8  LWK=0x29            KE=0x200
+ea=0x7FD7F0  LWK=0x142D4ACFA     KE=0x0000000000006100    ; retorno do call vs size
+ea=0x7FD778  LWK=0x0             KE=0x0000000062757453    ; "Stub" (tag)
+ea=0x7FD870  LWK=0xD             KE=0x78C0A42A6A945CCE
+```
+
+`LEITURA` — o KE guarda na VM o **size (0x6100)** e o **tag 'Stub'** da chamada;
+o LWK guarda no mesmo slot o **endereço de retorno** (`0x142D4ACFA`, logo após o
+`call [rsp+0x48]` em `0x2D4ACF6`).  O KE não escreve header de pool na memória
+(`win_pool::allocate` é bookkeeping host-side), então a diferença é o **estado
+de registradores/pilha em volta do stub de import**, não o alocador.
+
+`PRÓXIMO` — a família de 86.474 é o contrato de chamada do stub de import
+(argumentos e retorno preservados no estado da VM do packer), com o ponteiro de
+pool já alinhado.  O knob fica fora da receita canônica (ganho de 5 chunks).

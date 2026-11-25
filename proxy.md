@@ -795,3 +795,24 @@ mas derruba `writes_sym` de 98,016% para 72,896% (25.367 chunks; 23.515 novos a
 partir do 2747; `0x1B999` -> `0x1B9B4`).  O 1M reproduz (445 vs 30).  `flow`
 100% e mesmos passos: o deslocamento muda estado derivado do layout antes do
 alvo.  Knob rejeitado; default mantido em 98,016%.
+
+`INVÁLIDO (2026-11-25)` — este A/B foi refeito e o resultado abaixo **não se
+sustenta**.  Naquele dia o cache de kernels ganhou uma entrada nova
+(`182020eb…`, `current.json` atualizado às 14:05) e `LWK_NT_MODE=image` sem
+`LWK_NTOSKRNL_PATH` passou a usar **outro ntoskrnl** que o do KE
+(`71be168d…`).  Com o kernel pinado no arquivo do KE, o mesmo knob dá
+**exatamente as 30 divergências do baseline** no 1M.  Ver a seção
+"Kernel pin" abaixo.
+
+`REGRA NOVA` — pinar `LWK_NTOSKRNL_PATH` no ntoskrnl do KE em toda comparação:
+o `current.json` do cache mudou em 2026-11-25 14:05 (`182020eb…`), e sem o pin
+o LWK rodou com kernel diferente (`nt+0x1B4` = `0x1B9B4` vs `0x1B999`),
+produzindo 445 diffs no 1M e 25.367 no 24M.  Com o pin: baseline 30, knob de
+pool 30, delta=0 30.
+
+`KNOB + KERNEL PINADO (2026-11-25)`: `out/poolpin24m` = 98,021% (1.852 chunks;
+baseline 1.857), 1M com 30 diffs.  O ponteiro de pool em 86.474 passa a bater
+(`0xFFFFF800019E3000`); o que sobra no chunk é `0x6100`/`'Stub'` (size/tag da
+chamada) no KE vs `0x142D4ACFA` (retorno do `call [rsp+0x48]`) no LWK — estado
+de registradores/pilha em volta do stub de import.  Knob fica fora da receita
+(ganho de 5 chunks); próximo contrato é o do stub de import.

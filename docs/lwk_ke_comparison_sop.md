@@ -15,7 +15,10 @@ pede código novo; o único knob novo é `LWK_MUT_REG_AT` no harness (§7).
 1. **Mesma imagem de kernel nos dois lados.** O LWK imprime
    `[NT_KERNEL_PE] ... path=...`; o KE imprime
    `mapped ntoskrnl.exe at 0x...-0x... (size 0x...)`.  Compare **hash e
-   tamanho**.  Kernels diferentes mudam qualquer byte que o guest leia do
+   tamanho**.  Exporte sempre
+   `LWK_NTOSKRNL_PATH=<fs_x86_64 do KE>/Windows/System32/ntoskrnl.exe`:
+   `LWK_NT_MODE=image` sozinho segue `current.json`, que muda quando um kernel
+   novo é baixado (2026-11-25: `71be168d…` -> `182020eb…`, 445 diffs no 1M).  Kernels diferentes mudam qualquer byte que o guest leia do
    kernel e fabricam divergências que não são de modelo
    (`docs/lwk_ke_alignment.md` §8.7: alinhar o kernel moveu o primeiro desvio
    de 8,2M para 38M de instruções).
