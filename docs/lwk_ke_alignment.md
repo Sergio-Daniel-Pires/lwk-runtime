@@ -1093,3 +1093,29 @@ flag envolvida.
 `LWK_POOL_HEADER_SIZE=0x582FC0` deslocam a primeira alocação do LWK para
 `0xFFFFF800019E2FC0` e esta para `0xFFFFF800019E3000`.  Não validado; exige um
 rerun de 24M.
+
+`A/B DO KNOB DE POOL (2026-11-23)` — **REFUTADO**.  Run de 24M com
+`LWK_POOL_GUEST_BASE=0xFFFFF80001460000` e `LWK_POOL_HEADER_SIZE=0x582FC0`
+(`out/pool24m`; mesmos 23.981.668 passos, `flow` 100%):
+
+```text
+alocações: 0xFFFFF800019E2FC0 (0x40) -> 0xFFFFF800019E3000 (0x6100)   [alvo OK]
+writes_sym: 68.226/93.593 = 72,896%   (default: 98,016%)
+chunks: 25.367 divergentes; 23.515 novos a partir do 2747; só 5 dos antigos sumiram
+```
+
+O primeiro chunk novo é o 2747, e o primeiro valor divergente é um escalar
+pequeno que **batia** no default:
+
+```text
+ea=0x7FD940  default 0x1B999 (== KE)   knob 0x1B9B4
+ea=0x7FD700  default 0x1B999 (== KE)   knob 0x1B9B4
+```
+
+`FATO` (1M reproduz o mesmo, `out/pool1m`: 445 divergências contra 30 do
+default).  Ou seja, o deslocamento do pool **piora o estado do packer** antes de
+chegar à alocação alvo: o ponteiro certo não compensa o resto do estado que
+depende do layout (o pool do KE tem `0x582FC0` de histórico de alocação que o
+LWK não reproduz; forçar só a base muda valores derivados).  Conclusão: a
+família de 86.474 continua classificada como `ENVIRONMENT_TARGET` e o resultado
+canônico segue **98,016%**.
