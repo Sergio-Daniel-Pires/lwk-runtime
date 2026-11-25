@@ -84,8 +84,10 @@ LWK_NT_MODE=image
 
 The default investigation uses the real cached/downloaded `ntoskrnl.exe`,
 functional guest `#DB` return, and TF-hidden `PUSHFQ` virtualization.
-`LWK_NT_MODE=image` uses the cached image when available; set
-`LWK_NTOSKRNL_PATH` explicitly only when selecting a particular kernel PE.
+`LWK_NT_MODE=image` uses the cached image when available; a standalone
+investigation may rely on that, but any **comparison against Kernemul must pin
+the kernel** (see "Canonical comparison run" below): `current.json` follows new
+downloads and silently changes the image.
 `LWK_TRACE_MAX_STEPS` and `LWK_RKTRACE` are optional diagnostics, not default
 requirements.
 `LWK_GUEST_DB_RETURN` and `LWK_TRACE_HIDE_TF_PUSHFQ` are enabled by default.
@@ -95,6 +97,44 @@ run parameters and artifacts.
 Use `LWK_MOCK_NTOSKRNL=1 LWK_NT_MODE=synthetic` only for an explicit A/B
 comparison against the synthetic model. Do not treat a synthetic run as the
 default image run.
+
+## Canonical comparison run (pinned)
+
+Every LWK × Kernemul chunk comparison uses `lwk-tools/run_pinned.sh`. The pins
+are not optional knobs: with any of them unset the comparison measures a
+different machine.
+
+```text
+lwk-tools/run_pinned.sh pins                  # print the pin table
+lwk-tools/run_pinned.sh lwk out/<run> [steps] # LWK chunk emitter
+lwk-tools/run_pinned.sh ke  out/<run>         # Kernemul (full guest)
+lwk-tools/run_pinned.sh compare out/<a> out/<b>
+```
+
+The runner pins and checks:
+
+- **kernel** `LWK_NTOSKRNL_PATH` = the Kernemul `fs_x86_64` ntoskrnl, with its
+  `sha256` verified before either side runs (`71be168d…` for the reference
+  image). `LWK_NT_MODE=image` alone is not reproducible.
+- **TSC** `LWK_RDTSC_PIN` = `KERNEMUL_RDTSC_VALUE` = `0x186529B8A004E0`.
+- **clock** `LWK_DETERMINISM=1` + `tests/profiles/determinism-ke.json` /
+  `KERNEMUL_DETERMINISM=1`.
+- **bases** module `0x140000000`, stack `0x600000000000` (KE entry
+  `0x6000007EE0E0`), NT namespace `0xFFFFF80000000000`, KPCR and GS alias
+  `0xFFFFF800019D1000`, GS lock-queue offset `0x8E80`.
+- **pool** `LWK_POOL_GUEST_BASE=0xFFFFF80001460000`,
+  `LWK_POOL_HEADER_SIZE=0x582FC0`.
+- **imports** code `0xFFFFF8001F000000`, data `0xFFFFF8002F000000`.
+- **emitter** `insn`, every 256, ignore `9C,9D`, image size `0x32EE000`,
+  writes on, write log 256, and the class rules for the private memory region.
+
+The comparison metric is reported per domain: `flow` first, then the symbolic
+write digest (`writes_sym`). `cpu_sym` and other environment-bearing domains are
+not part of the alignment number.
+
+Reference (2026-11-25, pinned): 1M 6 divergent chunks (99.85%), 3M 6 (99.95%),
+24M 699/93,593 (99.253%), `flow` 100%, terminal `0xC000007A`.
+
 
 ## Focused Loop Run
 
