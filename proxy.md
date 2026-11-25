@@ -816,3 +816,19 @@ baseline 1.857), 1M com 30 diffs.  O ponteiro de pool em 86.474 passa a bater
 chamada) no KE vs `0x142D4ACFA` (retorno do `call [rsp+0x48]`) no LWK — estado
 de registradores/pilha em volta do stub de import.  Knob fica fora da receita
 (ganho de 5 chunks); próximo contrato é o do stub de import.
+
+## 25. 24M em 99,253%: redirect de import + fila do lock (2026-11-25)
+
+Baseline 1.857 chunks (98,016%) -> **699 (99,253%)**, com kernel pinado
+(`71be168d…`) e knob de pool.  Correções: (a) **import redirect só altera
+RAX** — o harness guarda/restaura `rcx/rdx/r8/r9/r10/r11` no retorno do stub
+(o KE faz o mesmo; dump seq 22175540 com `rcx=0x200, rdx=0x6100, r8='Stub'
+idênticos antes/depois); (b) **KPCR.LockArray aponta a fila `0xFCA5C0`**, não o
+lock `0xFCA5C8` — o guest faz `mov rcx,[lock_array+0x68]; add rcx,8`, então o
+default do campo estava `+8` alto.  1M: 6 diffs (99,85%); 3M: 6 (99,95%).
+
+Resíduo: 5 chunks de layout do `KernelExecutionContext` (`0xFFFF9000…` vs os
+objetos do KE em `0xFFFFF800019…`) + 1 de relógio (`0x20978F` vs `0x186529`) +
+693 chunks de cascata de ofuscação a partir de 86.474.  `flow` 100%,
+`crashed=0`, `0xC000007A`.  Artefatos: `out/final24m`, `out/final3m`,
+`out/lock1m`, `out/redir1m`, `out/redir24m`.
