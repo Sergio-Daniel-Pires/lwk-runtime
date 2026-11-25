@@ -970,15 +970,31 @@ assim (`add65a1`).  O valor virou `0x202` vs `0x282`: o IF bateu, sobrou `0x80`
 | + KE com IF=1 | 3904 | 2277 (58,3%) | — |
 | + pilha pinada em `0x600000000000` | **3904** | **2955 (75,7%)** | **11** |
 
-`REGRA` — receita de ambiente para comparar LWK×KE (todas obrigatórias):
+`REGRA` — receita de ambiente para comparar LWK×KE (todas obrigatórias).  O
+runner canônico `lwk-tools/run_pinned.sh` aplica e valida a tabela inteira
+(`pins`, `lwk <outdir> [steps]`, `ke <outdir>`, `compare <lwk> <ke>`); o
+`sha256` do kernel é checado antes de cada lado:
 
 ```text
-mesmo kernel (hash)            LWK_NT_MODE=image / KERNEMUL (mesmo ntoskrnl.exe)
-mesmo TSC                      LWK_RDTSC_PIN / KERNEMUL_RDTSC_VALUE
-relógio determinístico         LWK_DETERMINISM=1 / KERNEMUL_DETERMINISM=1
-mesma base de módulo           LWK module 0x140000000 / KERNEMUL_IMAGE_BASE=0x140000000
-mesma base de pilha            LWK_STACK_BASE / KERNEMUL_STACK_BASE = 0x600000000000
-classe privada única           tabela de regras acima dos dois lados
+kernel (hash)          LWK_NTOSKRNL_PATH=<KE fs>/Windows/System32/ntoskrnl.exe
+                       (sha256 71be168d…; LWK_NT_MODE=image sozinho segue
+                       current.json, que mudou em 2026-11-25)
+TSC                    LWK_RDTSC_PIN / KERNEMUL_RDTSC_VALUE = 0x186529B8A004E0
+relógio                LWK_DETERMINISM=1 + LWK_DETERMINISM_PROFILE
+                       (tests/profiles/determinism-ke.json) /
+                       KERNEMUL_DETERMINISM=1
+base do módulo         LWK_CHUNK_BASE / KERNEMUL_IMAGE_BASE = 0x140000000
+pilha                  LWK_STACK_BASE = 0x600000000000 /
+                       KERNEMUL_STACK_BASE = 0x6000007EE0E0
+namespace do kernel    LWK_NT_GUEST_BASE = 0xFFFFF80000000000
+KPCR                   LWK_KPCR_GUEST_BASE = LWK_GS_GUEST_BASE = 0xFFFFF800019D1000
+fila do lock           LWK_GS_LOCK_QUEUE_OFFSET = 0x8E80
+pool                   LWK_POOL_GUEST_BASE = 0xFFFFF80001460000
+                       LWK_POOL_HEADER_SIZE = 0x582FC0
+import namespace       LWK_IMPORT_GUEST_BASE = 0xFFFFF8001F000000
+                       LWK_IMPORT_DATA_GUEST_BASE = 0xFFFFF8002F000000
+emissor                insn, every 256, ignore 9C,9D, image size 0x32EE000,
+                       writes on, write_log 256, regras de classe abaixo
 ```
 
 `OBSERVAÇÃO` — os 938 chunks restantes (24%) diferem em valores escalares

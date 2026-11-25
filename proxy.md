@@ -832,3 +832,18 @@ objetos do KE em `0xFFFFF800019…`) + 1 de relógio (`0x20978F` vs `0x186529`) 
 693 chunks de cascata de ofuscação a partir de 86.474.  `flow` 100%,
 `crashed=0`, `0xC000007A`.  Artefatos: `out/final24m`, `out/final3m`,
 `out/lock1m`, `out/redir1m`, `out/redir24m`.
+
+## 26. Runner canônico com todos os pins (2026-11-25)
+
+`lwk-tools/run_pinned.sh` centraliza a tabela de pins validada:
+`pins`, `lwk <outdir> [steps]`, `ke <outdir>`, `compare <lwk> <ke>`.  Ele
+checa o `sha256` do kernel (`71be168d…`) antes de cada lado e aplica:
+`LWK_NTOSKRNL_PATH`, `LWK_RDTSC_PIN`/`KERNEMUL_RDTSC_VALUE`
+(`0x186529B8A004E0`), perfil de determinismo, `LWK_NT_GUEST_BASE`
+(`0xFFFFF80000000000`), `LWK_KPCR_GUEST_BASE`=`LWK_GS_GUEST_BASE`
+(`0xFFFFF800019D1000`), `LWK_GS_LOCK_QUEUE_OFFSET=0x8E80`,
+`LWK_STACK_BASE=0x600000000000`/`KERNEMUL_STACK_BASE=0x6000007EE0E0`,
+`LWK_POOL_GUEST_BASE=0xFFFFF80001460000` + header `0x582FC0`, namespaces de
+import (`0xFFFFF8001F000000`/`0xFFFFF8002F000000`) e o emissor
+`insn/256/9C,9D/0x32EE000/writes/write_log=256`.  Overrides por variável de
+ambiente.  Testado com smoke runs dos dois lados.

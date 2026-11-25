@@ -33,6 +33,11 @@ pede código novo; o único knob novo é `LWK_MUT_REG_AT` no harness (§7).
 
 ## 1. Captura
 
+> Use `lwk-tools/run_pinned.sh lwk <outdir> [steps]` e
+> `lwk-tools/run_pinned.sh ke <outdir>`: o runner aplica a tabela de pins
+> (kernel sha256, TSC, relógio, pilha, KPCR, fila do lock, pool, namespaces) e
+> falha antes de rodar se o kernel não for o esperado.
+
 LWK (sem ignore-pairs, senão o primeiro mismatch é buraco de instrumentação):
 
 ```text
