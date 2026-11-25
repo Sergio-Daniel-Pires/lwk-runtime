@@ -788,6 +788,10 @@ tamanho (`0x6100`), mesma ordem de alocação; só o endereço difere.
 idêntico e nenhuma condição/flag envolvida.  O pool do KE já consumiu
 `0x582FC0` antes (KPCR/objetos do runtime).
 
-`HIPÓTESE` — `LWK_POOL_GUEST_BASE=0xFFFFF80001460000` +
-`LWK_POOL_HEADER_SIZE=0x582FC0` alinhariam esta alocação; exige rerun de 24M
-para validar.
+`A/B DO KNOB (2026-11-23) — REFUTADO`: `out/pool24m`
+(`LWK_POOL_GUEST_BASE=0xFFFFF80001460000` + `LWK_POOL_HEADER_SIZE=0x582FC0`)
+alinha as duas primeiras alocações (`0xFFFFF800019E2FC0`, `0xFFFFF800019E3000`)
+mas derruba `writes_sym` de 98,016% para 72,896% (25.367 chunks; 23.515 novos a
+partir do 2747; `0x1B999` -> `0x1B9B4`).  O 1M reproduz (445 vs 30).  `flow`
+100% e mesmos passos: o deslocamento muda estado derivado do layout antes do
+alvo.  Knob rejeitado; default mantido em 98,016%.
