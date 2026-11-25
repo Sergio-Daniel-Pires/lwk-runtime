@@ -1141,3 +1141,36 @@ knob de pool e o `pc_value_delta=0` dão os mesmos 30 (nenhum efeito).
 (`0x6100`/`'Stub'` no KE vs `0x142D4ACFA` — o retorno do call — no LWK).  Ou
 seja: alinhar a base do pool não basta; o próximo contrato é o do stub de
 import (argumentos/retorno no estado do packer).
+
+### 8.17 99,25% no 24M: redirect de import, fila do lock e cluster final (2026-11-25)
+
+Três correções medidas, todas validadas com o kernel pinado (`71be168d…`):
+
+| correção | 1M | 3M | 24M |
+|---|---:|---:|---:|
+| baseline (23/11) | 30 diffs | 30 | 1.857 (98,016%) |
+| + import redirect só-RAX | 30 | 6 | 733 (99,217%) |
+| + KPCR.LockArray = fila (`0xFCA5C0`) | **6** | **6** | **699 (99,253%)** |
+| + knob de pool (`0xFFFFF80001460000`, header `0x582FC0`) | 6 | 6 | incluído acima |
+
+`1M`: 3.898/3.904 = 99,85%; `3M`: 11.704/11.710 = 99,95%; `24M`:
+92.894/93.593 = **99,253%**, `flow` 100%, `crashed=0`, `0xC000007A`.
+
+`FATO` — o redirect do KE altera só RAX.  No dump do KE (chunk 86.474,
+seq 22175540) `rcx=0x200, rdx=0x6100, r8='Stub', r9=0x78C0…` são idênticos antes
+e depois do `call [rsp+0x48]`; o LWK executava o stub `ms_abi` real e deixava os
+voláteis sujos (RDX = endereço de retorno).  O harness agora guarda
+`rcx/rdx/r8/r9/r10/r11` no dispatch e os restaura no retorno (HWBP já existente
+do `[GUEST_API_REARM]`).
+
+`FATO` — o guest faz `mov rcx,[lock_array+0x68]; add rcx,8`; o KPCR do KE
+guarda a **fila** (`0xFCA5C0`) e o lock (`nt!NonPagedPoolLock`,
+`0xFCA5C8`) é alcançado pelo `+8`.  O default era o próprio lock, então todo
+slot derivado saía `+8` (`0xFCA5D0` vs `0xFCA5C8`); corrigido para a fila.
+
+`RESÍDUO` — 6 chunks em 1M/3M: `2, 3, 5, 7, 73` (objetos do
+`KernelExecutionContext` em `0xFFFF9000…` vs os objetos do KE em
+`0xFFFFF800019…`) e `2549` (relógio: `0x20978F` vs `0x186529`).  No 24M, a
+partir de 86.474 aparecem 693 chunks que são a **ofuscação da VM do packer**
+mexendo nesse estado; é a mesma classe de ambiente (layout de objetos), não
+código: `flow` 100% e nenhuma divergência de branch.
