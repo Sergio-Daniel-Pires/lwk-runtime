@@ -870,3 +870,19 @@ instruções".  `LWK_TRACE_MAX_STEPS` conta eventos: `out/post24m` parou em
 (2.997.261), ainda dentro do packer (`0x2D9FBDD`).  Traçar o terminal com
 fidelidade = ~376M single-step (~4,5h); a fase nativa chega ao mesmo
 `0xC000007A` (`crashed=0`), mas sem fluxo comparável.
+
+## 29. Disco: 3 processos seguravam logs deletados de 52-62 GB (2026-11-26)
+
+`df` estava em 100%. O espaço não estava em `out/` (23G) nem em `/root`
+(94G): três `test_target_driver_entry_experimental` sobreviventes dos smokes do
+backend Unicorn continuavam escrevendo em `out/uc-smoke/run.log` **já
+deletado** (o loop de auditoria pós-run).  `lsof +L1` mostrava 62,6G + 54,9G +
+52,1G abertos por esses PIDs.  Matar os três liberou ~200G (`df`: 167G usados,
+205G livres).
+
+Remediação: o backend Unicorn agora faz `_exit` depois de imprimir o terminal
+(commit 5380bab), então o loop não pode mais rodar; e a regra de higiene no
+AGENTS manda checar `lsof +L1` antes de culpar a árvore.  `out/` foi podado de
+23G para 18G removendo os runs exploratórios (`post24m`, `full`, `ign1`,
+`ign3m`, `redir24m`, `poolpin24m`, `pool24m`, `tffix24m`, `tffix`); os números
+medidos continuam em `docs/lwk_ke_alignment.md` / `docs/chunk_verifier_comparison.md`.

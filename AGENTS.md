@@ -22,6 +22,11 @@
   searches, or a filtered Python 3.10 query that prints only matching records.
 - Treat claims as proven facts, observations, or hypotheses; do not promote
   `OBSOLETE` or `INFERENCE` claims in `docs/d449_investigation.md`.
+- Disk hygiene: a killed run can keep writing to a *deleted* log, so `df` never
+  frees the space. Check `lsof +L1 | sort -k7 -rn | head` and kill the holders
+  before blaming the tree. Cap diagnostic logs (`| head`, `timeout`, redirect
+  to `out/`), and prune exploratory `out/<run>` dirs after the numbers are
+  recorded in `docs/`.
 - Run heavy commands in tmux **and** wait for completion from a background
   shell:
   `tmux new-session -d -s NAME "CMD; tmux wait-for -S NAME"`, then
