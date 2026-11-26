@@ -54,3 +54,4 @@ experiments/
 
 # local optimized build dir
 build-opt/
+build-unicorn/

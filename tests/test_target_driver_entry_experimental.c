@@ -11413,6 +11413,351 @@ static void driver_context_entry(void) {
     stack_write_trace_disable();
 }
 
+
+#ifdef LWK_HAVE_UNICORN
+#include <unicorn/unicorn.h>
+
+/* Import stubs are ms_abi host functions; up to four register arguments. */
+typedef uint64_t (__attribute__((ms_abi)) *LWK_MS_FN4)(uint64_t, uint64_t,
+                                                       uint64_t, uint64_t);
+
+/* Opt-in Unicorn CPU backend (LWK_CPU_BACKEND=unicorn).
+ *
+ * The native path runs the guest in-process with TF single-step and signals.
+ * This backend runs the same image and the same address-space contents inside
+ * Unicorn instead: every harness region is mapped into the engine with
+ * uc_mem_map_ptr (identity to its host backing), each instruction is offered to
+ * the existing RKTRACE/chunk emitter, and import bindings are dispatched as
+ * host calls that change only RAX (the Kernemul redirect convention).
+ *
+ * Native stays the default; this path exists so the comparison can run without
+ * single-step and to A/B the two execution models. */
+typedef struct _LWK_UC_RUN {
+    uc_engine* uc;
+    uint64_t gate;
+    uint64_t steps;
+    uint64_t import_calls;
+    uint64_t unmapped_faults;
+    int halt_reason; /* 1 gate, 2 step limit, 3 unmapped */
+} LWK_UC_RUN;
+
+static LWK_UC_RUN g_uc_run;
+
+static const int g_uc_reg_ids[16] = {
+    UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
+    UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
+    UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
+    UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15,
+};
+
+typedef struct _UC_RANGE {
+    uint64_t base;
+    uint64_t end;
+} UC_RANGE;
+
+#define UC_MAX_MAPPED 512
+static UC_RANGE g_uc_mapped[UC_MAX_MAPPED];
+static size_t g_uc_mapped_count;
+
+static void uc_read_snapshot(uc_engine* uc, GPR_SNAPSHOT* out) {
+    memset(out, 0, sizeof(*out));
+    for (unsigned i = 0; i < 16; ++i) {
+        uint64_t value = 0;
+        if (uc_reg_read(uc, g_uc_reg_ids[i], &value) == UC_ERR_OK)
+            out->gpr[i] = value;
+    }
+    uint64_t rip = 0;
+    uint64_t flags = 0;
+    (void)uc_reg_read(uc, UC_X86_REG_RIP, &rip);
+    (void)uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags);
+    out->rip = rip;
+    out->rflags = flags;
+}
+
+static void uc_range_add(uint64_t base, uint64_t end) {
+    if (g_uc_mapped_count < UC_MAX_MAPPED) {
+        g_uc_mapped[g_uc_mapped_count].base = base;
+        g_uc_mapped[g_uc_mapped_count].end = end;
+        ++g_uc_mapped_count;
+    }
+}
+
+typedef struct _UC_REGION {
+    uint64_t base;
+    uint64_t end;
+    void* host;
+    size_t size;
+} UC_REGION;
+
+static int uc_region_cmp(const void* a, const void* b) {
+    const UC_REGION* x = (const UC_REGION*)a;
+    const UC_REGION* y = (const UC_REGION*)b;
+    if (x->size < y->size) return -1;
+    if (x->size > y->size) return 1;
+    return x->base < y->base ? -1 : (x->base > y->base);
+}
+
+/* Map every page-aligned harness region smallest-first, splitting around
+ * islands already mapped (the GS/KPCR page can sit inside the pool arena). */
+static int uc_map_regions(uc_engine* uc) {
+    size_t count = lwk_address_space_region_count();
+    if (!count) return -1;
+    UC_REGION* regions = calloc(count, sizeof(UC_REGION));
+    if (!regions) return -1;
+    size_t used = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const LwkGuestRegion* r = lwk_address_space_region_at(i);
+        if (!r || !r->host_base || !r->size) continue;
+        if (r->size < 0x1000) continue; /* import stubs are host calls */
+        if ((r->guest_base & 0xFFFu) || (r->size & 0xFFFu)) continue;
+        regions[used].base = r->guest_base;
+        regions[used].end = r->guest_base + r->size;
+        regions[used].host = r->host_base;
+        regions[used].size = r->size;
+        ++used;
+    }
+    qsort(regions, used, sizeof(UC_REGION), uc_region_cmp);
+    int result = 0;
+    for (size_t i = 0; i < used && result == 0; ++i) {
+        uint64_t cursor = regions[i].base;
+        while (cursor < regions[i].end) {
+            uint64_t gap_end = regions[i].end;
+            for (size_t j = 0; j < g_uc_mapped_count; ++j) {
+                if (g_uc_mapped[j].base > cursor &&
+                    g_uc_mapped[j].base < gap_end)
+                    gap_end = g_uc_mapped[j].base;
+            }
+            if (gap_end > cursor) {
+                void* host = (uint8_t*)regions[i].host +
+                             (cursor - regions[i].base);
+                uc_err err = uc_mem_map_ptr(uc, cursor, gap_end - cursor,
+                                            UC_PROT_ALL, host);
+                if (err != UC_ERR_OK) {
+                    fprintf(stderr,
+                            "[UNICORN_MAP_FAIL] base=0x%016" PRIX64
+                            " size=0x%016" PRIX64 " err=%s\n",
+                            cursor, gap_end - cursor, uc_strerror(err));
+                    result = -1;
+                    break;
+                }
+                uc_range_add(cursor, gap_end);
+                cursor = gap_end;
+            }
+            for (size_t j = 0; j < g_uc_mapped_count; ++j)
+                if (g_uc_mapped[j].base <= cursor &&
+                    g_uc_mapped[j].end > cursor)
+                    cursor = g_uc_mapped[j].end;
+        }
+    }
+    free(regions);
+    return result;
+}
+
+static int uc_dispatch_import(uc_engine* uc, uint64_t address) {
+    void* host = lwk_import_host_target((uintptr_t)address);
+    if (!host) return 0;
+    uint64_t rcx = 0, rdx = 0, r8 = 0, r9 = 0;
+    (void)uc_reg_read(uc, UC_X86_REG_RCX, &rcx);
+    (void)uc_reg_read(uc, UC_X86_REG_RDX, &rdx);
+    (void)uc_reg_read(uc, UC_X86_REG_R8, &r8);
+    (void)uc_reg_read(uc, UC_X86_REG_R9, &r9);
+    uint64_t ret = ((LWK_MS_FN4)host)(rcx, rdx, r8, r9);
+    (void)uc_reg_write(uc, UC_X86_REG_RAX, &ret);
+    /* Kernemul redirect semantics: only RAX changes.  The other guest
+     * registers live in the engine and were never touched by the host call. */
+    uint64_t rsp = 0;
+    (void)uc_reg_read(uc, UC_X86_REG_RSP, &rsp);
+    uint64_t return_address = 0;
+    if (uc_mem_read(uc, rsp, &return_address, sizeof(return_address)) != UC_ERR_OK)
+        return 0;
+    (void)uc_reg_write(uc, UC_X86_REG_RIP, &return_address);
+    rsp += sizeof(return_address);
+    (void)uc_reg_write(uc, UC_X86_REG_RSP, &rsp);
+    ++g_uc_run.import_calls;
+    return 1;
+}
+
+static void uc_code_hook(uc_engine* uc, uint64_t address, uint32_t size,
+                         void* user) {
+    (void)size;
+    (void)user;
+    if (address == g_uc_run.gate) {
+        uint64_t status = 0;
+        (void)uc_reg_read(uc, UC_X86_REG_RAX, &status);
+        g_driver_status = (uint32_t)status;
+        g_uc_run.halt_reason = 1;
+        (void)uc_emu_stop(uc);
+        return;
+    }
+    if (uc_dispatch_import(uc, address)) return;
+    if (g_trace_max_steps && g_p33_step >= g_trace_max_steps) {
+        g_uc_run.halt_reason = 2;
+        (void)uc_emu_stop(uc);
+        return;
+    }
+    GPR_SNAPSHOT current;
+    uc_read_snapshot(uc, &current);
+    g_prev_rip = (uintptr_t)current.rip;
+    g_prev_regs = current;
+    rktrace_emit_pre(&current);
+    ++g_p33_step;
+    ++g_uc_run.steps;
+}
+
+/* Lazy regions: the pool arena is registered at its first allocation, so it
+ * does not exist when the engine maps the address space.  Materialize the page
+ * from the harness translators and let Unicorn retry the access. */
+static int uc_materialize_page(uc_engine* uc, uint64_t address) {
+    uint64_t page = address & ~UINT64_C(0xFFF);
+    void* host = lwk_address_space_translate_read(page, 1);
+    if (!host) host = lwk_address_space_translate_write(page, 1);
+    if (!host) {
+        void* pooled = pool_kernel_translate((void*)(uintptr_t)page);
+        if (pooled && pooled != (void*)(uintptr_t)page) host = pooled;
+    }
+    if (!host) return -1;
+    uc_err err = uc_mem_map_ptr(uc, page, 0x1000, UC_PROT_ALL, host);
+    return err == UC_ERR_OK ? 0 : -1;
+}
+
+static void uc_unmapped_hook(uc_engine* uc, uc_mem_type type, uint64_t address,
+                             int size, int64_t value, void* user) {
+    (void)type;
+    (void)value;
+    (void)user;
+    ++g_uc_run.unmapped_faults;
+    if (uc_materialize_page(uc, address) == 0) return;
+    if (g_uc_run.unmapped_faults <= 8)
+        fprintf(stderr, "[UNICORN_UNMAPPED] addr=0x%016" PRIX64
+                        " size=%d type=%d\n", address, size, (int)type);
+    g_uc_run.halt_reason = 3;
+    (void)uc_emu_stop(uc);
+}
+
+static void uc_rdtsc_hook(uc_engine* uc, void* user) {
+    (void)user;
+    if (!g_rdtsc_pin_enabled) return;
+    uint64_t eax = (uint32_t)g_rdtsc_pin_value;
+    uint64_t edx = (uint32_t)(g_rdtsc_pin_value >> 32);
+    (void)uc_reg_write(uc, UC_X86_REG_RAX, &eax);
+    (void)uc_reg_write(uc, UC_X86_REG_RDX, &edx);
+}
+
+static int call_driver_entry_unicorn(PDRIVER_INITIALIZE entry,
+                                     PDRIVER_OBJECT driver,
+                                     PUNICODE_STRING registry_path) {
+    memset(&g_uc_run, 0, sizeof(g_uc_run));
+    g_uc_mapped_count = 0;
+    /* The native path patches the image with INT3 breakpoints (trace start,
+     * candidates, sink).  Unicorn executes them as real instructions, so put
+     * every original byte back before the engine reads the image. */
+    restore_breakpoint(&g_start_bp);
+    restore_breakpoint(&g_candidate_bp);
+    restore_breakpoint(&g_sgm1_bp);
+    restore_breakpoint(&g_sink_bp);
+    restore_breakpoint(&g_single_step_after_bp);
+    for (unsigned i = 0; i < 4; ++i) restore_breakpoint(&g_host_swap_bp[i]);
+    if (lwk_guest_return_gate_create(&g_native_gate, UINT64_C(0x670000000000)) != 0) {
+        fprintf(stderr, "[UNICORN] return gate setup failed\n");
+        return -1;
+    }
+    g_uc_run.gate = g_native_gate.guest_base;
+    uint64_t initial_rsp = 0;
+    if (lwk_guest_stack_prepare_initial(&g_guest_stack, g_native_gate.guest_base,
+                                        &initial_rsp) != 0) {
+        fprintf(stderr, "[UNICORN] stack prepare failed\n");
+        lwk_guest_return_gate_destroy(&g_native_gate);
+        return -1;
+    }
+    uc_engine* uc = NULL;
+    uc_err err = uc_open(UC_ARCH_X86, UC_MODE_64, &uc);
+    if (err != UC_ERR_OK) {
+        fprintf(stderr, "[UNICORN_OPEN] %s\n", uc_strerror(err));
+        return -1;
+    }
+    g_uc_run.uc = uc;
+    if (uc_map_regions(uc) != 0) {
+        fprintf(stderr, "[UNICORN] address-space mapping failed\n");
+        uc_close(uc);
+        return -1;
+    }
+    /* Import code/data namespaces are host calls; give the fetcher zero pages
+     * so the code hook can dispatch before any real byte executes. */
+    static uint8_t import_zero[0x10000];
+    uint64_t import_base = UINT64_C(0xFFFFF8001F000000);
+    uint64_t data_base = UINT64_C(0xFFFFF8002F000000);
+    (void)uc_mem_map_ptr(uc, import_base, sizeof(import_zero), UC_PROT_ALL,
+                         import_zero);
+    (void)uc_mem_map_ptr(uc, data_base, sizeof(import_zero), UC_PROT_ALL,
+                         import_zero);
+
+    uint64_t value = (uint64_t)(uintptr_t)driver;
+    (void)uc_reg_write(uc, UC_X86_REG_RCX, &value);
+    value = (uint64_t)(uintptr_t)registry_path;
+    (void)uc_reg_write(uc, UC_X86_REG_RDX, &value);
+    value = 0;
+    (void)uc_reg_write(uc, UC_X86_REG_R8, &value);
+    (void)uc_reg_write(uc, UC_X86_REG_R9, &value);
+    (void)uc_reg_write(uc, UC_X86_REG_RAX, &value);
+    value = initial_rsp;
+    (void)uc_reg_write(uc, UC_X86_REG_RSP, &value);
+    value = UINT64_C(0x202);
+    (void)uc_reg_write(uc, UC_X86_REG_EFLAGS, &value);
+    if (g_gs_kpcr_guest) {
+        value = g_gs_kpcr_guest;
+        (void)uc_reg_write(uc, UC_X86_REG_GS_BASE, &value);
+    }
+    value = (uint64_t)(uintptr_t)entry;
+    (void)uc_reg_write(uc, UC_X86_REG_RIP, &value);
+
+    uc_hook code_hook = 0, unmapped_hook = 0, rdtsc_hook = 0;
+    (void)uc_hook_add(uc, &code_hook, UC_HOOK_CODE, (void*)uc_code_hook, NULL,
+                      1, 0);
+    (void)uc_hook_add(uc, &unmapped_hook,
+                      UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED,
+                      (void*)uc_unmapped_hook, NULL, 1, 0);
+    (void)uc_hook_add(uc, &rdtsc_hook, UC_HOOK_INSN, (void*)uc_rdtsc_hook, NULL,
+                      1, 0, UC_X86_INS_RDTSC);
+
+    g_trace_active = 1;
+    g_prev_rip = (uintptr_t)entry;
+    {
+        const LwkGuestRegion* er = lwk_address_space_lookup_guest((uint64_t)(uintptr_t)entry);
+        uint8_t probe[4] = {0};
+        (void)uc_mem_read(uc, (uint64_t)(uintptr_t)entry, probe, sizeof(probe));
+        fprintf(stderr, "[UNICORN_ENTRY] rip=0x%016" PRIXPTR
+                        " rsp=0x%016" PRIX64
+                        " region=%s guest=0x%016" PRIX64 " size=0x%zX"
+                        " host=%p bytes=%02X%02X%02X%02X"
+                        " mapped_regions=%zu\n",
+                (uintptr_t)entry, initial_rsp,
+                er ? "mapped" : "UNKNOWN",
+                er ? er->guest_base : 0, er ? er->size : 0,
+                er ? er->host_base : NULL,
+                probe[0], probe[1], probe[2], probe[3], g_uc_mapped_count);
+    }
+    unsigned long long begin = (unsigned long long)(uintptr_t)entry;
+    err = uc_emu_start(uc, (uint64_t)(uintptr_t)entry,
+                       g_native_gate.guest_base, 0, 0);
+    g_trace_active = 0;
+    fprintf(stderr,
+            "[UNICORN_EXIT] err=%s halt=%d steps=%llu imports=%llu"
+            " unmapped=%llu status=0x%08X\n",
+            uc_strerror(err), g_uc_run.halt_reason,
+            (unsigned long long)g_uc_run.steps,
+            (unsigned long long)g_uc_run.import_calls,
+            (unsigned long long)g_uc_run.unmapped_faults, g_driver_status);
+    (void)begin;
+    uc_close(uc);
+    g_uc_run.uc = NULL;
+    lwk_guest_return_gate_destroy(&g_native_gate);
+    lwk_guest_stack_destroy(&g_guest_stack);
+    g_driver_stack = NULL;
+    return 0;
+}
+#endif /* LWK_HAVE_UNICORN */
+
+
 static int call_driver_entry_on_clean_stack(PDRIVER_INITIALIZE entry,
                                             PDRIVER_OBJECT driver,
                                             PUNICODE_STRING registry_path) {
@@ -11459,6 +11804,22 @@ static int call_driver_entry_on_clean_stack(PDRIVER_INITIALIZE entry,
     g_driver_entry = entry;
     g_driver_object = driver;
     g_registry_path = registry_path;
+
+    /* Opt-in Unicorn CPU backend; native remains the default. */
+    {
+        const char* cpu_backend = getenv("LWK_CPU_BACKEND");
+        if (cpu_backend && strcmp(cpu_backend, "unicorn") == 0) {
+#ifdef LWK_HAVE_UNICORN
+            return call_driver_entry_unicorn(entry, driver, registry_path);
+#else
+            fprintf(stderr, "[UNICORN] backend not built"
+                            " (configure with -DLWK_WITH_UNICORN=ON)\n");
+            lwk_guest_stack_destroy(&g_guest_stack);
+            g_driver_stack = NULL;
+            return -1;
+#endif
+        }
+    }
 
     const char* legacy_env = getenv("LWK_LEGACY_ENTRY");
     if (!legacy_env || atoi(legacy_env) == 0) {

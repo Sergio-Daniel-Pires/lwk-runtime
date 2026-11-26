@@ -389,6 +389,42 @@ if(EXISTS "${TARGET_DRIVER_PATH}")
         TARGET_DRIVER_PATH="${TARGET_DRIVER_PATH}"
     )
 
+    # Opt-in Unicorn CPU backend (LWK_CPU_BACKEND=unicorn).  Native stays the
+    # default; this only adds a switchable execution engine for comparisons.
+    option(LWK_WITH_UNICORN "Build the optional Unicorn CPU backend" OFF)
+    if(LWK_WITH_UNICORN)
+        set(LWK_UNICORN_INCLUDE_DIR
+            "/root/workplace/kernemul/build-x64/_deps/unicorn-src/include"
+            CACHE PATH "Unicorn public headers")
+        set(LWK_UNICORN_LIBRARY
+            "/root/workplace/kernemul/build-x64/_deps/unicorn-build/libunicorn.a"
+            CACHE FILEPATH "Unicorn static library (patched build)")
+        if(NOT EXISTS "${LWK_UNICORN_INCLUDE_DIR}/unicorn/unicorn.h")
+            message(FATAL_ERROR "Unicorn headers not found at ${LWK_UNICORN_INCLUDE_DIR}")
+        endif()
+        if(NOT EXISTS "${LWK_UNICORN_LIBRARY}")
+            message(FATAL_ERROR "Unicorn library not found at ${LWK_UNICORN_LIBRARY}")
+        endif()
+        target_compile_definitions(test_target_driver_entry_experimental PRIVATE
+            LWK_HAVE_UNICORN=1
+        )
+        target_include_directories(test_target_driver_entry_experimental PRIVATE
+            "${LWK_UNICORN_INCLUDE_DIR}"
+        )
+        get_filename_component(LWK_UNICORN_LIB_DIR "${LWK_UNICORN_LIBRARY}" DIRECTORY)
+        # libunicorn.a references per-arch register helpers from every
+        # *-softmmu archive; group them so the static link resolves.
+        file(GLOB LWK_UNICORN_ARCH_LIBS "${LWK_UNICORN_LIB_DIR}/lib*-softmmu.a")
+        target_link_libraries(test_target_driver_entry_experimental
+            -Wl,--start-group
+            "${LWK_UNICORN_LIBRARY}"
+            ${LWK_UNICORN_ARCH_LIBS}
+            "${LWK_UNICORN_LIB_DIR}/libunicorn-common.a"
+            -Wl,--end-group
+            pthread m dl
+        )
+    endif()
+
     if(NOT WIN32)
         target_link_options(test_target_driver_entry_experimental PRIVATE -rdynamic)
     endif()
