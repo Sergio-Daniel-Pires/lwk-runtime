@@ -858,3 +858,15 @@ de `pushfq`, e o packer anti-trace muda de caminho — a sonda mostra que o
 terminal é alcançável, mas não o compara.  Comparar o fluxo final exige TF on
 em ~398M passos (~5h).  O default `KERNEMUL_TRACE_PAIR_MAX=8.4M` truncava o par
 frame-14; usar `0` quando o par precisar ir até o exit.
+
+## 28. Custo do terminal: 376M passos, não é loop (2026-11-26)
+
+`out/full/ke` (KE completo, sem pares) = 1.554.912 chunks / ~398M instruções,
+`status=0xC0000022`.  Os 3 pares de ignore cobrem só ~22M (loops anti-trace); os
+~376M restantes são trabalho funcional do packer, sem par `start:exit` que os
+pule — o packer revisita os RVAs, então um par não expressa "pular N
+instruções".  `LWK_TRACE_MAX_STEPS` conta eventos: `out/post24m` parou em
+`events=1000000` (998.974 guardados) e `out/ign3m` em `events=3000000`
+(2.997.261), ainda dentro do packer (`0x2D9FBDD`).  Traçar o terminal com
+fidelidade = ~376M single-step (~4,5h); a fase nativa chega ao mesmo
+`0xC000007A` (`crashed=0`), mas sem fluxo comparável.

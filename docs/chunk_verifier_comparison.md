@@ -1570,8 +1570,9 @@ documentados (`0x142D4AFA9:0x142CCBBDA`, `0x142D40488:0x142D1A7DE`,
 `0x142DBE18D:0x142CC3D75`) e `KERNEMUL_TRACE_PAIR_MAX=0`:
 
 ```text
-LWK (out/post24m): 3.903 chunks, 998.974 passos, completa o driver,
-                   driver_status=0xC000007A, sem TRACE_MAX_STOP
+LWK (out/post24m): 3.903 chunks, 998.974 passos, para no orçamento de
+                   eventos ([TRACE_EVENT_LIMIT] events=1000000); o status
+                   0xC000007A vem da continuação nativa, não do trace
 KE  (out/post24m/ke2): 1.471.217 chunks (~376M instruções),
                    status=0xC0000022
 compare: FLOW alinhado em 2.757 chunks, diverge no 2.757 (RVA 0x3058898)
@@ -1589,3 +1590,22 @@ LWK chega ao retorno, mas não serve para comparar o terminal.
 
 `CONSEQUÊNCIA` — comparar o fluxo de terminal exige TF ligado do começo ao fim:
 ~398M passos single-step (≈5h a 47s/1M).  Esse é o custo, não um bug.
+
+### O custo real do terminal (2026-11-26)
+
+`out/full/ke`: KE completo sem pares = **1.554.912 chunks / ~398M instruções**,
+`status=0xC0000022`.  Os três pares de ignore documentados cobrem ~22M
+instruções (os loops anti-trace); o resto (~376M) é o trabalho funcional do
+packer e **não é loop**, então nenhum par `start:exit` o pula.
+
+`FATO` — `LWK_TRACE_MAX_STEPS` conta *eventos* (todos os traps), não só os
+passos guardados: `out/post24m` parou em `[TRACE_EVENT_LIMIT] events=1000000`
+com 998.974 passos guardados; `out/ign3m` parou em `events=3000000` com
+2.997.261.  O trace ainda estava dentro do packer (último RVA `0x2D9FBDD`).
+
+`CONSEQUÊNCIA` — um par RIP não expressa "pular as primeiras N instruções":
+o packer revisita os mesmos RVAs durante toda a execução, então não existe
+`(start,exit)` que cubra um prefixo.  Para traçar o terminal com fidelidade
+são ~376M passos single-step (~4,5h a 47s/1M).  A alternativa é a fase nativa
+(que chega ao mesmo `0xC000007A`, `crashed=0`) e comparar o desfecho, não o
+fluxo.
