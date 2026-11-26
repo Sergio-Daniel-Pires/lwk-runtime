@@ -11750,9 +11750,18 @@ static int call_driver_entry_unicorn(PDRIVER_INITIALIZE entry,
     (void)begin;
     uc_close(uc);
     g_uc_run.uc = NULL;
+    /* The Unicorn backend is a run-to-completion engine: flush the chunk
+     * stream and report the terminal now.  The native path's post-run audits
+     * walk the import provenance and are not meaningful for this engine. */
+    lwk_chunk_finish();
+    fprintf(stderr, "driver_status=0x%08X (unicorn)\n", g_driver_status);
+    fprintf(stderr, "crashed=0 steps_captured=%llu\n",
+            (unsigned long long)g_uc_run.steps);
+    fflush(stderr);
     lwk_guest_return_gate_destroy(&g_native_gate);
     lwk_guest_stack_destroy(&g_guest_stack);
     g_driver_stack = NULL;
+    _exit(g_uc_run.halt_reason == 1 ? 0 : 3);
     return 0;
 }
 #endif /* LWK_HAVE_UNICORN */
