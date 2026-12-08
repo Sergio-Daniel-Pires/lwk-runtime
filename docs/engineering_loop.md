@@ -137,7 +137,7 @@ Rodada `out/engineering/runs/poc1` (2026-12-08): **5/5 tarefas VERIFIED**,
 | `t001` | VERIFIED | 10,9 s | 155 MiB | 73 testes das regiões Griffin A/B1/B2/C/D passam (`Ran 73 tests in 8.436s`) |
 | `t002` | VERIFIED | 22,8 s | 89 MiB | Triton em 20k instruções: ~939 ev/s, 20.001 eventos, 16 MiB JSON, 1000 mismatches retidos |
 | `t003` | VERIFIED | 28,9 s | 74 MiB | 633.700 registros, 5 back-edges >=50, G4 `0x2F1374E->0x2F0F578` com 63 iterações |
-| `t004` | VERIFIED | 0,1 s | 9 MiB | `z3=missing`, `miasm=missing`, `.venv-griffin=missing` |
+| `t004` | VERIFIED | 0,1 s | 9 MiB | sonda olhava `lwk-tools/.venv-griffin` (inexistente); **corrigida em `venv5m`** |
 | `t005` | VERIFIED | 32,6–41,4 s | 74 MiB | Scanner devolve inventário + 3 gargalos (3.519 bytes), custo 0 |
 
 O que a PoC provou de concreto:
@@ -153,10 +153,42 @@ O que a PoC provou de concreto:
    relatório; o supervisor leu `cost=0`, `session=ses_...` e o texto final.
 4. **O gargalo seguinte está medido, não suposto.** Triton emite ~939
    eventos/s e retém 1000 mismatches de registrador/memória contra o trace64
-   numa janela de 20k; a linha Griffin de SMT/DependencyGraph está bloqueada
-   por ambiente (Z3/Miasm ausentes), não por código.
+   numa janela de 20k.
 5. **O laboratório é retomável.** `state.json` é gravado a cada tarefa; logs,
    artefatos e relatórios ficam por run em `out/engineering/runs/<run-id>/`.
+
+### Correção: o venv Griffin já existia
+
+A rodada `poc1` concluiu "Z3/Miasm ausentes" porque a sonda procurava
+`lwk-tools/.venv-griffin`.  O venv **existe na raiz do repositório**
+(`.venv-griffin`, 121 MB, criado em 2026-11-06) e funciona:
+`z3-solver 4.16.0.0`, `miasm 0.1.5`, `pytest 8.4.1`.  O Python base continua
+sem Z3/Miasm; a linha Griffin deve rodar com
+`PYTHONPATH=lwk-tools .venv-griffin/bin/python`.
+
+Limite atual do venv: ele não tem `capstone` nem `pefile` (o Python base tem),
+então ferramentas que importam os dois precisam do intérprete base ou de uma
+instalação explícita no venv.
+
+### Rodada `venv5m` (2 rounds, limite 300 s)
+
+Round 1 reusou `t001`/`t002` do ledger e executou as tarefas novas; round 2
+reusou as 6 tarefas.  Elapsed ~69 s, wall sum ~98 s (t006 rodou em paralelo com
+t007/t008), custo US$ 0,00.
+
+| task | status | wall | RSS | resultado medido |
+|---|---|---:|---:|---|
+| `t001` | REUSED | 0,0 s | — | baseline de 73 testes já verificado em `poc1` |
+| `t002` | REUSED | 0,0 s | — | Triton 20k já verificado em `poc1` |
+| `t004` | VERIFIED | 0,2 s | 19 MiB | `base_z3=missing`; `venv_griffin=present`, z3 4.16.0, miasm 0.1.5 |
+| `t006` | VERIFIED | 31,0 s | 74 MiB | 13 testes do modelo de memória Griffin (Z3) passam |
+| `t007` | VERIFIED | 5,3 s | 66 MiB | 2 fixtures Miasm DependencyGraph vs ByteMemory passam |
+| `t008` | VERIFIED | 61,3 s | 70 MiB | audit SMT do Golden Path: 80.578 bytes, 25+25 certificados de alias |
+
+O `t008` leva ~42 s sozinho e 61,3 s quando concorre com `t006`; a diferença é
+contenção de CPU, não regressão.  O estado por round fica em
+`out/engineering/runs/<run-id>/round-N.state.json` e o relatório mostra a
+tabela de rounds.
 
 Gargalos acumulados para a próxima rodada:
 
@@ -165,7 +197,8 @@ Gargalos acumulados para a próxima rodada:
 - semântica de cobertura dos ignore-pairs (desligam TF, não pulam instruções);
 - alinhamento estreito (`flow` primeiro, depois `writes_sym`; `cpu_sym` e
   ambiente fora do número);
-- ambiente Griffin incompleto (`.venv-griffin`, Z3, Miasm).
+- venv Griffin incompleto para ferramentas que importam `capstone`/`pefile`
+  (Z3/Miasm estão OK).
 
 O teste do supervisor (`lwk-tools/tests/test_engineering_run.py`, 12 casos)
 cobre backlog/topo, ciclo, fingerprint, `REUSED`, `REJECTED`, `BLOCKED`,
@@ -175,8 +208,8 @@ parsing do JSON do agente e relatório.
 
 - **P0/P1/P2 (feitos na PoC):** inventário real, agentes nativos, backlog,
   ledger, verificação, orçamento, retomada por `state.json`.
-- **P3:** recriar `.venv-griffin` (`lwk-tools/requirements-griffin.txt`) e
-  desbloquear Z3/Miasm; benchmark Triton × Miasm × reducer no mesmo bloco.
+- **P3:** benchmark Triton × Miasm × reducer no mesmo bloco; o `.venv-griffin`
+  já existe e Z3/Miasm rodam (ver correção acima).
 - **P4:** rodada longa com 2–3 agentes, orçamento global e retomada; worktrees
   automáticos para `tool-engineer`.
 - **P5:** melhorias genéricas com teste que falha + verificação independente.

@@ -901,16 +901,25 @@ Rodada `poc1`: **5/5 VERIFIED**, 68 s de parede, **US$ 0,00** com
 `opencode/deepseek-v4.1-flash-free`.  Medições: regiões Griffin já
 desobfuscadas 73 testes/10,9 s; Triton 20k instruções 22,8 s (~939 ev/s,
 89 MiB, 1000 mismatches retidos); `loop_inventory` 633.700 registros/28,9 s
-(G4 63 iterações); sonda de ambiente `z3=missing, miasm=missing,
-.venv-griffin=missing`; Scanner 32,6–41,4 s/74 MiB devolvendo inventário + 3
+(G4 63 iterações); Scanner 32,6–41,4 s/74 MiB devolvendo inventário + 3
 gargalos.  A rodada `poc1-reuse` reusou **4/4** tarefas determinísticas em 1 s.
+
+**Correção (rodada `venv5m`, 2026-12-08):** a sonda de `poc1` procurou
+`lwk-tools/.venv-griffin` e concluiu "venv ausente".  O venv existe na **raiz**
+(`.venv-griffin`, 121 MB) e funciona: z3 4.16.0.0, miasm 0.1.5, pytest 8.4.1;
+o Python base é que não tem Z3/Miasm.  `venv5m` (2 rounds, limite 300 s)
+executou `t004` 0,2 s/19 MiB (sonda corrigida), `t006` 31,0 s/74 MiB (13
+testes do modelo de memória), `t007` 5,3 s/66 MiB (2 fixtures Miasm) e `t008`
+61,3 s/70 MiB (audit SMT do Golden Path, 80.578 bytes, 25+25 certificados);
+round 2 reusou as 6 tarefas.  Elapsed ~69 s, wall sum ~98 s (t006 em paralelo),
+US$ 0,00.
 
 Consequência: o próximo gargalo é medido, não suposto — (a) custo de
 proveniência em traces grandes; (b) ignore-pairs desligam TF, não pulam
-instruções; (c) alinhamento restrito a `flow`/`writes_sym`; (d) Griffin
-SMT/DependencyGraph bloqueado por Z3/Miasm ausentes.  Próximo passo: recriar
-`.venv-griffin` a partir de `lwk-tools/requirements-griffin.txt` e rodar um
-ciclo longo com 2–3 agentes e worktree para `tool-engineer`.
+instruções; (c) alinhamento restrito a `flow`/`writes_sym`; (d) benchmark
+Triton × Miasm × reducer ainda não rodado (o venv já está disponível).  Próximo
+passo: rodar esse benchmark e um ciclo longo com 2–3 agentes e worktree para
+`tool-engineer`.
 
 O projeto LWK e o Kernemul também foram vetorizados no Qdrant (`memoria`,
 2026-12-08): arquitetura, contratos, runs/pins, resultados 1M/3M/24M, tools e
