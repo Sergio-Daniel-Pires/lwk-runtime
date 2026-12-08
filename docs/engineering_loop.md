@@ -219,6 +219,29 @@ o bloco com Capstone, confere o SHA-256 da imagem e os counts/nós/assigns do
 JSON, sem importar o produtor.  Tarefas `t009`/`t010`; round 1 executou (5,4 s +
 0,5 s), round 2 reusou.
 
+### A/B1/B2 com CPU pinada e DependencyGraph (`benchB`)
+
+`t011`–`t015` fixam CPU 0 e medem também a query do `DependencyGraph` em R8
+(último bloco/linha do IR).  Best-of-5 (CPU pinada):
+
+| região | bytes | insns | Capstone | Triton | reducer | Miasm lift | depgraph |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A `0x142ADE47C..0x142ADE689` | 525 | 93 | 1,4 ms | 5,3 ms | 87,9 ms (244 nós/30 memdefs) | 115,5 ms (29 blocks/108 assigns) | 2,2 ms (1 resultado/6 nós) |
+| B1 `0x1401BD75C..0x1401BD7F8` | 156 | 35 | 0,7 ms | 4,4 ms | 47,9 ms (136/13) | 46,9 ms (8/39) | 1,0 ms (1/2) |
+| B2 `0x14012985D..0x140129971` | 276 | 63→65 | 1,1 ms | 5,4 ms | 102,6 ms (226/20) | 116,3 ms (18/73) | 0,3 ms (1/2) |
+
+`FATO` — em B2 o Miasm decodifica **65** instruções enquanto Capstone/Triton/
+reducer decodificam **63**; a divergência é reportada no JSON
+(`decoder_divergence=true`) e o verificador independente a reproduz.  A causa
+provável é o `JMP rel32` no exit e o decode alternativo do span, mas isso é
+hipótese: o benchmark não prova qual byte o Miasm seguiu.
+
+`FATO` — a query do `DependencyGraph` é barata (0,3–2,2 ms) comparada ao lift
+(47–116 ms).  Para custo, Miasm e reducer ficam na mesma ordem; o Triton é
+~10–20× mais barato no lifting por instrução, mas não constrói o grafo de
+dependência.  A decisão medida: manter o reducer como backend principal e usar
+Miasm como oráculo de dependência em blocos pequenos — não como substituto.
+
 O benchmark também expôs que o supervisor não esperava `depends_on`: as tarefas
 eram submetidas todas de uma vez.  Agora há evento por tarefa, dependência
 bloqueada vira `BLOCKED` e `--task t010` puxa `t009` transitivamente; dois

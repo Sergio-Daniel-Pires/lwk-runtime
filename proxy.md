@@ -942,3 +942,21 @@ O experimento também corrigiu o supervisor: `depends_on` não era respeitado
 (todas as tarefas eram submetidas juntas).  Agora há evento por tarefa,
 dependência com status não-sucesso bloqueia o consumidor e `--task` puxa as
 dependências transitivas; 14 testes cobrem o ciclo.
+
+## 32. A/B1/B2 pinados: depgraph barato, Miasm não substitui o reducer (2026-12-09)
+
+`t011`–`t015` (run `benchB`, 2 rounds, CPU 0, best-of-5) medem A/B1/B2 com a
+query do `DependencyGraph` em R8.  A: Capstone 1,4 ms, Triton 5,3 ms, reducer
+87,9 ms (244 nós/30 memdefs), Miasm lift 115,5 ms (29 blocks/108 assigns),
+depgraph 2,2 ms (1 resultado/6 nós).  B1 (35 insns, SBB sobreposto): os quatro
+concordam em 35; Miasm 46,9 ms vs reducer 47,9 ms; depgraph 1,0 ms.  B2
+(276 bytes): Capstone/Triton/reducer 63 insns, **Miasm 65** —
+`decoder_divergence=true`, reproduzido pelo verificador independente; a causa
+provável é o `JMP rel32`/decode alternativo (HIPÓTESE).  Reducer 102,6 ms
+(226 nós/20 memdefs), Miasm 116,3 ms, depgraph 0,3 ms.
+
+`FATO`: a query do DependencyGraph é barata (0,3–2,2 ms) e o lift domina; Miasm
+e reducer ficam na mesma ordem de custo, e o Triton é ~10–20× mais barato no
+lifting.  Decisão: reducer continua principal; Miasm é oráculo de dependência
+em bloco pequeno, não substituto.  O `--task t014` puxou `t011` pela dependência
+(round 2 reusou as 5 tarefas), exercitando o gate de `depends_on`.
