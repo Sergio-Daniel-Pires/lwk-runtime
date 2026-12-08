@@ -924,3 +924,21 @@ passo: rodar esse benchmark e um ciclo longo com 2–3 agentes e worktree para
 O projeto LWK e o Kernemul também foram vetorizados no Qdrant (`memoria`,
 2026-12-08): arquitetura, contratos, runs/pins, resultados 1M/3M/24M, tools e
 achados do KE ficam recuperáveis por busca semântica.
+
+## 31. Benchmark de backends semânticos no bloco A (2026-12-08)
+
+`lwk-tools/bench_semantics.py` compara Capstone, Triton, reducer e Miasm sobre
+os mesmos bytes/VA (bloco A Griffin `0x142ADE47C..0x142ADE689`, 525 bytes, 93
+instruções).  Best-of-5: Capstone 1,8–2,9 ms; Triton 6,7–8,0 ms; reducer
+76–118 ms (244 nós/30 memdefs; mediana 90,6 ms); Miasm 111–116 ms (29 IR
+blocks/108 assigns; mediana 170,4 ms; 2,1 s no primeiro lift frio).  `FATO` medido: no bloco A o lift Miasm
+não é mais barato que o reducer e é ~10× o Triton; ele continua como oráculo
+independente em blocos pequenos, e a query do `DependencyGraph` ainda não foi
+medida.  A verificação é independente (`engineering/verify_bench.py`
+redecodifica o bloco e confere hash/counts/nós/assigns); `benchA2` round 2
+reusou `t009`/`t010`.
+
+O experimento também corrigiu o supervisor: `depends_on` não era respeitado
+(todas as tarefas eram submetidas juntas).  Agora há evento por tarefa,
+dependência com status não-sucesso bloqueia o consumidor e `--task` puxa as
+dependências transitivas; 14 testes cobrem o ciclo.

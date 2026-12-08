@@ -190,6 +190,40 @@ contenção de CPU, não regressão.  O estado por round fica em
 `out/engineering/runs/<run-id>/round-N.state.json` e o relatório mostra a
 tabela de rounds.
 
+### Benchmark de backends semânticos (`benchA2`)
+
+Ferramenta nova e reutilizável: `lwk-tools/bench_semantics.py` roda quatro
+backends sobre **os mesmos bytes e o mesmo VA**: Capstone (decode), Triton
+(`processing` por instrução), reducer (`capstone_to_row` + `lower_rows`) e
+Miasm (Container + dis + lifter, em subprocesso do `.venv-griffin`).  O bloco A
+da recuperação Griffin (`0x142ADE47C..0x142ADE689`, 525 bytes, 93 instruções,
+caminho linear documentado) é o default.
+
+| backend | best-of-5 | mediana | volume | observação |
+|---|---:|---:|---|---|
+| Capstone | 1,8–2,9 ms | 8,9 ms | 93 insns | decode only |
+| Triton | 6,7–8,0 ms | 8,8 ms | 0 erros | AST por instrução |
+| reducer | 76–118 ms | 90,6 ms | 244 nós / 30 memdefs | `lower_rows` |
+| Miasm | 111–116 ms | 170,4 ms | 29 IR blocks / 108 assigns | Container+dis+lifter |
+
+Medianas incluem as primeiras repetições frias (Miasm chega a 2,1 s no primeiro
+lift); o best-of-5 é o piso de custo.  Leitura: no bloco A, Miasm **não** é uma alternativa barata ao reducer — o lift
+fica na mesma ordem (~0,1 s) e ainda não inclui a query do DependencyGraph; o
+Triton existente é ~10× mais barato para o lifting por instrução.  Miasm
+continua útil como oráculo independente em blocos pequenos e como
+`DependencyGraph` (custo da query ainda não medido).  O veredito não é
+"substituir o reducer".
+
+A verificação é independente: `lwk-tools/engineering/verify_bench.py` redecodifica
+o bloco com Capstone, confere o SHA-256 da imagem e os counts/nós/assigns do
+JSON, sem importar o produtor.  Tarefas `t009`/`t010`; round 1 executou (5,4 s +
+0,5 s), round 2 reusou.
+
+O benchmark também expôs que o supervisor não esperava `depends_on`: as tarefas
+eram submetidas todas de uma vez.  Agora há evento por tarefa, dependência
+bloqueada vira `BLOCKED` e `--task t010` puxa `t009` transitivamente; dois
+testes cobrem os dois caminhos.
+
 Gargalos acumulados para a próxima rodada:
 
 - custo de proveniência (forward ~0,85 GB/1M eventos; backward para em
