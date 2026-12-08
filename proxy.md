@@ -886,3 +886,32 @@ AGENTS manda checar `lsof +L1` antes de culpar a árvore.  `out/` foi podado de
 23G para 18G removendo os runs exploratórios (`post24m`, `full`, `ign1`,
 `ign3m`, `redir24m`, `poolpin24m`, `pool24m`, `tffix24m`, `tffix`); os números
 medidos continuam em `docs/lwk_ke_alignment.md` / `docs/chunk_verifier_comparison.md`.
+
+## 30. Engineering loop: PoC com supervisor + agentes nativos (2026-12-08)
+
+PoC do laboratório contínuo em `lwk-tools/engineering/run.py` +
+`.opencode/agents/*.md`; desenho, estados e limitações em
+`docs/engineering_loop.md`.  O supervisor é um **supervisor de processos**:
+backlog JSONL, orçamento (`budget.json`), timeout/`RLIMIT_AS`, verificação
+independente em outro processo, ledger por fingerprint (reuso) e estado
+retomável em `out/engineering/runs/<run-id>/state.json`.  Nada de IR/decoder/
+solver novo; as ferramentas canônicas continuam sendo a infraestrutura.
+
+Rodada `poc1`: **5/5 VERIFIED**, 68 s de parede, **US$ 0,00** com
+`opencode/deepseek-v4.1-flash-free`.  Medições: regiões Griffin já
+desobfuscadas 73 testes/10,9 s; Triton 20k instruções 22,8 s (~939 ev/s,
+89 MiB, 1000 mismatches retidos); `loop_inventory` 633.700 registros/28,9 s
+(G4 63 iterações); sonda de ambiente `z3=missing, miasm=missing,
+.venv-griffin=missing`; Scanner 32,6–41,4 s/74 MiB devolvendo inventário + 3
+gargalos.  A rodada `poc1-reuse` reusou **4/4** tarefas determinísticas em 1 s.
+
+Consequência: o próximo gargalo é medido, não suposto — (a) custo de
+proveniência em traces grandes; (b) ignore-pairs desligam TF, não pulam
+instruções; (c) alinhamento restrito a `flow`/`writes_sym`; (d) Griffin
+SMT/DependencyGraph bloqueado por Z3/Miasm ausentes.  Próximo passo: recriar
+`.venv-griffin` a partir de `lwk-tools/requirements-griffin.txt` e rodar um
+ciclo longo com 2–3 agentes e worktree para `tool-engineer`.
+
+O projeto LWK e o Kernemul também foram vetorizados no Qdrant (`memoria`,
+2026-12-08): arquitetura, contratos, runs/pins, resultados 1M/3M/24M, tools e
+achados do KE ficam recuperáveis por busca semântica.

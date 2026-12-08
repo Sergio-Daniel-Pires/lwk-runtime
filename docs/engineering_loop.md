@@ -1,0 +1,193 @@
+# Engineering loop (PoC)
+
+Status 2026-12-08: **PoC executada**; laboratório contínuo ainda não habilitado
+para rodadas longas.  O supervisor é `lwk-tools/engineering/run.py`; os agentes
+nativos vivem em `.opencode/agents/`.
+
+## 1. Objetivo
+
+Rodar ciclos longos de engenharia reversa **sem** transformar a conversa em
+milhares de mensagens de agentes: o supervisor distribui tarefas pequenas,
+mede custo/tempo/memória, verifica o resultado de forma independente e acumula
+apenas findings, experimentos e bloqueios.  Cada rodada deve tornar a próxima
+mais barata (reuso de artefatos e melhoria das ferramentas).
+
+Escopo: binários próprios, abertos ou autorizados.  Para o driver de proteção
+de terceiros, o laboratório fica no inventário estrutural, integridade da
+imagem e contratos genéricos do runtime — não em automação de neutralização.
+
+## 2. O que o supervisor é (e não é)
+
+É um **supervisor de processos**, não outro sistema de análise:
+
+- lê `backlog.jsonl` (tarefas declarativas, com comando/prompt e verificação);
+- roda cada tarefa com timeout, teto de RAM (`RLIMIT_AS`) e, para agentes,
+  `opencode run --format json`;
+- executa uma **verificação independente** (outro processo) antes de aceitar;
+- mantém um ledger por fingerprint: tarefa determinística já `VERIFIED` com a
+  mesma entrada é marcada `REUSED` e não roda de novo;
+- grava estado, logs e artefatos em `out/engineering/` (nunca no Git).
+
+Não cria IR, decoder, solver nem framework multiagente.  As ferramentas
+canônicas de `lwk-tools/` continuam sendo a infraestrutura.
+
+## 3. Layout
+
+```text
+lwk-tools/engineering/
+├── run.py              # supervisor (list | check | run | report)
+├── budget.json         # teto de custo/tempo/concorrência
+└── backlog.jsonl       # tarefas versionadas
+
+.opencode/agents/
+├── supervisor.md       # consolidação (primary, read-only)
+├── scanner.md          # inventário (subagent, read-only)
+├── researcher.md       # "já existe?" (subagent, read-only + web)
+├── reducer.md          # propõe reduções (subagent, sem shell/edit)
+├── tool-engineer.md    # corrige ferramentas (worktree, edita lwk-tools/)
+└── verifier.md         # validação independente (subagent, sem edit)
+
+out/engineering/        # gerado, ignorado pelo Git
+├── ledger.json         # fingerprint -> resultado VERIFIED
+├── experiments.jsonl   # toda execução (inclusive REUSED/BLOCKED)
+├── findings.jsonl      # só VERIFIED
+├── blocked.jsonl       # BLOCKED/REJECTED com motivo
+└── runs/<run-id>/
+    ├── state.json
+    ├── logs/<task>.log
+    ├── reports/<task>.md
+    └── artifacts/<task>/
+```
+
+## 4. Ciclo e estados
+
+```text
+PENDING -> RUNNING -> CANDIDATE -> VERIFIED | REJECTED | BLOCKED
+                              \-> REUSED (fingerprint já verificado)
+PAUSED (orçamento esgotado antes de iniciar)
+```
+
+- `command` é uma lista (sem shell implícito); placeholders `{root}`, `{run}`,
+  `{run_dir}`, `{task}`, `{artifacts}`.
+- `verify` roda depois do sucesso, em outro processo, com `$LAB_LOG`,
+  `$LAB_REPORT` e `$LAB_ARTIFACTS`; exit 0 = `VERIFIED`.
+- exit 3 no comando = `BLOCKED` por capacidade ausente (ex.: Z3/Miasm).
+- timeout, erro de provider ou verificação falha nunca derrubam a rodada.
+- tarefa `heavy: true` passa por semáforo (`max_parallel_heavy`); o resto usa
+  `max_concurrent`.
+
+## 5. Backlog da PoC
+
+| id | tipo | tarefa | por que |
+|---|---|---|---|
+| `t001` | shell | 73 testes das regiões Griffin já recuperadas | baseline de regressão |
+| `t002` | shell | Triton em janela de 20k do `lwk-f4skip-633k.rktrace` | mede throughput e mismatch |
+| `t003` | shell | `loop_inventory.py` no mesmo trace | determinismo/reuso |
+| `t004` | shell | sonda Z3/Miasm/`.venv-griffin` | bloqueio real do Griffin SMT |
+| `t005` | agente | Scanner inventaria `lwk-tools` e propõe 3 gargalos | prova o caminho multiagente |
+
+## 6. Orçamento
+
+`budget.json` limita dólares, wall time, concorrência e paralelismo pesado.  O
+modelo padrão dos subagentes é `opencode/deepseek-v4.1-flash-free` (custo 0),
+com escalonamento para modelo pago apenas se o orçamento permitir.  O custo é
+lido de `step_finish.cost` do JSON do OpenCode; tokens e sessão ficam no log.
+
+## 7. Agentes
+
+| agente | modo | permissões | papel |
+|---|---|---|---|
+| `supervisor` | primary | sem edit/subagent | backlog, orçamento, consolidação |
+| `scanner` | subagent | sem shell/edit | inventário e lacunas |
+| `researcher` | subagent | web, sem shell/edit | referências antes de codar |
+| `reducer` | subagent | sem shell/edit | propõe reduções com identidade |
+| `tool-engineer` | subagent | edita `lwk-tools/`, shell | worktree + teste que falha |
+| `verifier` | subagent | sem edit | reexecuta e refuta |
+
+O Verifier nunca é o mesmo agente que produziu o resultado.  O supervisor
+também verifica de forma determinística (`verify`), que é o caminho usado na
+PoC.
+
+## 8. Como rodar
+
+```text
+/root/.pyenv/versions/3.10.14/bin/python3.10 lwk-tools/engineering/run.py list
+/root/.pyenv/versions/3.10.14/bin/python3.10 lwk-tools/engineering/run.py check
+/root/.pyenv/versions/3.10.14/bin/python3.10 lwk-tools/engineering/run.py run --run-id poc1
+/root/.pyenv/versions/3.10.14/bin/python3.10 lwk-tools/engineering/run.py run \
+    --run-id poc1-reuse --task t001 --task t002 --task t003 --task t004
+/root/.pyenv/versions/3.10.14/bin/python3.10 lwk-tools/engineering/run.py report \
+    --run-id poc1 --write
+```
+
+Testes do supervisor:
+
+```text
+/root/.pyenv/versions/3.10.14/bin/python3.10 lwk-tools/tests/test_engineering_run.py
+```
+
+## 9. Resultados da PoC
+
+Rodada `out/engineering/runs/poc1` (2026-12-08): **5/5 tarefas VERIFIED**,
+68 s de parede (104,1 s de soma por tarefa, concorrência 2), **US$ 0,00**
+(modelo free), e a rodada seguinte reusou **4/4** tarefas determinísticas em 1 s.
+
+| task | status | wall | RSS | resultado medido |
+|---|---|---:|---:|---|
+| `t001` | VERIFIED | 10,9 s | 155 MiB | 73 testes das regiões Griffin A/B1/B2/C/D passam (`Ran 73 tests in 8.436s`) |
+| `t002` | VERIFIED | 22,8 s | 89 MiB | Triton em 20k instruções: ~939 ev/s, 20.001 eventos, 16 MiB JSON, 1000 mismatches retidos |
+| `t003` | VERIFIED | 28,9 s | 74 MiB | 633.700 registros, 5 back-edges >=50, G4 `0x2F1374E->0x2F0F578` com 63 iterações |
+| `t004` | VERIFIED | 0,1 s | 9 MiB | `z3=missing`, `miasm=missing`, `.venv-griffin=missing` |
+| `t005` | VERIFIED | 32,6–41,4 s | 74 MiB | Scanner devolve inventário + 3 gargalos (3.519 bytes), custo 0 |
+
+O que a PoC provou de concreto:
+
+1. **Reuso funciona.** `poc1-reuse` marcou `t001..t004` como `REUSED` sem
+   executar nenhum processo; o ledger é por fingerprint de comando +
+   verificação + inputs.
+2. **Verificação independente funciona.** Cada tarefa só vira `VERIFIED`
+   depois de um segundo processo (`verify`) checar o log/artefato; um
+   `verify` errado produz `REJECTED` e um comando com exit 3 produz `BLOCKED`.
+3. **O caminho multiagente funciona barato.** O agente `scanner` foi descoberto
+   em `.opencode/agents/`, rodou isolado, não editou arquivos e devolveu o
+   relatório; o supervisor leu `cost=0`, `session=ses_...` e o texto final.
+4. **O gargalo seguinte está medido, não suposto.** Triton emite ~939
+   eventos/s e retém 1000 mismatches de registrador/memória contra o trace64
+   numa janela de 20k; a linha Griffin de SMT/DependencyGraph está bloqueada
+   por ambiente (Z3/Miasm ausentes), não por código.
+5. **O laboratório é retomável.** `state.json` é gravado a cada tarefa; logs,
+   artefatos e relatórios ficam por run em `out/engineering/runs/<run-id>/`.
+
+Gargalos acumulados para a próxima rodada:
+
+- custo de proveniência (forward ~0,85 GB/1M eventos; backward para em
+  `--bw-max-nodes` default 1,5M e responde `NOT FOUND`);
+- semântica de cobertura dos ignore-pairs (desligam TF, não pulam instruções);
+- alinhamento estreito (`flow` primeiro, depois `writes_sym`; `cpu_sym` e
+  ambiente fora do número);
+- ambiente Griffin incompleto (`.venv-griffin`, Z3, Miasm).
+
+O teste do supervisor (`lwk-tools/tests/test_engineering_run.py`, 12 casos)
+cobre backlog/topo, ciclo, fingerprint, `REUSED`, `REJECTED`, `BLOCKED`,
+parsing do JSON do agente e relatório.
+
+## 10. Próximos passos
+
+- **P0/P1/P2 (feitos na PoC):** inventário real, agentes nativos, backlog,
+  ledger, verificação, orçamento, retomada por `state.json`.
+- **P3:** recriar `.venv-griffin` (`lwk-tools/requirements-griffin.txt`) e
+  desbloquear Z3/Miasm; benchmark Triton × Miasm × reducer no mesmo bloco.
+- **P4:** rodada longa com 2–3 agentes, orçamento global e retomada; worktrees
+  automáticos para `tool-engineer`.
+- **P5:** melhorias genéricas com teste que falha + verificação independente.
+- **P6:** relatório consolidado por dólar, hora e resultado reutilizado.
+
+## 11. Limitações conhecidas
+
+- O fingerprint usa comando, verificação, tamanho/mtime e (até 64 MiB) hash
+  dos inputs; mudança fora dessa lista não invalida o reuso.
+- Custo de agente só existe quando o provider devolve `step_finish.cost`.
+- O supervisor não faz merge nem commit: `tool-engineer` deve rodar com
+  `--worktree` e a revisão é manual.
+- `max_rss_mb` usa `RLIMIT_AS`; ferramentas com threads/mapeamentos grandes
+  podem precisar de teto maior.
