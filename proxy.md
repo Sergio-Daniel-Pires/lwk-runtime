@@ -960,3 +960,31 @@ e reducer ficam na mesma ordem de custo, e o Triton é ~10–20× mais barato no
 lifting.  Decisão: reducer continua principal; Miasm é oráculo de dependência
 em bloco pequeno, não substituto.  O `--task t014` puxou `t011` pela dependência
 (round 2 reusou as 5 tarefas), exercitando o gate de `depends_on`.
+
+## 33. Load alto: o log do próprio promtail chegou a 977 MB (2026-12-09)
+
+Sintoma: load average 29–36 com 4 vCPUs, swap em 2,5 GB e a máquina travando.
+Não havia `test_target`/benchmark rodando. O `top` mostrava `promtail` ~28%,
+`dockerd` ~25% e muitos `runc init` transitórios.
+
+Causa: o container **promtail** tinha o próprio `*-json.log` em **977 MB** com
+~674 mil linhas `entry ... has timestamp too old` (o Loki rejeitava entradas
+antigas do `fastmakers-empty-app-1`; cada rejeição virava log no stderr do
+promtail). O `docker logs` desse container falhava com
+`invalid character 'l' after object key:value pair`, e o dockerd gastava CPU
+lendo/escrevendo o arquivo. O `runc init` dos healthchecks ficava lento sob
+contenção, inflando o load.
+
+Remediação (sem tocar em sessões do usuário):
+- `docker stop promtail; truncate -s 0 <promtail-json.log>; docker start promtail`
+  → log voltou a ~74 KB, sem novos `timestamp too old`;
+- dois processos `opencode` **parados** (`Tl`, 51 e 19 dias, 0 RSS) foram
+  mortos; não havia trabalho em andamento.
+
+Medido: load 29 → 13,8 (caindo), swap 2,5 GB → 1,17 GB, RAM livre 664 MB →
+1,54 GB, tarefas 379 → 308.  O cgroup pai do Docker está em **2,5 vCPU / 4 GiB**
+(`docker-host-guard`), com 188k períodos throttled; os containers usam ~1 core
+no total e não são o gargalo principal.  Os maiores consumidores restantes são
+as sessões OpenCode (6 TUIs, ~1,7 GB RSS, algumas de 4–12 dias) e o
+code-server (~460 MB + watchers).  Fechar TUIs destacadas é a maior economia de
+RAM, mas é decisão do usuário.
