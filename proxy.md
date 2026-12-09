@@ -1023,6 +1023,6 @@ resultados/123 nós** vs 6,4 ms/1 resultado/6 nós com `implicit=False`; em B2 �
 barato (1,76 ms/1 resultado/12 nós vs 0,37 ms).  `FATO`: o custo do implicit é
 dependente do bloco e explosivo em A — fica opt-in, não query padrão.  O loop
 auto-incremental já gera/roda/verifica experimentos e o knowledge mudou (B2
-localizado antes do JMP); a aplicação de código agora tem gate, faltando apenas
-o `loop` chamar `apply` automaticamente para patches presentes em
-`out/engineering/proposals/`.
+localizado antes do JMP); a aplicação de código agora tem gate e o `loop` chama `apply_pending` a cada
+iteração para patches com sidecar de testes, registrando em `applied.json`;
+falta apenas o tool-engineer autorar os patches.

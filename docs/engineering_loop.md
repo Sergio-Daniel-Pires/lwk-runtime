@@ -285,9 +285,11 @@ falhar, faz rollback.  O gate foi exercitado com
 `--depgraph-implicit` em `bench_semantics.py`): 3 testes passaram, commit
 `da79600` no submódulo e ponteiro `d8d73dc` na raiz.
 
-O `loop` ainda não chama `apply` sozinho — o patch precisa existir em
-`out/engineering/proposals/` e ser submetido ao gate.  A fila `improvements`
-fica em `capabilities.json`; `auto-apply` agora está `done`.
+O `loop` agora chama `apply_pending` a cada iteração: todo `*.patch` em
+`out/engineering/proposals/` com sidecar `<stem>.tests.json` passa pelo gate;
+`out/engineering/applied.json` evita reaplicar.  O `0001` já está marcado como
+aplicado.  O que ainda falta é o **autor** do patch (tool-engineer); a
+mecânica de aplicação é automática e testada.
 
 ### Custo do DependencyGraph `implicit=True` (`t016`/`t017`)
 
