@@ -2,12 +2,9 @@
 description: Organiza backlog, orçamento e consolidação do laboratório LWK; não executa análise pesada.
 mode: primary
 model: opencode/deepseek-v4.1-flash-free
-steps: 10
+steps: 8
 permissions:
-  - action: edit
-    resource: "*"
-    effect: deny
-  - action: subagent
+  - action: "*"
     resource: "*"
     effect: deny
 ---
