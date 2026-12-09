@@ -288,8 +288,14 @@ falhar, faz rollback.  O gate foi exercitado com
 O `loop` agora chama `apply_pending` a cada iteração: todo `*.patch` em
 `out/engineering/proposals/` com sidecar `<stem>.tests.json` passa pelo gate;
 `out/engineering/applied.json` evita reaplicar.  O `0001` já está marcado como
-aplicado.  O que ainda falta é o **autor** do patch (tool-engineer); a
-mecânica de aplicação é automática e testada.
+aplicado.
+
+Para tarefas `apply_agent`, o supervisor roda o `tool-engineer` em
+`lwk-tools`, exige árvore limpa, captura o diff, roda os testes, reverte a
+árvore e submete o diff ao mesmo gate.  O primeiro patch auto-autorado foi o
+`implicit-cap` (ver abaixo): o agente editou `bench_semantics.py` em 431,7 s,
+custo 0, e o gate aplicou (`4c04681`, ponteiro `1f72c37`).  O limite agora é
+**custo/escopo**: 7 minutos por patch e 15 steps, não a mecânica.
 
 ### Custo do DependencyGraph `implicit=True` (`t016`/`t017`)
 
@@ -303,6 +309,25 @@ A flag nova mede as duas queries no mesmo bloco:
 `FATO`: o custo do `implicit=True` é **dependente do bloco** — barato em B2 e
 explosivo em A (16k resultados).  Por isso ele é opt-in, com resultados
 limitados; não pode virar a query padrão.
+
+### Primeiro patch auto-autorado (`implicit-cap`)
+
+O `tool-engineer` recebeu a tarefa fechada "limitar o implicit", editou
+`lwk-tools/bench_semantics.py` (32 inserções/11 remoções), rodou o teste e o
+supervisor aplicou pelo gate: **431,7 s**, custo US$ 0, commit `4c04681` no
+`lwk-tools` e ponteiro `1f72c37` na raiz.
+
+Efeito medido em A:
+
+| configuração | resultados | tempo da query | truncado |
+|---|---:|---:|---|
+| sem cap | 16.384 | 76,3 s | não |
+| cap 256 | 256 | 1,47 s | sim |
+| cap 4 | 4 | 0,18 s | sim |
+
+`FATO`: o custo escala com o número de resultados; com cap o `implicit=True`
+deixa de ser inutilizável.  O loop fechou o ciclo completo: finding →
+capability → tool-engineer → diff → testes → gate → medição (`t018`).
 
 Gargalos acumulados para a próxima rodada:
 

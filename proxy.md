@@ -1026,3 +1026,18 @@ auto-incremental já gera/roda/verifica experimentos e o knowledge mudou (B2
 localizado antes do JMP); a aplicação de código agora tem gate e o `loop` chama `apply_pending` a cada
 iteração para patches com sidecar de testes, registrando em `applied.json`;
 falta apenas o tool-engineer autorar os patches.
+
+## 36. Primeiro patch auto-autorado e aplicado pelo loop (2026-12-09)
+
+O `tool-engineer` (modelo free) recebeu a tarefa `implicit-cap` e editou
+`bench_semantics.py` (32+/11-, flag `--depgraph-max-results`, cap com
+`itertools.islice`, `depgraph_implicit_truncated`).  O supervisor rodou o
+agente em `lwk-tools`, capturou o diff, rodou os testes, reverteu a árvore e
+aplicou pelo gate: **431,7 s**, custo US$ 0, commit `4c04681` no `lwk-tools` e
+ponteiro `1f72c37` na raiz.
+
+Efeito em A: sem cap 16.384 resultados/76,3 s; cap 256 1,47 s; cap 4 0,18 s
+(`t018`).  `FATO`: o custo escala com o número de resultados.  O ciclo
+finding → capability → agente → diff → testes → gate → medição fechou sem
+intervenção manual; o limite agora é custo/escopo do agente (~7 min/patch),
+não a mecânica.
