@@ -1068,3 +1068,18 @@ Medido: **B1 35 insns, 0 UNRESOLVED** (RCL 1/RCR 1/SBB 1) e **B2 63 insns,
 Artefato `out/engineering/grfn1_carry_rotate.json`.  Limite: os **outputs de
 CF/FLAGS** continuam simbólicos; B1 segue `AMBIGUOUS_CFG` e B2 `PARTIAL`.
 73 testes da recuperação de regiões passam com as novas expectativas.
+
+## 39. Limites identificados e corrigidos pelo loop (2026-12-09)
+
+- `griffin_cluster_cfg.py` usava `parse_int` sem definição → **28 tarefas**
+  morriam com `NameError` e não mediam nada. Helper adicionado; o caso
+  `0x14307CE00..0x14307CE80` agora mede 29/29.
+- Planner endurecido: rejeita input inexistente, região > 8 KB, start/end fora
+  de `0x140000000..0x1432EE000`, start ≥ end e par incompleto. 13 dos 691
+  planos antigos seriam rejeitados; 23 testes do supervisor passam.
+- `0x14306A000..0x14306A800` **não é divergência**: depois do epílogo
+  `pop r15; jmp rdx` vêm 1 byte de padding + UNWIND_INFO (padrão 293× em
+  `.riot1`). Capstone para no `0x07` inválido; Miasm decodifica dados. O
+  `bench_divergence` ganhou `--stop-at-terminal` (opt-in): 16/16.
+- `bench_semantics` mantém decode linear sem parar em jmp interno
+  (`0x14307CE00` volta a 29/29).
