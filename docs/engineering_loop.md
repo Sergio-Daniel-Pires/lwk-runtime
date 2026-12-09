@@ -231,18 +231,21 @@ JSON, sem importar o produtor.  Tarefas `t009`/`t010`; round 1 executou (5,4 s +
 |---|---:|---:|---:|---:|---:|---:|---:|
 | A `0x142ADE47C..0x142ADE689` | 525 | 93 | 1,4 ms | 5,3 ms | 87,9 ms (244 nós/30 memdefs) | 115,5 ms (29 blocks/108 assigns) | 2,2 ms (1 resultado/6 nós) |
 | B1 `0x1401BD75C..0x1401BD7F8` | 156 | 35 | 0,7 ms | 4,4 ms | 47,9 ms (136/13) | 46,9 ms (8/39) | 1,0 ms (1/2) |
-| B2 `0x14012985D..0x140129971` | 276 | 63→65 | 1,1 ms | 5,4 ms | 102,6 ms (226/20) | 116,3 ms (18/73) | 0,3 ms (1/2) |
+| B2 `0x14012985D..0x140129971` | 276 | 63/63 | 1,1 ms | 5,4 ms | 102,6 ms (226/20) | 116,3 ms (15/69) | 0,25 ms (1/2) |
 
-`FATO` — em B2 o Miasm decodifica **65** instruções enquanto Capstone/Triton/
-reducer decodificam **63**; a divergência é reportada no JSON
-(`decoder_divergence=true`) e o verificador independente a reproduz.
+**Correção metodológica (2026-12-09).** A medição original de B2 (63 vs 65,
+primeira divergência em `0x140129923`) era um **artefato do
+`dis_multiblock`** do Miasm: ele segue branches e decodifica além do range.
+Com decode **linear** (walk de `dis_block` até o fim dos bytes), B2 dá
+**63/63**; a única diferença restante era o alias `movabs`/`mov`.  A lista
+`--all` de 19 offsets era só o deslocamento em cascata causado por uma
+instrução extra do multiblock.
 
-O localizador (`lwk-tools/bench_divergence.py`, gerado e executado pelo próprio
-loop) mostra que a primeira divergência é **antes do JMP do exit**:
-`0x140129923` é `rcl eax, cl` no Capstone, enquanto o Miasm emite
-`SAR AL, 0x1` em `0x140129921`.  A hipótese anterior de que o `JMP rel32`
-causava o decode extra está **refutada como causa inicial**; o desalinhamento
-nasce no par RCL/SAR sobreposto e as duas instruções extras vêm depois.
+O localizador e o `--all` continuam válidos, mas a conclusão anterior
+(`0x140129923`/RCL vs SAR) fica **superseded**: não há divergência de decode
+em B2 depois da linearização e da normalização de aliases (`movabs`, `je/jz`,
+...).  O mesmo artefato explicava 38 vs 27 na entrada do `.riot1`; com decode
+linear dá 38/38.
 
 `FATO` — a query do `DependencyGraph` é barata (0,3–2,2 ms) comparada ao lift
 (47–116 ms).  Para custo, Miasm e reducer ficam na mesma ordem; o Triton é
@@ -274,8 +277,9 @@ artefato esperado são a chave.
 
 Rodada `selfinc` (5 min, 3 iterações): iteração 1 gerou `auto-localize-b2`,
 executou em 6,1 s e verificou; iteração 2 não achou nada novo e encerrou.  O
-resultado (primeira divergência em `0x140129923`) corrigiu a hipótese do JMP —
-o loop não só rodou: mudou o conhecimento.
+resultado inicial (`0x140129923`) foi depois **refutado** pela linearização do
+decoder — o loop não só rodou: mudou o conhecimento e corrigiu a própria
+ferramenta.
 
 **Aplicação de melhoria de código (`apply`).** `run.py apply <patch> --test ...`
 exige árvore limpa, aceita só caminhos permitidos, aplica com o `-p` correto
@@ -304,7 +308,7 @@ A flag nova mede as duas queries no mesmo bloco:
 | bloco | implicit=False | implicit=True |
 |---|---:|---:|
 | A (93 insns) | 6,4 ms, 1 resultado/6 nós | **76,3 s, 16.384 resultados/123 nós** |
-| B2 (63/65 insns) | 0,37 ms, 1 resultado/2 nós | 1,76 ms, 1 resultado/12 nós |
+| B2 (63 insns, linear) | 0,25 ms, 1 resultado/2 nós | 0,35 ms, 1 resultado/12 nós |
 
 `FATO`: o custo do `implicit=True` é **dependente do bloco** — barato em B2 e
 explosivo em A (16k resultados).  Por isso ele é opt-in, com resultados

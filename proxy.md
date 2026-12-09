@@ -1041,3 +1041,19 @@ Efeito em A: sem cap 16.384 resultados/76,3 s; cap 256 1,47 s; cap 4 0,18 s
 finding → capability → agente → diff → testes → gate → medição fechou sem
 intervenção manual; o limite agora é custo/escopo do agente (~7 min/patch),
 não a mecânica.
+
+## 37. Correção: B2 63x65 era artefato do `dis_multiblock` (2026-12-09)
+
+O `bench_divergence` reportou B2 63 (Capstone) vs 65 (Miasm) e primeira
+divergência em `0x140129923`. A causa não era o bloco: o Miasm usava
+`dis_multiblock`, que **segue branches** e decodifica além do range. Trocando
+por decode linear (`dis_block` em ordem de endereço), B2 dá **63/63**; a única
+diferença era o alias `movabs`/`mov`. Com normalização de aliases
+(`movabs`, `je`/`jz`, `sete`/`setz`, ...) o bloco fecha com `agreement=true` e
+zero divergências; o mesmo artefato explicava `.riot1` 38 vs 27 (linear: 38/38).
+
+`FATO`: a conclusão anterior de RCL/SAR em `0x140129923` está superseded; não
+há divergência de decode em B2. `bench_semantics` também passou a montar um
+`AsmCFG` linear, então B2 mede 63 insns (15 IR blocks/69 assigns) em vez de
+65/73. Tasks de sufixo do loop (`early-half`, `late-half`, etc.) estavam
+perseguindo o artefato; o valor delas foi expor a limitação da ferramenta.
