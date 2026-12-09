@@ -35,11 +35,12 @@ Efeito medido nos blocos `.grfn1` já recuperados:
 | B1 | 35 | **0** | RCL 1, RCR 1, SBB 1 |
 | B2 | 63 | **0** | RCL 2, RCR 1 |
 
-Artefato: `out/engineering/grfn1_carry_rotate.json`.  B1 continua
-`AMBIGUOUS_CFG` pelos limites/overlap; B2 continua `PARTIAL` porque os
-**outputs de FLAGS/CF** ainda não são provados — mas o valor deixa de ser
-opaco.  É o primeiro ganho semântico depois da rodada de 7h (que foi de
-medição).
+Artefato: `out/engineering/grfn1_carry_rotate.json`.  Em seguida, o CF foi
+projetado: B1 tem **3 nós de CF** e B2 **5** (`SBB_CF_PREDICATE` e
+`BIT_TEST_PREDICATE` para RCL/RCR de contagem constante), com
+`out/engineering/grfn1_cf_projection.json`.  B1 segue `AMBIGUOUS_CFG` pelos
+limites/overlap e B2 `PARTIAL` para os demais flags (OF/ZF/SF/PF/AF ficam
+explícitos como unknown, não omitidos).
 
 ## Resultados por caso
 
