@@ -1,7 +1,7 @@
 ---
 description: Propõe experimentos de simplificação/redução em unidades autorizadas; não edita nem executa.
 mode: subagent
-model: opencode/deepseek-v4.1-flash-free
+model: opencode-go/deepseek-v4.1-flash
 steps: 8
 permissions:
   - action: edit

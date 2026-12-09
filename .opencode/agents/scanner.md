@@ -1,7 +1,7 @@
 ---
 description: Inventaria artefatos, ferramentas e lacunas de cobertura; somente leitura.
 mode: subagent
-model: opencode/deepseek-v4.1-flash-free
+model: opencode-go/deepseek-v4.1-flash
 steps: 6
 permissions:
   - action: edit

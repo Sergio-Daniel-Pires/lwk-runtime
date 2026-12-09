@@ -1,7 +1,7 @@
 ---
 description: Verifica resultados de forma independente, executando testes e checagens próprias.
 mode: subagent
-model: opencode/deepseek-v4.1-flash-free
+model: opencode-go/deepseek-v4.1-flash
 steps: 8
 permissions:
   - action: edit
