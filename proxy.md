@@ -988,3 +988,24 @@ no total e não são o gargalo principal.  Os maiores consumidores restantes sã
 as sessões OpenCode (6 TUIs, ~1,7 GB RSS, algumas de 4–12 dias) e o
 code-server (~460 MB + watchers).  Fechar TUIs destacadas é a maior economia de
 RAM, mas é decisão do usuário.
+
+## 34. Loop auto-incremental: plan gera e executa a próxima tarefa (2026-12-09)
+
+`run.py plan` lê `lwk-tools/engineering/capabilities.json` + artefatos e gera
+backlog em `backlog.generated.jsonl`: região sem benchmark → `auto-bench-<x>`;
+benchmark com `decoder_divergence=true` e sem localizador →
+`auto-localize-<x>`; `improvements` abertas com `task` → tarefa da fila.
+`run.py loop --iterations N --minutes M` repete `plan → run → plan` e para
+quando não há tarefa nova.
+
+Rodada `selfinc` (5 min): iteração 1 gerou `auto-localize-b2`, rodou em 6,1 s e
+verificou; iteração 2 não achou nada novo.  O localizador novo
+(`lwk-tools/bench_divergence.py`) mostrou que a primeira divergência de B2 é em
+`0x140129923` (`rcl eax, cl` no Capstone vs `SAR AL, 0x1` em `0x140129921` no
+Miasm), **antes** do `JMP rel32` do exit — a hipótese de que o JMP causava as
+duas instruções extras está refutada como causa inicial.
+
+`FATO`: o loop agora muda o conhecimento sozinho (planeja, executa, verifica e
+pode corrigir uma hipótese).  `LIMITAÇÃO`: aplicar melhorias de **código**
+ainda é manual; `auto-apply` está registrado como melhoria aberta em
+`capabilities.json` (árvore limpa + testes + rollback).

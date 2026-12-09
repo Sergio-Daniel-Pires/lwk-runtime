@@ -118,6 +118,9 @@ PoC.
     --run-id poc1-reuse --task t001 --task t002 --task t003 --task t004
 /root/.pyenv/versions/3.10.14/bin/python3.10 lwk-tools/engineering/run.py report \
     --run-id poc1 --write
+/root/.pyenv/versions/3.10.14/bin/python3.10 lwk-tools/engineering/run.py plan --dry-run
+/root/.pyenv/versions/3.10.14/bin/python3.10 lwk-tools/engineering/run.py loop \
+    --iterations 3 --minutes 5 --run-id selfinc
 ```
 
 Testes do supervisor:
@@ -232,9 +235,14 @@ JSON, sem importar o produtor.  Tarefas `t009`/`t010`; round 1 executou (5,4 s +
 
 `FATO` — em B2 o Miasm decodifica **65** instruções enquanto Capstone/Triton/
 reducer decodificam **63**; a divergência é reportada no JSON
-(`decoder_divergence=true`) e o verificador independente a reproduz.  A causa
-provável é o `JMP rel32` no exit e o decode alternativo do span, mas isso é
-hipótese: o benchmark não prova qual byte o Miasm seguiu.
+(`decoder_divergence=true`) e o verificador independente a reproduz.
+
+O localizador (`lwk-tools/bench_divergence.py`, gerado e executado pelo próprio
+loop) mostra que a primeira divergência é **antes do JMP do exit**:
+`0x140129923` é `rcl eax, cl` no Capstone, enquanto o Miasm emite
+`SAR AL, 0x1` em `0x140129921`.  A hipótese anterior de que o `JMP rel32`
+causava o decode extra está **refutada como causa inicial**; o desalinhamento
+nasce no par RCL/SAR sobreposto e as duas instruções extras vêm depois.
 
 `FATO` — a query do `DependencyGraph` é barata (0,3–2,2 ms) comparada ao lift
 (47–116 ms).  Para custo, Miasm e reducer ficam na mesma ordem; o Triton é
@@ -246,6 +254,33 @@ O benchmark também expôs que o supervisor não esperava `depends_on`: as taref
 eram submetidas todas de uma vez.  Agora há evento por tarefa, dependência
 bloqueada vira `BLOCKED` e `--task t010` puxa `t009` transitivamente; dois
 testes cobrem os dois caminhos.
+
+### Auto-incremento (`plan` / `loop`)
+
+`run.py plan` lê `capabilities.json` e os artefatos medidos e **gera backlog**
+sozinho:
+
+- região em `capabilities.regions` sem `out/engineering/bench/region<X>.json`
+  → tarefa `auto-bench-<x>`;
+- benchmark com `decoder_divergence=true` e sem
+  `region<X>-divergence.json` → tarefa `auto-localize-<x>` usando
+  `bench_divergence.py`;
+- `improvements` abertas em `capabilities.json` com `task` → tarefa
+  correspondente (a fila de melhorias de ferramenta).
+
+`run.py loop --iterations N --minutes M` repete `plan → run → plan`; quando o
+plano volta vazio, para.  Nada é gerado em duplicidade: o id da tarefa e o
+artefato esperado são a chave.
+
+Rodada `selfinc` (5 min, 3 iterações): iteração 1 gerou `auto-localize-b2`,
+executou em 6,1 s e verificou; iteração 2 não achou nada novo e encerrou.  O
+resultado (primeira divergência em `0x140129923`) corrigiu a hipótese do JMP —
+o loop não só rodou: mudou o conhecimento.
+
+Limite atual: melhorias de **código** ainda são aplicadas à mão.  A fila
+`improvements` já registra `auto-apply` como próxima melhoria (aplicar patch
+verificado atrás de árvore limpa + testes + rollback); quando ela for
+implementada, o mesmo `loop` passa a fechar o ciclo de ferramenta também.
 
 Gargalos acumulados para a próxima rodada:
 
