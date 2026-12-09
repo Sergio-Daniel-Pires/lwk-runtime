@@ -1057,3 +1057,14 @@ há divergência de decode em B2. `bench_semantics` também passou a montar um
 `AsmCFG` linear, então B2 mede 63 insns (15 IR blocks/69 assigns) em vez de
 65/73. Tasks de sufixo do loop (`early-half`, `late-half`, etc.) estavam
 perseguindo o artefato; o valor delas foi expor a limitação da ferramenta.
+
+## 38. Primeiro ganho semântico real: RCL/RCR/SBB em B1/B2 (2026-12-09)
+
+A rodada de 7h foi de medição, não de desobfuscação (falha de alvo do loop).
+O primeiro avanço semântico veio depois: `lower_rows()` agora mapeia
+`rcl`/`rcr`/`sbb`/`adc` no `ARITH` e injeta o nó de FLAGS como carry-in.
+Medido: **B1 35 insns, 0 UNRESOLVED** (RCL 1/RCR 1/SBB 1) e **B2 63 insns,
+0 UNRESOLVED** (RCL 2/RCR 1); antes os três ops eram `UNRESOLVED`.
+Artefato `out/engineering/grfn1_carry_rotate.json`.  Limite: os **outputs de
+CF/FLAGS** continuam simbólicos; B1 segue `AMBIGUOUS_CFG` e B2 `PARTIAL`.
+73 testes da recuperação de regiões passam com as novas expectativas.

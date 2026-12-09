@@ -24,6 +24,23 @@ Sem driver, trace novo, Triton, solver ou scanner global. A RKTRACE existente
 IR global. Os limites foram 1.024 instruções, 20.000 nós, 512 MiB e 30 s; maior
 lowering medido: 220 nós, 0,125 s (processo abaixo de 512 MiB).
 
+## Atualização 2026-12-09 — carry/rotate lowering
+
+`lower_rows()` passou a representar **RCL, RCR, SBB e ADC** como operações
+estruturadas (com o nó de FLAGS como carry-in), em vez de `UNRESOLVED`.
+Efeito medido nos blocos `.grfn1` já recuperados:
+
+| bloco | instruções | `UNRESOLVED` | ops estruturadas |
+|---|---:|---:|---|
+| B1 | 35 | **0** | RCL 1, RCR 1, SBB 1 |
+| B2 | 63 | **0** | RCL 2, RCR 1 |
+
+Artefato: `out/engineering/grfn1_carry_rotate.json`.  B1 continua
+`AMBIGUOUS_CFG` pelos limites/overlap; B2 continua `PARTIAL` porque os
+**outputs de FLAGS/CF** ainda não são provados — mas o valor deixa de ser
+opaco.  É o primeiro ganho semântico depois da rodada de 7h (que foi de
+medição).
+
 ## Resultados por caso
 
 | Caso | Instruções loweradas/decodificadas | Blocos | Inputs externos | Outputs recuperados | Predicados | Targets | Status |
