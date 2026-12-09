@@ -2,7 +2,7 @@
 description: Corrige gargalos das ferramentas em worktree separado, com teste reproduzível.
 mode: subagent
 model: opencode/deepseek-v4.1-flash-free
-steps: 10
+steps: 15
 permissions:
   - action: subagent
     resource: "*"
