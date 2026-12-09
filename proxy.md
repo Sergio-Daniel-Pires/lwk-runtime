@@ -1009,3 +1009,20 @@ duas instruções extras está refutada como causa inicial.
 pode corrigir uma hipótese).  `LIMITAÇÃO`: aplicar melhorias de **código**
 ainda é manual; `auto-apply` está registrado como melhoria aberta em
 `capabilities.json` (árvore limpa + testes + rollback).
+
+## 35. `apply` com gate e custo do implicit=True (2026-12-09)
+
+`run.py apply <patch> --test ...` aplica patches atrás de árvore limpa, paths
+permitidos, testes e rollback; em submódulo commita também o ponteiro.  O gate
+foi exercitado com `out/engineering/proposals/0001-depgraph-implicit.patch`
+(flag `--depgraph-implicit` no `bench_semantics.py`): 3 testes OK, commit
+`da79600` no `lwk-tools` e ponteiro `d8d73dc` na raiz.
+
+Medições `t016`/`t017`: no bloco A, `implicit=True` custa **76,3 s, 16.384
+resultados/123 nós** vs 6,4 ms/1 resultado/6 nós com `implicit=False`; em B2 é
+barato (1,76 ms/1 resultado/12 nós vs 0,37 ms).  `FATO`: o custo do implicit é
+dependente do bloco e explosivo em A — fica opt-in, não query padrão.  O loop
+auto-incremental já gera/roda/verifica experimentos e o knowledge mudou (B2
+localizado antes do JMP); a aplicação de código agora tem gate, faltando apenas
+o `loop` chamar `apply` automaticamente para patches presentes em
+`out/engineering/proposals/`.

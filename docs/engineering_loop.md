@@ -277,10 +277,30 @@ executou em 6,1 s e verificou; iteração 2 não achou nada novo e encerrou.  O
 resultado (primeira divergência em `0x140129923`) corrigiu a hipótese do JMP —
 o loop não só rodou: mudou o conhecimento.
 
-Limite atual: melhorias de **código** ainda são aplicadas à mão.  A fila
-`improvements` já registra `auto-apply` como próxima melhoria (aplicar patch
-verificado atrás de árvore limpa + testes + rollback); quando ela for
-implementada, o mesmo `loop` passa a fechar o ciclo de ferramenta também.
+**Aplicação de melhoria de código (`apply`).** `run.py apply <patch> --test ...`
+exige árvore limpa, aceita só caminhos permitidos, aplica com o `-p` correto
+(raiz ou submódulo `lwk-tools`), roda os testes, commita e, se qualquer teste
+falhar, faz rollback.  O gate foi exercitado com
+`out/engineering/proposals/0001-depgraph-implicit.patch` (flag
+`--depgraph-implicit` em `bench_semantics.py`): 3 testes passaram, commit
+`da79600` no submódulo e ponteiro `d8d73dc` na raiz.
+
+O `loop` ainda não chama `apply` sozinho — o patch precisa existir em
+`out/engineering/proposals/` e ser submetido ao gate.  A fila `improvements`
+fica em `capabilities.json`; `auto-apply` agora está `done`.
+
+### Custo do DependencyGraph `implicit=True` (`t016`/`t017`)
+
+A flag nova mede as duas queries no mesmo bloco:
+
+| bloco | implicit=False | implicit=True |
+|---|---:|---:|
+| A (93 insns) | 6,4 ms, 1 resultado/6 nós | **76,3 s, 16.384 resultados/123 nós** |
+| B2 (63/65 insns) | 0,37 ms, 1 resultado/2 nós | 1,76 ms, 1 resultado/12 nós |
+
+`FATO`: o custo do `implicit=True` é **dependente do bloco** — barato em B2 e
+explosivo em A (16k resultados).  Por isso ele é opt-in, com resultados
+limitados; não pode virar a query padrão.
 
 Gargalos acumulados para a próxima rodada:
 
