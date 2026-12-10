@@ -38,9 +38,12 @@ Efeito medido nos blocos `.grfn1` já recuperados:
 Artefato: `out/engineering/grfn1_carry_rotate.json`.  Em seguida, o CF foi
 projetado: B1 tem **3 nós de CF** e B2 **5** (`SBB_CF_PREDICATE` e
 `BIT_TEST_PREDICATE` para RCL/RCR de contagem constante), com
-`out/engineering/grfn1_cf_projection.json`.  B1 segue `AMBIGUOUS_CFG` pelos
-limites/overlap e B2 `PARTIAL` para os demais flags (OF/ZF/SF/PF/AF ficam
-explícitos como unknown, não omitidos).
+`out/engineering/grfn1_cf_projection.json`.  Em seguida, **ZF/SF/PF** também
+foram projetados (`ZERO_TEST_PREDICATE`, `SIGN_TEST_PREDICATE`,
+`PARITY_LOW8_PREDICATE`) para os 3/4 nós `FLAGS_CARRY` de B1/B2
+(`out/engineering/grfn1_flags_projection.json`, `check_flags_rest.py` OK).
+Restam OF/AF explícitos como unknown; B1 segue `AMBIGUOUS_CFG` por
+limites/overlap e B2 `PARTIAL` para o restante do estado.
 
 ## Resultados por caso
 
