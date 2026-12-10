@@ -1214,3 +1214,12 @@ Entry `0x142CBE13C` → `0x142F83016` em 15 blocos: 5.894 insns, 12.540 nós,
 **3 `UNRESOLVED`** (só no hidden jump `0x142D30ECD`: `cbw`, `cwde`, `cmc`). O
 big obf `0x1432867FB` (12.222 B, 3.238 insns) e `big_block_obf_1` baixam com
 zero. Artefatos `out/engineering/entry/`. Tabela em `§25`.
+
+## 52. Sweep útil: spans de loop filtrados (2026-12-10)
+
+7.703 das 9.952 tarefas caíam dentro dos dois spans `.riot1` de 2,7 MB
+(loops documentados). Filtrados, os 431 blocos restantes rodaram
+(`real-i1`: 431 VERIFIED). Fora dos spans: 2.249 blocos, 1.740 com
+`UNRESOLVED=0`, 509 com gap; top: `popfq` 162, `scasd` 54, `xchg esp,eax` 31,
+`leave` 10, `retf` 10, `cbw` 8, `xlatb` 8, `cwde` 7. `save_ledger` agora usa
+tmp por PID (corrida entre loops concorrentes).

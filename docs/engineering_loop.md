@@ -477,6 +477,21 @@ Artefato: `out/engineering/big_blocks.json`. O backlog de desobfuscação priori
 esses blocos (chunks de 4 KB, `out/engineering/bigblocks/`) e só depois segue
 para a varredura dos blocos menores.
 
+## 10.7 Filtro dos spans de loop e corrida do ledger
+
+A varredura de blocos executados inclui os dois spans de 2,7 MB do `.riot1`
+(`0x142DBE18D..0x143058844` e `0x142D4AFA9..0x142FD6285`), que são os loops
+documentados, não blocos novos: 7.703 das 9.952 tarefas caíam dentro deles.
+O backlog útil (`backlog.real.jsonl`) exclui esses spans; os 431 blocos
+restantes rodaram até o fim (`real-i1`: 431 `VERIFIED`).
+
+Fora dos spans: **2.249 blocos, 1.740 limpos (0 `UNRESOLVED`), 509 com gap**.
+Top gaps: `popfq` 162, `scasd` 54, `xchg esp,eax` 31, `leave` 10, `retf` 10,
+`cbw` 8, `xlatb` 8, `cwde` 7.
+
+`save_ledger` usava um `.json.tmp` fixo; dois loops concorrentes renomeavam o
+mesmo arquivo e um falhava com `FileNotFoundError`. Agora o tmp inclui o PID.
+
 ## 11. Limitações conhecidas
 
 - O fingerprint usa comando, verificação, tamanho/mtime e (até 64 MiB) hash
