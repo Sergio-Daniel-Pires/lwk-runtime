@@ -1124,3 +1124,21 @@ Loop: `run.py docs` monta o digest das docs e o injeta no prompt do planner;
 `run.py prior-art` injeta o registro de providers (`miasm`/`triton`/`z3`/
 `capstone`/`pefile`/`lief`). Tarefa de código sem citação de prior art é
 descartada. Testes: 31 do supervisor, 74 de regiões.
+
+## 44. Primeiro ciclo do loop com alvo semântico (2026-12-10)
+
+`run.py loop --iterations 1 --minutes 8 --run-id sgm-contract-i1`:
+
+```text
+docs: digest 11892 chars
+learn: measurement-drift, no-semantic-target, repeated-failure
+loop: iteration 1.1, 1 task(s): improve-sgm-gate-contract
+[VERIFIED] improve-sgm-gate-contract 6.8s
+loop: no new tasks
+```
+
+O planner agora produz **um alvo semântico** (contrato gate/R8 do SGM) a partir
+de `capabilities.json`; o loop executou `sgm_dependency.py --bytes 0x2200
+--assert-contract` e verificou `contract ok`. Depois disso não gerou densidade:
+parou. Log em
+`out/engineering/runs/sgm-contract-i1-i1-b1/logs/improve-sgm-gate-contract.log`.
