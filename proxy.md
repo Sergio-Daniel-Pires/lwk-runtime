@@ -1170,3 +1170,11 @@ Ferramenta: `lwk-tools/engineering/trace_window.py` (janela RKTRACE via
 `triton_trace_semantics.py`, filtro por RIP/EA, regs, loads/stores e
 `register_mismatches`). Artefatos: `out/engineering/sgm_selector_trace.json`,
 `out/engineering/sgm_mismatch_trace.json`.
+
+## 47. Gate do SGM#1 em forma fechada (2026-12-10)
+
+Bloco `0x142E7D5F2..0x142E7D659` (20 insns, 69 nós, 0 `UNRESOLVED`):
+`selector = (DL && !BL) ? 0x1CBC2A5D*(uint32)r9 : 0xED166D16*(uint32)r9`.
+Com `r9d=0x0E57B1AD` os ramos dão `0xDEDD9` e `0xDEDDE`; o trace gravou
+`0xDEDD9` (branch 0). `selector_proof.py` faz a prova numérica e o loop rodou a
+cadeia pseudocódigo → prova sozinho (`sgm-block-i1`).

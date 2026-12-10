@@ -24,6 +24,17 @@ Sem driver, trace novo, Triton, solver ou scanner global. A RKTRACE existente
 IR global. Os limites foram 1.024 instruções, 20.000 nós, 512 MiB e 30 s; maior
 lowering medido: 220 nós, 0,125 s (processo abaixo de 512 MiB).
 
+## Atualização 2026-12-10 — gate do SGM#1 em forma fechada
+
+Bloco `0x142E7D5F2..0x142E7D659` (20 insns, 69 nós, 0 `UNRESOLVED`) baixa para:
+
+```c
+selector = (DL && !BL) ? 0x1CBC2A5D * (uint32)r9 : 0xED166D16 * (uint32)r9;
+```
+
+`selector_proof.py` avalia os dois ramos com o `r9d` do trace e confirma o valor
+gravado (`0xDEDD9`). Detalhe em `docs/d449_investigation.md §22`.
+
 ## Atualização 2026-12-10 — dependência do R8/gate do SGM
 
 `sgm_dependency.py` cruza a dependência estática do store da cauda

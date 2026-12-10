@@ -4618,3 +4618,58 @@ do run de referência: a diferença de 5 entre `0xDEDD9` e `0xDEDDE` vem de
 **Limite**: janela de 1000 registros; o PRE_STATE é o estado do início da
 janela; a store em `0x142E7D651` é inferida do trace (`inferred=true`), mas
 `trace` e `triton_store` concordam em `0xDEDD9`.
+
+# 22. Bloco do gate do SGM#1 desobfuscado (2026-12-10)
+
+**Bloco**: `0x142E7D5F2..0x142E7D659` (20 instruções, 69 nós IR, 4 definições
+de memória, **0 `UNRESOLVED`**). É a cauda do gate que materializa o selector.
+
+**Pseudocódigo do store `0x142E7D651`** (expressão canônica do reducer):
+
+```c
+uint32_t r9d = (uint32_t)r9;
+bool cond = (DL != 0) && (BL == 0);
+uint32_t selector = cond ? (0x1CBC2A5D * r9d)     /* cmovne não tomado */
+                        : (0xED166D16 * r9d);     /* cmovne tomado     */
+store64(rsp + 0x638, selector);
+```
+
+A expressão crua emitida por `sgm_probe.py`:
+
+```text
+select(zext32_to_32((482093661 * (low32(in_r9)))),
+       zext32_to_32((317297386 * (-low32(in_r9)))),
+       not_bool(ZERO_TEST8((low8(write_low8(in_rdx, not_bool(BIT_TEST(in_r15, 0x36))))
+                            & low8((... ^ 0x1))) == 0)))
+```
+
+`482093661 = 0x1CBC2A5D`; `317297386 = 0x12E992EA = -0xED166D16 (signed)`.
+
+**Prova numérica contra o trace** (`selector_proof.py`, janela de
+`sgm_selector_trace.json`):
+
+```text
+r9d = 0x0E57B1AD
+branch 0: 0x1CBC2A5D * r9d = 0x000DEDD9  <- observado
+branch 1: 0xED166D16 * r9d = 0x000DEDDE
+observed store = 0x000DEDD9
+proved: selector is one constant multiple of r9d
+```
+
+Ou seja: o gate não é uma caixa preta; o selector é **um de dois múltiplos
+constantes de `r9d`**, escolhido por `DL && !BL`. No trace canônico (`DL=1`,
+`BL=0`) o valor é `0xDEDD9`, coerente com a §21.
+
+**Reprodução**:
+
+```text
+python3.10 lwk-tools/engineering/sgm_probe.py --start 0x142E7D5F2 --bytes 0x67 \
+  --store-rip 0x142E7D651
+python3.10 lwk-tools/engineering/selector_proof.py --start 0x142E7D5F2 \
+  --end 0x142E7D659 --store-rip 0x142E7D651 \
+  --trace-window out/engineering/sgm_selector_trace.json
+```
+
+**Limites**: janela linear (o bloco é straight-line até o store); a condição é
+lida do IR e confirmada pelo trace, não provada por SMT; `DL`/`BL` vêm do
+caminho executado, não de todos os caminhos.
