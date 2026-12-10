@@ -24,6 +24,14 @@ Sem driver, trace novo, Triton, solver ou scanner global. A RKTRACE existente
 IR global. Os limites foram 1.024 instruções, 20.000 nós, 512 MiB e 30 s; maior
 lowering medido: 220 nós, 0,125 s (processo abaixo de 512 MiB).
 
+## Atualização 2026-12-10 — R14 do gate resolvido
+
+`trace_provenance --backward` em `0x142E7D621` resolve `R14` em 29 nós
+(`COMPLETE`, `cap_hit=0`): `imul` de dois `imul` com `movabs` e um `not/and/not`
+sobre `[rsp+0x6b0]`, `[rsp+0x750]` e `[rsp+0x758]`. O `[rsp+0x750]` é o mesmo
+EA gravado por `0x142D444C1`, então AL e BL compartilham o slot de retorno do
+helper. Detalhe em `docs/d449_investigation.md §24`.
+
 ## Atualização 2026-12-10 — cauda do R8 em forma fechada
 
 Bloco `0x142E7EF92..0x142E7EFB0` (5 insns, 26 nós, 0 `UNRESOLVED`):

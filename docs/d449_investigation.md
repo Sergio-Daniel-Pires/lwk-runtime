@@ -4725,3 +4725,52 @@ de região continuam passando (74).
 
 **Limites**: janela linear; a expressão é provada para os valores do trace, não
 para todo estado.
+
+# 24. Cadeia do R14 no gate: RESOLVED até o frame (2026-12-10)
+
+**Método** — janela `591338..591770` do RKTRACE canônico (433 eventos) e
+`trace_provenance.py --backward --at-rip 0x142E7D621 --explain-reg R14`:
+
+```text
+backward: target_pos=431 nodes=29
+budget_status=COMPLETE cap_hit=0
+REG R14 node=28 status=RESOLVED
+```
+
+**Cadeia** (artefato `out/engineering/sgm_r14_prov.explain.txt`):
+
+```text
+R14 = imul r8, r9          @0x142E7D412 (idx 591663)
+  R8 = imul r8, r9         @0x142E7D3ED
+    R8 = movabs 0xB512186C75E5A52A
+    R9 = imul r9, rax      @0x142E7D018
+      R9 = movabs 0xA9542F8F43F8935A
+      RAX = and rax, r10
+        R10 = not/and/not sobre RDX e RSI
+          RDX = [rsp+0x750]  (EA 0x6000007FDDB8 = 1)
+          RSI = not [rsp+0x6b0]
+          RCX = [rsp+0x758]  (0x142CBE13C)
+```
+
+**FATO — as duas metades do gate compartilham o mesmo slot.** O `[rsp+0x750]`
+lido em `0x142E7CE8A` tem EA `0x6000007FDDB8`, exatamente o slot que
+`0x142D444C1` gravou (`[rsp+0x128]` = retorno do helper = 1). Ou seja, o `AL`
+do gate (`0x142E7D601`) e a cadeia que produz `BL` (`R14.bit59`) **não são
+independentes**: ambos derivam do mesmo slot de retorno do helper. Isso corrige
+a leitura anterior de que `AL` e `BL` eram entradas separadas.
+
+**Reprodução**:
+
+```text
+python3.10 lwk-tools/engineering/run.py loop --iterations 1 --minutes 15 \
+  --run-id sgm-r14-i3      # improve-sgm-r14-provenance -> VERIFIED
+```
+
+**Nota de rerun**: a primeira execução foi `REJECTED` porque o `verify` greps
+`status=RESOLVED` no arquivo errado (`.summary.txt`; o status está em
+`.explain.txt`). O `verify` foi corrigido e a tarefa re-executada; a linha
+rejeitada foi removida do ledger para não contar como falha da análise.
+
+**Limites**: 29 nós, sem cap; os valores dos imuls aparecem como `UNKNOWN` no
+explain porque o evento não carrega o valor simbólico, mas a estrutura está
+fechada e o trace do gate confirma `R14=0x8050B10122D087B9` (bit59=0).

@@ -1186,3 +1186,12 @@ Bloco `0x142E7EF92..0x142E7EFB0` (5 insns, 26 nós, 0 `UNRESOLVED`):
 `rcx=0x3FF85F9FBBAC88EB`, `rax=0x85F11076644B1D3C` dá `0x864DAB8CD1EBE168`,
 igual ao store observado em 0x142E7EFA6. A cadeia trace → pseudocódigo → prova
 rodou sozinha (`sgm-tail-i1`/`i2`). O printer afim agora emite `+`/`-`.
+
+## 49. R14 do gate resolvido até o frame (2026-12-10)
+
+`trace_provenance --backward --at-rip 0x142E7D621 --explain-reg R14` na janela
+591338-591770: 29 nós, `COMPLETE`, `cap_hit=0`. R14 = dois `imul` com `movabs`
++ um `not/and/not` sobre `[rsp+0x6b0]`, `[rsp+0x750]` e `[rsp+0x758]`. O
+`[rsp+0x750]` (EA 0x6000007FDDB8) é o mesmo slot que `0x142D444C1` gravou, logo
+AL e BL do gate compartilham o retorno do helper. Cadeia do loop:
+`improve-sgm-r14-window` → `improve-sgm-r14-provenance` (VERIFIED em `sgm-r14-i3`).
