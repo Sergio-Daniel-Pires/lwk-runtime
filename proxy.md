@@ -1083,3 +1083,17 @@ CF/FLAGS** continuam simbólicos; B1 segue `AMBIGUOUS_CFG` e B2 `PARTIAL`.
   `bench_divergence` ganhou `--stop-at-terminal` (opt-in): 16/16.
 - `bench_semantics` mantém decode linear sem parar em jmp interno
   (`0x14307CE00` volta a 29/29).
+
+## 41. Auto-aprendizado: drift de medição e falhas repetidas (2026-12-10)
+
+`run.py learn` cria `out/engineering/lessons.json` a partir dos últimos 40
+experimentos: classifica semantic/measurement/other, compara o KPI
+(`progress.json`: unresolved, opaque_bytes_before, flag_bits) e ativa
+`measurement-drift` quando a maioria é medição, há pouca tarefa semântica e o
+KPI não melhorou. `plan_tasks` e `plan_agent` descartam tarefas de medição
+enquanto a lição estiver ativa; sem alvo semântico, o loop para em vez de
+gerar densidade. Falha repetida (mesmo motivo ≥3×) vira `repeated-failure`.
+
+Medido no histórico atual: `measurement-drift` ativo (36 medições × 4
+semânticas) e `repeated-failure` (`exit=2` 9×).  O `long-iter` que estava
+gerando densscale foi interrompido; 26 testes do supervisor passam.

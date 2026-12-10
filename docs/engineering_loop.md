@@ -358,6 +358,26 @@ parsing do JSON do agente e relatório.
 - **P5:** melhorias genéricas com teste que falha + verificação independente.
 - **P6:** relatório consolidado por dólar, hora e resultado reutilizado.
 
+## 10.1 Auto-aprendizado (drift e falhas repetidas)
+
+O loop agora mede **progresso semântico**, não volume de tarefas:
+
+- `out/engineering/progress.json` guarda `unresolved`, `opaque_bytes_before` e
+  `flag_bits` por bloco;
+- `run.py learn` lê os últimos 40 experimentos, classifica `semantic` ×
+  `measurement` × `other` e grava `out/engineering/lessons.json`;
+- se ≥60% das tarefas são medição, há pouca tarefa semântica e o KPI não
+  melhorou, a lição **`measurement-drift`** fica ativa;
+- `plan_tasks`/`plan_agent` **descartam tarefas de medição** enquanto a lição
+  estiver ativa; se não sobrar alvo semântico, o loop para em vez de gerar
+  densidade;
+- falhas repetidas (mesmo motivo ≥3×) geram a lição `repeated-failure` com a
+  ação de corrigir a assinatura antes de repetir.
+
+Estado atual: `learn` acusa `measurement-drift` (36 medições × 4 semânticas nos
+últimos 40) e `repeated-failure` (`exit=2` 9×).  Com isso, um `plan` não
+produz mais `densscale`; o próximo trabalho tem de ser semântico.
+
 ## 11. Limitações conhecidas
 
 - O fingerprint usa comando, verificação, tamanho/mtime e (até 64 MiB) hash
