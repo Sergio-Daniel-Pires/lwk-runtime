@@ -430,6 +430,24 @@ regenera uma janela pequena do RKTRACE com o pipeline Triton existente, filtra
 por RIP ou endereço efetivo, e reporta registradores, loads/stores e
 `register_mismatches` do modelo contra o trace.
 
+## 10.5 Sweep de blocos executados (horas de trabalho)
+
+`lwk-tools/engineering/block_sweep.py` gera um backlog a partir do índice de
+blocos executados (`out/2mi-artifacts/callstack/*.blocks.csv`): decodifica cada
+bloco com Capstone, divide em sub-blocos de até `--max-bytes` (default 1 KB) e
+emite uma tarefa `sgm_probe.py` por bloco, ordenada do maior para o menor.
+
+```text
+run.py --generated lwk-tools/engineering/backlog.sweep.jsonl loop \
+  --iterations 1 --minutes 480 --run-id sweep-i1
+```
+
+O backlog do run de 2026-12-10 tem 10.020 tarefas (união de
+`canonical-three-2m`, `frame4-skip-loop-pairs`, `4m`, `10m`, `frame5-correct-1m`),
+todas com tag `semantic`/`grfn1` para não serem barradas pelo filtro de drift.
+O resultado de cada bloco fica em `out/engineering/sweep/<start>.json`
+(instruções, nós IR, `UNRESOLVED`, memdefs, flags).
+
 ## 11. Limitações conhecidas
 
 - O fingerprint usa comando, verificação, tamanho/mtime e (até 64 MiB) hash
