@@ -406,6 +406,30 @@ backend principal e usar o Miasm como oráculo de dependência. O que muda é qu
 o loop não pode propor uma implementação nova de algo que já tem provider sem
 declarar por quê.
 
+## 10.4 Followups: o loop continua sem pedir "pode seguir"
+
+Uma melhoria verificada pode declarar `followups` (lista de tarefas) em
+`capabilities.json`. A cada iteração, `apply_followups()` confere o ledger: se a
+tarefa-pai está `VERIFIED`, as filhas são gravadas no backlog gerado (uma vez
+só, deduplicadas por id e sujeitas ao `prior_art`). O loop então as executa na
+mesma invocação.
+
+Isso transforma um achado em próximo passo sem intervenção humana:
+
+```text
+loop: iteration 1.1, 1 task(s): improve-sgm-selector-trace
+[VERIFIED] improve-sgm-selector-trace 0.7s
+followup: queued improve-sgm-mismatch-isolation
+loop: iteration 1.2, 1 task(s): improve-sgm-mismatch-isolation
+[VERIFIED] improve-sgm-mismatch-isolation 0.5s
+loop: no new tasks
+```
+
+`lwk-tools/engineering/trace_window.py` é a ferramenta usada nessa cadeia:
+regenera uma janela pequena do RKTRACE com o pipeline Triton existente, filtra
+por RIP ou endereço efetivo, e reporta registradores, loads/stores e
+`register_mismatches` do modelo contra o trace.
+
 ## 11. Limitações conhecidas
 
 - O fingerprint usa comando, verificação, tamanho/mtime e (até 64 MiB) hash

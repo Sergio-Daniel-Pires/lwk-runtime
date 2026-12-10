@@ -1152,3 +1152,21 @@ Janela 591250–592250 do RKTRACE canônico regenerada com
 `DL=1`, `BL=0`, `test dl,bl` falso e selector `0xDEDD9`. O evento em
 `0x142E7D601` registra `rax: triton=0/trace=1`: o "AL=0" documentado é valor do
 modelo Triton, não do trace. Detalhe em `docs/d449_investigation.md §21`.
+
+## 46. Loop continua sozinho via followups (2026-12-10)
+
+`capabilities.json` agora aceita `followups` por melhoria. `apply_followups()`
+enfileira as filhas quando o pai está `VERIFIED` (uma vez, com `prior_art`), e
+o loop as executa na mesma invocação. Cadeia real:
+
+```text
+1.1 improve-sgm-selector-trace VERIFIED 0.7s
+followup: queued improve-sgm-mismatch-isolation
+1.2 improve-sgm-mismatch-isolation VERIFIED 0.5s
+loop: no new tasks
+```
+
+Ferramenta: `lwk-tools/engineering/trace_window.py` (janela RKTRACE via
+`triton_trace_semantics.py`, filtro por RIP/EA, regs, loads/stores e
+`register_mismatches`). Artefatos: `out/engineering/sgm_selector_trace.json`,
+`out/engineering/sgm_mismatch_trace.json`.
