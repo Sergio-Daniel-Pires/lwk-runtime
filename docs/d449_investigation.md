@@ -4557,3 +4557,64 @@ essas arestas, e o teste `ProducerIdsTests` fixa o comportamento.
 
 **Limite conhecido**: a janela é lowering linear, não CFG; e as leituras
 `MEM_INPUT` são o ponto onde o modelo de memória não prova ausência de alias.
+
+# 21. SGM#1 no trace canônico: o slot é 1, o zero é do modelo (2026-12-10)
+
+**Método** — janela de 1000 registros do RKTRACE canônico
+`out/2mi-artifacts/frame4-skip-10m/frame4-skip.rktrace`, regenerada com o
+pipeline existente:
+
+```text
+lwk-tools/triton_trace_semantics.py --start-idx 591250 --end-idx 592250 \
+  --outdir /tmp/opencode/sgm1-window
+```
+
+Artefato: `/tmp/opencode/sgm1-window/semantic_events.jsonl`. O replay dos
+`changed_regs` a partir do PRE_STATE reproduz exatamente `R15 =
+0xFFBFF6DEA13723AC` no gate, o mesmo valor da tabela de route gate — é o
+SGM#1 documentado.
+
+**FATO — a cadeia de AL no trace:**
+
+```text
+idx 591338  0x142D444C1  mov [rsp+0x128], rax   EA 0x6000007FDDB8 = 1
+idx 591763  0x142E7D601  mov rax, [rsp+rcx+0x688]  EA 0x6000007FDDB8 = 1
+idx 591761  0x142E7D5F9  bt r15, 0x36          R15=0xFFBFF6DEA13723AC, CF=0 (bit54=0)
+idx 591762  0x142E7D5FE  setae dl              DL=1
+idx 591767  0x142E7D61C  test eax, eax          ZF=0 (eax=1)
+idx 591768  0x142E7D61E  setne al              AL=1
+idx 591769  0x142E7D621  bt r14, 0x3b          R14=0x8050B10122D087B9, CF=0 (bit59=0)
+idx 591770  0x142E7D626  setae bl              BL=1
+idx 591771  0x142E7D629  and bl, al            BL=1
+idx 591772  0x142E7D62B  xor bl, 1             BL=0, ZF=1
+idx 591777  0x142E7D64B  test dl, bl           DL=1, BL=0 -> ZF=1 (igual)
+idx 591779  0x142E7D651  mov [rsp+0x638], rcx  EA 0x6000007FDCA0 = 0xDEDD9
+```
+
+Ou seja, no trace o slot escrito por `0x142D444C1` é **1** (o mesmo valor que o
+HyperDbg reporta para o helper), o `and bl,al` propaga 1, o `xor bl,1` zera BL
+e o `cmovne` **não** é tomado: o selector é `0xDEDD9`.
+
+**FATO — o zero é do Triton, não do trace.** O próprio evento registra:
+
+```text
+idx 591763 validation: registers_ok=false
+  register_mismatches: ["rax:triton=0000000000000000/trace=0000000000000001"]
+```
+
+A afirmação documentada de que "no trace/provenance usado pelo LWK o mesmo slot
+chega como zero" é, portanto, o valor do **modelo Triton**; o trace observado
+entrega 1. A divergência `triton=0/trace=1` é uma divergência de modelo de
+memória nessa instrução, não um estado diferente do guest.
+
+**Consequência para o route gate.** A tabela anterior (`SGM#1: DL=1, BL=1,
+test dl,bl verdadeiro, selector 0xDEDDE`) descreve o caminho do modelo. No
+trace canônico o caminho é `DL=1, BL=0, test falso, selector 0xDEDD9`. Antes de
+atribuir D449 ao `and bl,al`, é preciso reconciliar qual dos dois caminhos é o
+do run de referência: a diferença de 5 entre `0xDEDD9` e `0xDEDDE` vem de
+`imul ecx, r9d, 0x1cbc2a5d` vs `imul eax, r9d, 0xed166d16`, e depende de o
+`cmovne` ser tomado.
+
+**Limite**: janela de 1000 registros; o PRE_STATE é o estado do início da
+janela; a store em `0x142E7D651` é inferida do trace (`inferred=true`), mas
+`trace` e `triton_store` concordam em `0xDEDD9`.

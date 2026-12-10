@@ -1142,3 +1142,13 @@ de `capabilities.json`; o loop executou `sgm_dependency.py --bytes 0x2200
 --assert-contract` e verificou `contract ok`. Depois disso não gerou densidade:
 parou. Log em
 `out/engineering/runs/sgm-contract-i1-i1-b1/logs/improve-sgm-gate-contract.log`.
+
+## 45. SGM#1: slot=1 no trace, 0 no Triton (2026-12-10)
+
+Janela 591250–592250 do RKTRACE canônico regenerada com
+`triton_trace_semantics.py`. FATO: `0x142D444C1` grava 1 em
+`0x6000007FDDB8`; `0x142E7D601` lê o **mesmo** EA = 1; o gate tem
+`R15=0xFFBFF6DEA13723AC` (bit54=0) e `R14=0x8050B10122D087B9` (bit59=0), logo
+`DL=1`, `BL=0`, `test dl,bl` falso e selector `0xDEDD9`. O evento em
+`0x142E7D601` registra `rax: triton=0/trace=1`: o "AL=0" documentado é valor do
+modelo Triton, não do trace. Detalhe em `docs/d449_investigation.md §21`.
