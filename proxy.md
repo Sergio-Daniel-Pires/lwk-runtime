@@ -1223,3 +1223,12 @@ zero. Artefatos `out/engineering/entry/`. Tabela em `§25`.
 `UNRESOLVED=0`, 509 com gap; top: `popfq` 162, `scasd` 54, `xchg esp,eax` 31,
 `leave` 10, `retf` 10, `cbw` 8, `xlatb` 8, `cwde` 7. `save_ledger` agora usa
 tmp por PID (corrida entre loops concorrentes).
+
+## 53. Gaps: popfq/cbw/xchg fechados (2026-12-10)
+
+Reducer agora modela `popfq`/`popfd` (sem `UNRESOLVED` órfão ao lado do
+`RESTORE_FLAGS`), `cbw`/`cwde`/`cdqe` (`SEXT`) e `xchg r32,r32` (duas saídas
+`COPY`, invalida stack quando `rsp` participa). Medição nos 509 blocos com gap,
+fora dos spans de loop: **185 fixos**, limpos 1.753 → **1.938**; restantes 325
+(`scasd` 54, `leave` 10, `retf` 10, `xlatb` 8...). `0x142D30ECD` foi de 3 para
+**0**. Testes: 77 regiões + 34 supervisor.

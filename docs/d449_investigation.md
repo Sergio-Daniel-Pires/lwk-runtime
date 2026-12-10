@@ -4817,3 +4817,30 @@ Todo o resto do caminho de entrada, incluindo o big obf de 12.222 bytes
 
 **Próximo alvo semântico**: modelar `cbw`/`cwde`/`cdqe`/`cmc` para zerar o
 último gap do começo.
+
+# 26. Fechamento de gaps do sweep: popfq, cbw/cwde, xchg (2026-12-10)
+
+Primeiro lote de mnemônicos modelados no reducer:
+
+- `popfq`/`popfd`: não deixam mais um `UNRESOLVED` órfão ao lado do nó
+  `RESTORE_FLAGS` que já existia. Eram **162 blocos**.
+- `cbw`/`cwde`/`cdqe`: `SEXT` de `al`/`ax`/`eax` (o `read_reg_node` já entrega
+  `TRUNC8/16/32`). Fecha o hidden jump `0x142D30ECD` (**3 → 0**).
+- `xchg r32, r32` (inclui `xchg esp,eax`): duas saídas `COPY` explícitas; se
+  `rsp` participa, `stack_delta` é invalidado. Eram **31 blocos**.
+
+**Medição** (rebaixando os 509 blocos que tinham gap, fora dos spans de loop):
+
+```text
+antes:  2.249 blocos, 1.753 limpos, 509 com gap
+depois: 2.263 blocos, 1.938 limpos, 325 com gap
+fixos:  185 blocos
+```
+
+Gaps restantes (top): `scasd` 54, `leave` 10, `retf` 10, `xlatb` 8, `int1` 7,
+`cli` 7, `iretd` 7, `sti` 6, `int 0x48` 6, `lahf` 6. Vários desses blocos
+começam em decode sobreposto (ex.: `0x14069D277`, que começa no meio de um
+`add`), então parte do número é artefato de fronteira, não lacuna semântica.
+
+Testes: 77 de regiões (+3 novos: `cbw/cwde/cmc`, `xchg`, `popfq`) e 34 do
+supervisor.
