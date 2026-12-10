@@ -1207,3 +1207,10 @@ Maiores unidades: `0x142F5FA4C` (30579 B), `0x142F52E73` (24698 B),
 Os spans de 2,7 MB são os loops `.riot1` documentados, não blocos.
 Artefato: `out/engineering/big_blocks.json`. Backlog prioriza esses blocos e
 depois segue para os 9,8k blocos menores (`run-id big-i1`).
+
+## 51. Começo inteiro mapeado até big_block_obf_1 (2026-12-10)
+
+Entry `0x142CBE13C` → `0x142F83016` em 15 blocos: 5.894 insns, 12.540 nós,
+**3 `UNRESOLVED`** (só no hidden jump `0x142D30ECD`: `cbw`, `cwde`, `cmc`). O
+big obf `0x1432867FB` (12.222 B, 3.238 insns) e `big_block_obf_1` baixam com
+zero. Artefatos `out/engineering/entry/`. Tabela em `§25`.

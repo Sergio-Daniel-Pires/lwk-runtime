@@ -4774,3 +4774,46 @@ rejeitada foi removida do ledger para não contar como falha da análise.
 **Limites**: 29 nós, sem cap; os valores dos imuls aparecem como `UNKNOWN` no
 explain porque o evento não carrega o valor simbólico, mas a estrutura está
 fechada e o trace do gate confirma `R14=0x8050B10122D087B9` (bit59=0).
+
+# 25. Começo inteiro: entry → big_block_obf_1 (2026-12-10)
+
+**Escopo**: do entry `0x142CBE13C` até `0x142F83016` (`big_block_obf_1`),
+passando pelos blocos do índice de execução. 15 blocos, 24.588 bytes.
+
+| bloco | bytes | insns | nós | `UNRESOLVED` | memdefs |
+|---|---:|---:|---:|---:|---:|
+| `0x142CBE13C` wrapper | 70 | 27 | 74 | 0 | 6 |
+| `0x142CB5E27` | 1 | 0 | 1 | 0 | 0 |
+| `0x142D43471` call | 17 | 9 | 21 | 0 | 8 |
+| `0x142CD1D41` | 1 | 0 | 1 | 0 | 0 |
+| `0x142CD1D42` | 17 | 3 | 9 | 0 | 1 |
+| `0x142D30ECD` hidden jmp | 258 | 56 | 249 | **3** | 18 |
+| `0x142D30FDF` | 1 | 0 | 1 | 0 | 0 |
+| `0x1432847A0` | 4009 | 888 | 1601 | 0 | 149 |
+| `0x14328574A` | 14 | 3 | 14 | 0 | 0 |
+| `0x143285764` | 1638 | 335 | 683 | 0 | 52 |
+| `0x143285DCB` | 9 | 3 | 13 | 0 | 0 |
+| `0x143285DDD` | 2578 | 587 | 963 | 0 | 57 |
+| `0x1432867F0` | 6 | 2 | 13 | 0 | 0 |
+| **`0x1432867FB` big obf** | 12222 | 3238 | 6145 | 0 | 70 |
+| `0x142F83016` big obf 1 | 3747 | 743 | 2752 | 0 | 144 |
+
+Totais: **5.894 instruções, 12.540 nós, 3 `UNRESOLVED`**.
+
+**Único gap do começo**: o bloco `0x142D30ECD` (hidden jump) tem três
+instruções não modeladas:
+
+```text
+cbw   ; AX = sext8(AL)
+cwde  ; EAX = sext16(AX)
+cmc   ; CF = !CF
+```
+
+Todo o resto do caminho de entrada, incluindo o big obf de 12.222 bytes
+(3.238 instruções) e o `big_block_obf_1`, baixa com zero `UNRESOLVED`.
+
+**Artefatos**: `out/engineering/entry/0x<start>.json` (um por bloco, com
+`stores` e expressões). Execução: `run-id entry-all-i1`, 15/15 `VERIFIED`.
+
+**Próximo alvo semântico**: modelar `cbw`/`cwde`/`cdqe`/`cmc` para zerar o
+último gap do começo.

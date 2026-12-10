@@ -24,6 +24,12 @@ Sem driver, trace novo, Triton, solver ou scanner global. A RKTRACE existente
 IR global. Os limites foram 1.024 instruções, 20.000 nós, 512 MiB e 30 s; maior
 lowering medido: 220 nós, 0,125 s (processo abaixo de 512 MiB).
 
+## Atualização 2026-12-10 — começo inteiro até big_block_obf_1
+
+15 blocos (24.588 B), 5.894 insns, 12.540 nós, apenas 3 `UNRESOLVED` (todas no
+hidden jump `0x142D30ECD`: `cbw`, `cwde`, `cmc`). O big obf de 12.222 B baixa
+com zero `UNRESOLVED`. Tabela em `docs/d449_investigation.md §25`.
+
 ## Atualização 2026-12-10 — R14 do gate resolvido
 
 `trace_provenance --backward` em `0x142E7D621` resolve `R14` em 29 nós
