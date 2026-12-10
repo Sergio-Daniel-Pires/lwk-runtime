@@ -24,6 +24,13 @@ Sem driver, trace novo, Triton, solver ou scanner global. A RKTRACE existente
 IR global. Os limites foram 1.024 instruções, 20.000 nós, 512 MiB e 30 s; maior
 lowering medido: 220 nós, 0,125 s (processo abaixo de 512 MiB).
 
+## Atualização 2026-12-10 — cauda do R8 em forma fechada
+
+Bloco `0x142E7EF92..0x142E7EFB0` (5 insns, 26 nós, 0 `UNRESOLVED`):
+`R8 = 0xDC5738802E42BD99*r9 + rcx + rax (mod 2^64)`; o trace em 0x142E7EFA6
+grava `0x864DAB8CD1EBE168`, igual ao avaliado. Detalhe em
+`docs/d449_investigation.md §23`.
+
 ## Atualização 2026-12-10 — gate do SGM#1 em forma fechada
 
 Bloco `0x142E7D5F2..0x142E7D659` (20 insns, 69 nós, 0 `UNRESOLVED`) baixa para:

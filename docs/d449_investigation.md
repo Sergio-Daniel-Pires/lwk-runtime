@@ -4673,3 +4673,55 @@ python3.10 lwk-tools/engineering/selector_proof.py --start 0x142E7D5F2 \
 **Limites**: janela linear (o bloco é straight-line até o store); a condição é
 lida do IR e confirmada pelo trace, não provada por SMT; `DL`/`BL` vêm do
 caminho executado, não de todos os caminhos.
+
+# 23. Cauda do SGM desobfuscada e provada (2026-12-10)
+
+**Bloco**: `0x142E7EF92..0x142E7EFB0` (5 instruções, 26 nós IR, **0
+`UNRESOLVED`**). É a cauda que grava `[rsp+0x280]`.
+
+**Forma fechada** (termos do AFFINE canônico):
+
+```c
+uint64_t r8 = 0xDC5738802E42BD99 * r9 + rcx + rax;   /* mod 2^64 */
+store64(rsp + 0x280, r8);
+```
+
+Pseudocódigo emitido:
+
+```text
+store 0x142e7efa6: (-2569522939208483431 * in_r9 + in_rcx + in_rax)
+```
+
+`-2569522939208483431 = 0xDC5738802E42BD99` como inteiro de 64 bits com sinal.
+
+**Prova numérica** (`selector_proof.py`, `out/engineering/sgm_tail_trace.json`):
+
+```text
+r9  = 0xFFFFFFF7AA2FE3E9
+rcx = 0x3FF85F9FBBAC88EB
+rax = 0x85F11076644B1D3C
+evaluated      = 0x864DAB8CD1EBE168
+observed store = 0x864DAB8CD1EBE168
+```
+
+Esta é a confirmação do que a §9 registrava como fórmula observada: o valor não
+é uma coincidência de um run; é a expressão afim exata do bloco.
+
+**Reprodução**:
+
+```text
+python3.10 lwk-tools/engineering/trace_window.py \
+  --trace out/2mi-artifacts/frame4-skip-10m/frame4-skip.rktrace \
+  --start-idx 593180 --end-idx 593240 --rips 0x142E7EFA6 \
+  --out out/engineering/sgm_tail_trace.json
+python3.10 lwk-tools/engineering/selector_proof.py \
+  --start 0x142E7EF92 --end 0x142E7EFB0 --store-rip 0x142E7EFA6 \
+  --trace-window out/engineering/sgm_tail_trace.json
+```
+
+**Correção de legibilidade**: o printer juntava termos afins com espaço
+(`-2569... * in_r9 in_rcx in_rax`); agora junta com `+`/`-` explícitos. Testes
+de região continuam passando (74).
+
+**Limites**: janela linear; a expressão é provada para os valores do trace, não
+para todo estado.

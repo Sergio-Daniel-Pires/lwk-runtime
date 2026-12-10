@@ -1178,3 +1178,11 @@ Bloco `0x142E7D5F2..0x142E7D659` (20 insns, 69 nós, 0 `UNRESOLVED`):
 Com `r9d=0x0E57B1AD` os ramos dão `0xDEDD9` e `0xDEDDE`; o trace gravou
 `0xDEDD9` (branch 0). `selector_proof.py` faz a prova numérica e o loop rodou a
 cadeia pseudocódigo → prova sozinho (`sgm-block-i1`).
+
+## 48. Cauda do SGM em forma fechada (2026-12-10)
+
+Bloco `0x142E7EF92..0x142E7EFB0` (5 insns, 26 nós, 0 `UNRESOLVED`):
+`R8 = 0xDC5738802E42BD99*r9 + rcx + rax`. Com `r9=0xFFFFFFF7AA2FE3E9`,
+`rcx=0x3FF85F9FBBAC88EB`, `rax=0x85F11076644B1D3C` dá `0x864DAB8CD1EBE168`,
+igual ao store observado em 0x142E7EFA6. A cadeia trace → pseudocódigo → prova
+rodou sozinha (`sgm-tail-i1`/`i2`). O printer afim agora emite `+`/`-`.
