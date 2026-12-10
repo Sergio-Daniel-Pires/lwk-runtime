@@ -1232,3 +1232,13 @@ Reducer agora modela `popfq`/`popfd` (sem `UNRESOLVED` órfão ao lado do
 fora dos spans de loop: **185 fixos**, limpos 1.753 → **1.938**; restantes 325
 (`scasd` 54, `leave` 10, `retf` 10, `xlatb` 8...). `0x142D30ECD` foi de 3 para
 **0**. Testes: 77 regiões + 34 supervisor.
+
+## 54. leave modelado; restam 318 com gap (2026-12-10)
+
+`leave` agora escreve `rsp = rbp` e busca o `rbp` salvo no push rastreado (ou
+MemorySSA de `[rsp]`). Fechou 7 blocos. Estado: 2.263 blocos, **1.945 limpos,
+318 com gap**. Restantes: `scasd` 54, `retf` 10, `xlatb` 8, `int1` 7, `cli` 7,
+`iretd` 7, `sti` 6, `int 0x48` 6, `lahf` 6. Auditoria rápida: `scasd` em
+`0x1422AB97F` é o **start real** do bloco e decodifica em código plausível —
+não é desync no início; parte dos gaps é instrução de string/sistema real.
+Testes: 78 regiões + 34 supervisor.
