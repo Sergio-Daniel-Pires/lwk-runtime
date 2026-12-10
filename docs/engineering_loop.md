@@ -492,6 +492,16 @@ Top gaps: `popfq` 162, `scasd` 54, `xchg esp,eax` 31, `leave` 10, `retf` 10,
 `save_ledger` usava um `.json.tmp` fixo; dois loops concorrentes renomeavam o
 mesmo arquivo e um falhava com `FileNotFoundError`. Agora o tmp inclui o PID.
 
+## 10.8 Métrica de gaps (`gap_report.py`)
+
+`lwk-tools/engineering/gap_report.py` lê os artefatos de `sweep`, `bigblocks` e
+`entry`, ignora os dois spans de loop por padrão e agrega
+`unresolved_samples`. Estado em 2026-12-10: **2.263 blocos, 1.753 limpos
+(`UNRESOLVED=0`), 510 com gap**; top: `popfq` 162, `scasd` 54,
+`xchg esp,eax` 31, `leave` 10, `retf` 10, `cbw` 9, `cwde` 8, `xlatb` 8.
+`--blocks-for <mnemônico>` lista os blocos afetados (start, bytes, samples),
+que são a amostra de antes/depois para qualquer correção do reducer.
+
 ## 11. Limitações conhecidas
 
 - O fingerprint usa comando, verificação, tamanho/mtime e (até 64 MiB) hash
