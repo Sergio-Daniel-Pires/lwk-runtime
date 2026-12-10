@@ -24,6 +24,19 @@ Sem driver, trace novo, Triton, solver ou scanner global. A RKTRACE existente
 IR global. Os limites foram 1.024 instruções, 20.000 nós, 512 MiB e 30 s; maior
 lowering medido: 220 nós, 0,125 s (processo abaixo de 512 MiB).
 
+## Atualização 2026-12-10 — SGM#1/#2 sem instruções opacas
+
+Probe linear com `lwk-tools/engineering/sgm_probe.py`:
+
+| bloco | bytes | instruções | nós IR | UNRESOLVED |
+|---|---:|---:|---:|---:|
+| SGM#1 `0x142E7CE6F` | 2048 | 443 | 1194 | **0** |
+| SGM#2 `0x142E81102` | 1024 | 183 | 363 | **0** |
+
+SGM#2 tinha só um `nop` não modelado; `NOP` agora é lowering válido. Isso é
+recoverabilidade instrução-a-instrução, não prova de CFG/saída. Artefatos:
+`out/engineering/sgm_probe_142e7ce6f.json` e `sgm_probe_142e81102.json`.
+
 ## Atualização 2026-12-09 — carry/rotate lowering
 
 `lower_rows()` passou a representar **RCL, RCR, SBB e ADC** como operações

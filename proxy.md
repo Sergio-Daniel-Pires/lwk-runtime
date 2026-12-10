@@ -1097,3 +1097,12 @@ gerar densidade. Falha repetida (mesmo motivo ≥3×) vira `repeated-failure`.
 Medido no histórico atual: `measurement-drift` ativo (36 medições × 4
 semânticas) e `repeated-failure` (`exit=2` 9×).  O `long-iter` que estava
 gerando densscale foi interrompido; 26 testes do supervisor passam.
+
+## 42. SGM#1/#2: heads lower with 0 UNRESOLVED (2026-12-10)
+
+`lwk-tools/engineering/sgm_probe.py` decodifica um range linear e baixa com o
+reducer. SGM#1 `0x142E7CE6F..+0x800` (443 insns/2048 B) → 1194 nós, **0
+UNRESOLVED**; SGM#2 `0x142E81102..+0x400` (183 insns/1024 B) → 363 nós, **0
+UNRESOLVED** (o único gap era `nop`, agora lowering NOP). Isto é
+recoverabilidade instrução-a-instrução, não CFG/saída; é o primeiro passo
+semântico no SGM.
