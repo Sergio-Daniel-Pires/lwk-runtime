@@ -1195,3 +1195,15 @@ rodou sozinha (`sgm-tail-i1`/`i2`). O printer afim agora emite `+`/`-`.
 `[rsp+0x750]` (EA 0x6000007FDDB8) é o mesmo slot que `0x142D444C1` gravou, logo
 AL e BL do gate compartilham o retorno do helper. Cadeia do loop:
 `improve-sgm-r14-window` → `improve-sgm-r14-provenance` (VERIFIED em `sgm-r14-i3`).
+
+## 50. Big obf blocks identificados; sweep priorizado (2026-12-10)
+
+`big_blocks.py` rankeia os blocos executados por tamanho único. Caminho de
+entrada: `0x142D43471` (call) → `0x142CD1D42` → `0x142D30ECD` (258 B) →
+`0x1432847A0` (4009 B) → `0x143285764` (1638 B) → `0x143285DDD` (2578 B) →
+**`0x1432867FB` (12222 B)** → `0x142F83016` (3747 B, `big_block_obf_1`).
+Maiores unidades: `0x142F5FA4C` (30579 B), `0x142F52E73` (24698 B),
+`0x1430D5951` (24476 B), `0x14329F1C9` (22839 B), SGM `0x142E7CE6F` (17457 B).
+Os spans de 2,7 MB são os loops `.riot1` documentados, não blocos.
+Artefato: `out/engineering/big_blocks.json`. Backlog prioriza esses blocos e
+depois segue para os 9,8k blocos menores (`run-id big-i1`).

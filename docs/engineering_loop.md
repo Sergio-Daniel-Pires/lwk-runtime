@@ -448,6 +448,35 @@ todas com tag `semantic`/`grfn1` para não serem barradas pelo filtro de drift.
 O resultado de cada bloco fica em `out/engineering/sweep/<start>.json`
 (instruções, nós IR, `UNRESOLVED`, memdefs, flags).
 
+## 10.6 Achar o big obf block (ranking, não varredura cega)
+
+`lwk-tools/engineering/big_blocks.py` lê o índice de blocos executados e
+rankeia por tamanho único (start deduplicado), com seção, `entry_mode`, saída e
+aresta de entrada. É o passo que **nomeia** o big obf block antes de qualquer
+lowering.
+
+Caminho de entrada observado no índice (`frame4-skip-10m.blocks.csv`):
+
+```text
+0x142D43471 (17 B, call) -> 0x142CD1D42 (17 B) -> 0x142D30ECD (258 B, hidden jmp)
+-> 0x1432847A0 (4009 B) -> 0x143285764 (1638 B) -> 0x143285DDD (2578 B)
+-> 0x1432867FB (12222 B)   <- big obf block do caminho de entrada
+-> 0x142F83016 (3747 B)    <- big_block_obf_1
+```
+
+Maiores unidades obfuscadas (excluindo os dois spans de 2,7 MB, que são os
+loops `.riot1` documentados, não blocos):
+
+```text
+0x142F5FA4C 30579 B   0x142F52E73 24698 B   0x1430D5951 24476 B
+0x14329F1C9 22839 B   0x1430EFF8C 19162 B   0x143248E58 18735 B
+0x1428E7090 18596 B   0x142F59C6F 18168 B   0x142E7CE6F 17457 B (SGM)
+```
+
+Artefato: `out/engineering/big_blocks.json`. O backlog de desobfuscação prioriza
+esses blocos (chunks de 4 KB, `out/engineering/bigblocks/`) e só depois segue
+para a varredura dos blocos menores.
+
 ## 11. Limitações conhecidas
 
 - O fingerprint usa comando, verificação, tamanho/mtime e (até 64 MiB) hash
