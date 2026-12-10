@@ -24,6 +24,22 @@ Sem driver, trace novo, Triton, solver ou scanner global. A RKTRACE existente
 IR global. Os limites foram 1.024 instruções, 20.000 nós, 512 MiB e 30 s; maior
 lowering medido: 220 nós, 0,125 s (processo abaixo de 512 MiB).
 
+## Atualização 2026-12-10 — dependência do R8/gate do SGM
+
+`sgm_dependency.py` cruza a dependência estática do store da cauda
+(`0x142E7EFA6`, `[rsp+0x280]`) com o gate `bt r15, 0x36` (bit 54). Depois de
+corrigir `producer_ids` (os termos afins estavam só em metadata), a base
+estrutural é a mesma dos dois lados:
+
+| conjunto | membros |
+|---|---|
+| shared | `frame_input_+0x28`, `+0xc8`, `+0xd0`, `+0x1c0` |
+| tail_only | `mem_input_2097` (leitura não resolvida) |
+| gate_only | `mem_input_439` (leitura não resolvida) |
+
+`--assert-contract` falha se a interseção deixar de ser exatamente esses 4
+slots. Detalhe e limites em `docs/d449_investigation.md §20`.
+
 ## Atualização 2026-12-10 — SGM#1/#2 sem instruções opacas
 
 Probe linear com `lwk-tools/engineering/sgm_probe.py`:

@@ -4507,3 +4507,53 @@ status C365.
 
 O inventário de valores hardcoded e o padrão de derivação estão em
 `docs/hardcoded_inventory.md`.
+
+# 20. Redução de dependência do SGM (2026-12-10)
+
+**FATO (estático)** — artefato `out/engineering/sgm_dependency.json`, produzido
+por `lwk-tools/engineering/sgm_dependency.py --bytes 0x2200`.
+
+Baixando o corpo do SGM `0x142E7CE6F..+0x2200` (1905 instruções, 4115 nós,
+0 `UNRESOLVED`), o store da cauda `[rsp+0x280]` em `0x142E7EFA6` tem como
+únicos inputs estruturais:
+
+```text
+frame_input_+0x28    lido em 0x142E7CE82
+frame_input_+0xc8    lido em 0x142E7CE8A
+frame_input_+0xd0    lido em 0x142E7CE92
+frame_input_+0x1c0   lido em 0x142E7CEB9
++ 45 constantes (coeficientes do normal form afim)
++ 1 leitura de memória não resolvida (mem_input_2097)
+```
+
+O gate `bt r15, 0x36` (bit 54) em `0x142E7D5F9` tem:
+
+```text
+os mesmos 4 frame slots
++ 12 constantes
++ 1 leitura não resolvida DIFERENTE (mem_input_439)
+```
+
+A interseção é **exatamente** os 4 slots de entrada:
+
+```text
+shared    = {+0x28, +0xc8, +0xd0, +0x1c0}
+tail_only = mem_input_2097
+gate_only = mem_input_439
+```
+
+Leitura: `R9`, `RCX` e `RAX` da fórmula observada
+`R8 = 0xDC5738802E42BD99 * R9 + RCX + RAX` são valores **intermediários**; a
+base real do R8 são quatro slots do frame de entrada. O gate do bit 54 e o R8
+compartilham essa mesma base. Isso **não** prova que as leituras não resolvidas
+dependem dos slots (são over-approximation conservadora por alias de memória) e
+**não** decide o valor do bit.
+
+**CORREÇÃO DE FERRAMENTA** — `dependency_slice`/`_subgraph_nodes` seguiam apenas
+`node.args`; nós `AFFINE` guardam coeficientes e termos em
+`metadata["terms"]`/`commutative_normal_form`, então a fatia perdia produtores
+(por exemplo o coeficiente `0xDC5738802E42BD99`). `producer_ids()` agora inclui
+essas arestas, e o teste `ProducerIdsTests` fixa o comportamento.
+
+**Limite conhecido**: a janela é lowering linear, não CFG; e as leituras
+`MEM_INPUT` são o ponto onde o modelo de memória não prova ausência de alias.

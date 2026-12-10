@@ -1106,3 +1106,21 @@ UNRESOLVED**; SGM#2 `0x142E81102..+0x400` (183 insns/1024 B) → 363 nós, **0
 UNRESOLVED** (o único gap era `nop`, agora lowering NOP). Isto é
 recoverabilidade instrução-a-instrução, não CFG/saída; é o primeiro passo
 semântico no SGM.
+
+## 43. SGM: dependência do R8/gate e prior-art no loop (2026-12-10)
+
+FATO estático (`out/engineering/sgm_dependency.json`): o store da cauda do SGM
+`[rsp+0x280]` e o gate `bt r15, 0x36` (bit 54) compartilham **exatamente** os
+quatro slots de entrada `frame_input_+0x28/+0xc8/+0xd0/+0x1c0`. O tail tem
+ainda `mem_input_2097` e o gate `mem_input_439` (leituras não resolvidas por
+alias conservador). A fórmula observada `R8 = C*R9+RCX+RAX` é a cauda de uma
+expressão cuja base são esses slots, não estado ambiente.
+
+Correção: `dependency_slice`/`_subgraph_nodes` ignoravam os termos afins em
+metadata (`terms`/`commutative_normal_form`), perdendo o coeficiente
+`0xDC5738802E42BD99`; `producer_ids()` corrige isso e `ProducerIdsTests` fixa.
+
+Loop: `run.py docs` monta o digest das docs e o injeta no prompt do planner;
+`run.py prior-art` injeta o registro de providers (`miasm`/`triton`/`z3`/
+`capstone`/`pefile`/`lief`). Tarefa de código sem citação de prior art é
+descartada. Testes: 31 do supervisor, 74 de regiões.

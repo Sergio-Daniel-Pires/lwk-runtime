@@ -378,6 +378,34 @@ Estado atual: `learn` acusa `measurement-drift` (36 medições × 4 semânticas 
 últimos 40) e `repeated-failure` (`exit=2` 9×).  Com isso, um `plan` não
 produz mais `densscale`; o próximo trabalho tem de ser semântico.
 
+## 10.2 Preflight de docs (pular o que já é conhecido)
+
+Antes de planejar, o loop monta `out/engineering/docs_digest.md` a partir de
+`AGENTS.md`, `proxy.md`, `docs/project_findings.md`, `docs/d449_investigation.md`,
+`docs/deobfuscator_region_results.md` e `docs/lwk_ke_alignment.md` (linhas com
+endereço/`SGM`/`D449`/`C7A`/título). O digest entra no prompt do planner sob
+`DOCS JÁ CONHECIDOS (não repita; use para pular etapas)`, e `run.py docs` imprime
+o mesmo conteúdo para inspeção. Assim o planner parte do que já foi provado em
+vez de re-medir endereços documentados.
+
+## 10.3 Prior art: reuso antes de reimplementação
+
+`lwk-tools/engineering/prior_art.json` registra as capacidades que já têm
+provider maduro e medido (`miasm` lift/IR/`DependencyGraph`/flags/SSA, `triton`
+AST por instrução, `z3`, `capstone`, `pefile`, `lief`) com o caminho de entrada,
+o ambiente e a evidência de custo em `docs/engineering_loop.md`.
+
+- `run.py prior-art` imprime a tabela; ela entra no prompt do planner.
+- Tarefa de mudança de código (`apply_agent`/`apply`) **sem** `prior_art` é
+  descartada pelo `plan_tasks`; a citação precisa nomear um provider conhecido
+  ou declarar `none: <motivo>`.
+- `prior_art_problem()` é a checagem; `PriorArtTests` cobre os quatro casos.
+
+Isso não substitui o reducer: a decisão medida em `benchB` foi mantê-lo como
+backend principal e usar o Miasm como oráculo de dependência. O que muda é que
+o loop não pode propor uma implementação nova de algo que já tem provider sem
+declarar por quê.
+
 ## 11. Limitações conhecidas
 
 - O fingerprint usa comando, verificação, tamanho/mtime e (até 64 MiB) hash
