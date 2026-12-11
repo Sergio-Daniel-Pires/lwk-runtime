@@ -1242,3 +1242,10 @@ MemorySSA de `[rsp]`). Fechou 7 blocos. Estado: 2.263 blocos, **1.945 limpos,
 `0x1422AB97F` é o **start real** do bloco e decodifica em código plausível —
 não é desync no início; parte dos gaps é instrução de string/sistema real.
 Testes: 78 regiões + 34 supervisor.
+
+## 55. SGM completo: 54 chunks, 6 gaps (2026-12-11)
+
+`sgm-full-i1` cobriu `0x142E7CE6F..0x142E8129F`: 54 chunks, 9.852 insns, 48
+limpos, 6 gaps (`invd`, `scasd`, `movsb`, `loopne`, `fisttp`, `enter`). O chunk
+`0x142E7FCB4` gerou 239k nós IR (blow-up, 0 gaps) — investigar. Fora do SGM:
+~318 gaps, dominados por string/sistema (`scasd` 54, `retf` 10, `xlatb` 8).

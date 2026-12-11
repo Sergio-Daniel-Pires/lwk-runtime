@@ -4844,3 +4844,27 @@ começam em decode sobreposto (ex.: `0x14069D277`, que começa no meio de um
 
 Testes: 77 de regiões (+3 novos: `cbw/cwde/cmc`, `xchg`, `popfq`) e 34 do
 supervisor.
+
+# 27. Corpo inteiro do SGM: 54 chunks, 6 gaps (2026-12-11)
+
+O sweep anterior nunca chegou ao SGM (morreu nos chunks dos spans de loop). O
+run `sgm-full-i1` processou `0x142E7CE6F..0x142E8129F`:
+
+```text
+54 chunks, 51.307 bytes, 9.852 instruções
+48 chunks com UNRESOLVED = 0
+6 gaps totais (no máximo 1 por chunk)
+```
+
+Gaps (todos instruções isoladas, provavelmente de fronteira/decodificação):
+
+```text
+invd, scasd, movsb, loopne 0x142e7f153, fisttp, enter -0x76b7
+```
+
+**Observação de performance**: o chunk `0x142E7FCB4` (1 KB) gerou **239.325
+nós IR** com 0 gaps — um blow-up de lowering, não um erro semântico. Vale
+investigar separadamente (provavelmente decode desincronizado dentro do span).
+
+Fora do SGM, o estado global segue ~2.311 blocos, ~1.855 limpos, ~318 com gap
+(dominados por `scasd`/`retf`/`xlatb`/`int`/`cli`/`sti`).
