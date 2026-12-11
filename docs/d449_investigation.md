@@ -4868,3 +4868,42 @@ investigar separadamente (provavelmente decode desincronizado dentro do span).
 
 Fora do SGM, o estado global segue ~2.311 blocos, ~1.855 limpos, ~318 com gap
 (dominados por `scasd`/`retf`/`xlatb`/`int`/`cli`/`sti`).
+
+# 28. Consumidor e produtor do slot-array: localizados (2026-12-11)
+
+Busca estática por operandos `[rsp+0x638]` (selector) e `[rsp+0x688]` (array)
+na janela `0x142E7CE6F..0x142EA0000`:
+
+**Consumidor do selector**
+```text
+0x142E81554  mov rbx, [rsp+0x638]     ; rbx = selector
+0x142E8155C  add rbx, r11
+0x142E8155F  imul rbx, [rsp+0xb0]     ; selector entra na MBA seguinte
+0x142E94D4D  mov rdx, [rsp+0x638]
+0x142E94D55  not rdx
+0x142E94D60  mov [rax], rdx           ; ~selector gravado no ponteiro
+```
+Ou seja: o selector **não** é um `jmp` direto; ele alimenta outra computação MBA
+(`0x142E81554`) e é invertido/gravado em memória (`0x142E94D4D..60`).
+
+**Produtor do slot-array (`[rsp+index+0x688]`)**
+```text
+0x142E908CF  mov [rsp+0x688], rcx
+0x142E908E0  mov [rsp+0x690], r15
+0x142E908F6  mov [rsp+0x698], rcx
+0x142E9090D  mov [rsp+0x6a0], rcx
+```
+As expressões canônicas mostram que cada elemento é um `select` controlado
+pelo mesmo estado de flags `UNKNOWN_FLAGS_0x142E908BF`:
+```text
+[rsp+0x688] = select(in_rcx,  slot_p1C0, flags_142E908BF)
+[rsp+0x690] = select(in_r15,  slot_p1F0, flags_142E908BF)
+[rsp+0x698] = select(slot_p60, slot_pD0, flags_142E908BF)
+[rsp+0x6a0] = select(in_rbx,  slot_p98, flags_142E908BF)
+```
+Os quatro blocos (`0x142E81540`, `0x142E94D3D`, `0x142E908BF`, `0x142E81554`)
+baixam com **0 `UNRESOLVED`**.
+
+**O que ainda falta para fechar o contrato**: o estado de flags
+`0x142E908BF` que controla os quatro `select` do produtor, e o alvo do
+ponteiro gravado em `0x142E94D60`.
