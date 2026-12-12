@@ -4907,3 +4907,36 @@ baixam com **0 `UNRESOLVED`**.
 **O que ainda falta para fechar o contrato**: o estado de flags
 `0x142E908BF` que controla os quatro `select` do produtor, e o alvo do
 ponteiro gravado em `0x142E94D60`.
+
+## 28.1 Flags do produtor resolvidas (2026-12-12)
+
+O estado `UNKNOWN_FLAGS_0x142E908BF` que controla os quatro `select` do
+slot-array foi resolvido a partir de `0x142E9086D`:
+
+```asm
+0x142E9087B  mov  r8, [rsp+0x258]
+0x142E90883  and  al, r8b
+0x142E90886  xor  al, 1
+0x142E9088B  mov  r8, [rsp+0x1e8]
+0x142E90893  test r8b, al
+```
+
+Expressão canônica do store `[rsp+0x688]`:
+
+```text
+select(slot_p100, slot_p1C0,
+       not_bool(ZERO_TEST8((low8(slot_p1E8) &
+                            low8((write_low8(in_rax, (slot_p258 & ...)) ^ 1))) == 0)))
+```
+
+Em forma legível:
+
+```text
+cond = ([rsp+0x1e8] & (((AL & [rsp+0x258]) ^ 1))) != 0
+[rsp+0x688] = cond ? [rsp+0x100] : [rsp+0x1c0]
+```
+
+Os quatro stores usam o mesmo `cond` (o mesmo `test`). Entradas: `[rsp+0x1e8]`,
+`[rsp+0x258]` e `AL`. O `AL` é `INPUT` na janela porque o bloco começa em
+`0x142E9086D` (antes dele há bytes de anti-disassembly); o upstream de `AL` é o
+que resta desse elo.
