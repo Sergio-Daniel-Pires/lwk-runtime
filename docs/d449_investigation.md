@@ -4940,3 +4940,37 @@ Os quatro stores usam o mesmo `cond` (o mesmo `test`). Entradas: `[rsp+0x1e8]`,
 `[rsp+0x258]` e `AL`. O `AL` é `INPUT` na janela porque o bloco começa em
 `0x142E9086D` (antes dele há bytes de anti-disassembly); o upstream de `AL` é o
 que resta desse elo.
+
+## 28.2 Correção: o produtor estático não está no caminho (2026-12-13)
+
+Checagem contra o índice de blocos executados (`frame4-skip-10m.blocks.csv`):
+
+```text
+0x142E908CF  store [rsp+0x688]   NÃO executado
+0x142E92287  store [rsp+0x638]   NÃO executado
+0x142E944A5  load  [rsp+0x688]   NÃO executado
+0x142E94D4D  load  [rsp+0x638]   NÃO executado
+0x142E81554  load  [rsp+0x638]   EXECUTADO
+```
+
+Portanto o bloco `0x142E908CF` é um produtor **estático alternativo**, não o do
+run observado. O único consumidor confirmado no caminho é `0x142E81554`.
+
+**Onde o array realmente vive**: no gate, `rsp` do SGM é `0x60000007FD668` e
+`[rsp+0x688]` = `0x60000007FDE30`; o `rsp` do caller em `0x142D444C1` é
+`0x60000007FDC90`. Logo:
+
+```text
+[sgm_rsp + 0x688] == [caller_rsp + 0x1A0]
+```
+
+O slot-array está no **frame do caller**, não no frame do SGM. Os reads dentro
+do SGM são somente leitura; o produtor é o setup do frame, **antes** da entrada
+do SGM.
+
+**Tentativa de provenance**: janelas `589000..591400` e `591000..591400` com
+`--explain-addr 0x60000007FDE30` retornam `target not found`. O frame foi
+escrito muito antes; o write não está nessas janelas.
+
+**Estado**: consumidor confirmado (`0x142E81554`); produtor do array segue
+aberto, agora localizado no setup do frame do caller (bootstrap), não no SGM.
