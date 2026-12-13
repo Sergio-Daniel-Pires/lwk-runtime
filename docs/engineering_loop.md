@@ -502,6 +502,30 @@ mesmo arquivo e um falhava com `FileNotFoundError`. Agora o tmp inclui o PID.
 `--blocks-for <mnemônico>` lista os blocos afetados (start, bytes, samples),
 que são a amostra de antes/depois para qualquer correção do reducer.
 
+## 10.9 Pipeline de formas fechadas (`closed_forms.py`)
+
+`lwk-tools/engineering/closed_forms.py` recebe `--block start:size` e produz, por
+bloco, a expressão de **cada store** e de **cada root** do IR, além de flags e
+gaps. É o passo automático de desobfuscação: transforma qualquer lista de
+blocos em registro semântico (não decide o alvo). Rodada inicial:
+
+```text
+blocks=9 clean=9 gaps=0
+0x142CBE13C  6 stores / 5 roots
+0x1432867FB 70 stores / 22 roots   (big obf de entrada)
+0x142F83016 144 stores            (big_block_obf_1)
+0x142E7D5F2  4 stores             (gate)
+0x142E7EF92  1 store              (cauda)
+0x142E81540  3 stores / 3 roots   (consumidor)
+0x142E9086D  4 stores             (produtor do array)
+```
+
+Artefato: `out/engineering/closed_forms.json`.
+
+Também: `block_sweep --order trace` preserva a ordem de execução, e o ledger
+usa nome de tmp com UUID (threads do mesmo processo também colidiam no
+`.tmp` fixo).
+
 ## 11. Limitações conhecidas
 
 - O fingerprint usa comando, verificação, tamanho/mtime e (até 64 MiB) hash
