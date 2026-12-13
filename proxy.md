@@ -1267,3 +1267,10 @@ avaliar → selecionar), SICA (auto-edição com benchmark) e SK2Decompile
 manteve. O patch modela `cwd/cdq/cqo` (RDX = máscara de sinal de RAX via ASHR) e
 `rdtsc` (inputs de timestamp, não op não suportada). Blocos com gap no corpus:
 5 → 4; `unresolved_total` 8 → 6; maior expressão 108 → 99.
+
+## 58. Fast loop aceitou bswap/lahf (2026-12-14)
+
+`fast_loop` aplicou `0002-bswap-lahf.patch`: **0.5429 → 0.5554 KEEP**.
+`bswap` é montado por bytes exatos; `lahf` empacota CF/PF/ZF/SF das projeções de
+flags e deixa AF como input de 1 bit explícito. Corpus de 120 blocos: gaps
+3 → 1 (resta só o bloco SSE: `movaps`/`xorps`/`movdqa`). Testes 78 + 34.
