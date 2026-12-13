@@ -1249,3 +1249,14 @@ Testes: 78 regiões + 34 supervisor.
 limpos, 6 gaps (`invd`, `scasd`, `movsb`, `loopne`, `fisttp`, `enter`). O chunk
 `0x142E7FCB4` gerou 239k nós IR (blow-up, 0 gaps) — investigar. Fora do SGM:
 ~318 gaps, dominados por string/sistema (`scasd` 54, `retf` 10, `xlatb` 8).
+
+## 56. Fast loop para melhorar o reducer (2026-12-13)
+
+`fast_eval.py` avalia 120 blocos pequenos em ~5,5 s (4 workers), sem trace.
+`fast_loop.py` aplica patches de `out/fast-corpus/patches/`, mantém se o score
+melhorar e reverte caso contrário; leaderboard em
+`out/fast-corpus/leaderboard.jsonl`. Score = semantic − penalidade de gaps −
+tamanho de expressão. Desenho baseado em AlphaEvolve/FunSearch (propor →
+avaliar → selecionar), SICA (auto-edição com benchmark) e SK2Decompile
+(esqueleto → pele). Auditoria: só 3 ferramentas sem referência;
+`differential_provenance.py` foi para `archive/tools/`.

@@ -526,6 +526,34 @@ Também: `block_sweep --order trace` preserva a ordem de execução, e o ledger
 usa nome de tmp com UUID (threads do mesmo processo também colidiam no
 `.tmp` fixo).
 
+## 10.10 Fast loop: iterar no reducer sem trace
+
+O gargalo anterior era medir cada mudança com uma captura de 10M passos. O
+`fast_eval.py` elimina isso: decodifica um corpus fixo de blocos pequenos do PE
+e baixa em processo, com 4 workers. Nada de RKTRACE.
+
+```text
+corpus: 120 blocos (16..512 B) de frame4-skip-10m.blocks.csv
+custo: ~5,5 s por avaliação (4 jobs)
+score: semantic_score - 0.5*blocos_com_gap/blocos - 0.0001*maior_expressão
+```
+
+`fast_loop.py` roda N iterações; se aparecer um patch em
+`out/fast-corpus/patches/*.patch`, aplica com `git apply`, avalia e **mantém só
+se o score melhorar**; senão reverte os arquivos tocados. Leaderboard em
+`out/fast-corpus/leaderboard.jsonl`.
+
+Referências de desenho:
+- **AlphaEvolve / FunSearch** (DeepMind): o loop é *propor → avaliar →
+  selecionar*; o avaliador é determinístico e barato.
+- **SICA** (Self-Improving Coding Agent): o agente edita a si mesmo e mede em
+  benchmarks fixos.
+- **SK2Decompile / LLM4Decompile**: decompilação em duas fases
+  (esqueleto → pele) avaliada por benchmark, não por execução completa.
+
+O análogo aqui: o corpus fixo é o benchmark; o score é o avaliador; o patch é a
+proposta.
+
 ## 11. Limitações conhecidas
 
 - O fingerprint usa comando, verificação, tamanho/mtime e (até 64 MiB) hash
