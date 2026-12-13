@@ -1260,3 +1260,10 @@ tamanho de expressão. Desenho baseado em AlphaEvolve/FunSearch (propor →
 avaliar → selecionar), SICA (auto-edição com benchmark) e SK2Decompile
 (esqueleto → pele). Auditoria: só 3 ferramentas sem referência;
 `differential_provenance.py` foi para `archive/tools/`.
+
+## 57. Fast loop aceitou o primeiro patch (2026-12-14)
+
+`fast_loop.py` aplicou `0001-cwd-rdtsc.patch`, avaliou **0.5378 → 0.5429** e
+manteve. O patch modela `cwd/cdq/cqo` (RDX = máscara de sinal de RAX via ASHR) e
+`rdtsc` (inputs de timestamp, não op não suportada). Blocos com gap no corpus:
+5 → 4; `unresolved_total` 8 → 6; maior expressão 108 → 99.
