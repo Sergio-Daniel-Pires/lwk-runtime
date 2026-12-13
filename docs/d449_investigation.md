@@ -4974,3 +4974,50 @@ escrito muito antes; o write não está nessas janelas.
 
 **Estado**: consumidor confirmado (`0x142E81554`); produtor do array segue
 aberto, agora localizado no setup do frame do caller (bootstrap), não no SGM.
+
+# 29. O que as fórmulas significam e de onde vêm os inputs (2026-12-13)
+
+**O que são**: as duas formas fechadas são passos de **mixer/hash de estado**,
+não um algoritmo nomeado. `selector` é uma transição linear condicional
+(`y = (k1 ou k2) * x`) e a cauda é um passo multiplica-soma
+(`y = k3*x + a + b`). Os coeficientes são ímpares, típicos de mixer; não são
+primos FNV (`c64 mod 0x100000001B3 = 0x7EB7DA8971`) e não bateram com
+constantes conhecidas.
+
+**Inputs do gate (valores do trace)**
+```text
+r15 = [rsp+rax+0x688] = 0x4009215EC8DC5300   bit54=0 -> DL=1
+r14 = 0x8050B10122D087B9                     bit59=0
+AL  = 1 (slot do helper)                     -> BL=0
+r9d = 0x0E57B1AD
+```
+
+**Inputs da cauda (valores do trace)**
+```text
+r9  = 0xFFFFFFF7AA2FE3E9
+rcx = 0x3FF85F9FBBAC88EB
+rax = 0x85F11076644B1D3C
+```
+
+**Ligação nova (redução de verdade)**: o `r9` da cauda foi resolvido em 210
+nós (`out/engineering/sgm_r9_tail.explain.txt`) até o **mesmo slot-array**:
+
+```text
+0x142E7EFA6  R8 <- ... r9
+0x142E7EF8C  r9 = not r9
+0x142E7EF89  r9 = and r9, r15          ; 0x855D01C16 & r15 -> FFFFFFF7AA2FE3E9
+0x142E7EF86  r9 = not r9
+0x142E7EF78  r9 <- [rsp+0x178] = 0
+0x142E7E8E9  [rsp+0xf8] <- rdx
+0x142E7E685  rdx <- rbx
+0x142E7E513  rbx <- rdx
+0x142E7E502  rdx <- [rsp+rcx+0x688] = 0x60000007FDF10 (valor 0x855D01C16)
+```
+
+Portanto **gate e cauda consomem o mesmo slot-array**. O SGM é um mixer que
+percorre os elementos de `[caller_rsp + ...]` e os dobra em `R8`; o gate escolhe
+qual dos dois multiplicadores aplicar ao estado.
+
+**Próxima redução**: resolver `rcx` e `rax` da cauda pelo mesmo caminho. Se os
+três vierem do slot-array, a cauda vira `R8 = F(slot_array)` e o mixer fica
+fechado.
