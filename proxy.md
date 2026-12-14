@@ -1274,3 +1274,11 @@ manteve. O patch modela `cwd/cdq/cqo` (RDX = máscara de sinal de RAX via ASHR) 
 `bswap` é montado por bytes exatos; `lahf` empacota CF/PF/ZF/SF das projeções de
 flags e deixa AF como input de 1 bit explícito. Corpus de 120 blocos: gaps
 3 → 1 (resta só o bloco SSE: `movaps`/`xorps`/`movdqa`). Testes 78 + 34.
+
+## 59. SSE 128-bit fechado; corpus 0 gaps (2026-12-15)
+
+Reducer agora tem `xmm0..xmm15` de 128 bits (read/write/width) e modela
+`movaps/movups/movdqa/movdqu` (COPY) e `xorps/xorpd/pxor` (XOR), com load/store
+de 16 bytes em largura 128. Fast-loop aceitou `0003-sse.patch`:
+**0.5554 → 0.5595 KEEP**; `unresolved_blocks` 1 → **0** no corpus de 120
+blocos. Testes: 79 regiões + 34 supervisor.
