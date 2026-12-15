@@ -1282,3 +1282,13 @@ Reducer agora tem `xmm0..xmm15` de 128 bits (read/write/width) e modela
 de 16 bytes em largura 128. Fast-loop aceitou `0003-sse.patch`:
 **0.5554 → 0.5595 KEEP**; `unresolved_blocks` 1 → **0** no corpus de 120
 blocos. Testes: 79 regiões + 34 supervisor.
+
+## 60. Foco Griffin (.grfn1): 140/235 gap blocks fechados (2026-12-15)
+
+Reducer ganhou ops de string/sistema (`lods/scas/stos/movs/cmps` com DF como
+input explícito), `xlatb`, `in/out`, `cli/sti/std/cld`, `int/retf/iret` e
+`lock cmpxchg` (SELECT no acumulador/destino). `fast_eval --section .grfn1`
+monta corpus Griffin: 200 blocos, 0 `UNRESOLVED`, score 0.5754.
+Re-baixando os 235 blocos com gap do `.grfn1`: **140 fechados, 95 restantes**
+(FPU `fmul/fadd/fimul/ficom/fcmovbe`, `paddw`, `loopne`, `enter`).
+Testes 79 + 34.
