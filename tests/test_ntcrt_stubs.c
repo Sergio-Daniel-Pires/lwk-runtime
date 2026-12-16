@@ -128,6 +128,16 @@ int main(void) {
         check_str(dst, "ok", "_snprintf_s TRUNCATE ok content");
     }
 
+    {
+        char dst[64];
+        char fmt[] = "%lu ; %lu";
+        memset(dst, 0xFF, sizeof(dst));
+        int r = _snprintf_s(dst, sizeof(dst), (size_t)-1, fmt,
+                            (uint64_t)10, (uint64_t)0x600000000000ULL);
+        check(r >= 6, "_snprintf_s %lu width ret");
+        check_str(dst, "10 ; 0", "_snprintf_s %lu truncates to 32 bits");
+    }
+
     // ---------- vsprintf_s ----------
     {
         char dst[64];
@@ -195,6 +205,31 @@ int main(void) {
         int r = swprintf_s(dst, 8, NULL);
         check(r < 0, "swprintf_s NULL fmt negative");
         (void)r;
+    }
+
+    // ---------- swprintf_s %lu width (Windows long == 32-bit) ----------
+    {
+        uint16_t dst[64];
+        uint16_t fmt[] = { '%','l','u',' ',';',' ','%','l','u',' ',';',' ','%','l','u','\n',0 };
+        memset(dst, 0xFF, sizeof(dst));
+        int r = swprintf_s(dst, 64, fmt,
+                           (uint64_t)10,
+                           (uint64_t)0x600000000000ULL,
+                           (uint64_t)0xF2707E6D00004A65ULL);
+        uint16_t expected[] = { '1','0',' ',';',' ','0',' ',';',' ','1','9','0','4','5','\n',0 };
+        check(r == 15, "swprintf_s %lu width ret");
+        check(memcmp(dst, expected, sizeof(expected)) == 0,
+              "swprintf_s %lu truncates to 32 bits");
+    }
+    {
+        uint16_t dst[64];
+        uint16_t fmt[] = { '%','d',' ',';',' ','%','d',0 };
+        memset(dst, 0xFF, sizeof(dst));
+        int r = swprintf_s(dst, 64, fmt, (int32_t)-5, (int32_t)0x7FFFFFFF);
+        uint16_t expected[] = { '-','5',' ',';',' ','2','1','4','7','4','8','3','6','4','7',0 };
+        check(r == 15, "swprintf_s signed width ret");
+        check(memcmp(dst, expected, sizeof(expected)) == 0,
+              "swprintf_s signed int sign-extends");
     }
 
     // ---------- vswprintf_s ----------

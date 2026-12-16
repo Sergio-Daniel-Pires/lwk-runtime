@@ -278,22 +278,36 @@ static int char_vformat_minimal(char* b, size_t sz, const char* f, ms_va_list a)
     while (*f && p + 1 < sz) {
         if (*f != '%') { if (char_putc(b, sz, &p, *f++) != 0) return -1; continue; }
         f++;
-        int zp = 0, w = 0, ll = 0, l = 0, h = 0;
+        int zp = 0, w = 0, ll = 0, h = 0;
         if (*f == '0') { zp = 1; f++; }
         while (*f >= '0' && *f <= '9') { w = w * 10 + (*f - '0'); f++; }
-        if (*f == 'l') { l = 1; f++; if (*f == 'l') { ll = 1; l = 0; f++; } }
+        if (*f == 'l') { f++; if (*f == 'l') { ll = 1; f++; } }
+        else if (*f == 'I') {
+            f++;
+            if (*f == '6' && f[1] == '4') { ll = 1; f += 2; }
+            else if (*f == '3' && f[1] == '2') { f += 2; }
+            else { ll = 1; }  // bare %I == size_t (64-bit on x64)
+        }
         if (*f == 'h') { h = 1; f++; }
         char s = *f++;
         if (s == '%') { char_putc(b, sz, &p, '%'); continue; }
         if (s == 's') { char_put_str(b, sz, &p, __builtin_va_arg(a, const char*)); continue; }
         if (s == 'p') { char_put_uint(b, sz, &p, (uintptr_t)__builtin_va_arg(a, void*), 16, 0, 0, 0); continue; }
         if (s == 'c') { char_putc(b, sz, &p, (char)__builtin_va_arg(a, int)); continue; }
-        unsigned long long v = h ? (unsigned short)__builtin_va_arg(a, unsigned)
-                              : ll ? __builtin_va_arg(a, unsigned long long)
-                              : l  ? __builtin_va_arg(a, unsigned long)
-                              :       __builtin_va_arg(a, unsigned);
-        if (s == 'd' || s == 'i') char_put_int(b, sz, &p, (long long)v, w, zp);
-        else char_put_uint(b, sz, &p, v, s == 'x' || s == 'X' ? 16 : 10, w, zp, s == 'X');
+        /* Windows LLP64: %lu/%ld/%lx are 32-bit, %llu/%I64u are 64-bit. */
+        unsigned long long v;
+        if (h)       v = (unsigned int)__builtin_va_arg(a, unsigned int) & 0xFFFFu;
+        else if (ll) v = __builtin_va_arg(a, unsigned long long);
+        else         v = (unsigned int)__builtin_va_arg(a, unsigned int);
+        if (s == 'd' || s == 'i') {
+            long long sv;
+            if (ll)      sv = (long long)v;
+            else if (h)  sv = (long long)(int16_t)(uint16_t)v;
+            else         sv = (long long)(int32_t)(uint32_t)v;
+            char_put_int(b, sz, &p, sv, w, zp);
+        } else {
+            char_put_uint(b, sz, &p, v, s == 'x' || s == 'X' ? 16 : 10, w, zp, s == 'X');
+        }
     }
     b[p] = 0; return (int)p;
 }
@@ -414,8 +428,13 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
         while (format[i] >= '0' && format[i] <= '9') { width = width * 10 + (format[i] - '0'); i++; }
         if (format[i] == 'h') { length_h = 1; i++; }
         else if (format[i] == 'l') { i++; if (format[i] == 'l') { length_ll = 1; i++; } else { length_l = 1; } }
-        // Windows %I64 / %I32 length modifiers
-        else if (format[i] == 'I') { i++; if (format[i] == '6' && format[i+1] == '4') { length_ll = 1; i += 2; } else if (format[i] == '3' && format[i+1] == '2') { length_l = 1; i += 2; } }
+        // Windows %I / %I64 / %I32 length modifiers (%I == size_t)
+        else if (format[i] == 'I') {
+            i++;
+            if (format[i] == '6' && format[i+1] == '4') { length_ll = 1; i += 2; }
+            else if (format[i] == '3' && format[i+1] == '2') { length_l = 1; i += 2; }
+            else { length_ll = 1; }
+        }
 
         uint16_t spec = format[i];
         if (spec == 0) break;
@@ -423,14 +442,20 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
 
         switch (spec) {
             case 'u': case 'd': case 'i': case 'x': case 'X': {
+                /* Windows LLP64: long (%lu/%ld/%lx) is 32-bit; long long and
+                 * bare %I size_t are 64-bit. */
                 unsigned long long v;
-                if (length_h)      v = (unsigned long long)(unsigned short)__builtin_va_arg(args, unsigned int);
+                if (length_h)       v = (unsigned int)__builtin_va_arg(args, unsigned int) & 0xFFFFu;
                 else if (length_ll) v = __builtin_va_arg(args, unsigned long long);
-                else if (length_l)  v = __builtin_va_arg(args, unsigned long);
-                else                v = __builtin_va_arg(args, unsigned int);
+                else if (length_l)  v = (unsigned int)__builtin_va_arg(args, unsigned int);
+                else                v = (unsigned int)__builtin_va_arg(args, unsigned int);
 
                 if (spec == 'd' || spec == 'i') {
-                    if (w16_put_int(buffer, sizeOfBuffer, &pos, (long long)v, width, zero_pad) != 0)
+                    long long sv;
+                    if (length_ll)      sv = (long long)v;
+                    else if (length_h)  sv = (long long)(int16_t)(uint16_t)v;
+                    else                sv = (long long)(int32_t)(uint32_t)v;
+                    if (w16_put_int(buffer, sizeOfBuffer, &pos, sv, width, zero_pad) != 0)
                         return -1;
                 } else {
                     int base = (spec == 'x' || spec == 'X') ? 16 : 10;
