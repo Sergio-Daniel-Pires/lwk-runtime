@@ -195,6 +195,12 @@ __attribute__((ms_abi)) NTSTATUS ObOpenObjectByPointer(
     void* Object, ULONG HandleAttributes, void* PassedAccessState,
     ULONG DesiredAccess, void* ObjectType, uint8_t AccessMode,
     void** Handle);
+__attribute__((ms_abi)) NTSTATUS ZwQueryInformationProcess(
+    void* ProcessHandle, ULONG ProcessInformationClass,
+    void* ProcessInformation, ULONG ProcessInformationLength,
+    ULONG* ReturnLength);
+__attribute__((ms_abi)) NTSTATUS SeLocateProcessImageName(
+    void* Process, void** ImageFileName);
 __attribute__((ms_abi)) NTSTATUS ZwQueryObject(
     void* Handle, ULONG ObjectInformationClass, void* ObjectInformation,
     ULONG ObjectInformationLength, ULONG* ReturnLength);

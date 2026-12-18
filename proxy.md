@@ -1513,3 +1513,23 @@ SystemCodeIntegrityInformation`, `get_firmware_info` ACPI `41435049` (x2),
 `vgk.sys` (149955840 B); (iii) `vgc` não inicia como serviço e a ponte
 device/IOCTL `\Device\vgk` LWK↔Wine ainda não existe. Detalhes em
 `docs/lol_wine_env.md §6`; `vgc.exe` original intacto.
+
+`FATO` — produtor do anel de scan localizado no `.stub0` (2026-12-18):
+wrapper `0x14007EE10` → helper insert/remove `0x14010D0EE`/`0x14010D0F1`;
+callers `0x1400D9304/0x1400D934F` (função `0x14000D1D8`→`0x1400D91AE`, canary
+`0x2A94E45A`) e `0x14010E871/0x14010EE95` (função `0x14008046E`→`0x14010E7C6`,
+canary `0xCC5DBC6C`).  `B3AF0` (anel secundário) já tem 4 slots naturais
+antes dos callbacks (`post_callbacks17.log`); `B36E8` (process ring do Scan)
+segue 0.  O classificador `0x14010DF55` exige `MZ/PE` + `"RIOT"` em
+`image_base+0xE`, chama `ZwQueryInformationProcess(class=37)`,
+`SeLocateProcessImageName` e `IoCreateFileEx`; os dois primeiros stubs foram
+adicionados (`src/nt/system_stubs.c`, `include/nt/system_stubs.h`,
+`src/pe/import_registry.c`).  `post_classify_probe7.log`: sem unmapped, mas o
+classificador ainda retorna false no probe direto porque `IoCreateFileEx`
+recebe `OBJECT_ATTRIBUTES` em host stack (`FS_PATH_ERROR:
+object_attributes_unreadable`); próximo passo é executar em guest stack ou
+aceitar host pointers no parser de FS.  Harness ganhou
+`LWK_POST_DRIVER_PROBE_CLASSIFY=1`, `LWK_SYNTH_PROCESS_RIOT_HEADER=1` e dump
+opcional `LWK_POST_DRIVER_DUMP_RANGE`.  Evidências em
+`out/postdriver_evidence/` (`post_classify_probe7.log.gz`,
+`post_callbacks17/18.log.gz`).

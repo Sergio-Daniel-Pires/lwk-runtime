@@ -4953,10 +4953,11 @@ static void post_driver_log_monitor_event(const char* phase, int index) {
             phase, index, event, signal, status, context);
 }
 
-static void post_driver_log_scan_ring(const char* phase) {
+static void post_driver_log_scan_ring_at(const char* phase, const char* label,
+                                         uint64_t base) {
     unsigned used = 0;
     for (unsigned i = 0; i < 32; ++i) {
-        uint64_t slot = UINT64_C(0x1400B36E8) + (uint64_t)i * 0x20u;
+        uint64_t slot = base + (uint64_t)i * 0x20u;
         uint64_t q0 = post_driver_read_u64(slot);
         uint64_t q1 = post_driver_read_u64(slot + 8);
         uint64_t q2 = post_driver_read_u64(slot + 0x10);
@@ -4965,14 +4966,19 @@ static void post_driver_log_scan_ring(const char* phase) {
         ++used;
         if (used <= 8) {
             fprintf(stderr,
-                    "[POST_DRIVER_SCAN_SLOT] phase=%s index=%u"
+                    "[POST_DRIVER_%s_SCAN_SLOT] phase=%s index=%u"
                     " q0=0x%016" PRIX64 " q1=0x%016" PRIX64
                     " q2=0x%016" PRIX64 " q3=0x%016" PRIX64 "\n",
-                    phase, i, q0, q1, q2, q3);
+                    label, phase, i, q0, q1, q2, q3);
         }
     }
-    fprintf(stderr, "[POST_DRIVER_SCAN_RING] phase=%s used=%u\n", phase,
-            used);
+    fprintf(stderr, "[POST_DRIVER_%s_SCAN_RING] phase=%s used=%u\n", label,
+            phase, used);
+}
+
+static void post_driver_log_scan_ring(const char* phase) {
+    post_driver_log_scan_ring_at(phase, "", UINT64_C(0x1400B36E8));
+    post_driver_log_scan_ring_at(phase, "THREAD", UINT64_C(0x1400B3AF0));
 }
 
 static void post_driver_write_utf16(uint64_t guest_va, size_t capacity_chars,
@@ -4993,6 +4999,26 @@ static uint64_t post_driver_alloc_synthetic_process(const char* image_name,
     if (!process) return 0;
     (void)post_driver_zero_guest(process, 0x1000);
     uint64_t section_base = UINT64_C(0x140000000);
+    if (getenv("LWK_SYNTH_PROCESS_RIOT_HEADER") &&
+        *getenv("LWK_SYNTH_PROCESS_RIOT_HEADER")) {
+        uint64_t image = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+            0, 0x1000, 0x474D4952u); /* 'RIMG' */
+        if (image) {
+            (void)post_driver_zero_guest(image, 0x1000);
+            const uint8_t dos[0x20] = {
+                'M','Z',0x90,0x00,0x03,0x00,0x00,0x00,
+                0x04,0x00,0x00,0x00,0xff,0xff,'R','I',
+                'O','T',0x00,0x00,0x07,0x14,0x03,0xba,
+                0x40,0x00,0x00,0x00,0x00,0x00,0x00,0x00
+            };
+            (void)post_driver_write_guest(image, dos, sizeof(dos));
+            uint32_t pe_off = 0x80;
+            const uint8_t pe_sig[4] = { 'P', 'E', 0, 0 };
+            (void)post_driver_write_guest(image + 0x3c, &pe_off, 4);
+            (void)post_driver_write_guest(image + pe_off, pe_sig, 4);
+            section_base = image;
+        }
+    }
     uint64_t unique_pid = pid;
     uint32_t active_threads = 1;
     uint64_t session = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
@@ -5044,6 +5070,57 @@ static void post_driver_find_pointer(const char* phase, uint64_t value) {
     fprintf(stderr,
             "[POST_DRIVER_PTR_SCAN] phase=%s value=0x%016" PRIX64
             " hits=%u\n", phase, value, hits);
+}
+
+static void post_driver_probe_classify(void) {
+    uint64_t vgc_process = post_driver_alloc_synthetic_process("vgc.exe", 12);
+    uint64_t model_vgc = 0;
+    {
+        /* model process index 40 (pid 164) when LWK_MODEL_PROCESS_OVERRIDE is set */
+        uint64_t pid = 164;
+        void* out = NULL;
+        if (NT_SUCCESS(PsLookupProcessByProcessId(pid, &out)))
+            model_vgc = (uint64_t)(uintptr_t)out;
+    }
+    uint64_t candidates[3] = { vgc_process, model_vgc, UINT64_C(0) };
+    const char* names[3] = { "synth_vgc", "model_pid164", "none" };
+    for (int i = 0; i < 3; ++i) {
+        if (!candidates[i]) continue;
+        uint64_t out_buf = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+            0, 0x100, 0x434C4153u);
+        if (!out_buf) continue;
+        (void)post_driver_zero_guest(out_buf, 0x100);
+        LWK_GUEST_CALL call1;
+        memset(&call1, 0, sizeof(call1));
+        call1.entry = UINT64_C(0x140080028);
+        call1.rcx = candidates[i];
+        call1.rdx = out_buf;
+        int rc1 = lwk_guest_call_msabi(&call1);
+        fprintf(stderr,
+                "[POST_DRIVER_CLASSIFY] name=%s fn=0x140080028 rc=%d"
+                " rax=0x%016" PRIX64 " out0=0x%016" PRIX64
+                " out8=0x%016" PRIX64 "\n",
+                names[i], rc1, call1.result_rax,
+                post_driver_read_u64(out_buf),
+                post_driver_read_u64(out_buf + 8));
+
+        (void)post_driver_zero_guest(out_buf, 0x100);
+        LWK_GUEST_CALL call2;
+        memset(&call2, 0, sizeof(call2));
+        call2.entry = UINT64_C(0x14007fdc0);
+        call2.rcx = candidates[i];
+        call2.rdx = out_buf;
+        call2.r8 = out_buf + 0x10;
+        int rc2 = lwk_guest_call_msabi(&call2);
+        fprintf(stderr,
+                "[POST_DRIVER_CLASSIFY] name=%s fn=0x14007fdc0 rc=%d"
+                " rax=0x%016" PRIX64 " out0=0x%016" PRIX64
+                " out8=0x%016" PRIX64 " out10=0x%016" PRIX64 "\n",
+                names[i], rc2, call2.result_rax,
+                post_driver_read_u64(out_buf),
+                post_driver_read_u64(out_buf + 8),
+                post_driver_read_u64(out_buf + 0x10));
+    }
 }
 
 static void post_driver_invoke_callbacks(void) {
@@ -5306,6 +5383,45 @@ static void run_post_driver_phase(NTSTATUS status) {
             (unsigned)status, mode, lwk_scheduler_pending(),
             lwk_process_registry_thread_count(), rounds);
     post_driver_phase_log("before");
+    const char* dump_env = getenv("LWK_POST_DRIVER_DUMP_RANGE");
+    if (dump_env && *dump_env) {
+        char range_buf[256];
+        strncpy(range_buf, dump_env, sizeof(range_buf) - 1);
+        range_buf[sizeof(range_buf) - 1] = '\0';
+        char* second = strchr(range_buf, ':');
+        char* third = second ? strchr(second + 1, ':') : NULL;
+        if (second && third) {
+            *second = '\0';
+            *third = '\0';
+            uint64_t dump_va = strtoull(range_buf, NULL, 0);
+            size_t dump_len = (size_t)strtoull(second + 1, NULL, 0);
+            const char* dump_path = third + 1;
+            uint8_t* dump_buf = dump_len ? malloc(dump_len) : NULL;
+            if (dump_buf && lwk_guest_read(dump_va, dump_buf, dump_len) == 0) {
+                FILE* dump_fp = fopen(dump_path, "wb");
+                if (dump_fp) {
+                    size_t wrote = fwrite(dump_buf, 1, dump_len, dump_fp);
+                    fclose(dump_fp);
+                    fprintf(stderr,
+                            "[POST_DRIVER_DUMP_RANGE] va=0x%016" PRIX64
+                            " len=0x%zX path=%s wrote=0x%zX\n",
+                            dump_va, dump_len, dump_path, wrote);
+                } else {
+                    fprintf(stderr,
+                            "[POST_DRIVER_DUMP_RANGE] open failed path=%s\n",
+                            dump_path);
+                }
+            } else {
+                fprintf(stderr,
+                        "[POST_DRIVER_DUMP_RANGE] read failed va=0x%016" PRIX64
+                        " len=0x%zX\n", dump_va, dump_len);
+            }
+            free(dump_buf);
+        }
+    }
+    const char* probe_classify_env = getenv("LWK_POST_DRIVER_PROBE_CLASSIFY");
+    if (probe_classify_env && *probe_classify_env)
+        post_driver_probe_classify();
     const char* invoke_env = getenv("LWK_POST_DRIVER_INVOKE_CALLBACKS");
     if (invoke_env && *invoke_env) {
         post_driver_invoke_callbacks();

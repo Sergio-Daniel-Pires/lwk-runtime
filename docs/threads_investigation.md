@@ -358,8 +358,40 @@ thread=1 image=1 object=1 registry=1` (`post_callbacks14.log`).
   (`0x14010D2AD..0x14010D339`).  Já o helper observado nos callbacks
   (`0x14010D6AA..0x14010D783`) é somente **lookup read-only** (lê ring sob
   `B3AE8`, compara `[slot+0x10]` e devolve type/reason), o que explica o lock
-  sem escrita nos probes.  Ainda não foi localizado o caller/caminho que leva
-  ao helper de inserção no runtime atual.
+  sem escrita nos probes.
+
+`FATO` — caller/caminho de inserção localizado no build atual:
+- wrapper `.text` `0x14007EE10` → corpo `.stub0 0x14010D0EE`/canary
+  `0x14010D0F1`.
+- chamadas ao wrapper: `0x1400D9304` e `0x1400D934F` na função
+  `.text 0x14000D1D8`→`.stub0 0x1400D91AE` (canary `0x2A94E45A`; recebe
+  ParentId/ProcessId/Create, usa `PsLookupProcessByProcessId`, trata saída) e
+  `0x14010E871` / `0x14010EE95` na função `.text 0x14008046E`→`.stub0
+  0x14010E7C6` (canary `0xCC5DBC6C`). Esta última chama
+  `0x140080028`→corpo `0x14010E3B0` e
+  `0x14007FDC0`→corpo `0x14010DF55` (`vgk_classify_process`) e, quando aceita,
+  insere com seletor de ring `r9b=2` em `0x14010E871` (lock `B3EF0`/ring
+  `B3AF0`) e `r9d=1` em `0x14010EE95` (lock `B3AE8`/ring `B36E8`).
+- O anel secundário `0x1400B3AF0` **já está naturalmente populado** antes dos
+  callbacks (`post_callbacks17.log`): 4 slots (`used=4`), types 2/4/5/3,
+  reason `0x102`, EPROCESS `0xFFFF9000002AF000`/`2B0000`/`2B3000`/`2B4000`,
+  timestamp `0x01DD8F...`; permanece igual após callbacks/rounds.  O anel
+  `0x1400B36E8` (consumido pelo Scan) segue `used=0` naturalmente.
+- O classificador `0x14010DF55` exige base de imagem com `MZ`+`e_lfanew`+`PE`
+  (`0x14007A03C`→`0x140108A88`, tipo `RtlImageNtHeader`), o marcador
+  `"RIOT"` em `image_base+0xE`, e chama `ZwQueryInformationProcess(class=37
+  ProcessImageInformation)`, `SeLocateProcessImageName` e `IoCreateFileEx`.
+  Stubs novos: `ZwQueryInformationProcess` (classes 0/7/26/27/30/31/37) e
+  `SeLocateProcessImageName`; o diagnóstico ganhou
+  `LWK_SYNTH_PROCESS_RIOT_HEADER=1` e `LWK_POST_DRIVER_PROBE_CLASSIFY=1`.
+- Em `post_classify_probe7.log`, após o header sintético `RIOT`, as chamadas
+  novas são resolvidas sem `GUEST_API_UNMAPPED`, mas o classificador ainda
+  retorna false no probe direto: o callback é chamado via
+  `lwk_guest_call_msabi` na stack host e `IoCreateFileEx` recebe
+  `OBJECT_ATTRIBUTES` em endereço host → `[FS_CONTRACT] FS_PATH_ERROR
+  object_attributes_unreadable`.  Próximo teste deve executar o callback na
+  guest stack (thread cooperativa) ou aceitar ponteiros host-stack nos
+  parsers de FS/objeto.
 
 ## 5. Callers, contextos e contratos observados
 
@@ -621,15 +653,22 @@ shutdown, e só então validar o handshake com `vgc.exe`.
    real que sinalize os 6 KEVENTs de `0x1400B4058..B4120`.
 6. **P5** — parcial: `lwk_kernel_callbacks_invoke_kind` invoca kinds 6/1/2/3
    sem crash; kind 6 liga `B36D8 |= 0x800`, mas o anel `0x1400B36E8`
-   continua vazio (`used=0`).  Falta identificar o produtor real do anel
-   (quem escreve sob `B3AE8` e sinaliza `B3368`) e as condições de
-   contexto/objeto que o disparam naturalmente.  Com injeção opt-in
-   `LWK_POST_DRIVER_INJECT_RING=1`, o consumidor do anel foi validado até o
-   fim (`post_ringinject10.log`): slots 7/6 passam por `IoCreateFileEx` →
-   `ZwCreateSection` → `ZwMapViewOfSection` → `ZwUnmapViewOfSection` →
-   `ZwClose`, sem crash/unmapped, atualizando `scan_tick`/flags e mantendo
-   `pending=4`.  Ainda falta exercitar a branch de slot obsoleto/idade (120 s)
-   e o produtor natural.
+   continua vazio (`used=0`).  Produtor localizado: wrapper `0x14007EE10` e
+   call sites `0x1400D9304`/`0x1400D934F` (processo legado/exit) e
+   `0x14010E871`/`0x14010EE95` (classificador/inserção em `0x14010E7C6`).
+   `B3AF0` (anel secundário/thread) já tem 4 slots naturais antes dos
+   callbacks; `B36E8` (processo, consumido pelo Scan) segue vazio.  O
+   classificador exige `MZ/PE` + `"RIOT"` em `image_base+0xE` e usa
+   `ZwQueryInformationProcess`/`SeLocateProcessImageName`/`IoCreateFileEx`;
+   os dois primeiros stubs foram adicionados.  Pendente: executar o callback
+   em guest stack (ou suportar ponteiros host-stack no parser de FS) para
+   concluir `IoCreateFileEx` e observar a inserção natural em `B36E8`.
+   Com injeção opt-in `LWK_POST_DRIVER_INJECT_RING=1`, o consumidor do anel foi
+   validado até o fim (`post_ringinject10.log`): slots 7/6 passam por
+   `IoCreateFileEx` → `ZwCreateSection` → `ZwMapViewOfSection` →
+   `ZwUnmapViewOfSection` → `ZwClose`, sem crash/unmapped, atualizando
+   `scan_tick`/flags e mantendo `pending=4`.  Ainda falta exercitar a branch de
+   slot obsoleto/idade (120 s) e o produtor natural.
 7. **P6** — namespace de device/symbolic-link + dispatch IRP do alvo + memória
    compartilhada/section nomeada (`MmAllocatePagesForMdl` real, MDL/mapa
    coerente, `ZwCreateSection`/`ZwOpenSection`) + APC.

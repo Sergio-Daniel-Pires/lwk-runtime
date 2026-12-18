@@ -1195,6 +1195,219 @@ NTSTATUS NtTraceControl(ULONG RequestCode, void* InputBuffer,
 }
 
 __attribute__((ms_abi))
+NTSTATUS SeLocateProcessImageName(void* Process, void** ImageFileName) {
+    runtime_trace_stub_call("SeLocateProcessImageName");
+    if (!Process || !ImageFileName) return STATUS_INVALID_PARAMETER;
+    char name[32];
+    memset(name, 0, sizeof(name));
+    size_t name_len = 0;
+    {
+        guest_ptr_result_t nr = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)Process +
+                LWK_CONTEXT_EPROCESS_IMAGE_FILE_NAME_OFFSET,
+            15, GUEST_ACCESS_READ);
+        if (nr.host_ptr && nr.available_bytes) {
+            const char* src = (const char*)nr.host_ptr;
+            size_t n = nr.available_bytes < 15 ? nr.available_bytes : 15;
+            while (name_len < n && src[name_len] &&
+                   (unsigned char)src[name_len] >= 0x20 &&
+                   (unsigned char)src[name_len] < 0x7f)
+                ++name_len;
+            memcpy(name, src, name_len);
+            name[name_len] = '\0';
+        }
+    }
+    const char* prefix = "\\Device\\HarddiskVolume1\\Windows\\System32\\";
+    char full_path[160];
+    snprintf(full_path, sizeof(full_path), "%s%s", prefix, name);
+    size_t chars = strlen(full_path);
+    PUNICODE_STRING us = (PUNICODE_STRING)ExAllocatePoolWithTag(
+        0, sizeof(UNICODE_STRING), 0x4E455049u); /* 'IPEN' */
+    if (!us) return STATUS_INSUFFICIENT_RESOURCES;
+    size_t bytes = chars * sizeof(uint16_t);
+    uint16_t* buffer = (uint16_t*)ExAllocatePoolWithTag(
+        0, bytes + sizeof(uint16_t), 0x4E455049u);
+    if (!buffer) {
+        ExFreePoolWithTag(us, 0x4E455049u);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    for (size_t i = 0; i < chars; ++i)
+        buffer[i] = (uint16_t)(unsigned char)full_path[i];
+    buffer[chars] = 0;
+    {
+        UNICODE_STRING local;
+        memset(&local, 0, sizeof(local));
+        local.Length = (USHORT)bytes;
+        local.MaximumLength = (USHORT)(bytes + sizeof(uint16_t));
+        local.Buffer = buffer;
+        if (lwk_model_write_guest((uint64_t)(uintptr_t)us, &local,
+                                  sizeof(local)) != 1) {
+            memcpy(us, &local, sizeof(local));
+        }
+    }
+    uint64_t out_ptr = (uint64_t)(uintptr_t)us;
+    if (lwk_model_write_guest((uint64_t)(uintptr_t)ImageFileName,
+                              &out_ptr, sizeof(out_ptr)) != 1)
+        memcpy(ImageFileName, &out_ptr, sizeof(out_ptr));
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS ZwQueryInformationProcess(void* ProcessHandle,
+                                   ULONG ProcessInformationClass,
+                                   void* ProcessInformation,
+                                   ULONG ProcessInformationLength,
+                                   ULONG* ReturnLength) {
+    runtime_trace_stub_call("ZwQueryInformationProcess");
+    void* process = NULL;
+    uint32_t object_type = 0;
+    if (!ProcessHandle ||
+        (uint64_t)(uintptr_t)ProcessHandle == UINT64_MAX) {
+        process = lwk_stub_current_process_va();
+    } else if (lwk_object_table_reference_by_handle_any(
+                   (uint64_t)(uintptr_t)ProcessHandle, &process,
+                   &object_type) != STATUS_SUCCESS) {
+        uint64_t h = (uint64_t)(uintptr_t)ProcessHandle;
+        /* Kernel callers sometimes pass an EPROCESS pointer directly in
+         * this model; accept kernel pointers, otherwise report bad handle. */
+        if (h >= UINT64_C(0xFFFF800000000000) ||
+            (h >= UINT64_C(0x0000700000000000) &&
+             h < UINT64_C(0x0000800000000000)))
+            process = ProcessHandle;
+        else
+            return STATUS_INVALID_HANDLE;
+    }
+    if (!process) return STATUS_INVALID_HANDLE;
+
+    uint64_t pid = lwk_stub_read_u64(
+        (uintptr_t)process + LWK_CONTEXT_EPROCESS_UNIQUE_PROCESS_ID_OFFSET, 4);
+    const char* diag = getenv("LWK_STUB_ARG_DIAG");
+    if (diag && *diag)
+        fprintf(stderr,
+                "[ZwQueryInformationProcess] handle=0x%016" PRIX64
+                " process=0x%016" PRIX64 " class=%lu len=%lu pid=%" PRIu64 "\n",
+                (uint64_t)(uintptr_t)ProcessHandle,
+                (uint64_t)(uintptr_t)process,
+                (unsigned long)ProcessInformationClass,
+                (unsigned long)ProcessInformationLength, pid);
+
+    uint8_t out[0x200];
+    memset(out, 0, sizeof(out));
+    ULONG required = 0;
+    NTSTATUS status = STATUS_SUCCESS;
+    switch (ProcessInformationClass) {
+    case 0: { /* ProcessBasicInformation */
+        required = 0x30;
+        uint64_t peb = lwk_stub_read_u64((uintptr_t)process + 0x2e0u, 0);
+        uint64_t inherited = lwk_stub_read_u64((uintptr_t)process + 0x1d8u, 4);
+        memcpy(out + 0x08, &peb, 8);
+        memcpy(out + 0x18, &(LONG){ 8 }, 4);
+        memcpy(out + 0x20, &pid, 8);
+        memcpy(out + 0x28, &inherited, 8);
+        break;
+    }
+    case 7: { /* ProcessDebugPort */
+        required = 8;
+        uint64_t debug_port = 0;
+        memcpy(out, &debug_port, sizeof(debug_port));
+        break;
+    }
+    case 26: { /* ProcessWow64Information */
+        required = 8;
+        uint64_t wow64 = 0;
+        memcpy(out, &wow64, sizeof(wow64));
+        break;
+    }
+    case 27: { /* ProcessImageFileName (UNICODE_STRING + path) */
+        char name[32];
+        memset(name, 0, sizeof(name));
+        guest_ptr_result_t nr = runtime_guest_to_host(
+            (uintptr_t)process + LWK_CONTEXT_EPROCESS_IMAGE_FILE_NAME_OFFSET,
+            sizeof(name) - 1, GUEST_ACCESS_READ);
+        if (nr.host_ptr && nr.available_bytes)
+            memcpy(name, nr.host_ptr,
+                   nr.available_bytes < sizeof(name) - 1
+                       ? nr.available_bytes : sizeof(name) - 1);
+        const char* prefix = "\\SystemRoot\\System32\\";
+        char full[128];
+        snprintf(full, sizeof(full), "%s%s", prefix, name);
+        size_t n = strlen(full);
+        uint16_t len_bytes = (uint16_t)(n * 2);
+        uint16_t max_bytes = (uint16_t)(len_bytes + 2);
+        uint64_t buffer_va = (uint64_t)(uintptr_t)ProcessInformation + 0x10u;
+        memcpy(out + 0x00, &len_bytes, 2);
+        memcpy(out + 0x02, &max_bytes, 2);
+        memcpy(out + 0x08, &buffer_va, 8);
+        for (size_t i = 0; i < n; ++i)
+            out[0x10 + i * 2] = (uint8_t)full[i];
+        required = (ULONG)(0x10 + max_bytes);
+        break;
+    }
+    case 30: { /* ProcessDebugObjectHandle */
+        required = 8;
+        uint64_t handle = 0;
+        memcpy(out, &handle, sizeof(handle));
+        status = NTSTATUS_VALUE(0xC0000353); /* STATUS_PORT_NOT_SET */
+        break;
+    }
+    case 31: { /* ProcessDebugFlags: 1 means no debug inheritance */
+        required = 4;
+        uint32_t flags = 1;
+        memcpy(out, &flags, sizeof(flags));
+        break;
+    }
+    case 37: { /* ProcessImageInformation: SECTION_IMAGE_INFORMATION (0x40) */
+        required = 0x40;
+        uint64_t transfer = 0;
+        uint64_t max_stack = 0x100000;
+        uint64_t commit_stack = 0x1000;
+        uint32_t subsystem = 3; /* IMAGE_SUBSYSTEM_WINDOWS_CUI */
+        uint16_t sub_minor = 0;
+        uint16_t sub_major = 10;
+        uint16_t characteristics = 0x0022;
+        uint16_t dll_characteristics = 0x8160;
+        uint16_t machine = 0x8664;
+        uint8_t contains_code = 1;
+        uint32_t image_file_size = 0x1000;
+        memcpy(out + 0x00, &transfer, 8);
+        memcpy(out + 0x10, &max_stack, 8);
+        memcpy(out + 0x18, &commit_stack, 8);
+        memcpy(out + 0x20, &subsystem, 4);
+        memcpy(out + 0x24, &sub_minor, 2);
+        memcpy(out + 0x26, &sub_major, 2);
+        memcpy(out + 0x2c, &characteristics, 2);
+        memcpy(out + 0x2e, &dll_characteristics, 2);
+        memcpy(out + 0x30, &machine, 2);
+        out[0x32] = contains_code;
+        memcpy(out + 0x38, &image_file_size, 4);
+        break;
+    }
+    default:
+        return STATUS_INVALID_INFO_CLASS;
+    }
+    if (ProcessInformationLength < required) {
+        status = STATUS_INFO_LENGTH_MISMATCH;
+    } else if (ProcessInformation) {
+        size_t copy_len = required <= sizeof(out) ? required : sizeof(out);
+        if (lwk_model_write_guest((uint64_t)(uintptr_t)ProcessInformation,
+                                  out, copy_len) != 1) {
+            /* lwk_guest_call_msabi runs the caller on the host stack; accept
+             * those output pointers as well as guest address-space pointers. */
+            memcpy(ProcessInformation, out, copy_len);
+        }
+    } else if (required != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (ReturnLength) {
+        ULONG rlen = required;
+        if (lwk_model_write_guest((uint64_t)(uintptr_t)ReturnLength,
+                                  &rlen, sizeof(rlen)) != 1)
+            memcpy(ReturnLength, &rlen, sizeof(rlen));
+    }
+    return status;
+}
+
+__attribute__((ms_abi))
 NTSTATUS ObOpenObjectByPointer(void* Object, ULONG HandleAttributes,
                               void* PassedAccessState, ULONG DesiredAccess,
                               void* ObjectType, uint8_t AccessMode,

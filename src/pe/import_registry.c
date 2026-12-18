@@ -201,6 +201,8 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "NtTraceControl", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ZwSetSystemInformation", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ObOpenObjectByPointer", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ZwQueryInformationProcess", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "SeLocateProcessImageName", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ZwQueryObject", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ZwQueryVirtualMemory", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ExGetFirmwareEnvironmentVariable", NULL, IMPORT_STUB_FUNCTION},
@@ -535,6 +537,10 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwSetSystemInformation);
         else if (strcmp(e->SymbolName, "ObOpenObjectByPointer") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ObOpenObjectByPointer);
+        else if (strcmp(e->SymbolName, "ZwQueryInformationProcess") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwQueryInformationProcess);
+        else if (strcmp(e->SymbolName, "SeLocateProcessImageName") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&SeLocateProcessImageName);
         else if (strcmp(e->SymbolName, "ZwQueryObject") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwQueryObject);
         else if (strcmp(e->SymbolName, "ZwQueryVirtualMemory") == 0)
