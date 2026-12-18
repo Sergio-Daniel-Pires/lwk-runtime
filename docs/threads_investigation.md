@@ -330,6 +330,26 @@ thread=1 image=1 object=1 registry=1` (`post_callbacks14.log`).
   classes 1/2/4 também já estão implementadas no stub (name/type/handle flags).
   O produtor natural do anel (`used=2` veio de injeção) continua pendente.
 
+`OBSERVAÇÃO` — callbacks e produtor do anel (probes adicionais):
+- `post_callbacks15.log` (`LWK_POST_DRIVER_INVOKE_CALLBACKS=1`,
+  `LWK_MODEL_PROCESS_OVERRIDE=vgc.exe`, `LWK_POST_DRIVER_CALLBACK_PID=164`):
+  kind 3 (load image `loader.exe`) localiza o EPROCESS modelo `0xFFFF9000002D4000`
+  (pid 164/vgc.exe), executa attach/classificador/lock-read `B3AE8`, mas o anel
+  continua `used=0` (`flags=0xD40`).  O harness ganhou
+  `LWK_POST_DRIVER_CALLBACK_PID`, `LWK_POST_DRIVER_CALLBACK_IMAGE` e
+  `LWK_POST_DRIVER_CALLBACK_ALL_IMAGES` para variar esses diagnósticos.
+- `FATO` estático no build atual (`.stub0`): o helper de **insert/remove** do
+  anel compartilhado tem canary `0xB030D75D` em `0x14010D0F1` (grava canary em
+  `0x1400B36B4`), escolhe processo (`lock B3AE8`/`ring B36E8`) ou thread
+  (`lock B3EF0`/`ring B3AF0`) por `sil==1`, faz lock, varre 32 slots por
+  `[slot+0x10]` (EPROCESS), e no modo de inserção escreve `type`, `reason`,
+  `init` (via call), `EPROCESS` e timestamp de `KUSER_SHARED_DATA+0x14`
+  (`0x14010D2AD..0x14010D339`).  Já o helper observado nos callbacks
+  (`0x14010D6AA..0x14010D783`) é somente **lookup read-only** (lê ring sob
+  `B3AE8`, compara `[slot+0x10]` e devolve type/reason), o que explica o lock
+  sem escrita nos probes.  Ainda não foi localizado o caller/caminho que leva
+  ao helper de inserção no runtime atual.
+
 ## 5. Callers, contextos e contratos observados
 
 `OBSERVAÇÃO` — consolidado do trace de criação e do relatório transversal
@@ -620,8 +640,13 @@ shutdown, e só então validar o handshake com `vgc.exe`.
 - `/tmp/opencode/post_monitor0.log`, `post_monitor1.log`,
   `post_monitor23.log`, `post_monitor4b.log`, `post_monitor5.log` — dispatch
   dos eventos 0–5 do Monitor (ver tabela em §4.1).
-- `/tmp/opencode/post_callbacks14.log` — invocação dos callbacks registrados
-  (kinds 6/1/2/3): kind 6 liga `B36D8 |= 0x800`, anel permanece `used=0`.
+- `/tmp/opencode/post_callbacks14.log`, `post_callbacks15.log` — invocação dos
+  callbacks registrados (kinds 6/1/2/3): kind 6 liga `B36D8 |= 0x800`, anel
+  permanece `used=0`; `post_callbacks15` usa override de processo `vgc.exe`
+  (pid 164) e ainda não escreve no anel.
+- Cópia persistente dos relatórios/json/PDB e logs gzipados selecionados:
+  `out/postdriver_evidence/` (ignorado pelo git; `goal_default_native2` fica
+  como `goal_default_native2.summary.txt`).
 - `/tmp/opencode/post_ringinject7.log` — injeção de 2 slots no anel
   (`used=2`), scan entra no código real e para em `ZwQueryObject`
   (`0xFFFFF8001073A110`); antes passou por `PsGetProcessPeb`,

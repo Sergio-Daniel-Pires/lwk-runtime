@@ -1443,3 +1443,16 @@ validado com slots injetados:
 - `post_ringinject8.log`/`9.log` registram os passos intermediários
   (`ZwCreateSection`/`ZwMapViewOfSection` ainda ausentes).  A branch de slot
   obsoleto/idade (120 s) e o produtor natural do anel seguem pendentes.
+
+`OBSERVAÇÃO` — callbacks/produtor do anel: `post_callbacks15.log` (override
+`LWK_MODEL_PROCESS_OVERRIDE=vgc.exe`, callback PID 164) mostra kind 3
+localizando EPROCESS `0xFFFF9000002D4000`, fazendo attach/lock `B3AE8`, mas o
+anel continua `used=0`.  Estaticamente no `.stub0` atual, o helper de
+insert/remove (canary `0xB030D75D`) fica em `0x14010D0F1..0x14010D339`
+(seleciona process/thread ring, lock `B3AE8`/`B3EF0`, escreve slot com
+type/reason/init/EPROCESS/timestamp), enquanto o lock observado nos callbacks
+(`0x14010D6AA..0x14010D783`) é lookup read-only (compara `[slot+0x10]` e
+devolve type/reason).  Caller/caminho de inserção ainda não foi localizado.
+Harness ganhou `LWK_POST_DRIVER_CALLBACK_PID`, `..._IMAGE` e
+`..._ALL_IMAGES`.  Evidências principais copiadas para
+`out/postdriver_evidence/` (ignorado pelo git).

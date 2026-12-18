@@ -5058,6 +5058,12 @@ static void post_driver_invoke_callbacks(void) {
     uint64_t vgc_process = post_driver_alloc_synthetic_process("vgc.exe", 12);
     uint64_t val_process = post_driver_alloc_synthetic_process(
         "VALORANT-Win64-Shipping.exe", 16);
+    const char* callback_pid_env = getenv("LWK_POST_DRIVER_CALLBACK_PID");
+    uint64_t callback_pid = (callback_pid_env && *callback_pid_env)
+        ? strtoull(callback_pid_env, NULL, 0) : 12;
+    const char* callback_image_env = getenv("LWK_POST_DRIVER_CALLBACK_IMAGE");
+    const char* load_image_name = (callback_image_env && *callback_image_env)
+        ? callback_image_env : "\\SystemRoot\\System32\\loader.exe";
     uint64_t result = 0;
     int rc = 0;
 
@@ -5143,26 +5149,40 @@ static void post_driver_invoke_callbacks(void) {
         if (name_info && image_info) {
             (void)post_driver_zero_guest(name_info, 0x100);
             (void)post_driver_zero_guest(image_info, 0x40);
-            const char* full_path = "\\SystemRoot\\System32\\loader.exe";
-            uint16_t length = (uint16_t)(strlen(full_path) * 2);
-            uint16_t maximum = (uint16_t)(length + 2);
-            uint64_t buffer_va = name_info + 0x40;
             uint64_t image_base = UINT64_C(0x140000000);
             uint64_t image_size = UINT64_C(0x100000);
             uint32_t properties = 0;
-            (void)post_driver_write_guest(name_info + 0, &length, 2);
-            (void)post_driver_write_guest(name_info + 2, &maximum, 2);
-            (void)post_driver_write_guest(name_info + 8, &buffer_va, 8);
-            post_driver_write_utf16(buffer_va, 64, full_path);
             (void)post_driver_write_guest(image_info + 0x00, &properties, 4);
             (void)post_driver_write_guest(image_info + 0x08, &image_base, 8);
             (void)post_driver_write_guest(image_info + 0x18, &image_size, 8);
-            rc = lwk_kernel_callbacks_invoke_kind(3, name_info, 12,
-                                                  image_info, 0, &result);
-            fprintf(stderr,
-                    "[POST_DRIVER_CALLBACK_RESULT] kind=3 invoked=%d"
-                    " result=0x%016" PRIX64 " flags=0x%08X\n", rc, result,
-                    post_driver_read_u32(UINT64_C(0x1400B36D8)));
+            const char* all_images_env = getenv("LWK_POST_DRIVER_CALLBACK_ALL_IMAGES");
+            const char* candidate_images[] = {
+                "\\SystemRoot\\System32\\gamingservices.exe",
+                "\\SystemRoot\\System32\\WmiPrvSE.exe",
+                "\\SystemRoot\\System32\\loader.exe",
+                "\\SystemRoot\\System32\\RiotClientServices.exe",
+            };
+            int candidate_count = (all_images_env && *all_images_env) ? 4 : 1;
+            for (int ci = 0; ci < candidate_count; ++ci) {
+                const char* full_path = (candidate_count > 1)
+                    ? candidate_images[ci] : load_image_name;
+                uint16_t length = (uint16_t)(strlen(full_path) * 2);
+                uint16_t maximum = (uint16_t)(length + 2);
+                uint64_t buffer_va = name_info + 0x40;
+                (void)post_driver_zero_guest(name_info, 0x80);
+                (void)post_driver_write_guest(name_info + 0, &length, 2);
+                (void)post_driver_write_guest(name_info + 2, &maximum, 2);
+                (void)post_driver_write_guest(name_info + 8, &buffer_va, 8);
+                post_driver_write_utf16(buffer_va, 64, full_path);
+                rc = lwk_kernel_callbacks_invoke_kind(3, name_info, callback_pid,
+                                                      image_info, 0, &result);
+                fprintf(stderr,
+                        "[POST_DRIVER_CALLBACK_RESULT] kind=3 image=%s invoked=%d"
+                        " result=0x%016" PRIX64 " flags=0x%08X\n",
+                        full_path, rc, result,
+                        post_driver_read_u32(UINT64_C(0x1400B36D8)));
+                post_driver_log_scan_ring("after-image");
+            }
         }
     }
 
