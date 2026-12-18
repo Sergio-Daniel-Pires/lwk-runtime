@@ -1190,3 +1190,692 @@ slot derivado saía `+8` (`0xFCA5D0` vs `0xFCA5C8`); corrigido para a fila.
 partir de 86.474 aparecem 693 chunks que são a **ofuscação da VM do packer**
 mexendo nesse estado; é a mesma classe de ambiente (layout de objetos), não
 código: `flow` 100% e nenhuma divergência de branch.
+
+### 8.18 C7A: a seleção em `0xFF5685` vem de `[rsp+0x3c0]` (2026-12-16)
+
+`FATO` — no capture canônico de 14M (`/tmp/opencode/c7a-14m.rktrace`,
+13.201.804 steps, `0xC000007A`, `crashed=0`), o ponto de decisão exato é
+`0x140FF5683`:
+
+```text
+0x140FF54B9  mov r14, [rsp+0x3c0]     ; LWK: r14 = 0
+0x140FF54C1  test r14b, r14b
+0x140FF54C4  sete bl                  ; bl = 1
+0x140FF54CF  mov r8, [rsp+r13+0x4c0]  ; r13=0x118 -> [rsp+0x5d8] = 0x0E50458DF847E3A1
+0x140FF54DE  bt r8, 0x3c              ; bit 60 = 0 -> CF=0
+0x140FF54E3  setae al                 ; al = 1
+0x140FF54EE  and bl, al               ; bl = 1
+0x140FF54F0  xor bl, 1                ; bl = 0
+0x140FF54AE  shr rcx, 0x33            ; rcx = [rsp+0x5a8] = 0xCC0B9502AA642 -> rcx=1
+...
+0x140FF5683  test cl, bl              ; cl=1, bl=0 -> ZF=1
+0x140FF5685  cmovne r8, rax           ; NÃO toma: r8=0x14030082F, rax=0x140300857
+0x140FF5689  mov [rsp+0x3d0], r8      ; alvo = 0x14030082F -> handler 0x141689510
+```
+
+Depois `0x140FF8FB4..0x140FF90DD` re-deriva o alvo por MBA e `jmp rax` vai para
+`0x14030082F -> 0x141689510`, que leva ao bloco `0x1416CBB04` e ao terminal
+`0xC000007A`.
+
+`FATO` (dump KE em `/tmp/opencode/ke-ff54b9.log`, rodada
+`KERNEMUL_RIP_TRACE=1 ... KERNEMUL_CHUNK_DUMP_RVA=0xFF54B9`):
+na mesma instrução `0xFF54B9`, o KE tem `r14 = [rsp+0x3c0] =
+0x00186529B8A00401` (byte baixo 1) e `rcx = 0x1AF9` (cl=0xF9). Logo
+`test r14b,r14b` é diferente de zero -> `sete bl=0`; `and/xor` deixa `bl=1`;
+`test cl,bl` é diferente de zero -> `cmovne` toma `rax=0x140300857`. O valor em
+`rax` é depois rebaseado para `0xFFFFF80001CD2857` (base KE
+`0xFFFFF800019D2000`, RVA `0x300857`) e o handler é `0x14272F8A8` (C22).
+
+`FATO` — em LWK `[rsp+0x3c0]` foi escrito em `0x140FF5140` a partir de
+`[rsp+0x628]` (`0x6000007FD9A8`), que recebeu `rax=0` em `0x1401772DE`
+(`mov [rsp+0x188], rax`, seq 11.534.351). Esse `rax` é o retorno da chamada
+`call 0x14007409C` feita em `0x1401772D9` (seq 7.261.853). Dentro de
+`0x14007409C`:
+
+```text
+0x1401026A9  call 0x14008D138        ; rcx=rdx=r8=r9=0 (seq 7.261.880)
+0x1401026AE  mov [rsp+0x30], rax     ; retorno = 0 (seq 8.685.978)
+0x1401026F3  cmp [rsp+0x30], r15     ; r15=0 -> ZF=1 (seq 11.534.316)
+0x1401026F8  je 0x140107450          ; TOMADO (seq 11.534.318)
+0x140107450  xor al, al              ; AL=0
+...
+0x1401074B4  ret                     ; retorna rax=0 para 0x1401772DE
+```
+
+`OBSERVAÇÃO` — no KE o caminho até `0xFF54B9` passa pelo bloco
+`0x1401072D0..0x14010740B` (inclui `rdtsc` em `0x14010735D`/`0x1401073BB` e
+`mov al, r14b` em `0x140107411`); o valor resultante é exatamente
+`(RDTSC_PIN & ~0xFF) | 1`: `0x186529B8A004E0 -> 0x00186529B8A00401`.
+Esse valor alimenta `[rsp+0x3c0]` e inverte `bl` em `0x140FF54B9`.
+
+`FATO` — em LWK o primeiro zero da cadeia é o retorno de
+`0x14008D138` (chamada com os quatro registradores de argumento zerados,
+executando ~1,42M passos em `.grfn1`/`.stub0`, sem imports externos nesse
+intervalo). Portanto o early-exit em `0x1401026F8` (`je 0x140107450`), que
+zera `AL`, é o que produz `[rsp+0x3c0]=0` e seleciona `0x30082F` (C7A).
+
+`ABERTO` — falta identificar a semântica de `0x14008D138` e qual campo de
+ambiente faz seu retorno ser `0` no LWK e não-zero no KE; o dump KE em
+`0xFF54B9` confirma o efeito, mas não passa por `0x1401026F3` na mesma janela.
+
+### 8.19 Semântica de `0x8D138`: `SystemModuleInformationEx` e `ci.dll`/`cng.sys` (2026-12-16)
+
+`FATO` — `0x14008D138` é um resolvedor de base de módulo. Recebe `rcx` como
+ponteiro para um nome C de módulo (ou NULL) e devolve o `ImageBase` do módulo
+correspondente em `SystemModuleInformationEx` (classe 77):
+consulta `ZwQuerySystemInformation` pelo slot de IAT `0xA3228` (`0x27C278`),
+usa `ReturnLength`, aloca/preenche a corrente
+`RTL_PROCESS_MODULE_INFORMATION_EX`, percorre as entradas via `NextOffset` +
+`OffsetToFileName` e compara o basename. Com `rcx = 0`, devolve o `ImageBase`
+da primeira entrada (`ntoskrnl.exe`, `0xFFFFF80010000000` no LWK).
+
+`FATO` — os três chamadores no run são:
+
+| chamada | `rcx` | nome construído | resultado LWK após o fix |
+|---|---|---|---|
+| `0x1026A9` (`call 0x8D138`) | `0` | primeiro módulo | `0xFFFFF80010000000` (`ntoskrnl.exe`) |
+| `0xF922F` (helper `0x6DFA8`) | `&stack[0x30]` | `ci.dll` (`0x482ADC761B20048E ^ 0x482AB01A7F0E6DED`) | `0xFFFFF80020000000` |
+| `0xF3546` (helper `0x6A35C`) | `&stack[0x30]` | `cng.sys` (`0x4859C9695169038E ^ 0x482AB01A7F0E6DED`) | `0xFFFFF80021000000` |
+
+Os demais call sites diretos a `0x8D138` (`0x10AD59`, também `ci.dll`, e
+`0xD1316`, `rcx=0`) não executam no stream KE completo.
+
+`FATO` — com o stub antigo, o primeiro desvio LWK×KE dentro de `0x8D138` era
+`0x28712D2 jmp rdx`: LWK `rdx=0x141B4E87F`, KE
+`rdx=0x140300500 -> 0x1402652120`. A origem é a resposta da classe 77:
+em `0x27C278` / retorno `0x27C27E`, o LWK retornava
+`0xC00000BB` (`STATUS_NOT_SUPPORTED`, `*ReturnLength=0`); o dump KE
+(`/tmp/opencode/ke-zqsi27c.log`, `KERNEMUL_RIP_TRACE=1`,
+`KERNEMUL_CHUNK_DUMP_RVA=0x27C27E`) mostra
+`rax=0xC0000004` (`STATUS_INFO_LENGTH_MISMATCH`) e
+`buffer 0x0 < required 0xF02 for 12 module(s)`.
+
+`FATO` — o contrato KE (`nt_sysinfo_ops.cpp`) para a classe 77 é:
+`required = count * 0x140 + 2`; escreve `ReturnLength`; se
+`length < required` devolve `STATUS_INFO_LENGTH_MISMATCH`; senão preenche
+uma corrente de entradas `RTL_PROCESS_MODULE_INFORMATION_EX`
+(`NextOffset=0x140`, `OffsetToFileName` do basename, `FullPathName` com
+`\SystemRoot\System32\drivers\` para `.sys` e `\SystemRoot\System32\` para
+os demais) seguida de um `uint16_t` zero.
+
+`FATO` — depois de obter as bases, o driver não usa só nome/tamanho: ele
+valida e interpreta a **imagem PE** em cada base. A cadeia observada é:
+
+- `0x7CDA0` — validador de cabeçalho no formato `RtlImageNtHeaderEx`
+  (`rcx=Flags`, `rdx=Base`, `r8=Size`, `r9=OutHeaders`): lê `MZ` em
+  `[rdx]`, depois `e_lfanew` e `PE\0\0`; se `Base` não tem backing na
+  address space, a primeira leitura (`0x7CDDE`, lendo `word ptr [rdx]`) é
+  um fault de ambiente.
+- `0x7D1B4` — resolvedor de data-directory (`RtlImageDirectoryEntryToDataEx`
+  shape: `rcx=Base`, `dl=Mapped`, `r8w=DirectoryIndex`, `r9=Size*`,
+  `stack=OutPointer`): valida `OptionalHeader.Magic` (`0x10B`/`0x20B`),
+  `NumberOfRvaAndSizes`, bounds contra `MmHighestUserAddress`, usa a tabela
+  de seções quando `Mapped=0` e chama `0x7CDA0`.
+- `0x7D58C` → `0x10B46D`/`0x7D31C`/`0x10B028` — resolvedor interno de
+  export por nome/ordinal: chama `0x7D1B4` com `r8=0`
+  (`IMAGE_DIRECTORY_ENTRY_EXPORT`), lê `AddressOfFunctions` (`+0x1C`),
+  `AddressOfNames` (`+0x20`) e `NumberOfNames` (`+0x18`), faz busca binária
+  com `strcmp` pelo thunk `0x8E9C0` (import `ntoskrnl.exe!strcmp`) e devolve
+  `Base + AddressOfFunctions[ordinal]`.  No call `0xFB431` observado no LWK,
+  `rcx=0xFFFFF80020000000` (`ci.dll`), `rdx=0x6000007FCF50` (nome no stack),
+  `r8=0`, `r9=0`; a primeira leitura PE em `0x7CDDE` falhou antes porque
+  `ci.dll`/`cng.sys` estavam só no registro de módulos, sem regiões de
+  memória image-backed.
+
+Correções de ambiente LWK derivadas desta cadeia:
+
+1. `src/nt/system_stubs.c` + `include/nt/system_stubs.h`: modelar
+   `SystemModuleInformationEx` (probe, `ReturnLength`, corrente, cauda zero,
+   caminho por classe); testes em `tests/test_system_stubs.c`.
+2. `tests/test_target_driver_entry_experimental.c`: a lista de módulos do
+   ambiente LWK passa a incluir os módulos carregados que o driver procura,
+   `ci.dll` e `cng.sys` (bases modelo `0xFFFFF80020000000`/`0xFFFFF80021000000`,
+   tamanhos `0xEC000`/`0xE9000`), e deixa de duplicar `vgk.sys`.
+   Além do registro, o harness carrega os PE reais em cada base
+   (`pe_load_at_guest_base` + `pe_apply_relocations`, procurando
+   `LWK_CI_DLL_PATH`/`LWK_CNG_SYS_PATH` e depois
+   `../kernemul/fs_x86_64/Windows/System32/{ci.dll,drivers/cng.sys}`) e
+   registra file-image stubs para os paths `\SystemRoot\System32\ci.dll` e
+   `\SystemRoot\System32\drivers\cng.sys`; log
+   `[SUPPORT_MODULE_IMAGE] name=... guest=... size=...`.  Sem esse backing,
+   a primeira validação PE num dos módulos falha em `0x7CDDE` com
+   `si_addr=0xFFFFF80020000000`.
+3. `src/nt/pointer_provenance.c`/`.h`: `ASSERT_HOST_PTR` aceita endereço que
+   também é host addressable em região viva identity-mapped (stack do guest);
+   o caso apareceu quando o caminho corrigido passou a chamar `strcmp` sobre
+   a string em `[rsp+...]` (`0x6000007FCF50`, classe antes rejeitada como
+   `STACK`).
+4. `src/nt/ntcrt_stubs.c`: `safe_str_ptr`/`safe_wstr_ptr` usam
+   `runtime_guest_string_span`/`runtime_guest_wstring_span` antes do bound
+   fixo de 16 KiB; uma string no fim da seção `.edata` do kernel
+   (`0xFFFFF8001017FE70`, com menos de 16 KiB até o fim da região) falhava em
+   `runtime_guest_to_host` por `OUT_OF_BOUNDS`.
+5. `src/nt/sync_stubs.c`/`.h`, `src/pe/import_registry.c` e
+   `tests/test_target_driver_entry_experimental.c`: o caminho corrigido alcança
+   uma chamada dinâmica ao export `KeInitializeEvent` do ntoskrnl
+   (`0xFFFFF8001046ED30`, RVA `0x46ED30`). A imagem PE é registrada como
+   guest-backed não executável; a chamada precisa de binding export VA →
+   stub host. Foi adicionado o stub `KeInitializeEvent` (inicializa
+   `_DISPATCHER_HEADER`: Type 0/1, Signalling=0, Size=6 ULONGs,
+   SignalState=State, WaitListHead em `+8` apontando para si) e o helper
+   `import_registry_bind_guest_exports()` liga todas as entradas modeladas
+   de ntoskrnl/cng/HAL aos exports correspondentes (também cobre exports
+   resolvidos dinamicamente pelo parser do alvo, além do IAT estático).
+   Testes: `tests/test_sync_stubs.c` (layout notification/synchronization).
+6. `tests/test_target_driver_entry_experimental.c`: para varreduras grandes
+   do driver sobre a imagem do kernel, os faults de leitura geram um
+   `[FAULT_ENTRY]` por byte; `LWK_NO_FAULT_ENTRY_LOG=1` suprime só esse log
+   (mantém health signals e `[GUEST_API_*]`).
+7. `src/nt/kernel_callbacks.c`, `include/nt/kernel_callbacks.h`,
+   `src/pe/import_registry.c`: o próximo export resolvido dinamicamente é
+   `ExCreateCallback` (`ntoskrnl+0xAF6DA0`). Foram modelados
+   `ExCreateCallback`/`ExRegisterCallback`/`ExUnregisterCallback`/
+   `ExNotifyCallback` no contrato do Kernemul (objeto de 0x38 bytes com
+   assinatura `'Call'` em +0, `WaitListHead` self em +0x10/+0x18, flag
+   `AllowMultipleCallbacks` em +0x20, registro nome→objeto, registro de
+   callbacks). Teste: `tests/test_cpu_callbacks.c`.
+8. `tests/test_target_driver_entry_experimental.c`: `emulate_guest_memory_fault`
+   passou a decodificar também `CMP r/m8, r8` (`0x38`) e `CMP r8, r/m8`
+   (`0x3A`), evitando o redirect de registrador + trap TF em cada byte lido
+   pela varredura de padrão sobre a imagem do kernel (o loop usa
+   `cmp byte [r10+rdi], sil` em `0x8E30A`).
+9. `tests/test_target_driver_entry_experimental.c`: depois de
+   `ExCreateCallback`, o alvo executa `int 0x20` em `0x14000109D` (código de
+   probe do driver). No Linux isso vira `#GP` (`trapno=13`, `err=0x102`,
+   `SI_KERNEL`) porque o gate do vetor 0x20 tem DPL=0; no KE/Unicorn
+   `intr_to_excp` classifica vetor >=32 como interrupção e retoma na instrução
+   seguinte sem despachar handler.  LWK passou a consumir `CD imm8` com
+   `imm8 >= 32` (`emulate_guest_software_interrupt`: `RIP += 2`, sem alterar
+   registradores/flags).  Sem isso o run terminava em
+   `[NONCANONICAL_FAULT] rip=0x14000109D` / `[HOST_FAULT] trapno=13`.
+10. `src/nt/ntoskrnl_stubs.c` + `src/pe/import_registry.c`: stub de
+    `DbgPrompt` (`ntoskrnl+0x632CD0`). Com nenhum debugger tratando o
+    breakpoint, o KE retorna `0` bytes; o stub LWK devolve 0 sem dereferenciar
+    prompt/response.
+11. `src/nt/sync_stubs.c`/`.h` + `src/pe/import_registry.c`: após `DbgPrompt`
+    o alvo grava os logs via `ZwWriteFile` e chama `KeSetEvent`
+    (`ntoskrnl+0x285900`). Foram modelados `KeSetEvent`, `KeResetEvent`,
+    `KeClearEvent`, `KeReadStateEvent`, `KeWaitForSingleObject` e
+    `KeDelayExecutionThread` sobre `_DISPATCHER_HEADER.SignalState` (+4),
+    seguindo `nt_sync_ops.cpp`/`nt_wait_ops.cpp`: `KeSetEvent` retorna o estado
+    anterior e grava 1; reset/clear retornam o anterior e gravam 0;
+    `KeReadStateEvent` lê o estado; wait de evento sinalizado retorna
+    `STATUS_SUCCESS` (evento de sincronização Type=1 consome o sinal);
+    timeout nulo/zero devolve `STATUS_TIMEOUT (0x102)` sem bloquear o
+    harness single-thread. Testes em `tests/test_sync_stubs.c`.
+
+12. `src/nt/kernel_callbacks.c`/`.h` + `src/pe/import_registry.c`: o alvo
+    chama os callbacks de processo/thread/imagem; faltava o export legado
+    `PsSetCreateProcessNotifyRoutine` (`ntoskrnl+0x815650`, depois de
+    `PsSetCreateProcessNotifyRoutineEx`, `PsRemoveCreateThreadNotifyRoutine`
+    e `PsRemoveLoadImageNotifyRoutine`). Foi adicionado com kind próprio
+    (6) no registro de callbacks para não colidir com `Ex` (kind 1).
+    Teste em `tests/test_cpu_callbacks.c`.
+
+13. `src/nt/timer_stubs.c`/`.h` + `src/pe/import_registry.c`: o alvo
+    inicializa timer, agenda 180 s (`KeSetTimer` com `rdx` = `-1800000000`
+    em 100 ns), chama `KeDelayExecutionThread` e depois `KeCancelTimer`
+    (`ntoskrnl+0x2A7AB0`). Foram modelados `KeInitializeTimer`/`Ex`,
+    `KeSetTimer`/`Ex`, `KeCancelTimer` e `KeReadStateTimer` no layout
+    `_KTIMER` do Kernemul: Header em +0 (timer_notification=8,
+    timer_synchronization=9, Size=0x40/4=0x10, WaitListHead self em
+    +8/+16), `DueTime` +0x18, `Dpc` +0x30, `Period` +0x3C; `KeSetTimer`
+    guarda DueTime/Dpc/Period e devolve `was_set` anterior; `KeCancelTimer`
+    zera DueTime/Dpc e devolve `was_set`.
+
+O roteiro reutilizável para sair de um status terminal até o input de
+ambiente/modelo responsável (e extrapolar para outros terminais) está em
+`docs/terminal_error_source_sop.md`.
+
+`FATO` (run `c7a-nostep6`, `LWK_NO_SINGLE_STEP=1`) — após o callback legado
+`PsSetCreateProcessNotifyRoutine`, o driver usou
+`KeAcquireSpinLockRaiseToDpc`/`KeReleaseSpinLock`,
+`IoDeleteSymbolicLink`, `ExWaitForRundownProtectionRelease`,
+`KeDelayExecutionThread` e chegou a `KeCancelTimer` sem stub.
+
+`FATO` (run `c7a-nostep4`, `LWK_NO_SINGLE_STEP=1`) — após o stub de
+`DbgPrompt`, o driver abriu/gravou os arquivos de status e chegou a 28 exports
+distintos do ntoskrnl (lista completa em `c7a-nostep4.log` / `LK_STRCMP_TRACE`);
+o próximo gap foi `KeSetEvent`.
+
+`FATO` (run `c7a-env4-14m`, single-step) — depois do PE backing, o driver
+executou a varredura de padrão em `0x8E2A8`/`0x8E30A` sobre o ntoskrnl
+(534.427 faults de leitura no log) e alcançou `KeInitializeEvent`; com o stub
+binding ausente o primeiro evento foi `[GUEST_API_UNMAPPED] guest_va=0xFFFFF8001046ED30`.
+
+`FATO` (run `c7a-nostep`, `LWK_NO_SINGLE_STEP=1`) — com o binding de
+`KeInitializeEvent`, o driver executou também `KeInitializeTimer`
+(`ntoskrnl+0x48D980`) e `KeSetTimer` (`ntoskrnl+0x2A6740`), depois parou em
+`[GUEST_API_UNMAPPED] guest_va=0xFFFFF80010AF6DA0` =
+`ntoskrnl!ExCreateCallback` (`RVA 0xAF6DA0`); os dois primeiros já tinham
+stubs por `import_registry_bind_guest_exports`.
+
+`FATO` (run `c7a-nostep7`, `LWK_NO_SINGLE_STEP=1`, 2026-12-17) — com
+`LWK_NO_FAULT_ENTRY_LOG=1` e os stubs acima, o alvo completou sem fault de
+ambiente: `[NATIVE_DRIVER_ENTRY] ... status=0xC0000022`,
+`driver_status=0xC0000022 (STATUS_ACCESS_DENIED)`, `crashed=0`,
+`final_signal=none`, `[HOST_LEAK_AUDIT] modeled_regions=3 leaks=0`,
+`STUB_CALL_COUNTS total=29 unique=7` (7 stubs: RtlPcToFileHeader,
+IoCreateFileEx, ZwClose, ZwWriteFile, ZwFlushBuffersFile,
+KeRegisterBugCheckReasonCallback, KeDeregisterBugCheckReasonCallback),
+`address_space regions=226 ... invalid_execs=0`, e
+`image_execution ... host_backing_leaks_total=0`.  O terminal
+`0xC0000022` coincide com a referência KE e é consequência do ambiente
+corrigido (não foi escrito/forçado).  Artefato:
+`/tmp/opencode/c7a-nostep7.log` (stdout vazio).
+
+`FATO` (run `c7a-single-final`, `LWK_TRACE_FROM_ENTRY=1`, 2026-12-17) —
+single-step com teto de eventos `LWK_TRACE_MAX_STEPS=14000000` e pares de
+ignore documentados parou o trace em `TRACE_EVENT_LIMIT events=14000000
+step=13475729 rip=0x14008E3BD` (o loop de varredura byte a byte), mas o
+alvo seguiu até o terminal sem fault: `driver_status=0xC0000022
+(STATUS_ACCESS_DENIED)`, `crashed=0`, `trace_done=1`,
+`steps_captured=13475729`, `final_signal=none`, `[NT_KERNEL_PE] ... mode=image`,
+`[GS_GUEST_ALIAS] ...`, `[HOST_LEAK_AUDIT] modeled_regions=3 leaks=0`,
+`STUB_CALL_COUNTS total=29 unique=7`, `invalid_execs=0`, e
+`image_execution guest_alias_rips=13473177 host_backing_rips=13473177
+host_backing_leaks_total=0`.  Artefatos:
+`/tmp/opencode/c7a-single-final.log` e
+`/tmp/opencode/c7a-single-final.rktrace` (581.739.903 bytes; o trace para
+no teto de eventos, a execução continua sem TF até o terminal).
+
+`NOTA` — `[HOST_LEAK_AUDIT_STACK] ... leaks=88 source=stub_frames` nos runs
+longos é o item aberto já documentado em §8.11 (frames de host deixados por
+stubs na pilha guest, memória morta), não um leak de execução nativa: o
+audit de regiões/backing aponta `leaks=0` e `image_execution` zera todos os
+contadores de leak.
+
+### 8.20 C22 atual: mesma rota/handler do KE e cadeia de slots (2026-12-17)
+
+`FATO` — para o trace single-step chegar ao terminal foi preciso ignorar
+apenas o helper de varredura `0x8E2A8..0x8E3DE` (par extra
+`0x14008E2A8:0x14008E3DE`): sem ele o teto de 20M eventos para em
+`TRACE_EVENT_LIMIT events=20000000 step=18974646 rip=0x14008E301`
+(`/tmp/opencode/c22-origin-20m.*`).  O helper é executado nativamente (como
+nos pares de ignore já usados), não contém `rdtsc`/`pushfq`/imports e não
+altera registradores/flags observáveis.  Com o par extra, a captura
+`/tmp/opencode/c22-origin-scanignore.rktrace` (466.845.701 bytes,
+`steps_captured=10892917`) chega ao terminal: `[NATIVE_DRIVER_ENTRY] ...
+status=0xC0000022`, `driver_status=0xC0000022 (STATUS_ACCESS_DENIED)`,
+`crashed=0`, `final_signal=none`, `[HOST_LEAK_AUDIT] modeled_regions=3
+leaks=0`, `STUB_CALL_COUNTS total=29 unique=7`, `invalid_execs=0`.
+
+`FATO` — `terminal_origin.py` sobre essa captura
+(`/tmp/opencode/c22-origin-scanignore.json`) devolve `status=0xC0000022`,
+`carrier=r9`, `dispatch=0x18AD30 @ 10634172`, `carrier_first=0xE85785 @
+8581721`, `handler_of_producer=0x2AB3B7` (11.365 instr,
+`[8572549..8583913]`) e `handler_at_dispatch=0x22001F` (49.416 instr,
+`[10622958..10672373]`), com as âncoras N2/Z/N5 inalteradas
+(`679439/1215177/1218989`).  O trace confirma ainda que
+`0xFF54B9`/`0xFF5683`/`0xFF5685`/`0xFF90DD`/`0x300857`/`0x272F8A8` ocorrem
+uma vez cada, enquanto `0x30082F`, `0x16CBB04` e `0x16CE597` (rota C7A) têm
+0 ocorrências.
+
+`FATO` — a decisão em `0xFF5685` agora é a mesma do KE (§8.18).  No probe
+nativo `/tmp/opencode/c22-native-probe.log`, em `0xFF54B9` o slot
+`[rsp+0x3c0]` vale `0x00330606F583D501` (byte baixo 1; em `0xFF54C1` o
+`r14` carregado é não-zero), então `test cl,bl` em `0xFF5683` tem `rcx=1` e
+ZF=0 em `0xFF5685` (`eflags=0x10202`); `cmovne r8,rax` seleciona
+`rax=0x140300857` em vez de `r8=0x14030082F`.  Em `0xFF90DD` (`jmp rax`) o
+alvo é `0x140300857`, e `0x300857` salta para `0x14272F8A8` (RVA
+`0x272F8A8`, handler C22).  O stream KE (`out/ke-reference/keA.rva.bin`)
+mostra a mesma sequência `0xFF90DD -> 0x300857 -> 0x272F8A8` (índices
+303062017, 303062018, 303062019), e o dump KE de §8.18 aponta o mesmo
+handler `0x14272F8A8`.  O trace LWK também executa `0x7CDA0` 236 vezes
+(igual ao KE) e `0x8E9C0` 2.428 vezes (2.479 no `keA`; observação).
+
+`FATO` — cadeia de transporte observada no trace (PRE_STATE; slots em
+`0x6000007FD...`):
+
+| ponto | instrução / valor |
+|---|---|
+| `0xE8577A` (idx 8581719) | `mov rax,[rsp+0x220]` (frame `rsp=0x7FD120`; slot `0x7FD340`) → `rax=0xC0000022` |
+| `0xE85782` (idx 8581720) | `mov r9,rax` → idx 8581721 (`0xE85785`, `not r9`) já tem `r9=0xC0000022` (`carrier_first`) |
+| `0x20C798` (idx 8583906) | `mov r9,[rsp+0x1c0]` (frame `rsp=0x7FD5F0`; slot `0x7FD7B0` = `0xC0000022`) → em `0x20C7A0` `r9=0xC0000022` (antes `0x3C062559A`); mesmo thunk/slot do C22 histórico do KE em `docs/grfn1_f4skip_coverage.md` |
+| `0x18ACE4` → `0x18AD30` | `0x18ACE4 mov r9,[rsp+0xc0]` carrega `C22`; no dispatch `0x18AD30` `r9=0xC0000022`, `rsp=0x7FD0D0`, `rax=0x80CDB745` (com `rcx=0x1004`, `rdx=ntoskrnl+0x2A7AB0`) |
+
+`FATO` — watches nativos ancorados no handler C22 (`0x14272F8A8`) capturam
+os stores explícitos de `C0000022` nesses slots:
+
+- `/tmp/opencode/c22-slot-watch2.log`: no frame de `0x20C798` (`rsp=0x7FD5F0`),
+  o slot `0x7FD7B0` recebe `C22` em `0xE871BD: mov [rsi+r11+1], r9`
+  (pós-store `0xE871C2`, `r9=C0000022`) e de novo em
+  `0xBD3920: mov [rdx+rax], rcx` (pós-store `0xBD3924`, `rcx=C0000022`).
+- `/tmp/opencode/c22-slot-watch3.log`: o slot `0x7FD340` (`[rsp+0x220]` no
+  frame `rsp=0x7FD120`) recebe `C22` em `0xE841DC: mov [rsp+0x220], rax`
+  (pós-store `0xE841E4`, `rax=C0000022`).
+- `/tmp/opencode/c22-native-probe2.log`: `0xE841CE mov rax,[rsp+0xa8]`
+  (`0xFFFF9FFFFF802837`) → `0xE841D6 not rax` (`0x6000007FD7C8`) →
+  `0xE841D9 mov rax,[rax]` (`rax=0xC0000022`) → `0xE841DC` grava em
+  `[rsp+0x220]`.
+- `/tmp/opencode/c22-slot-watch4.log`: o slot `0x7FD7C8` recebe `C22` em
+  `0x1424AD45C: mov [r12], r11` (`r12=0x6000007FD7C8`, `r11=C0000022`).
+  No trace, a primeira ocorrência de `r11=C22` está em `0x24ACD39:
+  add r11,rdi` (índice 8579824); os operandos desse `add` não foram
+  desdobrados além do bloco (MBA), conforme a orientação de não caçar
+  escritor por escritor.
+
+`FATO` — comparação com o C22 histórico do KE
+(`docs/grfn1_f4skip_coverage.md`, 2026-11-17): a conclusão anterior é que
+`0xC0000022` não vem de stub/API/access-check, é um veredito do packer
+materializado na VM e transportado por `[rsp+0x1c0]`; o thunk `0x20C798
+mov r9,[rsp+0x1c0]` leva o valor a `r9` e no dispatch `0x18AD30` o KE tem
+`r9=0xC0000022` (e `[rsp+0xc0]=0xC0000022` no snapshot do KE).  Nesta
+captura LWK: (1) o mesmo handler C22 (`0x272F8A8`) é selecionado por
+`0x300857`; (2) o mesmo thunk `0x20C798` lê o mesmo slot `[rsp+0x1c0]`;
+(3) o mesmo carrier `r9` chega ao mesmo dispatch; (4) os 9 imediatos
+`0xC0000022` do binário (`0x5127C, 0x51FED, 0x5220B, 0x523B7, 0x52566,
+0x542D4, 0x547F4` em `.text`, `0xD21B6, 0xDB6FD` em `.stub0`) têm 0
+ocorrências no trace; (5) nenhum dos 7 stubs retorna `C22` (FS/eventos
+fecham com `status=0x00000000`).  Logo o C22 atual é o mesmo veredito do
+packer que o KE já produzia, agora alcançado pelo LWK pela mesma rota de
+seleção do handler; não é um novo erro de ambiente/API e não comprova
+fidelidade ao Windows real.
+
+`OBSERVAÇÃO` — o C22 atual também foi validado no caminho nativo
+(`LWK_NO_SINGLE_STEP=1 LWK_NO_FAULT_ENTRY_LOG=1`,
+`/tmp/opencode/c7a-nostep7.log` e probes atuais): `driver_status=0xC0000022`,
+`crashed=0`, `final_signal=none`, leaks canônicos zero.  O trace single-step
+com o par extra de ignore termina em `C0000022`/`crashed=0`; o par ignora
+somente o helper de varredura (`0x8E2A8..0x8E3DE`), não altera instruções
+nem o status.
+
+### 8.21 CR3 modeling fix: MmGetPhysicalAddress scan exits at n=493 (2026-12-17)
+
+`FATO` — the loop-carried value compared against `MmGetPhysicalAddress` at
+`0x14E941D` originates from the guest `CR3` read at `0x1402F921C`
+(`mov rbx,cr3` -> stored at `[rsp+0xd0]` = `0x7FD480`), loaded by the
+obfuscated helper at `0x14138009E` (`0x138026E`) and decoded by the selector
+to the expected `MmGetPhysicalAddress` return.  The LWK privileged-register
+model in `tests/test_target_driver_entry_experimental.c` hardcoded `cr[3] =
+0x1000`, while LWK EPROCESS DTB / `KeCapturePersistentThreadState` and the
+Kernemul MMU use `0x100000000` (Kernemul `phys_base`/`pml4_pa`).  This made the
+LWK expected value `0x1000` and the loop miss the `n=493` return
+`0x100000000`.
+
+`CORREÇÃO` — set `cr[3] = 0x100000000` in
+`tests/test_target_driver_entry_experimental.c`.  With the diagnostic
+original-header target (`target_driver.sys` restored to stripped
+`04a449c0...` afterwards), `/tmp/opencode/testcr3.log` (`LWK_NO_SINGLE_STEP=1
+LWK_NO_FAULT_ENTRY_LOG=1 LWK_MM_PA_TRACE=1`, pinned env) now reports
+`MM_PA_TRACE ... pml4=493 ret=0x100000000` followed immediately by the next
+kernel stub (`0xFFFFF8000086B2F0`), with no `pml4=494..511` calls.  The
+driver then advanced through the post-scan path and initially terminated at
+`0xC0000005` (`crash: signal=11 rip=0x1400DFAC7 fault=0xFFFFF6FB7DBEDF68`),
+a new observed terminal caused by the missing guest PTE self-map mapping, not
+the old C365 loop failure.  That self-map C5 was subsequently fixed by the
+modeled page-table module in §8.22.  Canonical stripped target remains
+`0xC0000022` (header exception-directory issue still open).
+
+
+### 8.22 Modeled kernel page tables replace the synthetic self-map (2026-12-17)
+
+`FATO` — the C0000005 at `0x1400DFAC7`/`0x1400DFB53`/`0x1400DFB9D` was caused by
+the driver walking the Windows self-map (PML4 index `0x1ED`, `PteBase
+0xFFFFF68000000000`) and reading synthetic entries whose PFN was zero.  The
+ad-hoc fault mapping (`entries=3`) was removed and replaced by a clean-room C
+model in `include/nt/page_table.h` and `src/nt/page_table.c` (design informed
+by the public Arctic Emu `kernel_paging.cpp` contract; no GPL code copied).
+
+`CORREÇÃO` — the model implements 4-level synthetic page tables per CR3:
+- root frame = `CR3 >> 12`; self-map entry at index `0x1ED` points to the root
+  frame; `pte_address(va)` uses `PteBase + ((va >> 9) & 0x7FFFFFFFF8)`;
+- PML4E/PDPTE/PDE/PTE are generated lazily from the live
+  `lwk_address_space`/`lwk_page_provider` mappings with present/write/user/
+  accessed/dirty/NX bits; data frames are allocated deterministically inside
+  the configured physical runs and stay stable;
+- `lwk_page_table_read/write_physical` materialize table frames and service
+  reads through self-map aliases; writes to synthetic page-table frames are
+  ignored once with `[PAGE_TABLE_WRITE_IGNORED]`;
+- `MmGetPhysicalAddress` now masks/canonicalizes the low 48 bits and translates
+  through the current directory; `MmIsAddressValid` uses the same model;
+  `MmGetPhysicalMemoryRanges` returns the kernel-profile runs instead of a
+  hardcoded pair;
+- the harness configures the pinned Kernemul physical run
+  `{base_pfn=0x100000, page_count=0x100000}` (`0x100000000..0x200000000`),
+  sets CR3 `0x100000000`, and logs `[PAGE_TABLE] ... self_map_pa=0x100000000
+  contract=YES`; CR3 reads also check EPROCESS DTB via
+  `[PRIV_REG_CONTRACT] ... modeled_dtb=0x100000000 match=YES`;
+- the fault emulator now also handles memory `TEST` (`0x84/0x85/0xF6/0xF7`)
+  with logical flags, needed by the same page walker.
+
+`VALIDAÇÃO` — `tests/test_page_table.c` (`ctest -R page_table`) passes and
+asserts self-map root translation, PTE view of user/kernel pages, permission
+bits, page-provider mappings, read-only tables, write-ignore, unmapped faults
+and a CR3 change.  Native original-header target (`target_driver.sys` restored
+to stripped `04a449c0...` afterwards), pinned env + `LWK_NO_SINGLE_STEP=1`,
+`/tmp/opencode/pt_native1.log`: `driver_status=0xC0000365`, `crashed=0`,
+`final_signal=none`, `STUB_CALL_COUNTS total=58 unique=13` (adds
+`PsCreateSystemThread`, `ObReferenceObjectByHandle`), no self-map crash.
+Canonical stripped target, `/tmp/opencode/pt_stripped_native.log`:
+previously `driver_status=0xC0000022`, `crashed=0`; the header
+exception-directory cause was fixed in §8.23, after which it reaches
+`driver_status=0xC0000365`, `crashed=0`.  Single-step original-header run `/tmp/opencode/pt_orig_trace4m.log`
+hit the 4M trace-event budget at `rip=0x142DBF108` (`step=3997738`) and ended
+`driver_status=0xC0000022`, `crashed=0`; this single-step/native terminal
+difference is an observed harness/path divergence to track separately.
+
+`PENDENTE (melhoria conhecida)` — o PFN database sintético
+(`MmPfnDatabase`) e a realocação dos imediatos de `MiGetPteAddress` não foram
+portados para o módulo C; o target atual ainda não precisa disso.  O C365 do
+target original-header é o mesmo status/logger de boot (`STATUS_FAILED_DRIVER_ENTRY`,
+`0x1400DF0CC`/`0x1400DF0D9`, `E0000050`/`C0000365`), mas o caminho atual tem
+mais progresso que o C365 histórico (58 chamadas/13 stubs, incluindo
+`PsCreateSystemThread`/`ObReferenceObjectByHandle`/`__C_specific_handler`/
+`KeCapturePersistentThreadState`, contra 8 stubs no histórico pré-FS).
+
+### 8.23 Canonical stripped C22 fixed by exception-directory recovery (2026-12-17)
+
+`FATO` — the canonical stripped `target_driver.sys` PE header has data
+directory 3 pointing at RVA `0xC4000`, size `0x25F8` (`.pdata` garbage, mostly
+invalid `RUNTIME_FUNCTION` entries).  The original signed header points at RVA
+`0x2C29128`, size `0x41AA8` (`.riot0`, 22,414 sorted entries with valid
+begin/end/unwind RVAs).  At `DbgPrompt`, `lwk_exception_dispatch` returned
+`dispatch=-1` on the stripped target; with the valid table it returns
+`dispatch=1` and lands at `0x1402EC9AE`.
+
+`CORREÇÃO` — added in `src/pe/pe_loader.c`:
+- `pe_validate_exception_directory()` scans/validates every
+  `RUNTIME_FUNCTION` entry (bounds, sorted begin, unwind header/version/wire
+  bounds);
+- `pe_resolve_exception_directory()` uses the header directory when valid,
+  otherwise scans non-executable sections for the longest monotonic valid table
+  and logs `[PE_EXCEPTION_DIRECTORY] recovered rva=... size=...`;
+- `src/nt/amd64_unwind.c` lookup now uses the resolver (no target RVA hardcode).
+The recovered table is uniquely `.riot0` (`0x2C29128`/`0x41AA8`) and the
+original kernel image keeps its own valid header directory (no spurious
+kernel recovery).
+
+`VALIDAÇÃO` — `test_amd64_unwind` adds an invalid-header fixture and recovers a
+valid table from a non-exec section (`recovered rva=0x1100 size=0x18`), PASS.
+Canonical stripped native run `/tmp/opencode/pt_stripped_excdir3.log`:
+`[PE_EXCEPTION_DIRECTORY] recovered rva=0x2C29128 size=0x41AA8
+header_rva=0xC4000 header_size=0x25F8`, `[DBGPROMPT_EXCEPTION] ...
+dispatch=1`, `NATIVE_DRIVER_ENTRY ... status=0xC0000365`,
+`driver_status=0xC0000365`, `crashed=0`, `STUB_CALL_COUNTS total=58
+unique=13` — matching the original-header path after §8.22.  PFN database
+synthetic remains a known pending improvement.
+
+### 8.24 CPUID model and ntoskrnl object-type globals (2026-12-18)
+
+`FATO` — the earlier `C0000022` on the native pinned run was an environment
+leak, not an API return: host AMD CPUID values reached the target when the four
+perf-hwbp slots were incomplete (for example `native_probe2.log`:
+`[CPUID_HWBP_SETUP] index=3 rip=0x140290E29 ... errno=28`, then
+`driver_status=0xC0000022`, `STUB_CALL_COUNTS total=34 unique=9`).  With all
+four slots armed (`native_ci4.log`), the target executes the modeled Intel
+values (`[CPUID_EMU] hwbp` leaf 0/1/7 and `0x140290E29`) and advances past the
+early C22 path to a later `0xC0000005`.  The single-step trap path in
+`tests/test_target_driver_entry_experimental.c` now rewrites the completed
+`0F A2` result after retirement from `lwk_cpuid_raptorlake` and logs
+`[CPUID_EMU] trace`, instead of leaving the host AMD values in the trace.
+
+`FATO` — the `0xC0000005` at `rip=0x141A771F0`, `fault=0x2C` in
+`/tmp/opencode/native_ci4.log` was a null dereference through the exported
+ntoskrnl global `PsProcessType`.  The pinned-image PDB resolves that global to
+RVA `0xFC1B98`; the late-SWBP dump `/tmp/opencode/native_latebp.log`
+(`[SINGLE_STEP_AFTER_ARMED]`) shows entry `rax=0xFFFFF80000FC1B98`, then
+`mov rcx,[rax]` loads zero and `cmp dword ptr [rax], r11d` faults at `0x2C`
+(`r12d=0x2526AD15`: `r12d*0xE2C2027C=0x2C`, `r12d*0xD3F32331=5`).
+Kernemul's `nt_data_globals.cpp` documents the same failure for Vanguard
+reading `PsProcessType->TotalNumberOfObjects` at `+0x2C` and writes minimal
+`_OBJECT_TYPE` objects into the exported globals because ntoskrnl boot never
+ran.
+
+`CORREÇÃO` — `src/nt/kernel_runtime.c` now publishes minimal `_OBJECT_TYPE`
+records for `PsProcessType` (`0xFC1B98`), `PsThreadType` (`0xFC1BC0`),
+`IoFileObjectType` (`0xFC1BE0`), `ExEventObjectType` (`0xFC1C78`) and
+`MmSectionObjectType` (`0xFC1CD0`), each with self-linked `TypeList`/
+`CallbackList`, a UTF-16 `Name`, and zero object/handle counts (matching
+Kernemul).  The pinned-image non-exported globals from the PDB are also
+initialized: `PsNtosImageBase` (`0xFC1C40`), `KeTimeIncrement` (`0xFC1C88` =
+156250), `ExpTickCountMultiplier` (`0xF03824` = `0x0FA00000`), self-linked
+`PiDDBCacheList` (`0xFD9088`), `CallbackListHead` (`0xEFC610`),
+`ExpCallbackListHead` (`0xEFF730`) and `PiDDBLock` (`0xF85380`).  Regression
+test `tests/test_kernel_runtime_globals.c` (CTest `kernel_runtime_globals`)
+loads the pinned image and verifies the five exported pointers, names, list
+links and the two scalar globals; PASS.
+
+`VALIDAÇÃO` — canonical pinned native run `/tmp/opencode/native_globals.log`
+logs all five `[NT_DATA_GLOBAL] ... object_type=...` records, passes the
+`0x141A771F0` block, reaches `NtQuerySystemInformation(SystemProcessInformation)`
+(41 processes) and `PsLookupProcessByProcessId` iterations, and raises
+`STUB_CALL_COUNTS total=135 unique=30` before the next unrelated fault
+(see §8.25).  The target file remains SHA-256
+`04a449c0ff862b87d3f0c67201d2f9264d0965591b45feae30ba1eedc28dc188`.
+
+### 8.25 KUSER `moffs64` fault-emulation gap (2026-12-18)
+
+`FATO` — `/tmp/opencode/native_globals.log` next crashes at
+`rip=0x14010D320`, `fault=0xFFFFF78000000014`, `err=5`.  Disassembly of the
+stripped target at RVA `0x10D320` is
+`48 A1 14 00 00 00 80 F7 FF FF` = `movabs rax, qword ptr
+[0xfffff78000000014]` (KUSER_SHARED_DATA `SystemTime`).  The fault decoder in
+`emulate_guest_memory_fault` only recognized register/ModRM loads and returns
+0 for opcodes `0xA0..0xA3`, so the SIGSEGV became a terminal
+`STATUS_ACCESS_VIOLATION` instead of reading the modeled KUSER shadow page.
+
+`CORREÇÃO` — added `MOV AL/rAX, moffs64` and `MOV moffs64, AL/rAX`
+(opcodes `A0`/`A1`/`A2`/`A3`) decoding/emulation to
+`tests/test_target_driver_entry_experimental.c` (full 64-bit absolute address
+immediate, width from operand-size/REX.W, accumulator register).  Validation is
+the next pinned native run (`/tmp/opencode/native_run3.log`).
+
+### 8.26 XCHG/SIB fix, `ZwCreateFile` binding and `STATUS_SUCCESS` (2026-12-18)
+
+`FATO` — after the `moffs64` fix the pinned native run advanced into a spin at
+`0x142F72BFA`: the list-head comparison expected `[rsp+0x118]` to equal the
+guest self-pointer `0xFFFFF800019EA168`, but the stack slot contained a host
+backing pointer (`host_backing(obj)+0x68`).  The leak was traced to guest EA
+`0xFFFFF80000FCA5E0` (`nt!NonPagedPoolLock`, lock-range `0xFCA5C0+0x20`),
+written by `xchg qword ptr [rax+0x20], rcx` at guest RIP
+`0x1402D5002F` with `RAX=0xFFFFF80000FCA5C0` and
+`RCX=0xFFFFF800019EA100`.
+
+`FATO` — `emulate_guest_memory_fault()` did not handle XCHG opcodes
+`0x86`/`0x87`, so `redirect_guest_pointer_fault()` translated both the address
+and pointer-valued data register to host backing pointers and executed the
+native XCHG, storing a host pointer into the ntoskrnl global.  While fixing the
+decoder, the SIB check `(sib & 7) != 4` in `src/nt/guest_memory_operand.c` and
+the harness was also found to be testing the base field instead of the index
+field.
+
+`CORREÇÃO`:
+- `src/nt/guest_memory_operand.c` and
+  `tests/test_target_driver_entry_experimental.c`: SIB index/base check now
+  uses `(((sib >> 3) & 7) != 4 || (rex & 2))`; SIB R12+RAX regression cases
+  added to `tests/test_guest_memory_operand.c` (`PASS`).
+- `tests/test_target_driver_entry_experimental.c`: emulated XCHG `0x86`/`0x87`
+  in the memory fault path, including `AH/CH/DH/BH` byte-register handling and
+  read/write fault-access mismatch exemption.  Memory `[EA]` receives the guest
+  register value and the register receives the old memory value.
+- `include/nt/file_stubs.h`, `src/nt/file_stubs.c`,
+  `src/pe/import_registry.c`: added `ZwCreateFile`/`NtCreateFile` binding
+  routed through `fs_common_open` with the caller's `CreateDisposition`
+  (native-backend path delegates to `native_nt_IoCreateFileEx`).
+
+`VALIDAÇÃO` — `/tmp/opencode/fix_xchg_native.log` logs
+`[LOCK_RANGE_GUEST] #16 rip=0x0000000142D5002F
+ea=0xFFFFF80000FCA5E0 ... value=0xFFFFF800019EA100`, the spin disappears, and
+the next gap is the unbound `nt!ZwCreateFile` (`0xFFFFF80000738390`).  With the
+binding added, the pinned native run `/tmp/opencode/fix_zwcreate_native.log`
+completes with:
+- `[NATIVE_DRIVER_ENTRY] ... status=0x00000000`;
+- `driver_status=0x00000000 (STATUS_SUCCESS)`;
+- `crashed=0`, `final_signal=none`;
+- `[STUB_CALL_COUNTS] total=345 unique=32`;
+- `[HOST_LEAK_AUDIT] modeled_regions=3 leaks=0` and
+  `[HOST_LEAK_AUDIT_STACK] ... leaks=0`.
+
+The driver exercised the modeled workflow (`[QSORT] count=473` and `count=11`,
+file open/read/write/query/close) and handled absent-path `ZwCreateFile` probes
+(`STATUS_OBJECT_NAME_NOT_FOUND`, `0xC0000034`).  Process `exit=4` is the
+legacy strict `environment_milestones` gate (old D449-path milestones
+`GS18`/`GS28`/`LOCKARRAY6`/`NT_STATE_WRITES` are not reached on this path), not
+the driver status.
+
+Important scope caveats (`OBSERVAÇÃO`):
+- `STUB_CALL_NAMES` includes `PsCreateSystemThread`; the log records 4 calls
+  at guest VA `0xFFFFF80000A46830` and 4 `SystemThread.KTHREAD`/`ETHREAD`
+  pairs with 4 guest stacks.  The stub only enqueues a cooperative guest
+  context; `LWK_SCHEDULE_SYSTEM_THREAD` was unset, so none were scheduled or
+  executed in this run (`PsTerminateSystemThread` absent, no
+  `SYSTEM_THREAD_SCHEDULER_*` markers).  The harness destroys the guest state
+  as soon as `DriverEntry` returns; it does not model loaded-driver lifetime or
+  worker-thread execution.  Thus `STATUS_SUCCESS` is the `DriverEntry` return
+  value, not validation of the 4 post-load system threads.
+- The native path enables targeted fast emulation by default
+  (`fast_bulk_sse_enabled()` is true when `g_single_step_disabled`): the
+  `0x9F800`/`0x9F961` copy/fill loops and `0x8E435` pattern-search helper are
+  retired on the host with equivalent memory semantics.  No mutation/gap/status
+  forcing envs were active (`manual semantic patches=0`, `force_zero=0`,
+  `invert_zf_at_cmov=0`, `mut_route_r15_bit54=0`, `sgm_mutation=0`).
+
+Target SHA-256 remains
+`04a449c0ff862b87d3f0c67201d2f9264d0965591b45feae30ba1eedc28dc188`.
+
+### 8.27 Real TSC/clock validation and env-var semantics (2026-12-18)
+
+`FATO` — the pins for TSC/clock are not required for the current functional
+`STATUS_SUCCESS`: `/tmp/opencode/real_default_native.log` ran with only
+`GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image
+LWK_NO_SINGLE_STEP=1 LWK_NO_FAULT_ENTRY_LOG=1` (no `LWK_RDTSC_PIN`, no
+`LWK_DETERMINISM_PROFILE`, no `LWK_DETERMINISM`, no kernel/base pins), used the
+cached real kernel (`f231c783…`, build 28000.3779) with real host
+`RDTSC`/clock, and ended `driver_status=0x00000000 (STATUS_SUCCESS)`,
+`crashed=0`, `STUB_CALL_COUNTS total=345 unique=32`.
+
+`FATO` — semantics: `LWK_RDTSC_PIN` is opt-in (native `PR_SET_TSC` trap or
+post-retire TF rewrite) and replaces `RDTSC`/`RDTSCP` with a fixed value, used
+to match `KERNEMUL_RDTSC_VALUE`; without it `RDTSC` executes natively.
+`LWK_DETERMINISM_PROFILE` loads the deterministic clock/KUSER/build/cookie/CPU
+profile and enables determinism itself; `LWK_DETERMINISM=1` is the default
+fallback when no profile is set and is redundant when a profile is loaded.
+`LWK_NO_FAULT_ENTRY_LOG` is log-only by presence (any value suppresses
+`[FAULT_ENTRY]`). `LWK_NO_SINGLE_STEP=1` is the execution-mode switch (TF off).
+Full details and scope caveats are in `docs/d449_investigation.md §35` and
+`docs/determinism_notes.md §3.1`.
+
+`VALIDAÇÃO single-step` — the same pinned input with
+`LWK_TRACE_FROM_ENTRY=1` (no `LWK_NO_SINGLE_STEP`) in
+`/tmp/opencode/fix_zwcreate_single_step.log` hit the 300 s timeout
+(`exit=124`, ~172k log lines, 31 MB) without reaching a terminal.  It remained
+in the TF-`PUSHFQ` virtualization path (`TF_POPFQ_PRE` /
+`FLAGS_SLOT_ORIGIN` / `VIRTUALIZE` at guest RIP `0x142D3F939` /
+`0x142D3F94E`, `rsp=0x60000007FD648`), logging
+`materialized_value=0x282` / `0x202`.  This is an observed single-step
+harness/path slowdown, not a native-execution fault; the native run is the
+reference that completes with `STATUS_SUCCESS`.
+
+### 8.28–8.30 Threads pós-DriverEntry (movido)
+
+`NOTA` — a investigação das 4 system threads criadas por
+`PsCreateSystemThread` (mapa das instâncias, contagem de blocos, desobfuscação
+`griffin_fast`/`griffin_chain`, probe de scheduler, contratos de contexto e o
+que falta no runtime pós-load) foi centralizada em
+`docs/threads_investigation.md`.  O `DriverEntry` em si continua coberto por
+§8.26–§8.27 acima; `STATUS_SUCCESS` segue sendo o retorno do `DriverEntry`, não
+validação das threads pós-load.
+
+`CORREÇÃO` — o wait do thread 0 é `WaitType=1` = `WaitAny`, não `WAIT_ALL`;
+ver `docs/threads_investigation.md §2`.

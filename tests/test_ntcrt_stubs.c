@@ -48,6 +48,10 @@ static void check_guest_buffer(const UNICODE_STRING* value, const char* msg) {
           "RtlDupUStr Buffer translates to host backing");
 }
 
+extern void __attribute__((ms_abi)) lwk_stub_RtlInitAnsiString(void* dst, const void* src);
+extern NTSTATUS __attribute__((ms_abi)) lwk_stub_RtlAnsiStringToUnicodeString(
+    UNICODE_STRING* dest, const void* src, uint8_t allocate);
+
 static int call_vsprintf_s(char* dst, size_t dst_size, const char* fmt, ...) {
     va_list args;
     va_start(args, fmt);
@@ -286,6 +290,66 @@ int main(void) {
         check(r == -1, "_vsnwprintf count=1 ret -1");
         check(dst[0] == 0, "_vsnwprintf count=1 NUL");
         (void)r;
+    }
+
+    // ---------- RtlInitAnsiString / RtlInitString ----------
+    {
+        uint16_t* src_units = guest_walloc(4);
+        uint16_t* dst_units = guest_walloc(8);
+        guest_ptr_result_t src = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)src_units, 4, GUEST_ACCESS_WRITE);
+        memcpy(src.host_ptr, "hello", 6);
+        lwk_stub_RtlInitAnsiString(dst_units, src_units);
+        guest_ptr_result_t dst = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)dst_units, sizeof(ANSI_STRING), GUEST_ACCESS_READ);
+        ANSI_STRING* out = (ANSI_STRING*)dst.host_ptr;
+        check(out && out->Length == 5 && out->MaximumLength == 6 &&
+                  out->Buffer == (char*)src_units,
+              "RtlInitAnsiString counted string layout");
+        lwk_stub_RtlInitAnsiString(dst_units, NULL);
+        check(out && out->Length == 0 && out->MaximumLength == 0 &&
+                  out->Buffer == NULL,
+              "RtlInitAnsiString NULL source clears descriptor");
+        guest_wfree(src_units);
+        guest_wfree(dst_units);
+    }
+
+    // ---------- RtlAnsiStringToUnicodeString ----------
+    {
+        uint16_t* src_units = guest_walloc(3);
+        uint16_t* dst_units = guest_walloc(8);
+        guest_ptr_result_t src = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)src_units, 6, GUEST_ACCESS_WRITE);
+        memcpy(src.host_ptr, "abc", 4);
+        ANSI_STRING ansi = {
+            .Length = 3, .MaximumLength = 4, .Buffer = (char*)src_units
+        };
+        uint16_t* struct_units = guest_walloc(8);
+        guest_ptr_result_t host_struct = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)struct_units, sizeof(ANSI_STRING),
+            GUEST_ACCESS_WRITE);
+        memcpy(host_struct.host_ptr, &ansi, sizeof(ansi));
+        UNICODE_STRING out = {0};
+        guest_ptr_result_t host_out = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)dst_units, sizeof(UNICODE_STRING),
+            GUEST_ACCESS_WRITE);
+        memcpy(host_out.host_ptr, &out, sizeof(out));
+        NTSTATUS s = lwk_stub_RtlAnsiStringToUnicodeString(
+            (UNICODE_STRING*)dst_units, struct_units, 1);
+        memcpy(&out, host_out.host_ptr, sizeof(out));
+        check(s == STATUS_SUCCESS && out.Length == 6 &&
+                  out.MaximumLength == 8 && out.Buffer != NULL,
+              "RtlAnsiStringToUnicodeString allocate layout");
+        guest_ptr_result_t wide = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)out.Buffer, 8, GUEST_ACCESS_READ);
+        uint16_t* w = (uint16_t*)wide.host_ptr;
+        check(wide.host_ptr && w[0] == 'a' && w[1] == 'b' && w[2] == 'c' &&
+                  w[3] == 0,
+              "RtlAnsiStringToUnicodeString widen bytes and NUL");
+        ExFreePoolWithTag(out.Buffer, UINT32_C(0x67727453));
+        guest_wfree(struct_units);
+        guest_wfree(dst_units);
+        guest_wfree(src_units);
     }
 
     // ---------- RtlDuplicateUnicodeString ----------

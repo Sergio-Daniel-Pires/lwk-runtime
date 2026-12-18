@@ -1,7 +1,10 @@
 #include "nt/system_stubs.h"
+#include "pe/pe_format.h"
 #include "nt/guest_module_registry.h"
+#include "nt/amd64_unwind.h"
 #include "nt/determinism.h"
 #include "runtime/scheduler.h"
+#include "runtime/address_space.h"
 #include "nt/runtime_trace.h"
 #include "nt/runtime_event_trace.h"
 #include "nt/object_manager.h"
@@ -9,14 +12,24 @@
 #include "nt/data_exports.h"
 #include "nt/trace_ring.h"
 #include "nt/process_registry.h"
+#include "nt/thread_environment.h"
+#include "nt/guest_ptr.h"
+#include "nt/kernel_execution_context.h"
+#include "nt/kernel_profile.h"
+#include "nt/page_table.h"
+#include "nt/page_provider.h"
+#include "nt/pool_stubs.h"
+#include "nt/kuser_shared_data.h"
 #include "trace/trace_dfg.h"
 #include "driver/log.h"
 
 extern int g_dfg_enabled;
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <stdio.h>
+#include <inttypes.h>
 
 #define LWK_NT_MAJOR_VERSION 10
 #define LWK_NT_MINOR_VERSION 0
@@ -30,6 +43,188 @@ extern int g_dfg_enabled;
 static int g_zqsi_call_count = 0;
 static int64_t g_boot_time;
 
+/* Deterministic process table matching Kernemul's seeded PsActiveProcessHead
+ * (System + 40 dummy user processes).  PIDs start at 4 and advance by 4. */
+#define LWK_MODEL_PROCESS_COUNT 41
+static LWK_GUEST_OBJECT g_model_thread_objects[16];
+static uint64_t g_model_thread_ids[16];
+static uint64_t g_model_thread_processes[16];
+static const char* const g_model_process_names[LWK_MODEL_PROCESS_COUNT] = {
+    "System", "Registry", "smss.exe", "csrss.exe", "wininit.exe",
+    "csrss.exe", "winlogon.exe", "services.exe", "lsass.exe",
+    "svchost.exe", "svchost.exe", "svchost.exe", "svchost.exe",
+    "svchost.exe", "svchost.exe", "svchost.exe", "svchost.exe",
+    "fontdrvhost.ex", "fontdrvhost.ex", "dwm.exe", "svchost.exe",
+    "svchost.exe", "svchost.exe", "svchost.exe", "svchost.exe",
+    "svchost.exe", "svchost.exe", "WmiPrvSE.exe", "spoolsv.exe",
+    "MsMpEng.exe", "NisSrv.exe", "SearchIndexer.", "explorer.exe",
+    "RuntimeBroker.", "sihost.exe", "taskhostw.exe", "ctfmon.exe",
+    "conhost.exe", "dllhost.exe", "SearchHost.exe", "StartMenuExper"
+};
+
+static const char* lwk_model_process_name(size_t index) {
+    if (index >= LWK_MODEL_PROCESS_COUNT) return "";
+    const char* override = getenv("LWK_MODEL_PROCESS_OVERRIDE");
+    if (override && *override && index == LWK_MODEL_PROCESS_COUNT - 1)
+        return override;
+    return g_model_process_names[index];
+}
+
+static LWK_GUEST_OBJECT g_model_process_objects[LWK_MODEL_PROCESS_COUNT];
+static int g_model_process_attempted[LWK_MODEL_PROCESS_COUNT];
+
+static uint64_t lwk_model_process_id(size_t index) {
+    return (uint64_t)(index + 1) * 4u;
+}
+
+static uint64_t lwk_model_process_eprocess(size_t index) {
+    if (index >= LWK_MODEL_PROCESS_COUNT) return 0;
+    if (!g_model_process_attempted[index]) {
+        g_model_process_attempted[index] = 1;
+        char label[64];
+        snprintf(label, sizeof(label), "Process.EPROCESS.%s",
+                 lwk_model_process_name(index));
+        if (lwk_guest_kernel_alloc_paged(LWK_PAGE_SIZE, LWK_PAGE_SIZE,
+                                         label,
+                                         &g_model_process_objects[index]) != 0)
+            return 0;
+        uint8_t* host = (uint8_t*)g_model_process_objects[index].host_ptr;
+        uint64_t pid = lwk_model_process_id(index);
+        uint64_t dtb = UINT64_C(0x100000000);
+        uint32_t active_threads = 1;
+        memcpy(host + LWK_CONTEXT_EPROCESS_UNIQUE_PROCESS_ID_OFFSET, &pid, 8);
+        memcpy(host + LWK_CONTEXT_EPROCESS_DIRECTORY_TABLE_BASE_OFFSET, &dtb, 8);
+        const char* name = lwk_model_process_name(index);
+        size_t len = strlen(name);
+        if (len > 15) len = 15;
+        memcpy(host + LWK_CONTEXT_EPROCESS_IMAGE_FILE_NAME_OFFSET, name, len);
+        memcpy(host + LWK_CONTEXT_EPROCESS_ACTIVE_THREADS_OFFSET,
+               &active_threads, sizeof(active_threads));
+    }
+    return g_model_process_objects[index].guest_va;
+}
+
+static uint64_t lwk_model_thread_ethread(uint64_t tid, uint64_t process_va) {
+    for (size_t i = 0; i < 16; ++i)
+        if (g_model_thread_objects[i].guest_va &&
+            g_model_thread_ids[i] == tid)
+            return g_model_thread_objects[i].guest_va;
+    if (!process_va) process_va = lwk_model_process_eprocess(2); /* pid 12 */
+    for (size_t i = 0; i < 16; ++i) {
+        if (g_model_thread_objects[i].guest_va) continue;
+        if (lwk_guest_kernel_alloc_paged(LWK_PAGE_SIZE, LWK_PAGE_SIZE,
+                                         "Thread.ETHREAD",
+                                         &g_model_thread_objects[i]) != 0)
+            return 0;
+        g_model_thread_ids[i] = tid;
+        g_model_thread_processes[i] = process_va;
+        uint8_t* host = (uint8_t*)g_model_thread_objects[i].host_ptr;
+        memcpy(host + 0x220, &process_va, sizeof(process_va));
+        uint64_t pid = 12;
+        memcpy(host + 0x508, &pid, sizeof(pid));
+        memcpy(host + 0x510, &tid, sizeof(tid));
+        return g_model_thread_objects[i].guest_va;
+    }
+    return 0;
+}
+
+static int lwk_model_write_guest(uint64_t guest, const void* data, size_t len) {
+    if (!len) return 1;
+    if (!guest || !data) return 0;
+    uint64_t cur = guest;
+    const uint8_t* src = (const uint8_t*)data;
+    size_t remaining = len;
+    while (remaining) {
+        guest_ptr_result_t tr = runtime_guest_to_host(
+            cur, remaining, GUEST_ACCESS_WRITE);
+        if (!tr.host_ptr) {
+            tr = runtime_guest_to_host(cur, 1, GUEST_ACCESS_WRITE);
+            if (!tr.host_ptr) return 0;
+        }
+        size_t chunk = tr.available_bytes ? tr.available_bytes : remaining;
+        if (chunk > remaining) chunk = remaining;
+        memcpy(tr.host_ptr, src, chunk);
+        cur += chunk;
+        src += chunk;
+        remaining -= chunk;
+    }
+    return 1;
+}
+
+static void lwk_model_write_u32(void* ptr, ULONG value) {
+    if (!ptr) return;
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)ptr, sizeof(value), GUEST_ACCESS_WRITE);
+    if (tr.host_ptr && tr.available_bytes >= sizeof(value))
+        memcpy(tr.host_ptr, &value, sizeof(value));
+    else
+        *(ULONG*)ptr = value;
+}
+
+typedef struct _LWK_SYSTEM_THREAD_INFORMATION {
+    int64_t KernelTime;
+    int64_t UserTime;
+    int64_t CreateTime;
+    uint32_t WaitTime;
+    uint32_t Padding0;
+    uint64_t StartAddress;
+    uint64_t UniqueProcessId;
+    uint64_t UniqueThreadId;
+    int32_t Priority;
+    int32_t BasePriority;
+    uint32_t ContextSwitches;
+    uint32_t ThreadState;
+    uint32_t WaitReason;
+    uint32_t Padding1;
+} LWK_SYSTEM_THREAD_INFORMATION;
+
+typedef struct _LWK_SYSTEM_PROCESS_INFORMATION {
+    uint32_t NextEntryOffset;
+    uint32_t NumberOfThreads;
+    int64_t WorkingSetPrivateSize;
+    uint32_t HardFaultCount;
+    uint32_t NumberOfThreadsHighWatermark;
+    uint64_t CycleTime;
+    int64_t CreateTime;
+    int64_t UserTime;
+    int64_t KernelTime;
+    uint16_t ImageNameLength;
+    uint16_t ImageNameMaximumLength;
+    uint8_t ImageNamePad[4];
+    uint64_t ImageNameBuffer;
+    int32_t BasePriority;
+    uint32_t Padding0;
+    uint64_t UniqueProcessId;
+    uint64_t InheritedFromUniqueProcessId;
+    uint32_t HandleCount;
+    uint32_t SessionId;
+    uint64_t UniqueProcessKey;
+    uint64_t PeakVirtualSize;
+    uint64_t VirtualSize;
+    uint32_t PageFaultCount;
+    uint32_t Padding1;
+    uint64_t PeakWorkingSetSize;
+    uint64_t WorkingSetSize;
+    uint64_t QuotaPeakPagedPoolUsage;
+    uint64_t QuotaPagedPoolUsage;
+    uint64_t QuotaPeakNonPagedPoolUsage;
+    uint64_t QuotaNonPagedPoolUsage;
+    uint64_t PagefileUsage;
+    uint64_t PeakPagefileUsage;
+    uint64_t PrivatePageCount;
+    int64_t ReadOperationCount;
+    int64_t WriteOperationCount;
+    int64_t OtherOperationCount;
+    int64_t ReadTransferCount;
+    int64_t WriteTransferCount;
+    int64_t OtherTransferCount;
+} LWK_SYSTEM_PROCESS_INFORMATION;
+
+_Static_assert(sizeof(LWK_SYSTEM_THREAD_INFORMATION) == 0x50,
+               "system thread information layout mismatch");
+_Static_assert(sizeof(LWK_SYSTEM_PROCESS_INFORMATION) == 0x100,
+               "system process information layout mismatch");
+
 static ULONG profile_build_number(void) {
     if (lwk_determinism_enabled())
         return (ULONG)lwk_det_build_number();
@@ -40,10 +235,9 @@ static ULONG profile_build_number(void) {
 unsigned char KdDebuggerEnabled = 0;
 unsigned char KdDebuggerNotPresent = 1;
 unsigned char KdEnteredDebugger = 0;
-ULONG KdChangeOption = 0;
 
 static LWK_SYSTEM_ENVIRONMENT g_system_environment = {
-    0, 0, 0, 0, 0, 1, 0, 0, NULL
+    1, 0, 0, 0, 0, 1, 0, 0, NULL
 };
 static int g_system_environment_initialized;
 
@@ -74,7 +268,6 @@ static void system_environment_init_from_env(void) {
     KdDebuggerEnabled = g_system_environment.DebuggerEnabled;
     KdDebuggerNotPresent = g_system_environment.DebuggerNotPresent;
     KdEnteredDebugger = g_system_environment.EnteredDebugger;
-    KdChangeOption = g_system_environment.DebugChangeOption;
 }
 
 typedef struct _LWK_SYSTEM_THREAD_OBJECT {
@@ -84,6 +277,10 @@ typedef struct _LWK_SYSTEM_THREAD_OBJECT {
     ULONG DesiredAccess;
     void* ProcessHandle;
     int Started;
+    LWK_GUEST_OBJECT kthread_object;
+    LWK_GUEST_OBJECT ethread_object;
+    uint64_t guest_kthread_va;
+    uint64_t guest_ethread_va;
 } LWK_SYSTEM_THREAD_OBJECT;
 
 typedef struct _LWK_WORK_ITEM {
@@ -104,7 +301,7 @@ static void run_work_item(void* opaque) {
 
 void lwk_system_environment_reset(void) {
     g_system_environment_initialized = 1;
-    g_system_environment.CodeIntegrityOptions = 0;
+    g_system_environment.CodeIntegrityOptions = 1;
     g_system_environment.VsmProtectionLevel = 0;
     g_system_environment.VsmFlags = 0;
     g_system_environment.SecureBootPolicy = 0;
@@ -117,7 +314,6 @@ void lwk_system_environment_reset(void) {
     KdDebuggerEnabled = 0;
     KdDebuggerNotPresent = 1;
     KdEnteredDebugger = 0;
-    KdChangeOption = 0;
 }
 
 void lwk_system_environment_get(LWK_SYSTEM_ENVIRONMENT* out) {
@@ -134,7 +330,21 @@ void lwk_system_environment_set(const LWK_SYSTEM_ENVIRONMENT* value) {
     KdDebuggerEnabled = value->DebuggerEnabled;
     KdDebuggerNotPresent = value->DebuggerNotPresent;
     KdEnteredDebugger = value->EnteredDebugger;
-    KdChangeOption = value->DebugChangeOption;
+}
+
+__attribute__((ms_abi))
+NTSTATUS KdChangeOption(ULONG Option, ULONG InBufferLength, void* InBuffer,
+                        ULONG OutBufferLength, void* OutBuffer,
+                        ULONG* ReturnLength) {
+    (void)InBufferLength;
+    (void)InBuffer;
+    (void)OutBufferLength;
+    (void)OutBuffer;
+    if (ReturnLength) *ReturnLength = 0;
+    /* No kernel debugger is attached to hold a debugger option.  Kernemul's
+     * redirect answers the same for option=0 (the target's probe). */
+    (void)Option;
+    return (NTSTATUS)0xC0000354u; /* STATUS_DEBUGGER_INACTIVE */
 }
 
 void lwk_set_process_debug_port(void* port) {
@@ -248,9 +458,11 @@ NTSTATUS ZwQuerySystemInformation(
         case SystemModuleInformation:      class_name = "SystemModuleInformation(11)"; break;
         case SystemModuleInformationEx:    class_name = "SystemModuleInformationEx(77)"; break;
         case SystemProcessInformation:     class_name = "SystemProcessInformation(5)"; break;
+        case SystemCodeIntegrityPolicyInformation: class_name = "SystemCodeIntegrityPolicyInformation(0x5A)"; break;
         case SystemCodeIntegrityInformation: class_name = "SystemCodeIntegrityInformation(0x67)"; break;
-        case SystemSecureBootPolicyInformation: class_name = "SystemSecureBootPolicyInformation(0xB7)"; break;
-        case SystemVsmProtectionInformation: class_name = "SystemVsmProtectionInformation(0xDD)"; break;
+        case SystemSecureBootPolicyInformation: class_name = "SystemSecureBootPolicyInformation(0x8F)"; break;
+        case SystemVsmProtectionInformation: class_name = "SystemVsmProtectionInformation(0xA9)"; break;
+        case SystemShadowStackInformation: class_name = "SystemShadowStackInformation(0xB7)"; break;
         default:                           class_name = "UNKNOWN"; break;
     }
 
@@ -279,13 +491,24 @@ NTSTATUS ZwQuerySystemInformation(
             RequiredLength = sizeof(uint32_t) + (ULONG)num_modules * sizeof(RTL_PROCESS_MODULE_INFORMATION_LWK);
             break;
         }
-        case SystemModuleInformationEx:
-            /* The extended class has a different contract and is not modeled. */
-            if (ReturnLength) *ReturnLength = 0;
-            return STATUS_NOT_SUPPORTED;
+        case SystemModuleInformationEx: {
+            size_t num_modules = lwk_guest_module_count();
+            if (num_modules > (UINT32_MAX - sizeof(uint16_t)) /
+                                  sizeof(RTL_PROCESS_MODULE_INFORMATION_EX_LWK))
+                return STATUS_INSUFFICIENT_RESOURCES;
+            RequiredLength = sizeof(uint16_t) +
+                (ULONG)(num_modules * sizeof(RTL_PROCESS_MODULE_INFORMATION_EX_LWK));
+            break;
+        }
         case SystemProcessInformation: {
-            // Return minimal: just process count
-            RequiredLength = 8;
+            RequiredLength = 0;
+            for (size_t i = 0; i < LWK_MODEL_PROCESS_COUNT; ++i) {
+                uint32_t name_bytes = (uint32_t)strlen(g_model_process_names[i]) * 2u;
+                uint32_t name_padded = (name_bytes + 7u) & ~7u;
+                RequiredLength += (ULONG)(sizeof(LWK_SYSTEM_PROCESS_INFORMATION) +
+                                          sizeof(LWK_SYSTEM_THREAD_INFORMATION) +
+                                          name_padded);
+            }
             break;
         }
         case SystemCodeIntegrityInformation:
@@ -297,6 +520,10 @@ NTSTATUS ZwQuerySystemInformation(
         case SystemVsmProtectionInformation:
             RequiredLength = sizeof(SYSTEM_VSM_PROTECTION_INFORMATION_LWK);
             break;
+        case SystemShadowStackInformation:
+            /* The modeled CPU advertises no CET; report a single ULONG 0. */
+            RequiredLength = sizeof(ULONG);
+            break;
         default:
             LOG_WARN("[ZwQuerySystemInformation] unknown class: %lu", (unsigned long)SystemInformationClass);
             if (ReturnLength) *ReturnLength = 0;
@@ -305,7 +532,7 @@ NTSTATUS ZwQuerySystemInformation(
     }
 
     if (ReturnLength) {
-        *ReturnLength = RequiredLength;
+        lwk_model_write_u32(ReturnLength, RequiredLength);
         LOG_ERROR("  RequiredLength=%lu", (unsigned long)RequiredLength);
     } else {
         LOG_ERROR("  RequiredLength=%lu (ReturnLength=NULL)", (unsigned long)RequiredLength);
@@ -343,14 +570,88 @@ NTSTATUS ZwQuerySystemInformation(
                 const char* slash = strrchr((char*)mod[i].FullPathName, '\\');
                 mod[i].OffsetToFileName = slash ? (uint16_t)(slash + 1 - (char*)mod[i].FullPathName) : 0;
                 mod[i].LoadOrderIndex = (uint16_t)i;
+                mod[i].LoadCount = 1;
             }
             LOG_ERROR("  dumped: modules=%u", *num_ptr);
             break;
         }
-        case SystemProcessInformation: {
+        case SystemModuleInformationEx: {
             memset(SystemInformation, 0, RequiredLength);
-            // Minimal: just zero out (process enumeration not needed for init)
-            LOG_ERROR("  dumped: process_info (empty/zeroed)");
+            size_t count = lwk_guest_module_count();
+            uint8_t* cursor = (uint8_t*)SystemInformation;
+            for (size_t i = 0; i < count; ++i) {
+                RTL_PROCESS_MODULE_INFORMATION_EX_LWK* entry =
+                    (RTL_PROCESS_MODULE_INFORMATION_EX_LWK*)cursor;
+                entry->NextOffset = (uint16_t)sizeof(*entry);
+                LWK_MODULE module;
+                if (lwk_guest_module_get(i, &module) == 0) {
+                    RTL_PROCESS_MODULE_INFORMATION_LWK* mod = &entry->BaseInfo;
+                    mod->ImageBase = (void*)(uintptr_t)module.guest_base;
+                    mod->MappedBase = mod->ImageBase;
+                    mod->ImageSize = (uint32_t)module.guest_size;
+                    size_t name_len = strlen(module.name);
+                    bool driver_image = name_len >= 4 &&
+                        strcmp(module.name + name_len - 4, ".sys") == 0;
+                    snprintf((char*)mod->FullPathName, sizeof(mod->FullPathName),
+                             driver_image
+                                 ? "\\SystemRoot\\System32\\drivers\\%s"
+                                 : "\\SystemRoot\\System32\\%s",
+                             module.name);
+                    const char* slash = strrchr((char*)mod->FullPathName, '\\');
+                    mod->OffsetToFileName = slash ? (uint16_t)(slash + 1 - (char*)mod->FullPathName) : 0;
+                    mod->LoadOrderIndex = (uint16_t)i;
+                    mod->LoadCount = 1;
+                }
+                cursor += sizeof(*entry);
+            }
+            LOG_ERROR("  dumped: modules=%zu (ex)", count);
+            break;
+        }
+        case SystemProcessInformation: {
+            uint8_t* out = (uint8_t*)calloc(1, RequiredLength);
+            if (!out) return STATUS_INSUFFICIENT_RESOURCES;
+            uint64_t guest_base = (uint64_t)(uintptr_t)SystemInformation;
+            uint32_t offset = 0;
+            for (size_t i = 0; i < LWK_MODEL_PROCESS_COUNT; ++i) {
+                const char* name = lwk_model_process_name(i);
+                uint32_t name_bytes = (uint32_t)strlen(name) * 2u;
+                uint32_t name_padded = (name_bytes + 7u) & ~7u;
+                uint32_t entry_size = (uint32_t)(
+                    sizeof(LWK_SYSTEM_PROCESS_INFORMATION) +
+                    sizeof(LWK_SYSTEM_THREAD_INFORMATION) + name_padded);
+                LWK_SYSTEM_PROCESS_INFORMATION* proc =
+                    (LWK_SYSTEM_PROCESS_INFORMATION*)(out + offset);
+                LWK_SYSTEM_THREAD_INFORMATION* thread =
+                    (LWK_SYSTEM_THREAD_INFORMATION*)(out + offset +
+                        sizeof(LWK_SYSTEM_PROCESS_INFORMATION));
+                uint16_t* wide = (uint16_t*)(out + offset +
+                    sizeof(LWK_SYSTEM_PROCESS_INFORMATION) +
+                    sizeof(LWK_SYSTEM_THREAD_INFORMATION));
+                for (uint32_t j = 0; j < name_bytes / 2u; ++j)
+                    wide[j] = (uint8_t)name[j];
+                proc->NextEntryOffset = (i + 1 < LWK_MODEL_PROCESS_COUNT)
+                    ? entry_size : 0;
+                proc->NumberOfThreads = 1;
+                proc->ImageNameLength = (uint16_t)name_bytes;
+                proc->ImageNameMaximumLength = (uint16_t)(name_bytes + 2u);
+                proc->ImageNameBuffer = guest_base + offset +
+                    sizeof(LWK_SYSTEM_PROCESS_INFORMATION) +
+                    sizeof(LWK_SYSTEM_THREAD_INFORMATION);
+                proc->BasePriority = 8;
+                proc->UniqueProcessId = lwk_model_process_id(i);
+                proc->HandleCount = 32;
+                thread->UniqueProcessId = proc->UniqueProcessId;
+                thread->UniqueThreadId = proc->UniqueProcessId + 4;
+                thread->Priority = 8;
+                thread->BasePriority = 8;
+                thread->ThreadState = 5;
+                thread->WaitReason = 13;
+                offset += entry_size;
+            }
+            int wrote = lwk_model_write_guest(guest_base, out, RequiredLength);
+            free(out);
+            if (!wrote) return STATUS_ACCESS_VIOLATION;
+            LOG_ERROR("  dumped: process_info (%u processes)", LWK_MODEL_PROCESS_COUNT);
             break;
         }
         case SystemCodeIntegrityInformation:
@@ -362,6 +663,12 @@ NTSTATUS ZwQuerySystemInformation(
         case SystemVsmProtectionInformation:
             fill_vsm_protection_information((SYSTEM_VSM_PROTECTION_INFORMATION_LWK*)SystemInformation);
             break;
+        case SystemShadowStackInformation: {
+            uint32_t no_shadow_stack_support = 0;
+            memcpy(SystemInformation, &no_shadow_stack_support,
+                   sizeof(no_shadow_stack_support));
+            break;
+        }
     }
 
     LOG_ERROR("  status=STATUS_SUCCESS");
@@ -396,23 +703,52 @@ NTSTATUS PsCreateSystemThread(
     thread->DesiredAccess = DesiredAccess;
     thread->ProcessHandle = ProcessHandle;
 
-    NTSTATUS schedule_status = lwk_scheduler_enqueue(
-        (LWK_SCHEDULER_ROUTINE)StartRoutine, StartContext);
-    if (!NT_SUCCESS(schedule_status)) {
+    /* A system thread has a guest-visible ETHREAD/KTHREAD pair so an
+     * ObReferenceObjectByHandle on its handle returns real kernel memory. */
+    if (lwk_guest_kernel_alloc_paged(LWK_PAGE_SIZE, LWK_PAGE_SIZE,
+                                     "SystemThread.KTHREAD",
+                                     &thread->kthread_object) != 0 ||
+        lwk_guest_kernel_alloc_paged(LWK_PAGE_SIZE, LWK_PAGE_SIZE,
+                                     "SystemThread.ETHREAD",
+                                     &thread->ethread_object) != 0) {
         free(thread);
-        return schedule_status;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    thread->guest_kthread_va = thread->kthread_object.guest_va;
+    thread->guest_ethread_va = thread->ethread_object.guest_va;
+    {
+        uint64_t kthread = thread->guest_kthread_va;
+        uint64_t process = lwk_current_thread_context()->guest_process_va;
+        memcpy((uint8_t*)thread->ethread_object.host_ptr +
+                   LWK_CONTEXT_ETHREAD_KTHREAD_OFFSET,
+               &kthread, sizeof(kthread));
+        if (process) {
+            memcpy((uint8_t*)thread->kthread_object.host_ptr +
+                       LWK_CONTEXT_KTHREAD_APC_STATE_PROCESS_OFFSET,
+                   &process, sizeof(process));
+            memcpy((uint8_t*)thread->kthread_object.host_ptr +
+                       LWK_CONTEXT_KTHREAD_PROCESS_OFFSET,
+                   &process, sizeof(process));
+        }
     }
 
     LWK_THREAD_RECORD thread_record = {
         .pid = ProcessHandle ? (uint64_t)(uintptr_t)ProcessHandle : 4,
         .start_routine = StartRoutine,
-        .start_context = StartContext
+        .start_context = StartContext,
+        .guest_kthread = thread->guest_kthread_va,
+        .guest_ethread = thread->guest_ethread_va
     };
     if (lwk_process_registry_add_thread(&thread_record) != 0) {
         free(thread);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    /* Publish the handle/client id before the thread can be scheduled.
+     * DriverEntry paths (including the Scan start wrappers) pass a context
+     * that aliases the caller's ThreadHandle slot; running the thread inside
+     * this stub used to expose an uninitialized slot and made scheduler order
+     * depend on the stub internals. */
     uint64_t handle_value = 0;
     if (!lwk_object_table_create_handle(thread, LWK_OBJECT_TYPE_THREAD, &handle_value)) {
         free(thread);
@@ -425,11 +761,38 @@ NTSTATUS PsCreateSystemThread(
         ClientId->UniqueThread = (void*)(uintptr_t)handle_value;
     }
 
+    NTSTATUS schedule_status = lwk_scheduler_enqueue_guest(
+        (uint64_t)(uintptr_t)StartRoutine,
+        (uint64_t)(uintptr_t)StartContext,
+        thread->guest_ethread_va);
+    if (!NT_SUCCESS(schedule_status)) {
+        free(thread);
+        return schedule_status;
+    }
+
     runtime_trace_event("PsCreateSystemThread",
         (uintptr_t)*ThreadHandle, (uintptr_t)StartRoutine,
         (uintptr_t)StartContext, (uintptr_t)ProcessHandle,
         (uintptr_t)handle_value, STATUS_SUCCESS,
-        "created; routine not scheduled");
+        "created; routine queued for post-driver phase");
+    if (getenv("LWK_THREAD_CREATE_TRACE")) {
+        fprintf(stderr,
+                "[PS_CREATE_SYSTEM_THREAD] caller_rip=0x%016lx"
+                " handle_slot=0x%016lx access=0x%08lx"
+                " object_attrs=0x%016lx process=0x%016lx"
+                " client_id=0x%016lx start_routine=0x%016lx"
+                " context=0x%016lx handle=0x%016lx status=0x%08x scheduled=NO\n",
+                (unsigned long)caller_rip,
+                (unsigned long)(uintptr_t)ThreadHandle,
+                (unsigned long)DesiredAccess,
+                (unsigned long)(uintptr_t)ObjectAttributes,
+                (unsigned long)(uintptr_t)ProcessHandle,
+                (unsigned long)(uintptr_t)ClientId,
+                (unsigned long)(uintptr_t)StartRoutine,
+                (unsigned long)(uintptr_t)StartContext,
+                (unsigned long)handle_value,
+                (unsigned)STATUS_SUCCESS);
+    }
     LOG_INFO("[PS_CREATE_SYSTEM_THREAD] caller_rip=0x%016lx start_routine=0x%016lx "
              "context=0x%016lx handle=0x%016lx status=0x%08x scheduled=NO",
              (unsigned long)caller_rip, (unsigned long)(uintptr_t)StartRoutine,
@@ -440,9 +803,9 @@ NTSTATUS PsCreateSystemThread(
 
 __attribute__((ms_abi))
 void PsTerminateSystemThread(NTSTATUS ExitStatus) {
-    lwk_scheduler_terminate_current(ExitStatus);
     runtime_trace_event("PsTerminateSystemThread", 0, 0, 0, 0, 0,
                         (uint32_t)ExitStatus, NULL);
+    lwk_scheduler_terminate_current(ExitStatus);
 }
 
 __attribute__((ms_abi))
@@ -481,11 +844,12 @@ NTSTATUS ObReferenceObjectByHandle(
     }
 
     void* obj = NULL;
-    NTSTATUS st = lwk_object_table_reference_by_handle(
-        (uint64_t)Handle, LWK_OBJECT_TYPE_FILE, &obj);
+    uint32_t obj_type = 0;
+    NTSTATUS st = lwk_object_table_reference_by_handle_any(
+        (uint64_t)Handle, &obj, &obj_type);
 
     runtime_trace_event("ObRefByHandle",
-        (uintptr_t)Handle, (uintptr_t)obj, 0, 0,
+        (uintptr_t)Handle, (uintptr_t)obj, obj_type, 0,
         (uintptr_t)obj, st, NULL);
 
     if (!NT_SUCCESS(st)) {
@@ -493,13 +857,46 @@ NTSTATUS ObReferenceObjectByHandle(
         return st;
     }
 
-    /* Hand the guest the guest VA of the modeled FILE_OBJECT, never the host
-     * pointer of the internal open. */
-    *Object = lwk_fs_reference_object(obj);
-    if (!*Object) {
-        runtime_trace_stub_failure("ObReferenceObjectByHandle", STATUS_INVALID_HANDLE);
-        return STATUS_INVALID_HANDLE;
+    if (ObjectType) {
+        uint32_t expected = 0;
+        if (ObjectType == &g_lwk_file_object_type) expected = LWK_OBJECT_TYPE_FILE;
+        if (expected && expected != obj_type) {
+            runtime_trace_stub_failure("ObReferenceObjectByHandle",
+                                       STATUS_OBJECT_TYPE_MISMATCH);
+            return STATUS_OBJECT_TYPE_MISMATCH;
+        }
     }
+
+    uint64_t result_object = 0;
+    if (obj_type == LWK_OBJECT_TYPE_THREAD) {
+        LWK_SYSTEM_THREAD_OBJECT* thread = (LWK_SYSTEM_THREAD_OBJECT*)obj;
+        result_object = thread->guest_ethread_va;
+        if (!result_object) {
+            runtime_trace_stub_failure("ObReferenceObjectByHandle",
+                                       STATUS_INVALID_HANDLE);
+            return STATUS_INVALID_HANDLE;
+        }
+    } else {
+        /* Hand the guest the guest VA of the modeled FILE_OBJECT, never the
+         * host pointer of the internal open. */
+        result_object = (uint64_t)(uintptr_t)lwk_fs_reference_object(obj);
+        if (!result_object) {
+            runtime_trace_stub_failure("ObReferenceObjectByHandle",
+                                       STATUS_INVALID_HANDLE);
+            return STATUS_INVALID_HANDLE;
+        }
+    }
+
+    guest_ptr_result_t object_out = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)Object, sizeof(uint64_t), GUEST_ACCESS_WRITE);
+    if (!object_out.host_ptr || object_out.available_bytes < sizeof(uint64_t)) {
+        if (obj_type != LWK_OBJECT_TYPE_THREAD)
+            lwk_fs_dereference_object((void*)(uintptr_t)result_object);
+        runtime_trace_stub_failure("ObReferenceObjectByHandle",
+                                   STATUS_ACCESS_VIOLATION);
+        return STATUS_ACCESS_VIOLATION;
+    }
+    memcpy(object_out.host_ptr, &result_object, sizeof(result_object));
     return STATUS_SUCCESS;
 }
 
@@ -549,19 +946,1189 @@ void ObfDereferenceObject(void* Object) {
     lwk_fs_dereference_object(Object);
 }
 
-__attribute__((ms_abi))
-void* IoGetCurrentProcess(void) {
-    return (void*)0xFFFFF80000001000ULL;
+static uint64_t lwk_stub_read_u64(uint64_t guest_va, uint64_t fallback) {
+    if (!guest_va) return fallback;
+    guest_ptr_result_t tr = runtime_guest_to_host(guest_va, sizeof(uint64_t),
+                                                 GUEST_ACCESS_READ);
+    if (!tr.host_ptr || tr.available_bytes < sizeof(uint64_t)) return fallback;
+    uint64_t value = 0;
+    memcpy(&value, tr.host_ptr, sizeof(value));
+    return value;
+}
+
+static int lwk_stub_write_bytes(uint64_t guest_va, const void* bytes, size_t size) {
+    if (!guest_va || !bytes || !size) return -1;
+    guest_ptr_result_t tr = runtime_guest_to_host(guest_va, size,
+                                                 GUEST_ACCESS_WRITE);
+    if (!tr.host_ptr || tr.available_bytes < size) return -1;
+    memcpy(tr.host_ptr, bytes, size);
+    return 0;
+}
+
+static uint64_t lwk_stub_current_process_va(void) {
+    LWK_THREAD_CONTEXT* thread = lwk_current_thread_context();
+    if (thread->guest_process_va) return thread->guest_process_va;
+    if (thread->guest_kthread_va) {
+        uint64_t process = lwk_stub_read_u64(
+            thread->guest_kthread_va +
+                LWK_CONTEXT_KTHREAD_APC_STATE_PROCESS_OFFSET, 0);
+        if (process) return process;
+    }
+    uint64_t ps_initial = 0;
+    if (lwk_guest_module_find_export("ntoskrnl.exe",
+                                     "PsInitialSystemProcess",
+                                     &ps_initial) == 0 && ps_initial) {
+        uint64_t process = lwk_stub_read_u64(ps_initial, 0);
+        if (process) return process;
+    }
+    return 0;
 }
 
 __attribute__((ms_abi))
-NTSTATUS IoQueryFileInformation(void* FileObject, ULONG FileInformationClass, void* FileInformation, ULONG Length, ULONG* ReturnedLength) {
-    (void)FileObject;
-    (void)FileInformationClass;
-    (void)FileInformation;
-    (void)Length;
-    if (ReturnedLength) *ReturnedLength = 0;
+void* IoGetCurrentProcess(void) {
+    uint64_t process = lwk_stub_current_process_va();
+    if (!process) process = 0xFFFFF80000001000ULL;
+    return (void*)(uintptr_t)process;
+}
+
+__attribute__((ms_abi))
+uint64_t PsGetCurrentProcessId(void) {
+    uint64_t process = lwk_stub_current_process_va();
+    return lwk_stub_read_u64(
+        process + LWK_CONTEXT_EPROCESS_UNIQUE_PROCESS_ID_OFFSET, 4);
+}
+
+__attribute__((ms_abi))
+uint64_t PsGetCurrentThreadProcessId(void) {
+    return PsGetCurrentProcessId();
+}
+
+__attribute__((ms_abi))
+uint64_t PsGetProcessId(void* Process) {
+    if (!Process) return 0;
+    return lwk_stub_read_u64(
+        (uintptr_t)Process + LWK_CONTEXT_EPROCESS_UNIQUE_PROCESS_ID_OFFSET, 0);
+}
+
+__attribute__((ms_abi))
+char* PsGetProcessImageFileName(void* Process) {
+    if (!Process) return NULL;
+    return (char*)((uintptr_t)Process +
+                   LWK_CONTEXT_EPROCESS_IMAGE_FILE_NAME_OFFSET);
+}
+
+__attribute__((ms_abi))
+void* PsGetProcessSectionBaseAddress(void* Process) {
+    if (!Process) return NULL;
+    return (void*)(uintptr_t)lwk_stub_read_u64(
+        (uintptr_t)Process + LWK_CONTEXT_EPROCESS_SECTION_BASE_ADDRESS_OFFSET, 0);
+}
+
+__attribute__((ms_abi))
+uint32_t PsGetProcessSessionId(void* Process) {
+    if (!Process) return 0;
+    uint64_t pid = PsGetProcessId(Process);
+    if (pid == 4) return 0;
+    uint64_t session = lwk_stub_read_u64(
+        (uintptr_t)Process + LWK_CONTEXT_EPROCESS_SESSION_OFFSET, 0);
+    if (!session) return 0;
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        session + 8, sizeof(uint32_t), GUEST_ACCESS_READ);
+    if (!tr.host_ptr || tr.available_bytes < sizeof(uint32_t)) return 0;
+    uint32_t id = 0;
+    memcpy(&id, tr.host_ptr, sizeof(id));
+    return id;
+}
+
+__attribute__((ms_abi))
+NTSTATUS PsLookupProcessByProcessId(uint64_t ProcessId, void** ProcessOut) {
+    runtime_trace_stub_call("PsLookupProcessByProcessId");
+    if (ProcessId < 4 || (ProcessId & 3u)) return STATUS_INVALID_CID;
+    size_t index = (size_t)(ProcessId / 4u) - 1u;
+    if (index >= LWK_MODEL_PROCESS_COUNT) return STATUS_INVALID_CID;
+    uint64_t eprocess = lwk_model_process_eprocess(index);
+    if (!eprocess) return STATUS_INSUFFICIENT_RESOURCES;
+    if (ProcessOut) {
+        guest_ptr_result_t tr = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)ProcessOut, sizeof(uint64_t),
+            GUEST_ACCESS_WRITE);
+        if (tr.host_ptr && tr.available_bytes >= sizeof(uint64_t))
+            memcpy(tr.host_ptr, &eprocess, sizeof(eprocess));
+        else
+            *ProcessOut = (void*)(uintptr_t)eprocess;
+    }
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS PsLookupThreadByThreadId(uint64_t ThreadId, void** ThreadOut) {
+    runtime_trace_stub_call("PsLookupThreadByThreadId");
+    if (!ThreadOut) return STATUS_INVALID_PARAMETER;
+    uint64_t ethread = lwk_model_thread_ethread(ThreadId, 0);
+    if (!ethread) return STATUS_INSUFFICIENT_RESOURCES;
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)ThreadOut, sizeof(ethread), GUEST_ACCESS_WRITE);
+    if (tr.host_ptr && tr.available_bytes >= sizeof(ethread))
+        memcpy(tr.host_ptr, &ethread, sizeof(ethread));
+    else
+        *ThreadOut = (void*)(uintptr_t)ethread;
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+void* PsGetThreadProcess(void* Thread) {
+    runtime_trace_stub_call("PsGetThreadProcess");
+    if (!Thread) return NULL;
+    return (void*)(uintptr_t)lwk_stub_read_u64(
+        (uintptr_t)Thread + 0x220u, 0);
+}
+
+__attribute__((ms_abi))
+void* PsGetProcessWin32Process(void* Process) {
+    runtime_trace_stub_call("PsGetProcessWin32Process");
+    if (!Process) return NULL;
+    uint64_t win32_process = lwk_stub_read_u64(
+        (uintptr_t)Process + 0x310u, 0);
+    return (void*)(uintptr_t)win32_process;
+}
+
+__attribute__((ms_abi))
+void* PsGetProcessPeb(void* Process) {
+    runtime_trace_stub_call("PsGetProcessPeb");
+    if (!Process) return NULL;
+    return (void*)(uintptr_t)lwk_stub_read_u64(
+        (uintptr_t)Process + 0x2e0u, 0);
+}
+
+__attribute__((ms_abi))
+unsigned char PsGetProcessExitProcessCalled(void* Process) {
+    runtime_trace_stub_call("PsGetProcessExitProcessCalled");
+    if (!Process) return 0;
+    uint64_t flags = lwk_stub_read_u64((uintptr_t)Process + 0x1f4u, 0);
+    return (flags & 4u) ? 1 : 0;
+}
+
+__attribute__((ms_abi))
+unsigned char PsIsProtectedProcessLight(void* Process) {
+    (void)Process;
+    runtime_trace_stub_call("PsIsProtectedProcessLight");
+    /* The LWK process model has no protected-light processes; Arctic's
+     * reference implementation also answers zero for every process. */
+    return 0;
+}
+
+__attribute__((ms_abi))
+unsigned char PsIsProtectedProcess(void* Process) {
+    (void)Process;
+    runtime_trace_stub_call("PsIsProtectedProcess");
+    /* Model _EPROCESS protection byte (offset 0x5FA, low 3 bits) as zero for
+     * all modeled processes, matching the zero-initialized EPROCESS objects. */
+    return 0;
+}
+
+__attribute__((ms_abi))
+void* ObReferenceProcessHandleTable(void* Process) {
+    runtime_trace_stub_call("ObReferenceProcessHandleTable");
+    if (!Process) return NULL;
+    /* EPROCESS.ObjectTable (+0x300) is not populated by the LWK process
+     * model yet, so modeled processes have no handle table and the caller
+     * correctly skips enumeration. */
+    uint64_t table = lwk_stub_read_u64(
+        (uintptr_t)Process + 0x300u, 0);
+    return (void*)(uintptr_t)table;
+}
+
+__attribute__((ms_abi))
+NTSTATUS NtTraceControl(ULONG RequestCode, void* InputBuffer,
+                        ULONG InputBufferLength, void* OutputBuffer,
+                        ULONG OutputBufferLength, ULONG* ReturnLength) {
+    runtime_trace_stub_call("NtTraceControl");
+    if (ReturnLength) {
+        ULONG zero = 0;
+        guest_ptr_result_t tr = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)ReturnLength, sizeof(zero),
+            GUEST_ACCESS_WRITE);
+        if (tr.host_ptr && tr.available_bytes >= sizeof(zero))
+            memcpy(tr.host_ptr, &zero, sizeof(zero));
+    }
+    LOG_INFO("[NtTraceControl] request=%lu in=0x%016" PRIX64 "/%lu"
+             " out=0x%016" PRIX64 "/%lu -> STATUS_NOT_SUPPORTED\n",
+             (unsigned long)RequestCode,
+             (uint64_t)(uintptr_t)InputBuffer, (unsigned long)InputBufferLength,
+             (uint64_t)(uintptr_t)OutputBuffer, (unsigned long)OutputBufferLength);
+    (void)InputBuffer;
+    (void)OutputBuffer;
+    return STATUS_NOT_SUPPORTED;
+}
+
+__attribute__((ms_abi))
+NTSTATUS ObOpenObjectByPointer(void* Object, ULONG HandleAttributes,
+                              void* PassedAccessState, ULONG DesiredAccess,
+                              void* ObjectType, uint8_t AccessMode,
+                              void** Handle) {
+    runtime_trace_stub_call("ObOpenObjectByPointer");
+    (void)HandleAttributes;
+    (void)PassedAccessState;
+    (void)ObjectType;
+    (void)AccessMode;
+    if (!Object || !Handle) return STATUS_INVALID_PARAMETER;
+    uint64_t handle_value = 0;
+    if (!lwk_object_table_create_handle(Object, 3, &handle_value))
+        return STATUS_INSUFFICIENT_RESOURCES;
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)Handle, sizeof(handle_value), GUEST_ACCESS_WRITE);
+    if (tr.host_ptr && tr.available_bytes >= sizeof(handle_value))
+        memcpy(tr.host_ptr, &handle_value, sizeof(handle_value));
+    else
+        *Handle = (void*)(uintptr_t)handle_value;
+    LOG_INFO("[ObOpenObjectByPointer] object=0x%016" PRIX64
+             " access=0x%lX -> handle=0x%" PRIX64 "\n",
+             (uint64_t)(uintptr_t)Object, (unsigned long)DesiredAccess,
+             handle_value);
+    return STATUS_SUCCESS;
+}
+
+static size_t lwk_object_ascii_name(void* object, char* out, size_t cap) {
+    if (!object || !out || cap < 2) return 0;
+    out[0] = '\0';
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)object + LWK_CONTEXT_EPROCESS_IMAGE_FILE_NAME_OFFSET,
+        16, GUEST_ACCESS_READ);
+    if (!tr.host_ptr || tr.available_bytes == 0) return 0;
+    size_t n = tr.available_bytes < 15 ? tr.available_bytes : 15;
+    const char* src = (const char*)tr.host_ptr;
+    size_t len = 0;
+    while (len < n && src[len] && (unsigned char)src[len] >= 0x20 &&
+           (unsigned char)src[len] < 0x7f) {
+        out[len] = src[len];
+        ++len;
+    }
+    out[len] = '\0';
+    return len;
+}
+
+static NTSTATUS lwk_query_object_write(void* buffer, ULONG length,
+                                       const void* data, size_t required,
+                                       ULONG* return_length) {
+    ULONG req32 = (ULONG)required;
+    if (return_length) {
+        guest_ptr_result_t tr = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)return_length, sizeof(req32),
+            GUEST_ACCESS_WRITE);
+        if (tr.host_ptr && tr.available_bytes >= sizeof(req32))
+            memcpy(tr.host_ptr, &req32, sizeof(req32));
+    }
+    if (!buffer || length < required)
+        return STATUS_INFO_LENGTH_MISMATCH;
+    if (lwk_model_write_guest((uint64_t)(uintptr_t)buffer, data, required) != 1)
+        return STATUS_ACCESS_VIOLATION;
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS ZwQueryObject(void* Handle, ULONG ObjectInformationClass,
+                       void* ObjectInformation, ULONG ObjectInformationLength,
+                       ULONG* ReturnLength) {
+    runtime_trace_stub_call("ZwQueryObject");
+    void* object = NULL;
+    uint32_t object_type = 0;
+    uint64_t handle_value = (uint64_t)(uintptr_t)Handle;
+    NTSTATUS ref_status = lwk_object_table_reference_by_handle_any(
+        handle_value, &object, &object_type);
+    char name[16];
+    size_t name_len = lwk_object_ascii_name(object, name, sizeof(name));
+    const char* type_name = name_len ? "Process" : "Thread";
+    if (ref_status != STATUS_SUCCESS) {
+        fprintf(stderr,
+                "[ZwQueryObject] handle=0x%016" PRIX64 " class=%lu len=%lu"
+                " -> handle not found (0x%08X)\n",
+                handle_value, (unsigned long)ObjectInformationClass,
+                (unsigned long)ObjectInformationLength,
+                (unsigned)ref_status);
+        return ref_status;
+    }
+    if (ObjectInformationClass == 0) {
+        uint8_t basic[0x38];
+        memset(basic, 0, sizeof(basic));
+        uint32_t granted = 0x1F0FFFu;
+        uint32_t handles = 1;
+        uint32_t pointers = 1;
+        memcpy(basic + 0x04, &granted, 4);
+        memcpy(basic + 0x08, &handles, 4);
+        memcpy(basic + 0x0c, &pointers, 4);
+        NTSTATUS st = lwk_query_object_write(
+            ObjectInformation, ObjectInformationLength, basic, sizeof(basic),
+            ReturnLength);
+        fprintf(stderr,
+                "[ZwQueryObject] handle=0x%016" PRIX64 " class=0 object=%s"
+                " len=%lu -> 0x%08X\n",
+                handle_value, type_name,
+                (unsigned long)ObjectInformationLength, (unsigned)st);
+        return st;
+    }
+    if (ObjectInformationClass == 1) {
+        uint16_t wname[16];
+        size_t wlen = name_len;
+        if (!wlen) {
+            const char* fallback = type_name;
+            wlen = strlen(fallback);
+            if (wlen > 15) wlen = 15;
+            for (size_t i = 0; i < wlen; ++i)
+                wname[i] = (uint16_t)(unsigned char)fallback[i];
+        } else {
+            for (size_t i = 0; i < wlen; ++i)
+                wname[i] = (uint16_t)(unsigned char)name[i];
+        }
+        uint8_t info[0x10 + 32];
+        memset(info, 0, sizeof(info));
+        uint16_t len_bytes = (uint16_t)(wlen * 2u);
+        uint16_t max_bytes = (uint16_t)((wlen + 1u) * 2u);
+        uint64_t buf_ptr = (uint64_t)(uintptr_t)ObjectInformation + 0x10u;
+        memcpy(info + 0x00, &len_bytes, 2);
+        memcpy(info + 0x02, &max_bytes, 2);
+        memcpy(info + 0x08, &buf_ptr, 8);
+        memcpy(info + 0x10, wname, len_bytes);
+        info[0x10 + len_bytes] = 0;
+        info[0x10 + len_bytes + 1] = 0;
+        size_t required = 0x10u + max_bytes;
+        NTSTATUS st = lwk_query_object_write(
+            ObjectInformation, ObjectInformationLength, info, required,
+            ReturnLength);
+        fprintf(stderr,
+                "[ZwQueryObject] handle=0x%016" PRIX64 " class=1 name=%s"
+                " len=%lu req=%zu -> 0x%08X\n",
+                handle_value, name_len ? name : type_name,
+                (unsigned long)ObjectInformationLength, required,
+                (unsigned)st);
+        return st;
+    }
+    if (ObjectInformationClass == 2) {
+        uint8_t info[0x68 + 32];
+        memset(info, 0, sizeof(info));
+        size_t type_len = strlen(type_name);
+        uint16_t len_bytes = (uint16_t)(type_len * 2u);
+        uint16_t max_bytes = (uint16_t)((type_len + 1u) * 2u);
+        uint64_t buf_ptr = (uint64_t)(uintptr_t)ObjectInformation + 0x68u;
+        memcpy(info + 0x00, &len_bytes, 2);
+        memcpy(info + 0x02, &max_bytes, 2);
+        memcpy(info + 0x08, &buf_ptr, 8);
+        uint32_t total_objects = 1;
+        uint32_t total_handles = 1;
+        memcpy(info + 0x10, &total_objects, 4);
+        memcpy(info + 0x14, &total_handles, 4);
+        memcpy(info + 0x28, &total_objects, 4);
+        memcpy(info + 0x2c, &total_handles, 4);
+        for (size_t i = 0; i < type_len; ++i)
+            info[0x68 + i * 2] = (uint8_t)type_name[i];
+        info[0x68 + type_len * 2] = 0;
+        size_t required = 0x68u + max_bytes;
+        NTSTATUS st = lwk_query_object_write(
+            ObjectInformation, ObjectInformationLength, info, required,
+            ReturnLength);
+        fprintf(stderr,
+                "[ZwQueryObject] handle=0x%016" PRIX64 " class=2 type=%s"
+                " len=%lu req=%zu -> 0x%08X\n",
+                handle_value, type_name,
+                (unsigned long)ObjectInformationLength, required,
+                (unsigned)st);
+        return st;
+    }
+    if (ObjectInformationClass == 4) {
+        uint8_t flags[2] = { 0, 0 };
+        NTSTATUS st = lwk_query_object_write(
+            ObjectInformation, ObjectInformationLength, flags, sizeof(flags),
+            ReturnLength);
+        fprintf(stderr,
+                "[ZwQueryObject] handle=0x%016" PRIX64 " class=4 len=%lu -> 0x%08X\n",
+                handle_value, (unsigned long)ObjectInformationLength,
+                (unsigned)st);
+        return st;
+    }
+    fprintf(stderr,
+            "[ZwQueryObject] handle=0x%016" PRIX64 " class=%lu len=%lu"
+            " -> STATUS_NOT_SUPPORTED\n",
+            handle_value, (unsigned long)ObjectInformationClass,
+            (unsigned long)ObjectInformationLength);
+    return STATUS_NOT_SUPPORTED;
+}
+
+__attribute__((ms_abi))
+NTSTATUS ZwQueryVirtualMemory(void* ProcessHandle, void* BaseAddress,
+                             ULONG MemoryInformationClass,
+                             void* MemoryInformation,
+                             SIZE_T MemoryInformationLength,
+                             SIZE_T* ReturnLength) {
+    runtime_trace_stub_call("ZwQueryVirtualMemory");
+    (void)ProcessHandle;
+    uint64_t base = (uint64_t)(uintptr_t)BaseAddress & ~UINT64_C(0xFFF);
+    if (ReturnLength) {
+        SIZE_T length = 0x30;
+        guest_ptr_result_t tr = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)ReturnLength, sizeof(length),
+            GUEST_ACCESS_WRITE);
+        if (tr.host_ptr && tr.available_bytes >= sizeof(length))
+            memcpy(tr.host_ptr, &length, sizeof(length));
+    }
+    if (MemoryInformationClass != 0) {
+        LOG_INFO("[ZwQueryVirtualMemory] class=0x%lX base=0x%016" PRIX64
+                 " -> STATUS_NOT_SUPPORTED\n",
+                 (unsigned long)MemoryInformationClass, base);
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (!MemoryInformation || MemoryInformationLength < 0x30)
+        return STATUS_INFO_LENGTH_MISMATCH;
+    uint8_t info[0x30];
+    memset(info, 0, sizeof(info));
+    const LwkGuestRegion* region = lwk_address_space_lookup_guest(base);
+    int mapped = region != NULL;
+    uint64_t allocation_base = mapped ? region->guest_base : 0;
+    uint64_t region_size = 0x1000;
+    uint32_t allocation_protect = mapped ? 0x04u : 0u;
+    uint32_t state = mapped ? 0x1000u : 0x10000u;
+    uint32_t protect = mapped ? 0x04u : 0u;
+    uint32_t type = mapped ? 0x20000u : 0u;
+    if (mapped) {
+        region_size = region->size ? region->size : 0x1000;
+        if (region_size < 0x1000) region_size = 0x1000;
+    } else {
+        const uint64_t user_end = UINT64_C(0x00007FFFFFFF0000);
+        if (base >= user_end) return STATUS_INVALID_PARAMETER;
+        uint64_t next = user_end;
+        size_t count = 0;
+        for (size_t i = 0; ; ++i) {
+            const LwkGuestRegion* r = lwk_address_space_region_at(i);
+            if (!r) { count = i; break; }
+            if (r->guest_base > base && r->guest_base < next)
+                next = r->guest_base;
+        }
+        (void)count;
+        region_size = next - base;
+    }
+    memcpy(info + 0x00, &base, 8);
+    memcpy(info + 0x08, &allocation_base, 8);
+    memcpy(info + 0x10, &allocation_protect, 4);
+    memcpy(info + 0x18, &region_size, 8);
+    memcpy(info + 0x20, &state, 4);
+    memcpy(info + 0x24, &protect, 4);
+    memcpy(info + 0x28, &type, 4);
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)MemoryInformation, sizeof(info),
+        GUEST_ACCESS_WRITE);
+    if (tr.host_ptr && tr.available_bytes >= sizeof(info))
+        memcpy(tr.host_ptr, info, sizeof(info));
+    else if (tr.host_ptr && tr.available_bytes)
+        memcpy(tr.host_ptr, info, tr.available_bytes);
+    else
+        return STATUS_ACCESS_VIOLATION;
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS ZwSetSystemInformation(ULONG SystemInformationClass,
+                                void* SystemInformation,
+                                ULONG SystemInformationLength) {
+    runtime_trace_stub_call("ZwSetSystemInformation");
+    LOG_INFO("[ZwSetSystemInformation] class=0x%lX info=0x%016" PRIX64
+             "/%lu -> STATUS_NOT_SUPPORTED\n",
+             (unsigned long)SystemInformationClass,
+             (uint64_t)(uintptr_t)SystemInformation,
+             (unsigned long)SystemInformationLength);
+    (void)SystemInformation;
+    return STATUS_NOT_SUPPORTED;
+}
+
+__attribute__((ms_abi))
+void ObfReferenceObject(void* Object) {
+    runtime_trace_stub_call("ObfReferenceObject");
+    (void)Object;
+}
+
+__attribute__((ms_abi))
+NTSTATUS ExGetFirmwareEnvironmentVariable(
+    void* VariableName, void* VendorGuid, void* Buffer,
+    ULONG* BufferSize, ULONG* Attributes)
+{
+    runtime_trace_stub_call("ExGetFirmwareEnvironmentVariable");
+    (void)VendorGuid;
+    (void)Buffer;
+    (void)Attributes;
+    if (BufferSize) {
+        uint32_t zero = 0;
+        guest_ptr_result_t tr = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)BufferSize, sizeof(zero), GUEST_ACCESS_WRITE);
+        if (tr.host_ptr && tr.available_bytes >= sizeof(zero))
+            memcpy(tr.host_ptr, &zero, sizeof(zero));
+        else
+            *BufferSize = 0;
+    }
     return STATUS_NOT_IMPLEMENTED;
+}
+
+__attribute__((ms_abi))
+unsigned char MmIsAddressValid(void* VirtualAddress) {
+    if (!VirtualAddress) return 0;
+    uint64_t address = (uint64_t)(uintptr_t)VirtualAddress;
+    if (lwk_page_table_translate_current(address, NULL) == 0) return 1;
+    guest_ptr_result_t tr = runtime_guest_to_host(address, 1, GUEST_ACCESS_READ);
+    return (tr.host_ptr && tr.status == LWK_TRANSLATE_OK) ? 1 : 0;
+}
+
+__attribute__((ms_abi))
+uint64_t MmGetPhysicalAddress(void* BaseAddress) {
+    uint64_t va = (uint64_t)(uintptr_t)BaseAddress;
+    /* Windows resolves the entry from the low 48 bits and canonicalizes the
+     * result before walking the current directory. */
+    uint64_t low = va & UINT64_C(0x0000FFFFFFFFFFFF);
+    uint64_t canonical = (low & (UINT64_C(1) << 47))
+        ? (low | UINT64_C(0xFFFF000000000000))
+        : low;
+    uint64_t ret = 0;
+    if (lwk_page_table_translate_current(canonical, &ret) != 0)
+        ret = 0;
+    uint64_t pml4 = (va >> 39) & UINT64_C(0x1FF);
+    if (getenv("LWK_MM_PA_TRACE") && pml4 >= 490u)
+        fprintf(stderr, "[MM_PA_TRACE] va=0x%llX pml4=%llu ret=0x%llX\n",
+                (unsigned long long)va, (unsigned long long)pml4,
+                (unsigned long long)ret);
+    return ret;
+}
+
+__attribute__((ms_abi))
+void* MmGetPhysicalMemoryRanges(void) {
+    struct { int64_t base; int64_t bytes; } ranges[LWK_PHYS_MAX_RUNS + 1];
+    memset(ranges, 0, sizeof(ranges));
+    LWK_KERNEL_PROFILE profile;
+    lwk_kernel_profile_get(&profile);
+    uint32_t count = 0;
+    if (profile.physical_memory_valid) {
+        count = profile.physical_run_count;
+        if (count > LWK_PHYS_MAX_RUNS) count = LWK_PHYS_MAX_RUNS;
+        for (uint32_t i = 0; i < count; ++i) {
+            ranges[i].base = (int64_t)(profile.physical_runs[i].base_pfn << 12);
+            ranges[i].bytes = (int64_t)(profile.physical_runs[i].page_count << 12);
+        }
+    }
+    void* guest = ExAllocatePoolWithTag(0, sizeof(ranges), 0x68506D4Du);
+    if (!guest) return NULL;
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)guest, sizeof(ranges), GUEST_ACCESS_WRITE);
+    if (tr.host_ptr && tr.available_bytes >= sizeof(ranges))
+        memcpy(tr.host_ptr, ranges, sizeof(ranges));
+    uint64_t base0 = count ? (uint64_t)ranges[0].base : 0;
+    uint64_t size0 = count ? (uint64_t)ranges[0].bytes : 0;
+    LOG_INFO("[MM_RANGES] guest=0x%llx range=0x%llx..0x%llx runs=%u",
+             (unsigned long long)(uintptr_t)guest,
+             (unsigned long long)base0,
+             (unsigned long long)(base0 + size0),
+             (unsigned)count);
+    return guest;
+}
+
+__attribute__((ms_abi))
+uint32_t KeCapturePersistentThreadState(
+    void* Context, void* Thread, uint32_t BugCheckCode,
+    uint64_t BugCheckParameter1, uint64_t BugCheckParameter2,
+    uint64_t BugCheckParameter3, uint64_t BugCheckParameter4, void* Buffer) {
+    runtime_trace_stub_call("KeCapturePersistentThreadState");
+    const size_t dump_size = 0x40000u;
+    if (!Buffer) return 0;
+    uint8_t* dump = (uint8_t*)calloc(1, dump_size);
+    if (!dump) return 0;
+    const uint32_t sign = 0x45474150u;       /* 'PAGE' */
+    const uint32_t valid = 0x34365544u;      /* 'DU64' */
+    const uint32_t free_build = 0xFu;
+    const uint32_t end_sign = 0x444D5054u;
+    const uint32_t build = profile_build_number();
+    memcpy(dump + 0, &sign, 4);
+    memcpy(dump + 4, &valid, 4);
+    memcpy(dump + 8, &free_build, 4);
+    memcpy(dump + 12, &build, 4);
+
+    uint64_t owner = (uintptr_t)Thread;
+    if (!owner) owner = lwk_current_thread_context()->guest_kthread_va;
+    if (owner) {
+        uint64_t process = lwk_stub_read_u64(
+            owner + LWK_CONTEXT_KTHREAD_APC_STATE_PROCESS_OFFSET, 0);
+        if (process) {
+            uint64_t dtb = lwk_stub_read_u64(
+                process + LWK_CONTEXT_EPROCESS_DIRECTORY_TABLE_BASE_OFFSET, 0);
+            fprintf(stderr, "[CAPTURE_DTB] owner=0x%llx process=0x%llx raw=0x%llx\n",
+                    (unsigned long long)owner, (unsigned long long)process,
+                    (unsigned long long)dtb);
+            dtb &= ~UINT64_C(0xFFF);
+            memcpy(dump + 16, &dtb, 8);
+        }
+    }
+    uint64_t ps_loaded = 0;
+    if (lwk_guest_module_find_export("ntoskrnl.exe", "PsLoadedModuleList",
+                                     &ps_loaded) == 0 && ps_loaded)
+        memcpy(dump + 32, &ps_loaded, 8);
+    uint64_t pfn_db = lwk_stub_read_u64(UINT64_C(0xFFFFF80000FC1D88),
+                                        UINT64_C(0xFFFFFA8000000000));
+    memcpy(dump + 24, &pfn_db, 8);
+    uint64_t active_head = UINT64_C(0xFFFFF80000F0B2D0);
+    memcpy(dump + 40, &active_head, 8);
+    uint64_t kdbg_va = UINT64_C(0xFFFFF80000E01070);
+    memcpy(dump + 128, &kdbg_va, 8);
+    {
+        guest_ptr_result_t block = runtime_guest_to_host(
+            kdbg_va, 0x3A0u, GUEST_ACCESS_READ);
+        uint64_t kdbg_pte_readback = 0;
+        if (block.host_ptr && block.available_bytes >= 0x3A0u) {
+            memcpy(dump + 0x3000, block.host_ptr, 0x3A0u);
+            memcpy(&kdbg_pte_readback, dump + 0x3000 + 0x360, 8);
+        }
+        fprintf(stderr, "[CAPTURE_KDBG] ptr=0x%llx avail=0x%llx pte=0x%llx\n",
+                (unsigned long long)(uintptr_t)block.host_ptr,
+                (unsigned long long)block.available_bytes,
+                (unsigned long long)kdbg_pte_readback);
+        uint32_t triage_off = 0x3000u, triage_size = 0x3A0u;
+        memcpy(dump + 0x2070, &triage_off, 4);
+        memcpy(dump + 0x2074, &triage_size, 4);
+    }
+    uint32_t machine = 0x8664u;
+    uint32_t cpus = active_processor_count();
+    memcpy(dump + 48, &machine, 4);
+    memcpy(dump + 52, &cpus, 4);
+    memcpy(dump + 56, &BugCheckCode, 4);
+    memcpy(dump + 64, &BugCheckParameter1, 8);
+    memcpy(dump + 72, &BugCheckParameter2, 8);
+    memcpy(dump + 80, &BugCheckParameter3, 8);
+    memcpy(dump + 88, &BugCheckParameter4, 8);
+
+    if (Context) {
+        guest_ptr_result_t ctx_tr = runtime_guest_to_host(
+            (uintptr_t)Context, 0x4d0u, GUEST_ACCESS_READ);
+        if (ctx_tr.host_ptr && ctx_tr.available_bytes >= 0x4d0u)
+            memcpy(dump + 840, ctx_tr.host_ptr, 0x4d0u);
+        uint64_t pc = lwk_stub_read_u64((uintptr_t)Context + 0xF8u, 0);
+        memcpy(dump + 3856, &pc, 8);
+    }
+    uint32_t status_breakpoint = 0x80000003u;
+    uint32_t one = 1, four = 4, val_4152 = 0x82u, val_4176 = 24u;
+    memcpy(dump + 3840, &status_breakpoint, 4);
+    memcpy(dump + 3844, &one, 4);
+    memcpy(dump + 3992, &four, 4);
+    uint64_t dump_size64 = dump_size;
+    memcpy(dump + 4000, &dump_size64, 8);
+    memcpy(dump + 4152, &val_4152, 4);
+    memcpy(dump + 4176, &val_4176, 4);
+
+    void* kuser = runtime_kuser_shared_data_address();
+    if (kuser) {
+        memcpy(dump + 4008, (const uint8_t*)kuser + 0x14, 4);
+        memcpy(dump + 4012, (const uint8_t*)kuser + 0x18, 4);
+        memcpy(dump + 4144, (const uint8_t*)kuser + 0x08, 4);
+        memcpy(dump + 4148, (const uint8_t*)kuser + 0x0C, 4);
+    }
+    uint32_t sz = (uint32_t)dump_size;
+    uint32_t sz_m4 = (uint32_t)(dump_size - 4);
+    uint32_t ctx_off = 840u;
+    uint32_t v3840 = 3840u;
+    memcpy(dump + 8196, &sz, 4);
+    memcpy(dump + 8200, &sz_m4, 4);
+    memcpy(dump + 8204, &ctx_off, 4);
+    memcpy(dump + 8208, &v3840, 4);
+    memcpy(dump + dump_size - 4, &end_sign, 4);
+
+    guest_ptr_result_t out = runtime_guest_to_host(
+        (uintptr_t)Buffer, dump_size, GUEST_ACCESS_WRITE);
+    if (out.host_ptr && out.available_bytes >= dump_size)
+        memcpy(out.host_ptr, dump, dump_size);
+    else
+        LOG_WARN("[CAPTURE_THREAD_STATE] buffer=0x%llx write failed",
+                 (unsigned long long)(uintptr_t)Buffer);
+    free(dump);
+    LOG_INFO("[CAPTURE_THREAD_STATE] context=0x%llx thread=0x%llx"
+             " bugcheck=0x%x buffer=0x%llx wrote=0x%zx",
+             (unsigned long long)(uintptr_t)Context,
+             (unsigned long long)(uintptr_t)Thread,
+             BugCheckCode, (unsigned long long)(uintptr_t)Buffer, dump_size);
+    return (uint32_t)dump_size;
+}
+
+__attribute__((ms_abi))
+void KeStackAttachProcess(void* Process, void* ApcState) {
+    runtime_trace_stub_call("KeStackAttachProcess");
+    LWK_THREAD_CONTEXT* thread = lwk_current_thread_context();
+    uint64_t kthread = thread->guest_kthread_va;
+    uint64_t process = (uintptr_t)Process;
+    uint64_t apc_state = (uintptr_t)ApcState;
+    uint64_t previous = thread->guest_process_va;
+    uint64_t apc_process_va = kthread +
+        LWK_CONTEXT_KTHREAD_APC_STATE_PROCESS_OFFSET;
+    if (kthread) {
+        if (!previous)
+            previous = lwk_stub_read_u64(apc_process_va, 0);
+        if (apc_state) {
+            uint8_t saved[0x30] = {0};
+            memcpy(saved + 0x20, &previous, sizeof(previous));
+            uint64_t head0 = apc_state;
+            uint64_t head1 = apc_state + 0x10;
+            memcpy(saved + 0x00, &head0, sizeof(head0));
+            memcpy(saved + 0x08, &head0, sizeof(head0));
+            memcpy(saved + 0x10, &head1, sizeof(head1));
+            memcpy(saved + 0x18, &head1, sizeof(head1));
+            (void)lwk_stub_write_bytes(apc_state, saved, sizeof(saved));
+        }
+        (void)lwk_stub_write_bytes(apc_process_va, &process, sizeof(process));
+    }
+    thread->guest_process_va = process;
+    LOG_INFO("[PROCESS_ATTACH] process=0x%016llx previous=0x%016llx"
+             " apc_state=0x%016llx kthread=0x%016llx",
+             (unsigned long long)process, (unsigned long long)previous,
+             (unsigned long long)apc_state, (unsigned long long)kthread);
+}
+
+__attribute__((ms_abi))
+void KeUnstackDetachProcess(void* ApcState) {
+    runtime_trace_stub_call("KeUnstackDetachProcess");
+    LWK_THREAD_CONTEXT* thread = lwk_current_thread_context();
+    uint64_t kthread = thread->guest_kthread_va;
+    uint64_t apc_state = (uintptr_t)ApcState;
+    uint64_t previous = thread->guest_process_va;
+    if (apc_state)
+        previous = lwk_stub_read_u64(apc_state + 0x20, previous);
+    if (kthread) {
+        uint64_t apc_process_va = kthread +
+            LWK_CONTEXT_KTHREAD_APC_STATE_PROCESS_OFFSET;
+        (void)lwk_stub_write_bytes(apc_process_va, &previous,
+                                   sizeof(previous));
+    }
+    thread->guest_process_va = previous;
+    LOG_INFO("[PROCESS_DETACH] previous=0x%016llx apc_state=0x%016llx",
+             (unsigned long long)previous, (unsigned long long)apc_state);
+}
+
+__attribute__((ms_abi))
+NTSTATUS IoQueryFileInformation(void* FileObject, ULONG FileInformationClass,
+                               ULONG Length, void* FileInformation,
+                               ULONG* ReturnedLength) {
+    runtime_trace_stub_call("IoQueryFileInformation");
+    size_t written = 0;
+    NTSTATUS status = STATUS_INVALID_PARAMETER;
+    if (FileObject && FileInformation) {
+        guest_ptr_result_t out = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)FileInformation, Length, GUEST_ACCESS_WRITE);
+        if (!out.host_ptr || out.available_bytes < Length) {
+            status = STATUS_ACCESS_VIOLATION;
+        } else {
+            status = lwk_fs_query_object(FileObject, FileInformationClass,
+                                         out.host_ptr, Length, &written);
+        }
+    }
+    if (ReturnedLength) {
+        ULONG written32 = (ULONG)written;
+        guest_ptr_result_t ret = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)ReturnedLength, sizeof(written32),
+            GUEST_ACCESS_WRITE);
+        if (ret.host_ptr && ret.available_bytes >= sizeof(written32))
+            memcpy(ret.host_ptr, &written32, sizeof(written32));
+        else if (NT_SUCCESS(status))
+            status = STATUS_ACCESS_VIOLATION;
+    }
+    runtime_trace_event("IoQueryFileInformation",
+                        (uintptr_t)FileObject, FileInformationClass,
+                        (uintptr_t)FileInformation, Length,
+                        written, status, NULL);
+    return status;
+}
+
+/* ------------------------------------------------------------------ */
+/* Section objects (MmCreateSection / MmMapViewInSystemSpace)          */
+/* ------------------------------------------------------------------ */
+
+#ifndef STATUS_MAPPED_FILE_SIZE_ZERO
+#define STATUS_MAPPED_FILE_SIZE_ZERO  NTSTATUS_VALUE(0xC000011E)
+#endif
+#ifndef STATUS_INVALID_IMAGE_FORMAT
+#define STATUS_INVALID_IMAGE_FORMAT    NTSTATUS_VALUE(0xC000007B)
+#endif
+
+#define LWK_SECTION_MAX 32
+#define LWK_SECTION_VIEW_MAX 32
+#define LWK_SECTION_SEC_IMAGE 0x01000000u
+#define LWK_SECTION_BODY_SIZE 0x40u
+#define LWK_SECTION_BODY_SIZE_OFFSET 0x30u
+
+typedef struct _LWK_SECTION_RECORD {
+    int in_use;
+    uint64_t section_va;
+    LWK_GUEST_OBJECT object;
+    uint8_t* data;
+    size_t size;
+    uint32_t protection;
+    uint32_t attributes;
+} LWK_SECTION_RECORD;
+
+typedef struct _LWK_SECTION_VIEW_RECORD {
+    int in_use;
+    uint64_t base_va;
+    uint64_t size;
+    uint64_t rounded_size;
+    LWK_GUEST_OBJECT object;
+} LWK_SECTION_VIEW_RECORD;
+
+static LWK_SECTION_RECORD g_sections[LWK_SECTION_MAX];
+static LWK_SECTION_VIEW_RECORD g_section_views[LWK_SECTION_VIEW_MAX];
+
+static int lwk_guest_write_pointer(void* out_ptr, uint64_t value) {
+    if (!out_ptr) return 0;
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)out_ptr, sizeof(uint64_t), GUEST_ACCESS_WRITE);
+    if (!tr.host_ptr || tr.available_bytes < sizeof(uint64_t)) return 0;
+    memcpy(tr.host_ptr, &value, sizeof(value));
+    return 1;
+}
+
+static int lwk_guest_read_u64_value(void* in_ptr, uint64_t* value) {
+    if (!in_ptr || !value) return 0;
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)in_ptr, sizeof(uint64_t), GUEST_ACCESS_READ);
+    if (!tr.host_ptr || tr.available_bytes < sizeof(uint64_t)) return 0;
+    memcpy(value, tr.host_ptr, sizeof(*value));
+    return 1;
+}
+
+static LWK_SECTION_RECORD* lwk_section_find(uint64_t section_va) {
+    for (size_t i = 0; i < LWK_SECTION_MAX; ++i)
+        if (g_sections[i].in_use && g_sections[i].section_va == section_va)
+            return &g_sections[i];
+    return NULL;
+}
+
+static LWK_SECTION_VIEW_RECORD* lwk_section_view_find(uint64_t base_va) {
+    for (size_t i = 0; i < LWK_SECTION_VIEW_MAX; ++i)
+        if (g_section_views[i].in_use &&
+            g_section_views[i].base_va == base_va)
+            return &g_section_views[i];
+    return NULL;
+}
+
+static uint8_t* lwk_section_build_image(const uint8_t* raw, size_t raw_size,
+                                        size_t* out_size) {
+    if (!raw || raw_size < sizeof(DOS_HEADER) || !out_size) return NULL;
+    const DOS_HEADER* dos = (const DOS_HEADER*)raw;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 ||
+        (size_t)dos->e_lfanew > raw_size ||
+        raw_size - (size_t)dos->e_lfanew < sizeof(NT_HEADERS64))
+        return NULL;
+    const NT_HEADERS64* nt = (const NT_HEADERS64*)(raw + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->OptionalHeader.Magic != 0x020B)
+        return NULL;
+    uint32_t image_size = nt->OptionalHeader.SizeOfImage;
+    if (!image_size) return NULL;
+    const uint8_t* sec_base = (const uint8_t*)&nt->OptionalHeader +
+                              nt->FileHeader.SizeOfOptionalHeader;
+    size_t sec_offset = (size_t)(sec_base - raw);
+    size_t sec_count = nt->FileHeader.NumberOfSections;
+    if (sec_offset > raw_size ||
+        sec_count > (raw_size - sec_offset) / sizeof(SECTION_HEADER))
+        return NULL;
+    const SECTION_HEADER* secs = (const SECTION_HEADER*)sec_base;
+    uint8_t* image = (uint8_t*)calloc(1, image_size);
+    if (!image) return NULL;
+    size_t headers = nt->OptionalHeader.SizeOfHeaders;
+    if (headers > raw_size) headers = raw_size;
+    if (headers > image_size) headers = image_size;
+    if (headers) memcpy(image, raw, headers);
+    for (size_t i = 0; i < sec_count; ++i) {
+        const SECTION_HEADER* sec = &secs[i];
+        if (sec->VirtualAddress >= image_size) continue;
+        size_t dst_rva = sec->VirtualAddress;
+        size_t n = sec->SizeOfRawData;
+        if (n > image_size - dst_rva) n = image_size - dst_rva;
+        if (sec->PointerToRawData >= raw_size) continue;
+        size_t avail = raw_size - sec->PointerToRawData;
+        if (n > avail) n = avail;
+        if (n) memcpy(image + dst_rva, raw + sec->PointerToRawData, n);
+    }
+    *out_size = image_size;
+    return image;
+}
+
+static LWK_FILE_OPEN* lwk_section_file_open(void* FileHandle, void* FileObject) {
+    if (FileHandle) {
+        void* obj = NULL;
+        uint32_t type = 0;
+        NTSTATUS st = lwk_object_table_reference_by_handle_any(
+            (uint64_t)(uintptr_t)FileHandle, &obj, &type);
+        if (!NT_SUCCESS(st) || type != LWK_OBJECT_TYPE_FILE) return NULL;
+        return (LWK_FILE_OPEN*)obj;
+    }
+    if (FileObject) return lwk_fs_open_from_object(FileObject);
+    return NULL;
+}
+
+__attribute__((ms_abi))
+NTSTATUS MmCreateSection(void** SectionObject, uint32_t DesiredAccess,
+                         void* ObjectAttributes, int64_t* MaximumSize,
+                         uint32_t SectionPageProtection,
+                         uint32_t AllocationAttributes, void* FileHandle,
+                         void* FileObject) {
+    runtime_trace_stub_call("MmCreateSection");
+    (void)DesiredAccess;
+    (void)ObjectAttributes;
+    if (!SectionObject) return STATUS_INVALID_PARAMETER;
+
+    uint64_t max_size = 0;
+    if (MaximumSize && !lwk_guest_read_u64_value(MaximumSize, &max_size))
+        return STATUS_ACCESS_VIOLATION;
+
+    LWK_FILE_OPEN* open = lwk_section_file_open(FileHandle, FileObject);
+    if ((FileHandle || FileObject) && !open)
+        return STATUS_INVALID_HANDLE;
+
+    size_t file_size = open ? (size_t)lwk_fs_node_size(open->node) : 0;
+    if (open && file_size == 0) return STATUS_MAPPED_FILE_SIZE_ZERO;
+    if (!open && max_size == 0) return STATUS_INVALID_PARAMETER;
+
+    uint8_t* raw = NULL;
+    if (open) {
+        raw = (uint8_t*)malloc(file_size);
+        if (!raw) return STATUS_INSUFFICIENT_RESOURCES;
+        size_t actual = 0;
+        NTSTATUS st = lwk_fs_read(open, 0, raw, file_size, &actual);
+        if (!NT_SUCCESS(st) || actual != file_size) {
+            free(raw);
+            return NT_SUCCESS(st) ? STATUS_INVALID_PARAMETER : st;
+        }
+    }
+
+    uint8_t* data = NULL;
+    size_t section_size = 0;
+    int is_image = (AllocationAttributes & LWK_SECTION_SEC_IMAGE) != 0;
+    if (is_image && raw) {
+        data = lwk_section_build_image(raw, file_size, &section_size);
+        free(raw);
+        if (!data) return STATUS_INVALID_IMAGE_FORMAT;
+    } else if (raw) {
+        data = raw;
+        section_size = file_size;
+    } else {
+        if (max_size > (uint64_t)SIZE_MAX) return STATUS_INVALID_PARAMETER;
+        section_size = (size_t)max_size;
+        data = (uint8_t*)calloc(1, section_size);
+        if (!data) return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    LWK_SECTION_RECORD* rec = NULL;
+    for (size_t i = 0; i < LWK_SECTION_MAX; ++i)
+        if (!g_sections[i].in_use) { rec = &g_sections[i]; break; }
+    if (!rec) {
+        free(data);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    LWK_GUEST_OBJECT body;
+    if (lwk_guest_kernel_alloc(LWK_SECTION_BODY_SIZE, 0x10, "SectionObject",
+                               &body) != 0) {
+        free(data);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    uint8_t* body_host = (uint8_t*)body.host_ptr;
+    memset(body_host, 0, LWK_SECTION_BODY_SIZE);
+    int64_t size64 = (int64_t)section_size;
+    memcpy(body_host + LWK_SECTION_BODY_SIZE_OFFSET, &size64, sizeof(size64));
+
+    if (!lwk_guest_write_pointer(SectionObject, body.guest_va)) {
+        lwk_driver_entry_free_object(&body);
+        free(data);
+        return STATUS_ACCESS_VIOLATION;
+    }
+
+    memset(rec, 0, sizeof(*rec));
+    rec->in_use = 1;
+    rec->section_va = body.guest_va;
+    rec->object = body;
+    rec->data = data;
+    rec->size = section_size;
+    rec->protection = SectionPageProtection;
+    rec->attributes = AllocationAttributes;
+
+    fprintf(stderr, "[MM_CREATE_SECTION] section=0x%016" PRIX64
+                    " file=0x%016llx object=0x%016llx size=0x%zX image=%d"
+                    " protection=0x%X attrs=0x%X\n",
+            body.guest_va, (unsigned long long)(uintptr_t)FileHandle,
+            (unsigned long long)(uintptr_t)FileObject, section_size,
+            is_image, SectionPageProtection, AllocationAttributes);
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS ZwCreateSection(void** SectionHandle, ULONG DesiredAccess,
+                         void* ObjectAttributes, void* MaximumSize,
+                         ULONG SectionPageProtection,
+                         ULONG AllocationAttributes, void* FileHandle) {
+    runtime_trace_stub_call("ZwCreateSection");
+    if (!SectionHandle) return STATUS_INVALID_PARAMETER;
+    void* section_object = NULL;
+    NTSTATUS st = MmCreateSection(&section_object, DesiredAccess,
+                                  ObjectAttributes, (int64_t*)MaximumSize,
+                                  SectionPageProtection, AllocationAttributes,
+                                  FileHandle, NULL);
+    if (!NT_SUCCESS(st)) {
+        fprintf(stderr,
+                "[ZwCreateSection] access=0x%lX attrs=0x%lX prot=0x%lX"
+                " file=0x%016" PRIX64 " -> 0x%08X\n",
+                (unsigned long)DesiredAccess,
+                (unsigned long)AllocationAttributes,
+                (unsigned long)SectionPageProtection,
+                (uint64_t)(uintptr_t)FileHandle, (unsigned)st);
+        return st;
+    }
+    uint64_t handle_value = 0;
+    if (!lwk_object_table_create_handle(section_object,
+                                        LWK_OBJECT_TYPE_SECTION,
+                                        &handle_value))
+        return STATUS_INSUFFICIENT_RESOURCES;
+    if (!lwk_guest_write_pointer(SectionHandle, handle_value))
+        return STATUS_ACCESS_VIOLATION;
+    fprintf(stderr,
+            "[ZwCreateSection] access=0x%lX attrs=0x%lX prot=0x%lX"
+            " file=0x%016" PRIX64 " -> section=0x%016" PRIX64
+            " handle=0x%" PRIX64 "\n",
+            (unsigned long)DesiredAccess,
+            (unsigned long)AllocationAttributes,
+            (unsigned long)SectionPageProtection,
+            (uint64_t)(uintptr_t)FileHandle,
+            (uint64_t)(uintptr_t)section_object, handle_value);
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS ZwMapViewOfSection(void* SectionHandle, void* ProcessHandle,
+                            void** BaseAddress, SIZE_T ZeroBits,
+                            SIZE_T CommitSize, void* SectionOffset,
+                            SIZE_T* ViewSize, ULONG InheritDisposition,
+                            ULONG AllocationType, ULONG Win32Protect) {
+    runtime_trace_stub_call("ZwMapViewOfSection");
+    (void)ProcessHandle; (void)ZeroBits; (void)CommitSize;
+    (void)SectionOffset; (void)InheritDisposition;
+    (void)AllocationType; (void)Win32Protect;
+    if (!BaseAddress) return STATUS_INVALID_PARAMETER;
+    void* obj = NULL;
+    uint32_t type = 0;
+    NTSTATUS st = lwk_object_table_reference_by_handle_any(
+        (uint64_t)(uintptr_t)SectionHandle, &obj, &type);
+    if (!NT_SUCCESS(st)) {
+        fprintf(stderr, "[ZwMapViewOfSection] section=0x%016" PRIX64
+                        " -> bad handle 0x%08X\n",
+                (uint64_t)(uintptr_t)SectionHandle, (unsigned)st);
+        return st;
+    }
+    uint64_t section_va = (uint64_t)(uintptr_t)obj;
+    if (!lwk_section_find(section_va)) {
+        fprintf(stderr, "[ZwMapViewOfSection] section=0x%016" PRIX64
+                        " handle=0x%016" PRIX64 " -> not a section\n",
+                section_va, (uint64_t)(uintptr_t)SectionHandle);
+        return STATUS_INVALID_HANDLE;
+    }
+    void* base = NULL;
+    st = MmMapViewInSystemSpace(obj, &base, (uint64_t*)ViewSize);
+    if (!NT_SUCCESS(st)) {
+        fprintf(stderr, "[ZwMapViewOfSection] section=0x%016" PRIX64
+                        " -> map failed 0x%08X\n",
+                section_va, (unsigned)st);
+        return st;
+    }
+    if (!lwk_guest_write_pointer(BaseAddress,
+                                 (uint64_t)(uintptr_t)base))
+        return STATUS_ACCESS_VIOLATION;
+    uint64_t vs = 0;
+    if (ViewSize && lwk_guest_read_u64_value(ViewSize, &vs)) {}
+    fprintf(stderr,
+            "[ZwMapViewOfSection] section=0x%016" PRIX64
+            " handle=0x%016" PRIX64 " -> base=0x%016" PRIX64
+            " view_size=0x%" PRIX64 "\n",
+            section_va, (uint64_t)(uintptr_t)SectionHandle,
+            (uint64_t)(uintptr_t)base, vs);
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS ZwUnmapViewOfSection(void* ProcessHandle, void* BaseAddress) {
+    runtime_trace_stub_call("ZwUnmapViewOfSection");
+    (void)ProcessHandle;
+    NTSTATUS st = MmUnmapViewInSystemSpace(BaseAddress);
+    fprintf(stderr, "[ZwUnmapViewOfSection] base=0x%016" PRIX64 " -> 0x%08X\n",
+            (uint64_t)(uintptr_t)BaseAddress, (unsigned)st);
+    return st;
+}
+
+__attribute__((ms_abi))
+NTSTATUS MmMapViewInSystemSpace(void* Section, void** MappedBase,
+                                uint64_t* ViewSize) {
+    runtime_trace_stub_call("MmMapViewInSystemSpace");
+    LWK_SECTION_RECORD* rec = lwk_section_find((uint64_t)(uintptr_t)Section);
+    if (!rec) return STATUS_INVALID_PARAMETER;
+    uint64_t requested_size = 0;
+    if (ViewSize && !lwk_guest_read_u64_value(ViewSize, &requested_size)) {
+        if (getenv("LWK_ALLOC_DIAG"))
+            fprintf(stderr, "[MM_MAP_VIEW_FAIL] reason=read_view_size section=0x%016" PRIX64
+                            " ViewSize=%p page_count=%zu regions=%zu\n",
+                    (uint64_t)(uintptr_t)Section, (void*)ViewSize,
+                    lwk_page_provider_count(), lwk_address_space_region_count());
+        return STATUS_ACCESS_VIOLATION;
+    }
+    size_t view_size = requested_size ? (size_t)requested_size : rec->size;
+    if (!view_size) return STATUS_INVALID_PARAMETER;
+    LWK_GUEST_OBJECT view_obj;
+    if (lwk_guest_kernel_alloc_paged(view_size, LWK_PAGE_SIZE,
+                                     "SectionView", &view_obj) != 0) {
+        if (getenv("LWK_ALLOC_DIAG"))
+            fprintf(stderr, "[MM_MAP_VIEW_FAIL] reason=alloc section=0x%016" PRIX64
+                            " rec_size=0x%zx requested=0x%llx view_size=0x%zx"
+                            " page_count=%zu regions=%zu\n",
+                    (uint64_t)(uintptr_t)Section, rec->size,
+                    (unsigned long long)requested_size, view_size,
+                    lwk_page_provider_count(), lwk_address_space_region_count());
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    size_t copy_size = view_size < rec->size ? view_size : rec->size;
+    if (copy_size && rec->data)
+        memcpy(view_obj.host_ptr, rec->data, copy_size);
+    if (!lwk_guest_write_pointer(MappedBase, view_obj.guest_va)) {
+        lwk_driver_entry_free_object(&view_obj);
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if (ViewSize && !lwk_guest_write_pointer(ViewSize, view_size)) {
+        lwk_driver_entry_free_object(&view_obj);
+        return STATUS_ACCESS_VIOLATION;
+    }
+    LWK_SECTION_VIEW_RECORD* view = NULL;
+    for (size_t i = 0; i < LWK_SECTION_VIEW_MAX; ++i)
+        if (!g_section_views[i].in_use) { view = &g_section_views[i]; break; }
+    if (!view) {
+        lwk_driver_entry_free_object(&view_obj);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    memset(view, 0, sizeof(*view));
+    view->in_use = 1;
+    view->base_va = view_obj.guest_va;
+    view->size = view_size;
+    view->rounded_size = (view_size + LWK_PAGE_SIZE - 1) &
+                         ~(uint64_t)(LWK_PAGE_SIZE - 1);
+    view->object = view_obj;
+    fprintf(stderr, "[MM_MAP_VIEW] section=0x%016" PRIX64
+                    " base=0x%016" PRIX64 " size=0x%zX\n",
+            (uint64_t)(uintptr_t)Section, view->base_va, view_size);
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS MmUnmapViewInSystemSpace(void* MappedBase) {
+    runtime_trace_stub_call("MmUnmapViewInSystemSpace");
+    LWK_SECTION_VIEW_RECORD* view =
+        lwk_section_view_find((uint64_t)(uintptr_t)MappedBase);
+    if (!view) return STATUS_INVALID_PARAMETER;
+    lwk_page_provider_unregister_range(view->base_va, (size_t)view->rounded_size);
+    lwk_driver_entry_free_object(&view->object);
+    fprintf(stderr, "[MM_UNMAP_VIEW] base=0x%016" PRIX64 " size=0x%" PRIX64
+                    "\n", view->base_va, view->size);
+    memset(view, 0, sizeof(*view));
+    return STATUS_SUCCESS;
 }
 
 __attribute__((ms_abi))
@@ -606,7 +2173,24 @@ void IoQueueWorkItem(void* IoWorkItem, void* WorkerRoutine, ULONG QueueType, voi
 
 __attribute__((ms_abi))
 ULONG KeIpiGenericCall(void* BroadcastFunction, ULONG Context) {
-    (void)BroadcastFunction;
-    (void)Context;
-    return 0;
+    uintptr_t caller_rip = (uintptr_t)__builtin_return_address(0);
+    runtime_trace_stub_call("KeIpiGenericCall");
+    if (!BroadcastFunction) {
+        LOG_WARN("[IPI_GENERIC_CALL] caller_rip=0x%016lx null broadcast function",
+                 (unsigned long)caller_rip);
+        return 0;
+    }
+    LWK_GUEST_CALL call = {
+        .entry = (uint64_t)(uintptr_t)BroadcastFunction,
+        .rcx = (uint64_t)Context,
+    };
+    ULONG result = 0;
+    if (lwk_guest_call_msabi(&call) == 0) {
+        result = (ULONG)call.result_rax;
+    }
+    LOG_INFO("[IPI_GENERIC_CALL] caller_rip=0x%016lx broadcast=0x%016lx " 
+             "context=0x%lx result=0x%lx\n",
+             (unsigned long)caller_rip, (unsigned long)(uintptr_t)BroadcastFunction,
+             (unsigned long)Context, (unsigned long)result);
+    return result;
 }

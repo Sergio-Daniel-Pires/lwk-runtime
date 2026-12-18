@@ -375,6 +375,198 @@ static PE_IMAGE pe_load_internal(const char* file_path,
     return image;
 }
 
+
+#define PE_EXCEPTION_CACHE_MAX 8
+typedef struct {
+    const void* host_backing;
+    size_t image_size;
+    uint32_t header_rva;
+    uint32_t header_size;
+    uint32_t resolved_rva;
+    uint32_t resolved_size;
+    int valid;
+} PE_EXCEPTION_CACHE_ENTRY;
+
+static PE_EXCEPTION_CACHE_ENTRY g_exception_cache[PE_EXCEPTION_CACHE_MAX];
+static unsigned g_exception_cache_next;
+
+static int pe_image_header(const PE_IMAGE* image, const NT_HEADERS64** nt_out,
+                           const SECTION_HEADER** sections_out) {
+    if (!image || !image->host_backing || image->image_size < sizeof(DOS_HEADER))
+        return -1;
+    const uint8_t* bytes = (const uint8_t*)image->host_backing;
+    const DOS_HEADER* dos = (const DOS_HEADER*)bytes;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 ||
+        (uint64_t)dos->e_lfanew + sizeof(NT_HEADERS64) > image->image_size)
+        return -1;
+    const NT_HEADERS64* nt = (const NT_HEADERS64*)(bytes + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->OptionalHeader.NumberOfRvaAndSizes < 4 ||
+        nt->FileHeader.NumberOfSections > 96)
+        return -1;
+    uint64_t sections_offset = (uint64_t)dos->e_lfanew +
+        sizeof(uint32_t) + sizeof(FILE_HEADER) +
+        nt->FileHeader.SizeOfOptionalHeader;
+    uint64_t sections_size = (uint64_t)nt->FileHeader.NumberOfSections *
+        sizeof(SECTION_HEADER);
+    if (sections_offset > image->image_size ||
+        sections_size > image->image_size - sections_offset)
+        return -1;
+    if (nt_out) *nt_out = nt;
+    if (sections_out)
+        *sections_out = (const SECTION_HEADER*)(bytes + sections_offset);
+    return 0;
+}
+
+static int pe_runtime_function_entry_valid(const PE_IMAGE* image,
+                                           uint32_t entry_rva,
+                                           uint32_t* begin_out) {
+    const uint8_t* bytes = (const uint8_t*)image->host_backing;
+    if ((uint64_t)entry_rva + 12 > image->image_size) return 0;
+    uint32_t begin, end, unwind_rva;
+    memcpy(&begin, bytes + entry_rva, sizeof(begin));
+    memcpy(&end, bytes + entry_rva + 4, sizeof(end));
+    memcpy(&unwind_rva, bytes + entry_rva + 8, sizeof(unwind_rva));
+    if (!begin || begin >= end || end > image->image_size ||
+        unwind_rva < 4 || unwind_rva >= image->image_size - 4)
+        return 0;
+    const uint8_t* unwind = bytes + unwind_rva;
+    unsigned version = unwind[0] & 7u;
+    if (version < 1u || version > 3u) return 0;
+    unsigned slots = unwind[2];
+    if ((uint64_t)unwind_rva + 4 + (uint64_t)slots * 2 > image->image_size)
+        return 0;
+    if (begin_out) *begin_out = begin;
+    return 1;
+}
+
+int pe_validate_exception_directory(const PE_IMAGE* image, uint32_t rva,
+                                    uint32_t size) {
+    if (!image || !image->host_backing || !rva || size < 12 || size % 12 ||
+        (uint64_t)rva + size > image->image_size)
+        return 0;
+    uint32_t count = size / 12;
+    uint32_t previous_begin = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t begin = 0;
+        if (!pe_runtime_function_entry_valid(image,
+                rva + i * 12, &begin))
+            return 0;
+        if (i && begin <= previous_begin) return 0;
+        previous_begin = begin;
+    }
+    return 1;
+}
+
+static int pe_scan_exception_directory(const PE_IMAGE* image,
+                                       uint32_t* rva_out, uint32_t* size_out) {
+    const NT_HEADERS64* nt = NULL;
+    const SECTION_HEADER* sections = NULL;
+    if (pe_image_header(image, &nt, &sections) != 0 ||
+        !nt->FileHeader.SizeOfOptionalHeader)
+        return -1;
+    uint32_t best_count = 0, best_rva = 0;
+    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        const SECTION_HEADER* section = &sections[i];
+        if (section->Characteristics & IMAGE_SCN_MEM_EXECUTE) continue;
+        uint32_t available = section->VirtualSize > section->SizeOfRawData
+            ? section->VirtualSize : section->SizeOfRawData;
+        if (!available || available < 12 || section->VirtualAddress >= image->image_size ||
+            available > image->image_size - section->VirtualAddress)
+            continue;
+        uint32_t pos = section->VirtualAddress;
+        uint32_t limit = section->VirtualAddress + available;
+        while (pos < limit && limit - pos >= 12) {
+            uint32_t first_begin = 0;
+            if (!pe_runtime_function_entry_valid(image, pos, &first_begin)) {
+                pos += 4;
+                continue;
+            }
+            uint32_t count = 1;
+            uint32_t previous = first_begin;
+            uint32_t cursor = pos + 12;
+            while (cursor < limit && limit - cursor >= 12) {
+                uint32_t begin = 0;
+                if (!pe_runtime_function_entry_valid(image, cursor, &begin) ||
+                    begin <= previous)
+                    break;
+                ++count;
+                previous = begin;
+                cursor += 12;
+            }
+            if (count > best_count) {
+                best_count = count;
+                best_rva = pos;
+            }
+            pos = count > 1 ? cursor : pos + 4;
+        }
+    }
+    if (best_count < 2) return -1;
+    *rva_out = best_rva;
+    *size_out = best_count * 12;
+    return 0;
+}
+
+int pe_resolve_exception_directory(const PE_IMAGE* image, uint32_t* rva,
+                                   uint32_t* size) {
+    if (!image || !rva || !size) return -1;
+    const NT_HEADERS64* nt = NULL;
+    if (pe_image_header(image, &nt, NULL) != 0) return -1;
+    uint32_t header_rva = nt->OptionalHeader.DataDirectory[3].VirtualAddress;
+    uint32_t header_size = nt->OptionalHeader.DataDirectory[3].Size;
+
+    for (unsigned i = 0; i < g_exception_cache_next &&
+                         i < PE_EXCEPTION_CACHE_MAX; ++i) {
+        PE_EXCEPTION_CACHE_ENTRY* e = &g_exception_cache[i];
+        if (e->host_backing == image->host_backing &&
+            e->image_size == image->image_size &&
+            e->header_rva == header_rva &&
+            e->header_size == header_size) {
+            if (!e->valid) return -1;
+            *rva = e->resolved_rva;
+            *size = e->resolved_size;
+            return 0;
+        }
+    }
+
+    uint32_t resolved_rva = 0, resolved_size = 0;
+    int valid = 0;
+    if (pe_validate_exception_directory(image, header_rva, header_size)) {
+        resolved_rva = header_rva;
+        resolved_size = header_size;
+        valid = 1;
+    } else if (pe_scan_exception_directory(image, &resolved_rva,
+                                          &resolved_size) == 0) {
+        fprintf(stderr,
+                "[PE_EXCEPTION_DIRECTORY] recovered rva=0x%X size=0x%X "
+                "header_rva=0x%X header_size=0x%X\n",
+                resolved_rva, resolved_size, header_rva, header_size);
+        valid = 1;
+    }
+
+    PE_EXCEPTION_CACHE_ENTRY* slot;
+    if (g_exception_cache_next < PE_EXCEPTION_CACHE_MAX) {
+        slot = &g_exception_cache[g_exception_cache_next++];
+    } else {
+        slot = &g_exception_cache[0];
+        for (unsigned i = 1; i < PE_EXCEPTION_CACHE_MAX; ++i) {
+            if (g_exception_cache[i].image_size < slot->image_size)
+                slot = &g_exception_cache[i];
+        }
+    }
+    slot->host_backing = image->host_backing;
+    slot->image_size = image->image_size;
+    slot->header_rva = header_rva;
+    slot->header_size = header_size;
+    slot->resolved_rva = resolved_rva;
+    slot->resolved_size = resolved_size;
+    slot->valid = valid;
+    if (!valid) return -1;
+    *rva = resolved_rva;
+    *size = resolved_size;
+    return 0;
+}
+
 PE_IMAGE pe_load(const char* file_path) {
     return pe_load_internal(file_path, 0, 0);
 }

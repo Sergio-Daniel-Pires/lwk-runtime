@@ -6,6 +6,7 @@
 #include "nt/calling_convention_firewall.h"
 #include "nt/object_manager.h"
 #include "trace/trace_dfg.h"
+#include "runtime/scheduler.h"
 #include "driver/log.h"
 #include <stdlib.h>
 #include <string.h>
@@ -20,7 +21,7 @@ int g_dfg_enabled = 0;
 
 #define KERNEL_POOL_DEFAULT_BASE UINT64_C(0x700000000000)
 #define KERNEL_POOL_DEFAULT_HEADER_SIZE UINT64_C(0x10000)
-#define KERNEL_POOL_DEFAULT_SIZE (64u * 1024u * 1024u)
+#define KERNEL_POOL_DEFAULT_SIZE (0x1C000000u) /* 448 MiB; driver allocates two ~128 MiB buffers */
 
 static uint64_t g_pool_base = KERNEL_POOL_DEFAULT_BASE;
 static uint64_t g_pool_header_size = KERNEL_POOL_DEFAULT_HEADER_SIZE;
@@ -55,7 +56,11 @@ static void* g_pool_ptr      = NULL; // points to base of pool memory (guest VA 
 static int   g_pool_inited   = 0;
 
 // Allocation metadata for diagnostics
-#define POOL_MAX_ALLOCS 512
+/* The target driver keeps >512 kernel allocations live at once while it
+ * builds its module/export tables (observed peak 516 guest allocations plus
+ * host-side stub allocations); 512 exhausted the metadata table and made
+ * ExAllocatePoolWithTag return NULL, surfacing as STATUS_NO_MEMORY. */
+#define POOL_MAX_ALLOCS 4096
 static struct {
     uint64_t guest;
     size_t   requested_size;
@@ -233,6 +238,7 @@ void* g_failsink_pool_caller = NULL;
 __attribute__((ms_abi))
 void* ExAllocatePoolWithTag(int PoolType, SIZE_T NumberOfBytes, ULONG Tag) {
     (void)PoolType;
+    lwk_scheduler_tick();
     TRACE_STUB_ENTER(STUB_EXALLOC, (uint64_t)NumberOfBytes, (uint64_t)Tag);
 
     if (NumberOfBytes == 0) {

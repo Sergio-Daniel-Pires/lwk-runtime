@@ -1,7 +1,12 @@
 #include "nt/sync_stubs.h"
+#include "nt/timer_stubs.h"
+#include "nt/guest_ptr.h"
+#include "runtime/address_space.h"
 #include "driver/log.h"
 #include <stdio.h>
 #include <stdint.h>
+#include <string.h>
+#include <time.h>
 
 int main(void) {
     log_set_level(LOG_LEVEL_WARN);
@@ -178,6 +183,101 @@ int main(void) {
         KeReleaseSpinLock(NULL, PASSIVE_LEVEL);
         KeAcquireSpinLockAtDpcLevel(NULL);
         KeReleaseSpinLockFromDpcLevel(NULL);
+    }
+
+    {
+        uint8_t event[0x18];
+        memset(event, 0xAA, sizeof(event));
+        lwk_address_space_reset();
+        if (lwk_address_space_register((uint64_t)(uintptr_t)event, event,
+                                       sizeof(event),
+                                       LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
+                                       LWK_REGION_STACK, 1, NULL) != 0) {
+            printf("FAIL: KeInitializeEvent test region registration failed\n");
+            return 1;
+        }
+        KeInitializeEvent(event, 1, 1);
+        int32_t signal_state = 0;
+        uint64_t flink = 0, blink = 0;
+        memcpy(&signal_state, event + 4, sizeof(signal_state));
+        memcpy(&flink, event + 8, sizeof(flink));
+        memcpy(&blink, event + 16, sizeof(blink));
+        const uint64_t expected_self = (uint64_t)(uintptr_t)event + 8;
+        if (event[0] != 1 || event[1] != 0 || event[2] != 6 || event[3] != 0 ||
+            signal_state != 1 || flink != expected_self || blink != expected_self) {
+            printf("FAIL: KeInitializeEvent synchronization layout mismatch\n");
+            return 1;
+        }
+        memset(event, 0xAA, sizeof(event));
+        KeInitializeEvent(event, 0, 0);
+        memcpy(&signal_state, event + 4, sizeof(signal_state));
+        if (event[0] != 0 || event[1] != 0 || event[2] != 6 || event[3] != 0 ||
+            signal_state != 0) {
+            printf("FAIL: KeInitializeEvent notification layout mismatch\n");
+            return 1;
+        }
+        int32_t previous = KeSetEvent(event, 0, 0);
+        memcpy(&signal_state, event + 4, sizeof(signal_state));
+        if (previous != 0 || signal_state != 1 || KeReadStateEvent(event) != 1) {
+            printf("FAIL: KeSetEvent/KeReadStateEvent mismatch\n");
+            return 1;
+        }
+        previous = KeClearEvent(event);
+        memcpy(&signal_state, event + 4, sizeof(signal_state));
+        if (previous != 1 || signal_state != 0 || KeReadStateEvent(event) != 0) {
+            printf("FAIL: KeClearEvent mismatch\n");
+            return 1;
+        }
+        (void)KeSetEvent(event, 0, 0);
+        previous = KeResetEvent(event);
+        memcpy(&signal_state, event + 4, sizeof(signal_state));
+        if (previous != 1 || signal_state != 0) {
+            printf("FAIL: KeResetEvent mismatch\n");
+            return 1;
+        }
+        lwk_address_space_reset();
+    }
+
+    {
+        uint8_t timer[0x40];
+        memset(timer, 0xAA, sizeof(timer));
+        lwk_address_space_reset();
+        if (lwk_address_space_register((uint64_t)(uintptr_t)timer, timer,
+                                       sizeof(timer),
+                                       LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
+                                       LWK_REGION_STACK, 1, NULL) != 0) {
+            printf("FAIL: timer region registration failed\n");
+            return 1;
+        }
+        KeInitializeTimer(timer);
+        if (KeSetTimer(timer, -500000, NULL) != 0) { /* 50 ms relative */
+            printf("FAIL: KeSetTimer was-set result mismatch\n");
+            return 1;
+        }
+        if (lwk_timer_next_deadline_ns() == 0) {
+            printf("FAIL: active timer deadline missing\n");
+            return 1;
+        }
+        struct timespec ts = {0, 80 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+        lwk_timer_poll_due();
+        if (KeReadStateTimer(timer) != 1 || lwk_timer_next_deadline_ns() != 0) {
+            printf("FAIL: one-shot timer did not signal at deadline\n");
+            return 1;
+        }
+        if (KeCancelTimer(timer) != 0) {
+            printf("FAIL: fired one-shot timer still reported set\n");
+            return 1;
+        }
+        if (KeSetTimer(timer, -1000000000, NULL) != 0) {
+            printf("FAIL: second KeSetTimer was-set result mismatch\n");
+            return 1;
+        }
+        if (KeCancelTimer(timer) != 1 || KeCancelTimer(timer) != 0) {
+            printf("FAIL: KeCancelTimer was-set result mismatch\n");
+            return 1;
+        }
+        lwk_address_space_reset();
     }
 
     printf("PASS\n");

@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -46,8 +47,125 @@ typedef struct _KEY_VALUE_FULL_INFORMATION_LOCAL {
 } KEY_VALUE_FULL_INFORMATION_LOCAL;
 
 static LWK_REGISTRY_HANDLE_ENTRY g_registry_handles[32];
-#ifdef _WIN32
 static uint64_t g_next_registry_handle = 0x7000;
+static LWK_REGISTRY_HANDLE_ENTRY* registry_find_entry(uint64_t handle);
+#ifndef _WIN32
+static int lwk_stub_write_bytes(uint64_t guest_va, const void* bytes, size_t size);
+#endif
+
+#ifndef _WIN32
+#define LWK_MODEL_REG_VALUE_MAX 128
+typedef struct _LWK_MODEL_REG_VALUE {
+    int InUse;
+    char KeyPath[512];
+    char ValueName[256];
+    uint32_t Type;
+    uint32_t DataLength;
+    uint8_t Data[2048];
+} LWK_MODEL_REG_VALUE;
+static LWK_MODEL_REG_VALUE g_model_reg_values[LWK_MODEL_REG_VALUE_MAX];
+
+static int registry_ascii_equal_ci(const char* a, const char* b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a - 'A' + 'a') : *a;
+        char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b - 'A' + 'a') : *b;
+        if (ca != cb) return 0;
+        ++a; ++b;
+    }
+    return *a == 0 && *b == 0;
+}
+
+static int registry_guest_read_unicode_string(const void* guest_us,
+                                              char* out, size_t cap) {
+    if (!guest_us || !out || !cap) return -1;
+    guest_ptr_result_t us_tr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)guest_us, sizeof(UNICODE_STRING), GUEST_ACCESS_READ);
+    if (!us_tr.host_ptr) return -1;
+    UNICODE_STRING us;
+    memcpy(&us, us_tr.host_ptr, sizeof(us));
+    size_t chars = us.Length / sizeof(uint16_t);
+    if (chars + 1 > cap) chars = cap - 1;
+    if (!chars) { out[0] = '\0'; return 0; }
+    guest_ptr_result_t buf_tr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)us.Buffer, us.Length, GUEST_ACCESS_READ);
+    if (!buf_tr.host_ptr) return -1;
+    const uint16_t* units = (const uint16_t*)buf_tr.host_ptr;
+    for (size_t i = 0; i < chars; ++i) {
+        uint16_t ch = units[i];
+        out[i] = (ch < 0x80) ? (char)((ch >= 'A' && ch <= 'Z') ? ch - 'A' + 'a' : ch) : '?';
+    }
+    out[chars] = '\0';
+    return 0;
+}
+
+static int registry_guest_read_attributes(void* guest_oa, char* path,
+                                          size_t path_cap) {
+    if (!guest_oa || !path || !path_cap) return -1;
+    guest_ptr_result_t oa_tr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)guest_oa, sizeof(LWK_OBJECT_ATTRIBUTES), GUEST_ACCESS_READ);
+    if (!oa_tr.host_ptr) return -1;
+    LWK_OBJECT_ATTRIBUTES oa;
+    memcpy(&oa, oa_tr.host_ptr, sizeof(oa));
+    if (!oa.ObjectName) return -1;
+    char raw[512];
+    if (registry_guest_read_unicode_string(oa.ObjectName, raw, sizeof(raw)) != 0)
+        return -1;
+    char combined[512];
+    if (oa.RootDirectory) {
+        LWK_REGISTRY_HANDLE_ENTRY* root = registry_find_entry((uint64_t)(uintptr_t)oa.RootDirectory);
+        if (root && root->InUse && root->DebugPath[0]) {
+            snprintf(combined, sizeof(combined), "%s/%s", root->DebugPath, raw);
+        } else {
+            snprintf(combined, sizeof(combined), "%s", raw);
+        }
+    } else {
+        snprintf(combined, sizeof(combined), "%s", raw);
+    }
+    const char* p = combined;
+    const char* prefixes[] = {
+        "\\registry\\machine\\", "\\registry\\user\\",
+        "/registry/machine/", "/registry/user/", "\\", "/"
+    };
+    for (;;) {
+        int stripped = 0;
+        for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
+            size_t n = strlen(prefixes[i]);
+            if (strncasecmp(p, prefixes[i], n) == 0) {
+                p += n;
+                stripped = 1;
+                break;
+            }
+        }
+        if (!stripped) break;
+    }
+    size_t out_len = 0;
+    for (; *p && out_len + 1 < path_cap; ++p) {
+        char c = *p;
+        if (c == '\\') c = '/';
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (c == '/' && out_len && path[out_len - 1] == '/') continue;
+        path[out_len++] = c;
+    }
+    while (out_len && path[out_len - 1] == '/') --out_len;
+    path[out_len] = '\0';
+    return out_len ? 0 : -1;
+}
+
+static uint64_t registry_model_store_handle(const char* path) {
+    for (size_t i = 0; i < sizeof(g_registry_handles) / sizeof(g_registry_handles[0]); ++i) {
+        if (!g_registry_handles[i].InUse) {
+            g_registry_handles[i].InUse = 1;
+            g_registry_handles[i].HandleValue = g_next_registry_handle++;
+            g_registry_handles[i].NativeHandle = NULL;
+            strncpy(g_registry_handles[i].DebugPath, path,
+                    sizeof(g_registry_handles[i].DebugPath) - 1);
+            g_registry_handles[i].DebugPath[sizeof(g_registry_handles[i].DebugPath) - 1] = '\0';
+            return g_registry_handles[i].HandleValue;
+        }
+    }
+    return 0;
+}
 #endif
 
 #ifdef _WIN32
@@ -293,8 +411,23 @@ NTSTATUS ZwOpenKey(void** KeyHandle, ULONG DesiredAccess, void* ObjectAttributes
     LOG_DEBUG("[ZwOpenKey] path='%ls' handle=0x%llx", path, (unsigned long long)handle);
     return STATUS_SUCCESS;
 #else
-    (void)DesiredAccess; (void)ObjectAttributes;
-    return STATUS_NOT_IMPLEMENTED;
+    (void)DesiredAccess;
+    char path[512];
+    if (registry_guest_read_attributes(ObjectAttributes, path, sizeof(path)) != 0)
+        return STATUS_INVALID_PARAMETER;
+    if (!registry_ascii_equal_ci(path,
+            "system/currentcontrolset/services/target_driver_orig")) {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    uint64_t handle = registry_model_store_handle(path);
+    if (!handle) return STATUS_INSUFFICIENT_RESOURCES;
+    guest_ptr_result_t out = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)KeyHandle, sizeof(void*), GUEST_ACCESS_WRITE);
+    if (!out.host_ptr || out.available_bytes < sizeof(uint64_t))
+        return STATUS_ACCESS_VIOLATION;
+    uint64_t hv = handle;
+    memcpy(out.host_ptr, &hv, sizeof(hv));
+    return STATUS_SUCCESS;
 #endif
 }
 
@@ -352,7 +485,114 @@ NTSTATUS ZwQueryValueKey(void* KeyHandle,
     }
     return status;
 #else
-    (void)ValueName; (void)KeyValueInformationClass; (void)KeyValueInformation; (void)Length; (void)ResultLength;
+    LWK_REGISTRY_HANDLE_ENTRY* entry = registry_find_entry((uint64_t)(uintptr_t)KeyHandle);
+    if (!entry || !entry->InUse) return STATUS_INVALID_HANDLE;
+    char value_name[256] = "";
+    if (ValueName &&
+        registry_guest_read_unicode_string(ValueName, value_name,
+                                           sizeof(value_name)) != 0)
+        return STATUS_INVALID_PARAMETER;
+    LWK_MODEL_REG_VALUE* found = NULL;
+    for (size_t i = 0; i < LWK_MODEL_REG_VALUE_MAX; ++i) {
+        LWK_MODEL_REG_VALUE* v = &g_model_reg_values[i];
+        if (!v->InUse) continue;
+        if (!registry_ascii_equal_ci(v->KeyPath, entry->DebugPath)) continue;
+        if (!registry_ascii_equal_ci(v->ValueName, value_name)) continue;
+        found = v;
+        break;
+    }
+    if (!found) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (KeyValueInformationClass == 2 || KeyValueInformationClass == 3) {
+        uint32_t needed = 12 + found->DataLength;
+        if (ResultLength) {
+            guest_ptr_result_t tr = runtime_guest_to_host(
+                (uint64_t)(uintptr_t)ResultLength, sizeof(ULONG), GUEST_ACCESS_WRITE);
+            if (tr.host_ptr && tr.available_bytes >= sizeof(ULONG)) {
+                uint32_t needed32 = needed;
+                memcpy(tr.host_ptr, &needed32, sizeof(needed32));
+            }
+        }
+        if (!KeyValueInformation || Length < needed) return STATUS_BUFFER_TOO_SMALL;
+        uint8_t header[12] = {0};
+        memcpy(header + 4, &found->Type, 4);
+        memcpy(header + 8, &found->DataLength, 4);
+        if (!lwk_stub_write_bytes((uint64_t)(uintptr_t)KeyValueInformation,
+                                  header, sizeof(header)))
+            return STATUS_ACCESS_VIOLATION;
+        if (found->DataLength &&
+            !lwk_stub_write_bytes((uint64_t)(uintptr_t)KeyValueInformation + 12,
+                                  found->Data, found->DataLength))
+            return STATUS_ACCESS_VIOLATION;
+        return STATUS_SUCCESS;
+    }
+    return STATUS_NOT_SUPPORTED;
+#endif
+}
+
+#ifndef _WIN32
+static int lwk_stub_write_bytes(uint64_t guest_va, const void* bytes, size_t size) {
+    if (!guest_va || !bytes || !size) return 0;
+    uint64_t cur = guest_va;
+    const uint8_t* src = (const uint8_t*)bytes;
+    size_t remaining = size;
+    while (remaining) {
+        guest_ptr_result_t tr = runtime_guest_to_host(cur, remaining, GUEST_ACCESS_WRITE);
+        if (!tr.host_ptr) {
+            tr = runtime_guest_to_host(cur, 1, GUEST_ACCESS_WRITE);
+            if (!tr.host_ptr) return 0;
+        }
+        size_t chunk = tr.available_bytes ? tr.available_bytes : remaining;
+        if (chunk > remaining) chunk = remaining;
+        memcpy(tr.host_ptr, src, chunk);
+        cur += chunk;
+        src += chunk;
+        remaining -= chunk;
+    }
+    return 1;
+}
+#endif
+
+__attribute__((ms_abi))
+NTSTATUS ZwSetValueKey(void* KeyHandle, void* ValueName, ULONG TitleIndex,
+                       ULONG Type, void* Data, ULONG DataSize) {
+    runtime_trace_stub_call("ZwSetValueKey");
+    (void)TitleIndex;
+#ifdef _WIN32
+    (void)KeyHandle; (void)ValueName; (void)Type; (void)Data; (void)DataSize;
     return STATUS_NOT_IMPLEMENTED;
+#else
+    LWK_REGISTRY_HANDLE_ENTRY* entry = registry_find_entry((uint64_t)(uintptr_t)KeyHandle);
+    if (!entry || !entry->InUse) return STATUS_INVALID_HANDLE;
+    if (DataSize > sizeof(((LWK_MODEL_REG_VALUE*)0)->Data))
+        return STATUS_INVALID_PARAMETER;
+    char value_name[256] = "";
+    if (ValueName && registry_guest_read_unicode_string(
+            ValueName, value_name, sizeof(value_name)) != 0)
+        return STATUS_INVALID_PARAMETER;
+    LWK_MODEL_REG_VALUE* slot = NULL;
+    for (size_t i = 0; i < LWK_MODEL_REG_VALUE_MAX; ++i) {
+        LWK_MODEL_REG_VALUE* v = &g_model_reg_values[i];
+        if (v->InUse && registry_ascii_equal_ci(v->KeyPath, entry->DebugPath) &&
+            registry_ascii_equal_ci(v->ValueName, value_name)) {
+            slot = v;
+            break;
+        }
+        if (!v->InUse && !slot) slot = v;
+    }
+    if (!slot) return STATUS_INSUFFICIENT_RESOURCES;
+    memset(slot, 0, sizeof(*slot));
+    slot->InUse = 1;
+    strncpy(slot->KeyPath, entry->DebugPath, sizeof(slot->KeyPath) - 1);
+    strncpy(slot->ValueName, value_name, sizeof(slot->ValueName) - 1);
+    slot->Type = Type;
+    slot->DataLength = DataSize;
+    if (DataSize) {
+        guest_ptr_result_t tr = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)Data, DataSize, GUEST_ACCESS_READ);
+        if (!tr.host_ptr || tr.available_bytes < DataSize)
+            return STATUS_ACCESS_VIOLATION;
+        memcpy(slot->Data, tr.host_ptr, DataSize);
+    }
+    return STATUS_SUCCESS;
 #endif
 }

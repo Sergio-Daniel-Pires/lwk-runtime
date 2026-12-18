@@ -1,378 +1,4 @@
-# proxy.md — estado atual do LWK (2026-11-18)
-
-Documento consolidado.  O histórico completo (FS NT, N2, N5, auditor V2, SSE,
-`FullDllName`, PDB/fases) está nos commits `30020ec`…`92b2a52` e em
-`docs/project_findings.md`, `docs/d449_investigation.md`,
-`docs/lwk_copy_and_loader_contracts.md`, `docs/lwk_fs_inventory.md` e
-`docs/lwk_missing_inventory.md`.
-
-**Escopo desta versão:** rodada de auditoria independente do resolver PE e das
-APIs NT já implementadas (commit `876e7a9`), mais o estado canônico do alvo.
-
-**Terminal é observado, não critério de sucesso:** o alvo termina em
-`0xC000007A` (STATUS_PROCEDURE_NOT_FOUND).  A origem está identificada (§3);
-o *motivo* da falha de resolução continua aberto (§7).
-
----
-
-## 1. Run canônico (build final da auditoria)
-
-```text
-GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image \
-LWK_TRACE_FROM_ENTRY=1 LWK_TRACE_MAX_STEPS=1500000 \
-LWK_TRACE_IGNORE_PAIRS=0x142D3A8FB:0x142D3A900,0x142D4AFA9:0x142CCBBDA,0x142D40488:0x142D1A7DE,0x142DBE18D:0x142CC3D75 \
-LWK_RKTRACE=/tmp/opencode/audit2-1.5m.rktrace \
-LWK_ENV_SNAPSHOT=/tmp/opencode/audit2-env.json \
-./build-opt/test_target_driver_entry_experimental
-```
-
-```text
-N2  0x165933C -> 0x30046F            (679.439)
-Z   0xD59863                         (1.215.177)
-N5  0xD5A7F0 -> 0xCC63E5             (1.218.989 / 1.218.990)
-crashed=0  steps=1.499.697  driver_status=0xC000007A (STATUS_PROCEDURE_NOT_FOUND)
-[SSE_MEMORY_EMULATIONS] count=1569   [PRIV_REG_EMULATIONS] count=1
-snapshot: 74 campos, 24 comparados, 0 mismatches
-```
-
-Referência sem single-step (`LWK_NO_SINGLE_STEP=1`): mesmo terminal, mesmas
-`SSE=1569`/`PRIV_REG=1`, `crashed=0` — sem leak de execução nativa.
-
-Comprimento real do run: `steps_captured=13.617.952` (medido com
-`LWK_TRACE_COUNT_ONLY=1` e os mesmos ignore-pairs).  A janela de 1,5M cobre só
-o começo; o que acontece depois do teto **não** está em nenhum RKTRACE de 1,5M.
-
-Estado do FS no alvo: cria `...\Logs\` (diretório), escreve o log
-(40/190/172 bytes em offsets 0/40/230) e cria/escreve
-`\??\C:\Windows\vgkbootstatus.dat` (1 byte).  35 chamadas de stub, 7 nomes
-(`RtlPcToFileHeader`, `IoCreateFileEx`, `ZwClose`, `ZwWriteFile`,
-`ZwFlushBuffersFile`, `KeRegisterBugCheckReasonCallback`,
-`KeDeregisterBugCheckReasonCallback`).  Sinais de saúde do run:
-`[NT_KERNEL_PE] ... mode=image`, `[GS_GUEST_ALIAS]`,
-`[HOST_LEAK_AUDIT] modeled_regions=3 leaks=0`, snapshot com 0 mismatches.
-
----
-
-## 2. Auditoria: defeitos reais corrigidos (commit `876e7a9`)
-
-| # | arquivo | defeito | evidência |
-|---|---|---|---|
-| 1 | `src/pe/import_audit.c` | `[IAT-DATA]` lia `*(void**)reg->Address` de um export de dados de **1 byte** (`KeNumberProcessors`) | ASan: `global-buffer-overflow`, READ de 8 bytes num objeto de 1 byte (`import_audit.c:485`) |
-| 2 | `src/pe/pe_reloc.c` | load/store de 8 bytes em destino 4-alinhado | UBSan: `load of misaligned address ... requires 8 byte alignment` (`pe_reloc.c:173`) |
-| 3 | `src/pe/pe_exports.c` | ordinal livre (`RVA 0`) era reportado como export válido em `base+0`; nome lido sem limite; forwarder sem alvo | `test_pe_import_contract` |
-| 4 | `src/pe/import_audit.c` | import por ordinal era **silenciosamente ignorado** (IAT ficava com o `IMAGE_ORDINAL64` bruto) | ordinal 42 no teste: agora conta, lista `#42` e grava o trap |
-| 5 | `src/pe/import_registry.c` | “módulo desconhecido” e “símbolo ausente em módulo conhecido” eram a mesma resposta | `import_registry_has_module()` + `MissingModules` |
-| 6 | `include/nt/ntdef.h` | `STATUS_PROCEDURE_NOT_FOUND` valia `0xC000007F`, que é **`STATUS_DISK_FULL`** | `test_ntstatus`; com o valor antigo o build falha por `case` duplicado no decoder |
-| 7 | `src/nt/ntstatus_decode.c` | status de arquivo e `PROCEDURE_NOT_FOUND` saíam como `STATUS_UNKNOWN` | agora imprime `(STATUS_PROCEDURE_NOT_FOUND)` |
-| 8 | `src/nt/fs_core.c` / `file_stubs.c` | read de 0 bytes com buffer nulo; read de diretório; truncar sem direito de escrita; IOSB publicado duas vezes | `test_fs_core`, `test_file_api` |
-
-Contratos novos no FS (testados): share verificado **nos dois sentidos**,
-cursor síncrono avançando em duas leituras, buffer guest parcialmente mapeado
-recusado antes de qualquer cópia, `FILE_OVERWRITE*`/`SUPERSEDE` sem escrita →
-`STATUS_ACCESS_DENIED`, read de diretório → `STATUS_INVALID_DEVICE_REQUEST`.
-
----
-
-## 3. Origem do `0xC000007A` (medida com captura completa)
-
-### 3.1 O que é fato
-
-1. **O valor não é constante literal em `.text`.**  Ele é *calculado* pela
-   camada ofuscada em `.grfn1`:
-
-   ```text
-   idx 12.591.403  0x16CE597  imul ecx,ecx,0xA1AE6366
-                    ecx 0x05D130405B19CEE3 -> 0xC000007A
-   idx 12.592.350  0x16CF654  segunda materialização (r8)
-   ```
-
-2. **O `mov eax,0xC000007A` de `.text` (`0x7CC9E`) não é executado** — nem pelo
-   LWK nem pelo KE (0 ocorrências em 13,4M e 376,9M instruções).  Ele fica no
-   resolver `0x7C9DC`, que também não executa em nenhum dos dois.  Era um falso
-   positivo da rodada anterior.
-3. **O LWK executa um bloco de 3.334 instruções em `.grfn1`** (`0x16CBB04`,
-   idx 12.589.068..12.592.401) que o KE **nunca** executa (0 de 3.334; 0
-   também nos 2.000 RVAs do LWK imediatamente anteriores).  É nesse bloco que
-   o status aparece.
-4. **Os dois runs chegam ao mesmo dispatch** `0x18AD30`, mas com status
-   diferentes: LWK `r9=0xC000007A` (`rax=0x30666F0F`, `r12=0x142CBE13C`),
-   KE `0xC0000022` (STATUS_ACCESS_DENIED).
-5. O status viaja em **r9**, não em `rax`, até o dispatch.
-6. **A decisão é um índice de tabela.**  Em `0xFF90DD` (`jmp rax`) os dois runs
-   executam a mesma instrução mas escolhem entradas diferentes de uma tabela de
-   stubs `jmp rel32` em `.grfn1`: LWK `0x30082F` → `0x141689510`; KE `0x300857`
-   → `0x14272F8A8` (oito entradas depois).  O handler do LWK leva ao bloco que
-   calcula o C7A.  O KE foi executado com dump de registradores por RVA: no
-   `jmp rax` os dois restauram os mesmos objetos (`rdi`=driver object,
-   `rbx`/`rsi`=RegistryPath, `rcx=0x42`) e diferem em `r8` e no alvo; o alvo já
-   está em `rax` **antes** do bloco `0xFF90A1`, que só o re-deriva por MBA.
-   Detalhes em `docs/lwk_ke_alignment.md` §8.
-
-### 3.2 Por que o status continua `0xC000007A`
-
-| antes | depois |
-|---|---|
-| `driver_status=0xC000007A (STATUS_UNKNOWN)` | `driver_status=0xC000007A (STATUS_PROCEDURE_NOT_FOUND)` |
-
-- O **número nunca mudou**, e não deveria: quem o produz é a camada de
-  proteção do driver, não o LWK.  O que estava errado do nosso lado era só o
-  **nome** (decoder) e o valor do *nosso* macro `STATUS_PROCEDURE_NOT_FOUND`
-  (`0x7F`, que é `STATUS_DISK_FULL` → corrigido para `0x7A`).  Esse macro só é
-  usado por `PsRemove*NotifyRoutine`, que este run não chama.
-- O valor é **decidido** pela seleção de handler da VM; enquanto essa seleção
-  não mudar, o status não muda.  Mudar o status sem mudar a seleção seria
-  manipulação, não progresso.
-
-### 3.3 Classificação
-
-- `FATO` — o valor é produzido por código guest (`.grfn1`) por aritmética
-  ofuscada (MBA), não por `mov` literal nem por retorno de stub.
-- `FATO` — os dois ambientes falham: LWK `0xC000007A`, KE `0xC0000022`.
-- `HIPÓTESE` (sustentada pela medida) — o dispatcher da proteção seleciona
-  handlers diferentes: o KE faz 2.479 `strcmp` e 236 probes de cabeçalho PE; o
-  LWK faz zero dos dois e entra no handler que calcula o status.  Ver
-  `docs/lwk_ke_alignment.md` §7.
-- `NÃO PROVADO` — qual condição/símbolo esse handler avalia, e se o caminho do
-  KE (ACCESS_DENIED) é o "correto" para este ambiente.
-
-### 3.4 Referências externas
-
-- `KernelRuntimeImport` retorna `STATUS_PROCEDURE_NOT_FOUND` de `DriverEntry`
-  quando a rotina resolvida dinamicamente é nula (driver produz o status sem
-  falha de loader).
-- ReactOS `ldrutils.c` retorna o mesmo status quando a imagem não oferece a
-  tabela/rotina pedida.
-- `MmGetSystemRoutineAddress` retorna **NULL** (não o status) quando não
-  encontra; se o status aparece depois dela, alguém converteu o NULL.
-- Vanguard issue #87: um `vgk.sys` real falhou com `ERROR_PROC_NOT_FOUND` por
-  depender de `HalpDmaGetIommuInterface`, rotina privada do HAL não exportada
-  naquela build.  Mostra que a dependência existe em algumas versões; **não**
-  prova que seja o mesmo símbolo aqui (binário diferente).
-
----
-
-## 3.2 Primeiro desvio de fluxo com captura completa (chunk 1996)
-
-`FATO` — o run completo sem `LWK_TRACE_IGNORE_PAIRS` terminou em
-`driver_status=0xC000007A`, `crashed=0`, `steps_captured=470.298.439`.  Com ele
-o `chunk_verify` alinha **1.996 chunks / 8.175.616 instruções** de fluxo
-idêntico ao KE e para no chunk 1996 (antes parava no 144, por buraco de
-instrumentação — §3.1 de `docs/lwk_ke_alignment.md` §8.3).
-
-O passo exato (`rktrace_chunk_map.py` + `chunk_divergence_dump.py`, um rerun do
-KE):
-
-```text
-chunk 1996, step 2686:  0x2CC3D75  jne 0x143084000
-  LWK  rflags=0x286 (ZF=0)  → 0x3084000   (salta)
-  KE   rflags=0xC6  (ZF=1)  → 0x2CC3D7B  (cai)
-```
-
-`FATO` — o ZF vem do `popfq` em `0x2CC3D58` (`push [rsp+0xa0]` / `popfq`), que
-restaura um slot de flags salvo pelo guest: `mov [rax],r9` em `0x2DC0733`, com
-`r9` = flags.  Nos dois lados o valor gravado difere **só no IF** (LWK `0x286`,
-KE `0x86`), mas o valor **lido** difere no IF e no ZF (LWK `0x286`, KE `0xC6`).
-
-`OBSERVAÇÃO` — as flags já divergem no início do chunk (663 de 2.687 passos com
-flags semânticas diferentes, `idx=0`: LWK `0x207`, KE `0x86`).  O desvio em
-`0x2CC3D75` é a primeira vez que uma diferença de valor **muda o fluxo**; a
-origem dessa diferença não é localizável com FLOW apenas, porque os checkpoints
-CV1 não têm domínio de CPU (`CPU_RAW`/`CPU_SYMBOLIC` = UNKNOWN).
-
-`FATO` — o ZF daquele `jne` **não é flag de CPU nem vazamento do TF**: o valor
-de flags é sintetizado pela própria VM (`shl r15,6; or rax,r15; or r9,rax` em
-`0x2DC0703..0x2DC0716`), com o bit 6 vindo de um booleano do frame
-(`mov r15,[rsp+0x280]` em `0x2DC00CB`) e o bit 9 (IF) do slot salvo — IF é a
-diferença de modelagem conhecida e o `jne` não a usa.
-
-Testes (só flags de ambiente, sem mudar código):
-
-| teste | resultado |
-|---|---|
-| TF **off** sobre o bloco (`LWK_TRACE_IGNORE_PAIRS=0x142CC3D4C:0x142CC3D7B`) | salta igual: 4.575/4.777 para `0x3084000` — não é o `popfq` virtualizado |
-| KE, stream completo | 4.668/4.876 para `0x3084000` — distribuição equivalente (~95,7%) |
-| mutação `force_flag:0x2CC3D75:0x40:0x0:chunk=1996` (FORÇA ZF=0) | alinhamento vai de 1996 → **1999**; próxima divergência `0x2DBF224` |
-| allow-pair (`LWK_TRACE_ALLOW_PAIRS`) | 200.117 passos, terminal `0xC000007A`, bloco nunca executado — nativo não reproduz o single-step |
-
-Leitura: é um único passo, numa única iteração, onde o booleano calculado pelo
-guest difere — não inversão sistemática nem artefato do TF.
-
-**Causa encontrada (§8.7 do `docs/lwk_ke_alignment.md`).** Mini provenance
-canônico (`triton_trace_semantics` em janela + `trace_provenance
---explain-slot 370`): o booleano é `sete` de `cmp byte [rax],0`, com
-`rax = [rsp+0x370]` apontando para dentro da imagem do kernel — LWK lê `'C'`
-(RVA `0x16EEC2`), KE lê `0x00` (RVA `0x15BD46`).  E os dois rodam **builds
-diferentes** de `ntoskrnl.exe` (TimeDateStamp `0x85C858F3` × `0x5ADFD5D6`,
-SizeOfImage `0x1459000` × `0x1450000`).
-
-Teste: rodando o KE com o mesmo kernel do LWK, o `chunk_verify` alinha
-**9.281 chunks (38.014.976 instruções)** em vez de 1.996, e o primeiro desvio
-passa para o chunk 9281 — mesmo terminal `0xC0000022`.  O kernel do KE foi
-restaurado depois.
-
-**Chunk 9281 (kernels fixados).** `cmp r12d,5` em `0x2D3204C`: LWK `r12=4`
-(cai), KE `r12=5` (salta para `0x2D3254B`).  `r12` é o **resto de `div ecx`
-com `ecx=6`** em `0x2D12E03`: dividendo `0x235A890C` (mod 6 = 4) no LWK e
-`0x449C074D` (mod 6 = 5) no KE.  O `trace_provenance --explain-reg r12`
-resolve o slice inteiro (503 nós, sem frontier): `r12 ← cmove ← [rsp+0x48] ←
-div ← [rsp+0x70] ← cadeia MBA ← leituras `PREWINDOW`.  Ou seja, mais uma
-divergência de **valor** que só apareceu como fluxo; a causa fica antes da
-janela.
-
-`FATO` — o switch que consome `r12` **não é estado da VM**: é a **largura de
-uma cópia de memória**.  `3` = dword (`shr ecx,2`), `4` = qword (`shr ecx,3`),
-`5`/default = `rep movsb`, todos de `rax` para `[rsp+0x80]` com o tamanho em
-`[rsp+0x28]`.  LWK escolheu qword, KE escolheu byte — mesmo dado, caminho
-diferente.  Pseudo-C completo em `docs/riot1_copy_modes.md` e no Anexo A do
-`docs/lwk_ke_comparison_sop.md`.
-
-`FATO` — o desvio **re-alinha a cada iteração**: os dois chegam a `0x2D32B74`
-(LWK +912 passos, KE +1032), executam **1428 instruções idênticas** e divergem
-de novo no mesmo `cmp`.  O `chunk_verify` não recupera porque re-alinha por
-índice de chunk e a fase desliza 120 instruções por volta (§8.9).
-
-`FATO` — a raiz do índice: `r12` sai de `buffer[r11 + index*4 + 0x90]`, com
-`index = V / 0x04000000`.  LWK `V=0x51CE5931` → índice 20, base do buffer
-`0x142C29000` (dentro da imagem); KE `V=0x4478E32B` → índice 17, base
-`0xFFFFF80004604000` (pool).  Base é ambiente; índice é valor (§8.10).
-
----
-
-## 4. Rota no palco Z/N5 — depende do layout do build
-
-Quatro execuções, todas com `both`, caminho real, os mesmos ignore-pairs, 1,5M:
-
-| build | fonte | diretório | 1.215.177 | N5 |
-|---|---|---|---|---|
-| A `fs-final` | `b02dfef` | árvore principal | `0xD59863` (Z) → `0xD5A7F0` | `0xCC63E5` @ 1.218.990 |
-| B `audit` | `b02dfef` + FS/PE da auditoria | árvore principal | `0x170B710` | `0xCC63E5` @ 1.218.497 |
-| C `base` | **`b02dfef` limpo** | worktree `/tmp/opencode/wt-base` | `0x170B710` | `0xCC63E5` |
-| D final | auditoria + correções | árvore principal | `0xD59863` (Z) → `0xD5A7F0` | `0xCC63E5` @ 1.218.990 |
-
-O par decisivo é **A vs C**: mesmo commit, mesma flag, mesma entrada; muda só o
-diretório de build.  O destino é o mesmo nos quatro.
-
-`FATO` — o gate deriva o alvo de um salto de um hash em `.riot1`
-(`0x1FCE2A5`), e o hash cobre endereços determinados pelo linker (offset de
-`IoCreateFileEx`: `0x31920` no build A, `0x31450` no build C).  Duas execuções do
-mesmo binário (ASLR diferente) dão a mesma rota; as 22 linhas de
-`[FS_CONTRACT]` e as 35 chamadas de stub são idênticas em A e B.
-
-Consequências:
-
-- “Z→N5 igual ao KE” **não** é invariante nem critério de aceitação.
-- O que se mantém como evidência: destino `0xCC63E5`, N2 `0x30046F`,
-  `crashed=0`, `HOST_LEAK_AUDIT leaks=0`, snapshot 0 mismatches.
-- Nada foi reintroduzido para forçar a rota.  O knob de caminho legado
-  (`LWK_FILE_PATH_LEGACY`) **não existe mais no código** (removido em
-  `b02dfef`); ver `docs/terminal_status_matrix.md` §6.
-
----
-
-## 5. Resolver de exports/imports: o que existe
-
-- `pe_lookup_export()` devolve resultado classificado e a string do forwarder:
-  `PE_EXPORT_FOUND` / `PE_EXPORT_NOT_FOUND` (inclui ordinal livre) /
-  `PE_EXPORT_IS_FORWARDER` (`NTDLL.RtlFoo`) / `PE_EXPORT_INVALID_IMAGE`.
-- `lwk_guest_module_lookup_export()`: `0` achado, `1` forwarder, `-1` export
-  ausente, `-2` módulo ausente, `-3` imagem inválida.
-- Forwarders são **detectados e não seguidos** por nenhuma camada; o chamador
-  recebe `guest_va=0` e `lwk_import_resolve_address` não trata como resolvido
-  (usa o stub).  Sem recursão, não há ciclo a proteger — limitação registrada.
-- Import por ordinal: registry é indexado por nome, então ordinal é contado
-  (`OrdinalImports`), listado como `#N` e o slot recebe
-  `runtime_unresolved_import_trap`.
-- Categorias `IMPORT_RESOLVED_REAL` / `IMPORT_STUB_*` / `IMPORT_UNRESOLVED` /
-  `IMPORT_BLOCKER` continuam distintas, com teste.
-- `MmGetSystemRoutineAddress`: ausente (não usada pelo alvo).
-
----
-
-## 6. Testes
-
-- **33 CTest** — novos: `pe_import_contract` (export nome/ordinal/buraco/
-  forwarder/imagem inválida; módulo ausente vs export ausente; ordinal com
-  trap) e `ntstatus` (valor + decodificação).
-- **542 testes Python** (`PYTHONPATH=lwk-tools`, 2 skip).
-- `test_windows_driver_entry_contract`: PASS.
-- ASan+UBSan limpos em FS/PE/CRT/string/reloc/status.  Os cinco testes nativos
-  de unwind (`amd64_unwind`, `deep_probe_engine`, `guest_resources`,
-  `native_guest_stack`, `native_nested`) não são ASan-compatíveis porque leem a
-  pilha real do processo como pilha guest — falha pré-existente, fora dos
-  arquivos alterados.
-
----
-
-## 7. Aberto
-
-1. **Seleção de handler.**  O LWK entra em `0x16CBB04` (`.grfn1`, 3.334
-   instruções) por `jmp` em `0x27382A`; falta o dispatcher indireto
-   (`jmp rax`, data-driven) que escolheu esse handler.  Como os dois runs já
-   chegam ao mesmo dispatch, a comparação tem de ser **por valor** (índice/
-   ponteiro do handler), não por presença de RVA.
-2. **Causa do ZF em `0x2CC3D75`.**  Resolvida como assimetria de ambiente
-   (§3.2/§8.7): os dois lados rodavam builds diferentes de `ntoskrnl.exe`.
-   Com a imagem alinhada, a primeira divergência vai para o **chunk 9281**.
-3. **Chunk 9281.**  `r12 = dividendo mod 6`: LWK `4`, KE `5`.  O slice do
-   `trace_provenance` termina em leituras `PREWINDOW`; falta decidir se
-   estendemos a janela para trás ou implementamos o domínio de CPU/memória
-   nos checkpoints (que resolveria este caso e o anterior de uma vez).
-2. **Registradores do KE no dispatch.**  Só existe o RVA (`376.821.508`); sem
-   eles não se compara `r9` (C7A vs C22) no mesmo ponto.  `ke_phase_snapshot`
-   tem apenas 4 fases iniciais (`registers_only`).
-3. Captura do retorno: teto ≥ 20M (ou `LWK_RKTRACE_RAW_BIN`); com 14M faltam
-   ~200k instruções finais no arquivo.
-4. PDB do alvo ausente; schema segue `partial_known_offsets`.
-5. Forwarders de export não são seguidos (§5).
-6. IRP/MDL/ECP/oplock/reparse fora do escopo síncrono.
-7. Capture parcial (ignore-pairs) não pode ser lido como `NOT_ACCESSED`.
-
-Os três terminais observados e as regras de validação estão em
-`docs/terminal_status_matrix.md`.
-
-## 8. Avisos
-
-- **Não** forçar `STATUS_SUCCESS`/`0xD4494E49`; e não “consertar” o terminal
-  mexendo no `mov`, no status ou no destino do salto.
-- **Não** tratar `Z→N5` como invariante: compare destino, chamadas e
-  `[FS_CONTRACT]`, não o caminho do gate.
-- **Não** usar `LWK_FILE_PATH_LEGACY=1` como desculpa: o caminho real alcança
-  `0xCC63E5`.
-- **Não** tratar offsets públicos como verdade do binário alvo; use o PDB com
-  identidade.
-- **Não** promover `STATUS_PROCEDURE_NOT_FOUND = 0xC000007F`: `0x7F` é
-  `STATUS_DISK_FULL`.
-
----
-
-## 9. Artefatos e commits
-
-`FATO` — as capturas caras que antes viviam em `/tmp/opencode` foram movidas
-para `out/` (que é ignorado pelo git), porque `/tmp` não sobrevive a reboot.
-
-```text
-out/nopairs-470m/full-nopairs.rktrace   run COMPLETO do LWK, sem ignore-pairs
-                                        470.298.439 passos, 17,43 GB, driver_status=0xC000007A
-out/nopairs-470m/full-nopairs.lchunk    CV1 do mesmo run (insn/4096, 9C,9D, +WRITES/CTRL)
-out/nopairs-470m/full-nopairs.map.json  chunk -> record (até chunk 2026)
-out/nopairs-470m/full-nopairs.blocks.npy índice de blocos (459.122)
-out/ke-reference/keA.rva.bin            stream do Kernemul (376.791.844 u64)
-out/ke-reference/keA.kchunk             chunks do KE (91.991 chunks)
-out/ke-reference/keD.log, keE.log       registradores em 0xFF90DD / 0xFF90A1
-out/ke-reference/keB.log, keC.log       janelas por índice (não reprodutíveis)
-```
-
-Dumps da divergência do chunk 1996:
-
-```text
-out/nopairs-470m/slice-1996.txt         slice estático + traço dos dois lados
-out/nopairs-470m/tests/lwk-tfoff.*      TF off sobre o bloco (raw RVAs + log)
-out/nopairs-470m/tests/lwk-allow.*      allow-pair (raw RVAs + log)
-out/ke-reference/ke-mut.kchunk          KE com force_flag ZF=0 no chunk 1996
-out/ke-reference/ke-lwkernel.kchunk     KE rodando com o ntoskrnl.exe do LWK
-out/ke-reference/ke-lwkernel.log        terminal + base mapeada do kernel
-out/nopairs-470m/prov-1996/             janela semântica do chunk (7.000 eventos,
-                                        trace_provenance --explain-slot 370)
+# proxy.md — estado atual do LWK (2026-11-18) Documento consolidado.  O histórico completo (FS NT, N2, N5, auditor V2, SSE, `FullDllName`, PDB/fases) está nos commits `30020ec`…`92b2a52` e em `docs/project_findings.md`, `docs/d449_investigation.md`, `docs/lwk_copy_and_loader_contracts.md`, `docs/lwk_fs_inventory.md` e `docs/lwk_missing_inventory.md`. **Escopo desta versão:** rodada de auditoria independente do resolver PE e das APIs NT já implementadas (commit `876e7a9`), mais o estado canônico do alvo. **Terminal é observado, não critério de sucesso:** o alvo termina em `0xC000007A` (STATUS_PROCEDURE_NOT_FOUND).  A origem está identificada (§3); o *motivo* da falha de resolução continua aberto (§7). --- ## 1. Run canônico (build final da auditoria) ```text GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image \ LWK_TRACE_FROM_ENTRY=1 LWK_TRACE_MAX_STEPS=1500000 \ LWK_TRACE_IGNORE_PAIRS=0x142D3A8FB:0x142D3A900,0x142D4AFA9:0x142CCBBDA,0x142D40488:0x142D1A7DE,0x142DBE18D:0x142CC3D75 \ LWK_RKTRACE=/tmp/opencode/audit2-1.5m.rktrace \ LWK_ENV_SNAPSHOT=/tmp/opencode/audit2-env.json \ ./build-opt/test_target_driver_entry_experimental ``` ```text N2  0x165933C -> 0x30046F            (679.439) Z   0xD59863                         (1.215.177) N5  0xD5A7F0 -> 0xCC63E5             (1.218.989 / 1.218.990) crashed=0  steps=1.499.697  driver_status=0xC000007A (STATUS_PROCEDURE_NOT_FOUND) [SSE_MEMORY_EMULATIONS] count=1569   [PRIV_REG_EMULATIONS] count=1 snapshot: 74 campos, 24 comparados, 0 mismatches ``` Referência sem single-step (`LWK_NO_SINGLE_STEP=1`): mesmo terminal, mesmas `SSE=1569`/`PRIV_REG=1`, `crashed=0` — sem leak de execução nativa. Comprimento real do run: `steps_captured=13.617.952` (medido com `LWK_TRACE_COUNT_ONLY=1` e os mesmos ignore-pairs).  A janela de 1,5M cobre só o começo; o que acontece depois do teto **não** está em nenhum RKTRACE de 1,5M. Estado do FS no alvo: cria `...\Logs\` (diretório), escreve o log (40/190/172 bytes em offsets 0/40/230) e cria/escreve `\??\C:\Windows\vgkbootstatus.dat` (1 byte).  35 chamadas de stub, 7 nomes (`RtlPcToFileHeader`, `IoCreateFileEx`, `ZwClose`, `ZwWriteFile`, `ZwFlushBuffersFile`, `KeRegisterBugCheckReasonCallback`, `KeDeregisterBugCheckReasonCallback`).  Sinais de saúde do run: `[NT_KERNEL_PE] ... mode=image`, `[GS_GUEST_ALIAS]`, `[HOST_LEAK_AUDIT] modeled_regions=3 leaks=0`, snapshot com 0 mismatches. --- ## 2. Auditoria: defeitos reais corrigidos (commit `876e7a9`) | # | arquivo | defeito | evidência | |---|---|---|---| | 1 | `src/pe/import_audit.c` | `[IAT-DATA]` lia `*(void**)reg->Address` de um export de dados de **1 byte** (`KeNumberProcessors`) | ASan: `global-buffer-overflow`, READ de 8 bytes num objeto de 1 byte (`import_audit.c:485`) | | 2 | `src/pe/pe_reloc.c` | load/store de 8 bytes em destino 4-alinhado | UBSan: `load of misaligned address ... requires 8 byte alignment` (`pe_reloc.c:173`) | | 3 | `src/pe/pe_exports.c` | ordinal livre (`RVA 0`) era reportado como export válido em `base+0`; nome lido sem limite; forwarder sem alvo | `test_pe_import_contract` | | 4 | `src/pe/import_audit.c` | import por ordinal era **silenciosamente ignorado** (IAT ficava com o `IMAGE_ORDINAL64` bruto) | ordinal 42 no teste: agora conta, lista `#42` e grava o trap | | 5 | `src/pe/import_registry.c` | “módulo desconhecido” e “símbolo ausente em módulo conhecido” eram a mesma resposta | `import_registry_has_module()` + `MissingModules` | | 6 | `include/nt/ntdef.h` | `STATUS_PROCEDURE_NOT_FOUND` valia `0xC000007F`, que é **`STATUS_DISK_FULL`** | `test_ntstatus`; com o valor antigo o build falha por `case` duplicado no decoder | | 7 | `src/nt/ntstatus_decode.c` | status de arquivo e `PROCEDURE_NOT_FOUND` saíam como `STATUS_UNKNOWN` | agora imprime `(STATUS_PROCEDURE_NOT_FOUND)` | | 8 | `src/nt/fs_core.c` / `file_stubs.c` | read de 0 bytes com buffer nulo; read de diretório; truncar sem direito de escrita; IOSB publicado duas vezes | `test_fs_core`, `test_file_api` | Contratos novos no FS (testados): share verificado **nos dois sentidos**, cursor síncrono avançando em duas leituras, buffer guest parcialmente mapeado recusado antes de qualquer cópia, `FILE_OVERWRITE*`/`SUPERSEDE` sem escrita → `STATUS_ACCESS_DENIED`, read de diretório → `STATUS_INVALID_DEVICE_REQUEST`. --- ## 3. Origem do `0xC000007A` (medida com captura completa) ### 3.1 O que é fato 1. **O valor não é constante literal em `.text`.**  Ele é *calculado* pela camada ofuscada em `.grfn1`: ```text idx 12.591.403  0x16CE597  imul ecx,ecx,0xA1AE6366 ecx 0x05D130405B19CEE3 -> 0xC000007A idx 12.592.350  0x16CF654  segunda materialização (r8) ``` 2. **O `mov eax,0xC000007A` de `.text` (`0x7CC9E`) não é executado** — nem pelo LWK nem pelo KE (0 ocorrências em 13,4M e 376,9M instruções).  Ele fica no resolver `0x7C9DC`, que também não executa em nenhum dos dois.  Era um falso positivo da rodada anterior. 3. **O LWK executa um bloco de 3.334 instruções em `.grfn1`** (`0x16CBB04`, idx 12.589.068..12.592.401) que o KE **nunca** executa (0 de 3.334; 0 também nos 2.000 RVAs do LWK imediatamente anteriores).  É nesse bloco que o status aparece. 4. **Os dois runs chegam ao mesmo dispatch** `0x18AD30`, mas com status diferentes: LWK `r9=0xC000007A` (`rax=0x30666F0F`, `r12=0x142CBE13C`), KE `0xC0000022` (STATUS_ACCESS_DENIED). 5. O status viaja em **r9**, não em `rax`, até o dispatch. 6. **A decisão é um índice de tabela.**  Em `0xFF90DD` (`jmp rax`) os dois runs executam a mesma instrução mas escolhem entradas diferentes de uma tabela de stubs `jmp rel32` em `.grfn1`: LWK `0x30082F` → `0x141689510`; KE `0x300857` → `0x14272F8A8` (oito entradas depois).  O handler do LWK leva ao bloco que calcula o C7A.  O KE foi executado com dump de registradores por RVA: no `jmp rax` os dois restauram os mesmos objetos (`rdi`=driver object, `rbx`/`rsi`=RegistryPath, `rcx=0x42`) e diferem em `r8` e no alvo; o alvo já está em `rax` **antes** do bloco `0xFF90A1`, que só o re-deriva por MBA. Detalhes em `docs/lwk_ke_alignment.md` §8. ### 3.2 Por que o status continua `0xC000007A` | antes | depois | |---|---| | `driver_status=0xC000007A (STATUS_UNKNOWN)` | `driver_status=0xC000007A (STATUS_PROCEDURE_NOT_FOUND)` | - O **número nunca mudou**, e não deveria: quem o produz é a camada de proteção do driver, não o LWK.  O que estava errado do nosso lado era só o **nome** (decoder) e o valor do *nosso* macro `STATUS_PROCEDURE_NOT_FOUND` (`0x7F`, que é `STATUS_DISK_FULL` → corrigido para `0x7A`).  Esse macro só é usado por `PsRemove*NotifyRoutine`, que este run não chama. - O valor é **decidido** pela seleção de handler da VM; enquanto essa seleção não mudar, o status não muda.  Mudar o status sem mudar a seleção seria manipulação, não progresso. ### 3.3 Classificação - `FATO` — o valor é produzido por código guest (`.grfn1`) por aritmética ofuscada (MBA), não por `mov` literal nem por retorno de stub. - `FATO` — os dois ambientes falham: LWK `0xC000007A`, KE `0xC0000022`. - `HIPÓTESE` (sustentada pela medida) — o dispatcher da proteção seleciona handlers diferentes: o KE faz 2.479 `strcmp` e 236 probes de cabeçalho PE; o LWK faz zero dos dois e entra no handler que calcula o status.  Ver `docs/lwk_ke_alignment.md` §7. - `NÃO PROVADO` — qual condição/símbolo esse handler avalia, e se o caminho do KE (ACCESS_DENIED) é o "correto" para este ambiente. ### 3.4 Referências externas - `KernelRuntimeImport` retorna `STATUS_PROCEDURE_NOT_FOUND` de `DriverEntry` quando a rotina resolvida dinamicamente é nula (driver produz o status sem falha de loader). - ReactOS `ldrutils.c` retorna o mesmo status quando a imagem não oferece a tabela/rotina pedida. - `MmGetSystemRoutineAddress` retorna **NULL** (não o status) quando não encontra; se o status aparece depois dela, alguém converteu o NULL. - Vanguard issue #87: um `vgk.sys` real falhou com `ERROR_PROC_NOT_FOUND` por depender de `HalpDmaGetIommuInterface`, rotina privada do HAL não exportada naquela build.  Mostra que a dependência existe em algumas versões; **não** prova que seja o mesmo símbolo aqui (binário diferente). --- ## 3.2 Primeiro desvio de fluxo com captura completa (chunk 1996) `FATO` — o run completo sem `LWK_TRACE_IGNORE_PAIRS` terminou em `driver_status=0xC000007A`, `crashed=0`, `steps_captured=470.298.439`.  Com ele o `chunk_verify` alinha **1.996 chunks / 8.175.616 instruções** de fluxo idêntico ao KE e para no chunk 1996 (antes parava no 144, por buraco de instrumentação — §3.1 de `docs/lwk_ke_alignment.md` §8.3). O passo exato (`rktrace_chunk_map.py` + `chunk_divergence_dump.py`, um rerun do KE): ```text chunk 1996, step 2686:  0x2CC3D75  jne 0x143084000 LWK  rflags=0x286 (ZF=0)  → 0x3084000   (salta) KE   rflags=0xC6  (ZF=1)  → 0x2CC3D7B  (cai) ``` `FATO` — o ZF vem do `popfq` em `0x2CC3D58` (`push [rsp+0xa0]` / `popfq`), que restaura um slot de flags salvo pelo guest: `mov [rax],r9` em `0x2DC0733`, com `r9` = flags.  Nos dois lados o valor gravado difere **só no IF** (LWK `0x286`, KE `0x86`), mas o valor **lido** difere no IF e no ZF (LWK `0x286`, KE `0xC6`). `OBSERVAÇÃO` — as flags já divergem no início do chunk (663 de 2.687 passos com flags semânticas diferentes, `idx=0`: LWK `0x207`, KE `0x86`).  O desvio em `0x2CC3D75` é a primeira vez que uma diferença de valor **muda o fluxo**; a origem dessa diferença não é localizável com FLOW apenas, porque os checkpoints CV1 não têm domínio de CPU (`CPU_RAW`/`CPU_SYMBOLIC` = UNKNOWN). `FATO` — o ZF daquele `jne` **não é flag de CPU nem vazamento do TF**: o valor de flags é sintetizado pela própria VM (`shl r15,6; or rax,r15; or r9,rax` em `0x2DC0703..0x2DC0716`), com o bit 6 vindo de um booleano do frame (`mov r15,[rsp+0x280]` em `0x2DC00CB`) e o bit 9 (IF) do slot salvo — IF é a diferença de modelagem conhecida e o `jne` não a usa. Testes (só flags de ambiente, sem mudar código): | teste | resultado | |---|---| | TF **off** sobre o bloco (`LWK_TRACE_IGNORE_PAIRS=0x142CC3D4C:0x142CC3D7B`) | salta igual: 4.575/4.777 para `0x3084000` — não é o `popfq` virtualizado | | KE, stream completo | 4.668/4.876 para `0x3084000` — distribuição equivalente (~95,7%) | | mutação `force_flag:0x2CC3D75:0x40:0x0:chunk=1996` (FORÇA ZF=0) | alinhamento vai de 1996 → **1999**; próxima divergência `0x2DBF224` | | allow-pair (`LWK_TRACE_ALLOW_PAIRS`) | 200.117 passos, terminal `0xC000007A`, bloco nunca executado — nativo não reproduz o single-step | Leitura: é um único passo, numa única iteração, onde o booleano calculado pelo guest difere — não inversão sistemática nem artefato do TF. **Causa encontrada (§8.7 do `docs/lwk_ke_alignment.md`).** Mini provenance canônico (`triton_trace_semantics` em janela + `trace_provenance --explain-slot 370`): o booleano é `sete` de `cmp byte [rax],0`, com `rax = [rsp+0x370]` apontando para dentro da imagem do kernel — LWK lê `'C'` (RVA `0x16EEC2`), KE lê `0x00` (RVA `0x15BD46`).  E os dois rodam **builds diferentes** de `ntoskrnl.exe` (TimeDateStamp `0x85C858F3` × `0x5ADFD5D6`, SizeOfImage `0x1459000` × `0x1450000`). Teste: rodando o KE com o mesmo kernel do LWK, o `chunk_verify` alinha **9.281 chunks (38.014.976 instruções)** em vez de 1.996, e o primeiro desvio passa para o chunk 9281 — mesmo terminal `0xC0000022`.  O kernel do KE foi restaurado depois. **Chunk 9281 (kernels fixados).** `cmp r12d,5` em `0x2D3204C`: LWK `r12=4` (cai), KE `r12=5` (salta para `0x2D3254B`).  `r12` é o **resto de `div ecx` com `ecx=6`** em `0x2D12E03`: dividendo `0x235A890C` (mod 6 = 4) no LWK e `0x449C074D` (mod 6 = 5) no KE.  O `trace_provenance --explain-reg r12` resolve o slice inteiro (503 nós, sem frontier): `r12 ← cmove ← [rsp+0x48] ← div ← [rsp+0x70] ← cadeia MBA ← leituras `PREWINDOW`.  Ou seja, mais uma divergência de **valor** que só apareceu como fluxo; a causa fica antes da janela. `FATO` — o switch que consome `r12` **não é estado da VM**: é a **largura de uma cópia de memória**.  `3` = dword (`shr ecx,2`), `4` = qword (`shr ecx,3`), `5`/default = `rep movsb`, todos de `rax` para `[rsp+0x80]` com o tamanho em `[rsp+0x28]`.  LWK escolheu qword, KE escolheu byte — mesmo dado, caminho diferente.  Pseudo-C completo em `docs/riot1_copy_modes.md` e no Anexo A do `docs/lwk_ke_comparison_sop.md`. `FATO` — o desvio **re-alinha a cada iteração**: os dois chegam a `0x2D32B74` (LWK +912 passos, KE +1032), executam **1428 instruções idênticas** e divergem de novo no mesmo `cmp`.  O `chunk_verify` não recupera porque re-alinha por índice de chunk e a fase desliza 120 instruções por volta (§8.9). `FATO` — a raiz do índice: `r12` sai de `buffer[r11 + index*4 + 0x90]`, com `index = V / 0x04000000`.  LWK `V=0x51CE5931` → índice 20, base do buffer `0x142C29000` (dentro da imagem); KE `V=0x4478E32B` → índice 17, base `0xFFFFF80004604000` (pool).  Base é ambiente; índice é valor (§8.10). --- ## 4. Rota no palco Z/N5 — depende do layout do build Quatro execuções, todas com `both`, caminho real, os mesmos ignore-pairs, 1,5M: | build | fonte | diretório | 1.215.177 | N5 | |---|---|---|---|---| | A `fs-final` | `b02dfef` | árvore principal | `0xD59863` (Z) → `0xD5A7F0` | `0xCC63E5` @ 1.218.990 | | B `audit` | `b02dfef` + FS/PE da auditoria | árvore principal | `0x170B710` | `0xCC63E5` @ 1.218.497 | | C `base` | **`b02dfef` limpo** | worktree `/tmp/opencode/wt-base` | `0x170B710` | `0xCC63E5` | | D final | auditoria + correções | árvore principal | `0xD59863` (Z) → `0xD5A7F0` | `0xCC63E5` @ 1.218.990 | O par decisivo é **A vs C**: mesmo commit, mesma flag, mesma entrada; muda só o diretório de build.  O destino é o mesmo nos quatro. `FATO` — o gate deriva o alvo de um salto de um hash em `.riot1` (`0x1FCE2A5`), e o hash cobre endereços determinados pelo linker (offset de `IoCreateFileEx`: `0x31920` no build A, `0x31450` no build C).  Duas execuções do mesmo binário (ASLR diferente) dão a mesma rota; as 22 linhas de `[FS_CONTRACT]` e as 35 chamadas de stub são idênticas em A e B. Consequências: - “Z→N5 igual ao KE” **não** é invariante nem critério de aceitação. - O que se mantém como evidência: destino `0xCC63E5`, N2 `0x30046F`, `crashed=0`, `HOST_LEAK_AUDIT leaks=0`, snapshot 0 mismatches. - Nada foi reintroduzido para forçar a rota.  O knob de caminho legado (`LWK_FILE_PATH_LEGACY`) **não existe mais no código** (removido em `b02dfef`); ver `docs/terminal_status_matrix.md` §6. --- ## 5. Resolver de exports/imports: o que existe - `pe_lookup_export()` devolve resultado classificado e a string do forwarder: `PE_EXPORT_FOUND` / `PE_EXPORT_NOT_FOUND` (inclui ordinal livre) / `PE_EXPORT_IS_FORWARDER` (`NTDLL.RtlFoo`) / `PE_EXPORT_INVALID_IMAGE`. - `lwk_guest_module_lookup_export()`: `0` achado, `1` forwarder, `-1` export ausente, `-2` módulo ausente, `-3` imagem inválida. - Forwarders são **detectados e não seguidos** por nenhuma camada; o chamador recebe `guest_va=0` e `lwk_import_resolve_address` não trata como resolvido (usa o stub).  Sem recursão, não há ciclo a proteger — limitação registrada. - Import por ordinal: registry é indexado por nome, então ordinal é contado (`OrdinalImports`), listado como `#N` e o slot recebe `runtime_unresolved_import_trap`. - Categorias `IMPORT_RESOLVED_REAL` / `IMPORT_STUB_*` / `IMPORT_UNRESOLVED` / `IMPORT_BLOCKER` continuam distintas, com teste. - `MmGetSystemRoutineAddress`: ausente (não usada pelo alvo). --- ## 6. Testes - **33 CTest** — novos: `pe_import_contract` (export nome/ordinal/buraco/ forwarder/imagem inválida; módulo ausente vs export ausente; ordinal com trap) e `ntstatus` (valor + decodificação). - **542 testes Python** (`PYTHONPATH=lwk-tools`, 2 skip). - `test_windows_driver_entry_contract`: PASS. - ASan+UBSan limpos em FS/PE/CRT/string/reloc/status.  Os cinco testes nativos de unwind (`amd64_unwind`, `deep_probe_engine`, `guest_resources`, `native_guest_stack`, `native_nested`) não são ASan-compatíveis porque leem a pilha real do processo como pilha guest — falha pré-existente, fora dos arquivos alterados. --- ## 7. Aberto 1. **Seleção de handler.**  O LWK entra em `0x16CBB04` (`.grfn1`, 3.334 instruções) por `jmp` em `0x27382A`; falta o dispatcher indireto (`jmp rax`, data-driven) que escolheu esse handler.  Como os dois runs já chegam ao mesmo dispatch, a comparação tem de ser **por valor** (índice/ ponteiro do handler), não por presença de RVA. 2. **Causa do ZF em `0x2CC3D75`.**  Resolvida como assimetria de ambiente (§3.2/§8.7): os dois lados rodavam builds diferentes de `ntoskrnl.exe`. Com a imagem alinhada, a primeira divergência vai para o **chunk 9281**. 3. **Chunk 9281.**  `r12 = dividendo mod 6`: LWK `4`, KE `5`.  O slice do `trace_provenance` termina em leituras `PREWINDOW`; falta decidir se estendemos a janela para trás ou implementamos o domínio de CPU/memória nos checkpoints (que resolveria este caso e o anterior de uma vez). 2. **Registradores do KE no dispatch.**  Só existe o RVA (`376.821.508`); sem eles não se compara `r9` (C7A vs C22) no mesmo ponto.  `ke_phase_snapshot` tem apenas 4 fases iniciais (`registers_only`). 3. Captura do retorno: teto ≥ 20M (ou `LWK_RKTRACE_RAW_BIN`); com 14M faltam ~200k instruções finais no arquivo. 4. PDB do alvo ausente; schema segue `partial_known_offsets`. 5. Forwarders de export não são seguidos (§5). 6. IRP/MDL/ECP/oplock/reparse fora do escopo síncrono. 7. Capture parcial (ignore-pairs) não pode ser lido como `NOT_ACCESSED`. Os três terminais observados e as regras de validação estão em `docs/terminal_status_matrix.md`. ## 8. Avisos - **Não** forçar `STATUS_SUCCESS`/`0xD4494E49`; e não “consertar” o terminal mexendo no `mov`, no status ou no destino do salto. - **Não** tratar `Z→N5` como invariante: compare destino, chamadas e `[FS_CONTRACT]`, não o caminho do gate. - **Não** usar `LWK_FILE_PATH_LEGACY=1` como desculpa: o caminho real alcança `0xCC63E5`. - **Não** tratar offsets públicos como verdade do binário alvo; use o PDB com identidade. - **Não** promover `STATUS_PROCEDURE_NOT_FOUND = 0xC000007F`: `0x7F` é `STATUS_DISK_FULL`. --- ## 9. Artefatos e commits `FATO` — as capturas caras que antes viviam em `/tmp/opencode` foram movidas para `out/` (que é ignorado pelo git), porque `/tmp` não sobrevive a reboot. ```text out/nopairs-470m/full-nopairs.rktrace   run COMPLETO do LWK, sem ignore-pairs 470.298.439 passos, 17,43 GB, driver_status=0xC000007A out/nopairs-470m/full-nopairs.lchunk    CV1 do mesmo run (insn/4096, 9C,9D, +WRITES/CTRL) out/nopairs-470m/full-nopairs.map.json  chunk -> record (até chunk 2026) out/nopairs-470m/full-nopairs.blocks.npy índice de blocos (459.122) out/ke-reference/keA.rva.bin            stream do Kernemul (376.791.844 u64) out/ke-reference/keA.kchunk             chunks do KE (91.991 chunks) out/ke-reference/keD.log, keE.log       registradores em 0xFF90DD / 0xFF90A1 out/ke-reference/keB.log, keC.log       janelas por índice (não reprodutíveis) ``` Dumps da divergência do chunk 1996: ```text out/nopairs-470m/slice-1996.txt         slice estático + traço dos dois lados out/nopairs-470m/tests/lwk-tfoff.*      TF off sobre o bloco (raw RVAs + log) out/nopairs-470m/tests/lwk-allow.*      allow-pair (raw RVAs + log) out/ke-reference/ke-mut.kchunk          KE com force_flag ZF=0 no chunk 1996 out/ke-reference/ke-lwkernel.kchunk     KE rodando com o ntoskrnl.exe do LWK out/ke-reference/ke-lwkernel.log        terminal + base mapeada do kernel out/nopairs-470m/prov-1996/             janela semântica do chunk (7.000 eventos, trace_provenance --explain-slot 370)
 out/nopairs-470m/tests/ke-1996d.err     dump do KE com registradores (200k passos)
 out/nopairs-470m/tests/ctx1996.txt      saída do chunk_divergence_dump (contexto 2700)
 ```
@@ -1292,3 +918,512 @@ monta corpus Griffin: 200 blocos, 0 `UNRESOLVED`, score 0.5754.
 Re-baixando os 235 blocos com gap do `.grfn1`: **140 fechados, 95 restantes**
 (FPU `fmul/fadd/fimul/ficom/fcmovbe`, `paddw`, `loopne`, `enter`).
 Testes 79 + 34.
+
+## 61. Cadeia de ambiente do C7A: módulo → PE → exports dinâmicos (2026-12-16/17)
+
+`0x14008D138` é um resolvedor de base de módulo via
+`ZwQuerySystemInformation(SystemModuleInformationEx=77)`.  O LWK não modelava a
+classe 77 (`STATUS_NOT_SUPPORTED`); agora devolve `ReturnLength`, corrente
+`RTL_PROCESS_MODULE_INFORMATION_EX` (`NextOffset=0x140`), caminhos por classe
+(`.sys` em `drivers\`) e cauda `uint16_t` zero.  A lista de módulos passou a
+conter `ci.dll` e `cng.sys` nas bases `0xFFFFF80020000000`/`0xFFFFF80021000000`
+(sem duplicar `vgk.sys`), com as imagens PE reais mapeadas em cada base
+(`pe_load_at_guest_base` + relocations) e file-image stubs.
+
+O driver valida cada imagem via `0x7CDA0` (`RtlImageNtHeaderEx`), resolve o
+diretório de export via `0x7D1B4` + `0x7D58C`/`0x10B46D` e chama exports
+dinamicamente; `import_registry_bind_guest_exports` liga todos os exports
+modelados de ntoskrnl/cng/HAL aos stubs.  Foram corrigidos também:
+`ASSERT_HOST_PTR` para aliases identity-mapped, `safe_str_ptr`/`safe_wstr_ptr`
+com span real da região, `KeInitializeEvent`/`KeSetEvent`/eventos,
+`ExCreateCallback`/`ExRegisterCallback`/`ExUnregisterCallback`/
+`ExNotifyCallback`, `int 0x20` (vetor >=32 ignorado como no Unicorn/KE),
+`DbgPrompt` (retorna 0 bytes), `PsSetCreateProcessNotifyRoutine` legado,
+`KeCancelTimer`/timers e a emulação de `CMP r/m8,r8`/`CMP r8,r/m8` para as
+varreduras do kernel.
+
+Registro reutilizável do método: `docs/terminal_error_source_sop.md`; detalhes
+e artefatos por run: `docs/lwk_ke_alignment.md §8.19`.  Validação nativa final (`LWK_NO_SINGLE_STEP=1 LWK_NO_FAULT_ENTRY_LOG=1`):
+`/tmp/opencode/c7a-nostep7.log` termina em `driver_status=0xC0000022`
+(STATUS_ACCESS_DENIED), `crashed=0`, `final_signal=none`, com
+`[NATIVE_DRIVER_ENTRY] ... status=0xC0000022` e
+`image_execution ... host_backing_leaks_total=0`; o status é observado do
+fluxo corrigido (não escrito pelo harness).
+Validação single-step final (`LWK_TRACE_FROM_ENTRY=1`,
+`LWK_TRACE_MAX_STEPS=14000000`, ignore pairs, `LWK_NO_FAULT_ENTRY_LOG=1`):
+`/tmp/opencode/c7a-single-final.log` para o trace no teto em
+`step=13475729` (`TRACE_EVENT_LIMIT`) e conclui com `driver_status=0xC0000022`,
+`crashed=0`, `trace_done=1`, `final_signal=none`; artefato rktrace:
+`/tmp/opencode/c7a-single-final.rktrace`.
+
+## 62. Origem do C22 atual: mesma rota/handler do KE e cadeia de slots (2026-12-17)
+
+Continuação de §61: com o ambiente corrigido (`SystemModuleInformationEx`,
+`ci.dll`/`cng.sys`, PE backing, exports dinâmicos), o alvo LWK chega ao
+terminal `0xC0000022` e executa a mesma seleção de handler C22 do KE.  Para o
+trace single-step alcançar o dispatch foi acrescentado um ignore par para o
+helper de varredura de bytes `0x8E2A8..0x8E3DE` (executa nativamente, sem
+`rdtsc`/`pushfq`/stub); a captura `/tmp/opencode/c22-origin-20m.*` parou no
+teto de 20M eventos em `step=18974646`/`0x14008E301`, antes do dispatch.  A
+captura `/tmp/opencode/c22-origin-scanignore.rktrace` (466.845.701 bytes,
+`steps_captured=10892917`, `driver_status=0xC0000022`, `crashed=0`,
+`final_signal=none`) chega ao terminal; `terminal_origin.py`
+(`/tmp/opencode/c22-origin-scanignore.json`) devolve `status=0xC0000022`,
+`carrier=r9`, `dispatch=0x18AD30 @ 10634172`,
+`carrier_first=0xE85785 @ 8581721`, `handler_of_producer=0x2AB3B7` (11.365
+instr, `[8572549..8583913]`) e `handler_at_dispatch=0x22001F` (49.416 instr,
+`[10622958..10672373]`).
+
+`FATO` — o seletor em `0xFF5685` agora tem `r14=[rsp+0x3c0]=
+0x00330606F583D501` (byte baixo 1, não-zero), `rcx=1`, `ZF=0`; `cmovne
+r8,rax` escolhe `rax=0x140300857` (não `r8=0x14030082F`), e `0xFF90DD jmp rax`
+vai para `0x300857 -> 0x14272F8A8` (handler C22), a mesma sequência do stream
+KE (`keA.rva.bin`, índices 303062017..303062019) e do dump KE de §8.18.  No
+trace LWK, `0x30082F`, `0x16CBB04` e `0x16CE597` (rota C7A) têm 0 ocorrências;
+`0x7CDA0` 236× (igual ao KE) e `0x8E9C0` 2.428× (KE 2.479; observação).
+
+`FATO` — cadeia de transporte medida no trace/probes/watches
+(`/tmp/opencode/c22-native-probe{,2}.log`, `c22-slot-watch{2,3,4}.log`):
+`0xE8577A mov rax,[rsp+0x220]` (slot `0x7FD340`) → `0xE85782 mov r9,rax`
+(índice 8581721, `carrier_first`) → `0x20C798 mov r9,[rsp+0x1c0]` (slot
+`0x7FD7B0`, em `0x20C7A0` `r9=C0000022`) → `0x18ACE4 mov r9,[rsp+0xc0]` →
+dispatch `0x18AD30` (`r9=0xC0000022`, `rsp=0x7FD0D0`).  Stores nativos no
+handler C22: `0xE871BD`/`0xBD3920` no slot `0x7FD7B0`; `0xE841DC` no slot
+`0x7FD340` após `0xE841D9 mov rax,[rax]` ler `0x7FD7C8` (ponteiro decodificado
+por `0xE841D6 not rax` de `[rsp+0xa8]=0xFFFF9FFFFF802837`); e
+`0x1424AD45C mov [r12],r11` no slot `0x7FD7C8` com `r11=0xC0000022` (primeira
+ocorrência de `r11=C22` no trace em `0x24ACD39 add r11,rdi`, índice 8579824;
+operandos MBA não desdobrados além do bloco).
+
+`FATO` — comparação com o C22 histórico (`docs/grfn1_f4skip_coverage.md`): o
+KE de referência já mostrava o mesmo `0x20C798`/`[rsp+0x1c0]`→`r9`, o mesmo
+carrier `r9` no dispatch e o mesmo veredito do packer sem API/stub retornando
+C22; os 9 imediatos `0xC0000022` do binário continuam com 0 execuções no
+trace LWK e os 7 stubs retornam `status=0x00000000`.  O C22 atual é o mesmo
+veredito do packer, agora alcançado pela mesma rota do KE; não é novo erro de
+API/ambiente nem prova fidelidade ao Windows real.  Validação nativa
+(`LWK_NO_SINGLE_STEP=1`, `c7a-nostep7.log` e probes) e single-step com ignore
+do scan terminam em `driver_status=0xC0000022`, `crashed=0`,
+`final_signal=none`; leaks canônicos zero.  Documentação detalhada:
+`docs/lwk_ke_alignment.md §8.20`, `docs/terminal_status_matrix.md §7.1.1`,
+`docs/terminal_error_source_sop.md §1.2`.
+
+## 63. Catálogo de gates de erro (2026-12-17)
+
+O levantamento nos docs consolidou em `docs/error_gates_catalog.md` os gates
+que selecionam rotas/status de erro:
+
+- `G-C7A-C22`: `0xFF5685 cmovne r8,rax` — `0x30082F` (C7A, `0xC000007A`) vs
+  `0x300857` (C22, `0xC0000022`); input `r14=[rsp+0x3c0]`/`cl/bl`; LWK antigo
+  `r14=0` → C7A; KE/LWK pós-§8.19 `r14b!=0` → C22.
+- `G-C365`: `0x142ADE689 cmovne r8,rdx` (`test r9b,bl` em `0x142ADE67B`) —
+  alvo `0x140E65B6A` (produtor C365: `0x140E67863 imul eax,r15d,0xD940361D`,
+  `0xA1425FE9*0xD940361D mod 2^32=0xC0000365`, store `0x140E6872F`) vs
+  `0x14182F006` (flip ZF/byte `00→01` em `0x142ADE37B` → `0xC0000005`,
+  `crashed=1`, `#GP` em `0x140127941 mov rax,cr0`).  Predicado corrigido:
+  `!bit60(V) && (!bit57(r8) || low8(rdx)==0)`, modelo
+  `lwk-tools/griffin_cmov_selector.py`.
+- `G-C365-DISPATCH`: `0x1423C3162 jmp *%rax` — slot `[rsp+8]` lido em
+  `0x1423C3113`, writer efetivo `0x1423C7B35`; LWK `0x1402FFE25→0x1423315F4`
+  vs KE `0x140300BB8→0x1429E72D1`; raiz `0x14017276C mov %r10,0xc0(%rsp)` com
+  `r10=runtime_base-preferred_base` (KE `0xFFFFF7FEC19D2000`, LWK `0`).
+- `G-N2`: `0x165945C cmovne rdx,[rsp+0x268]` — teste de
+  `DriverObject->DriverSection` em `0x16593F7`/`0x165940C`; KE/LWK depois
+  não-nulo → handler `0x14030046F`; LWK antes nulo → `0x140D59863`; corrigido
+  com `lwk_driver_entry_build_guest_objects` + `DriverSection`/`DriverExtension`.
+- `G-D449-ROUTE`: `0x142E7D5F2..0x142E7D659` desobfuscado (20 insns, 0
+  `UNRESOLVED`), `0x142E7D5F9 bt r15,0x36` (bit54) → DL e
+  `0x142E7D621 bt r14,0x3b` (bit59) → BL; `0x142E7D64B test dl,bl` /
+  `0x142E7D64D cmovnz`; store `0x142E7D651 [rsp+0x638]`;
+  `cond=(DL!=0)&&(BL==0)` → `0x1CBC2A5D*r9d=0xDEDD9` senão
+  `0xED166D16*r9d=0xDEDDE`; dispatch `0x142E81693 jmp r9`.  Evidência
+  desobfuscada em `docs/d449_investigation.md §22`; mutação
+  `LWK_MUT_ROUTE_R15_BIT54=1` em `0x142E7D5F9` seleciona `DEDD9`/alvo
+  `0x142D5A47D` (rota alternativa, `ALTERNATE_FINAL_STATUS: NOT_OBSERVED`);
+  `§21` registra pendência de reconciliação do `BL`/selector SGM#1 no trace
+  canônico (`DEDD9`) contra o modelo (`DEDDE`).
+- `G-D449-STATUS`: codebook `D449_STATUS_ENCODER_5BIT` (máscara `0x7BFFFEAF`,
+  bits `{4,6,8,26,31}`, `selector5=0x0D → 0xD4494E49`; selectors 4/5/12/13 →
+  `63AE0ED9`/`F8494E49`/`3FAE0ED9`/`D4494E49`) e produtor observado
+  `0x14304DD2F imul ecx,r8d,0xFA92D35B` (`0xA1AECA2B*0xFA92D35B=0xD4494E49`),
+  store `0x142E81605`, tail `0x142E7EFA6` e wrapper `0x142CBE164`.
+
+Excluídos/candidatos (não tratados como gate terminal):
+`0xD5A7F0`/N5 em aberto (scan `NtSystemRoot`, causa não fechada),
+`0x1425BD780` parcial (`ROOT_CAUSE=UNRESOLVED`), `0x2CC3D75` e `0x2D3204C`
+(gates de flags/cópia, não de status), `0xC0000258` (artefato de run nativo
+completo `trace_done=0`), `FUN_14005B950` (wrapper estático de retorno
+`0x80000005`/`0xC000000D`), literal C7A morto `0x7CC9E` (0 execuções) e
+retornos de API `0xC00000BB`/`0xC0000004` (alimentam `G-C7A-C22`, não são
+terminal).  O método/ficha para novos casos está em
+`docs/terminal_error_source_sop.md §4.1` e `docs/error_gates_catalog.md §1`;
+a matriz aponta o catálogo em `docs/terminal_status_matrix.md §9`.
+
+### 8.21 CR3 modeling fix: MmGetPhysicalAddress scan exits at n=493 (2026-12-17)
+
+`FATO` — the loop-carried value compared against `MmGetPhysicalAddress` at
+`0x14E941D` originates from the guest `CR3` read at `0x1402F921C`
+(`mov rbx,cr3` -> stored at `[rsp+0xd0]` = `0x7FD480`), loaded by the
+obfuscated helper at `0x14138009E` (`0x138026E`) and decoded by the selector
+to the expected `MmGetPhysicalAddress` return.  The LWK privileged-register
+model in `tests/test_target_driver_entry_experimental.c` hardcoded `cr[3] =
+0x1000`, while LWK EPROCESS DTB / `KeCapturePersistentThreadState` and the
+Kernemul MMU use `0x100000000` (Kernemul `phys_base`/`pml4_pa`).  This made the
+LWK expected value `0x1000` and the loop miss the `n=493` return
+`0x100000000`.
+
+`CORREÇÃO` — set `cr[3] = 0x100000000` in
+`tests/test_target_driver_entry_experimental.c`.  With the diagnostic
+original-header target (`target_driver.sys` restored to stripped
+`04a449c0...` afterwards), `/tmp/opencode/testcr3.log` (`LWK_NO_SINGLE_STEP=1
+LWK_NO_FAULT_ENTRY_LOG=1 LWK_MM_PA_TRACE=1`, pinned env) now reports
+`MM_PA_TRACE ... pml4=493 ret=0x100000000` followed immediately by the next
+kernel stub (`0xFFFFF8000086B2F0`), with no `pml4=494..511` calls.  The
+driver then advances through the post-scan path and terminates at
+`0xC0000005` (`crash: signal=11 rip=0x1400DFAC7 fault=0xFFFFF6FB7DBEDF68`),
+a new observed terminal caused by the missing guest PTE self-map mapping, not
+the old C365 loop failure.  Canonical stripped target remains `0xC0000022`
+(header exception-directory issue still open).
+
+
+## 64. Kernel page-table model (2026-12-17)
+
+Implemented clean-room synthetic kernel page tables in
+`include/nt/page_table.h` + `src/nt/page_table.c`, replacing the ad-hoc
+self-map mapping.  Self-map index `0x1ED`/`PteBase 0xFFFFF68000000000`,
+per-CR3 root frame `CR3 >> 12`, lazy PTE generation from registered regions,
+stable frames in pinned physical runs, read/write of table aliases,
+`MmGetPhysicalAddress`/`MmIsAddressValid`/`MmGetPhysicalMemoryRanges` routed
+through the model, plus `TEST` memory instruction emulation and CR3/DTB
+contract log.  Harness physical run corrected to pinned
+`0x100000000..0x200000000` (`base_pfn=0x100000, page_count=0x100000`).
+`tests/test_page_table.c` passes (`ctest -R page_table`).  Native
+original-header run `/tmp/opencode/pt_native1.log` now ends cleanly at
+`driver_status=0xC0000365`, `crashed=0`, `total=58 unique=13` stubs, with
+`[PAGE_TABLE] ... contract=YES` and `[PRIV_REG_CONTRACT] ... match=YES`;
+canonical stripped target `/tmp/opencode/pt_stripped_native.log` remains
+`0xC0000022`, `crashed=0`.  Single-step original-header
+`/tmp/opencode/pt_orig_trace4m.log` hit the 4M event budget at
+`0x142DBF108` and ended `0xC0000022` without crash (observed divergence from
+native reference).  Details: `docs/lwk_ke_alignment.md §8.22`.
+
+`PENDENTE` — PFN database sintético e realocação dos imediatos de
+`MiGetPteAddress` ficam como melhoria conhecida (não implementados); o C365
+atual do original-header usa o mesmo logger/status (`0x1400DF0CC` ->
+`0x1400DF0D9`, `E0000050`/`C0000365`) mas com mais progresso: 58 chamadas/13
+stubs, incluindo `PsCreateSystemThread`/`ObReferenceObjectByHandle`, contra 8
+stubs no C365 histórico.
+
+## 65. Canonical stripped C22 fixed via exception-directory recovery (2026-12-17)
+
+The canonical stripped target's PE header data directory 3 points to invalid
+`.pdata` (`0xC4000`/`0x25F8`); `pe_validate_exception_directory()` in
+`src/pe/pe_loader.c` rejects it and `pe_resolve_exception_directory()` recovers
+the valid sorted table from non-exec `.riot0` (`0x2C29128`/`0x41AA8`), logging
+`[PE_EXCEPTION_DIRECTORY] recovered ...`.  `amd64_unwind.c` uses the resolver.
+`test_amd64_unwind` adds an invalid-header/non-exec recovery fixture and passes.
+Canonical stripped native run `/tmp/opencode/pt_stripped_excdir3.log` now
+shows `DBGPROMPT_EXCEPTION ... dispatch=1` (was `-1`), native entry status
+`0xC0000365`, `driver_status=0xC0000365`, `crashed=0`, `total=58 unique=13`,
+matching the original-header path.  Synthetic PFN database remains pending.
+
+## 66. CPUID leak and ntoskrnl object-type globals (2026-12-18)
+
+`FATO` — the earlier native `C0000022` was a CPUID environment leak when one
+of the four perf-hwbp slots was unavailable (`native_probe2.log`:
+`index=3 rip=0x140290E29 errno=28`, `total=34 unique=9`).  With four slots
+armed (`native_ci4.log`), `[CPUID_EMU] hwbp` supplies the modeled RaptorLake
+values and the target passes the early C22 path.  Single-step trap handling
+now also rewrites completed `0F A2` results from `lwk_cpuid_raptorlake`
+(`[CPUID_EMU] trace`), so the trace no longer records host AMD CPUID values.
+
+`FATO` — the subsequent `0xC0000005` at `rip=0x141A771F0 fault=0x2C` was a
+null dereference of ntoskrnl `PsProcessType` (`RVA 0xFC1B98`): the image global
+is zero because ntoskrnl boot did not run.  `native_latebp.log` entry
+`rax=0xFFFFF80000FC1B98`; PDB resolution of all exported/non-exported globals is
+in `docs/lwk_ke_alignment.md §8.24`.  `src/nt/kernel_runtime.c` now creates
+minimal `_OBJECT_TYPE` records for `PsProcessType`, `PsThreadType`,
+`IoFileObjectType`, `ExEventObjectType`, `MmSectionObjectType` and seeds
+`PsNtosImageBase`, `KeTimeIncrement`, `ExpTickCountMultiplier`, callback/DDB
+list heads and locks.  `test_kernel_runtime_globals` PASS.
+
+`VALIDAÇÃO` — `/tmp/opencode/native_globals.log` reaches the 41-process
+`NtQuerySystemInformation(SystemProcessInformation)`/`PsLookupProcessByProcessId`
+path with `STUB_CALL_COUNTS total=135 unique=30`, then hits a separate harness
+gap: `0x14010D320` executes `movabs rax,[0xfffff78000000014]` (opcode A1),
+which the fault decoder lacked.  Added A0-A3 `moffs64` handling; validation is
+in `/tmp/opencode/native_run3.log`.  Target SHA-256 remains `04a449c0...`.
+
+## 67. XCHG/SIB fix, `ZwCreateFile` binding and `STATUS_SUCCESS` (2026-12-18)
+
+`FATO` — after `moffs64`, the pinned native target reached a spin at
+`0x142F72BFA` because `[rsp+0x118]` held a host backing pointer instead of the
+guest self-pointer `0xFFFFF800019EA168`.  The writer was
+`0x1402D5002F xchg qword ptr [rax+0x20], rcx` with
+`RAX=0xFFFFF80000FCA5C0`, `RCX=0xFFFFF800019EA100`, writing to
+`nt+0xFCA5E0`.  XCHG (`0x86`/`0x87`) was missing from the fault emulator, so
+`redirect_guest_pointer_fault()` translated both address and data-pointer
+registers to host backing pointers and let the native instruction store the
+host pointer into the kernel global.
+
+`CORREÇÃO` — added XCHG emulation (including byte-register handling) to
+`tests/test_target_driver_entry_experimental.c`, fixed the SIB index/base test
+in `src/nt/guest_memory_operand.c` and the harness, added SIB regression tests
+(`test_guest_memory_operand` PASS), and bound `ZwCreateFile`/`NtCreateFile` in
+`src/pe/import_registry.c` through `fs_common_open` in `src/nt/file_stubs.c`.
+`/tmp/opencode/fix_xchg_native.log` now logs guest pointer
+`0xFFFFF800019EA100` at `0x142D5002F`, and the next gap is unbound
+`nt!ZwCreateFile` (`0xFFFFF80000738390`).
+
+`VALIDAÇÃO` — pinned native `/tmp/opencode/fix_zwcreate_native.log` ends with
+`[NATIVE_DRIVER_ENTRY] ... status=0x00000000`,
+`driver_status=0x00000000 (STATUS_SUCCESS)`, `crashed=0`,
+`final_signal=none`, `STUB_CALL_COUNTS total=345 unique=32`, and
+`HOST_LEAK_AUDIT ... leaks=0`.  The driver ran `qsort` (473 and 11), file
+open/read/write/query/close, and handled absent-path `ZwCreateFile` probes
+(`0xC0000034`).  The process `exit=4` is only the legacy strict
+`environment_milestones` gate (D449-path milestones not reached here), not the
+driver status.
+
+Scope caveats: `PsCreateSystemThread` was called 4 times and created 4
+KTHREAD/ETHREAD pairs + 4 guest stacks, but `LWK_SCHEDULE_SYSTEM_THREAD` was
+unset so the cooperative scheduler never ran them; the harness stops when
+`DriverEntry` returns (no post-load lifetime).  Also, in native mode the
+targeted fast paths for `0x9F800`/`0x9F961` SSE copy/fill and `0x8E435` pattern
+search are active by default; no mutation/status-forcing envs were set.
+Target SHA-256 remains `04a449c0...`.  The same input in
+single-step (`/tmp/opencode/fix_zwcreate_single_step.log`) timed out at 300 s
+(`exit=124`) while looping in the TF-`PUSHFQ` virtualization path at
+`0x142D3F939`/`0x142D3F94E`; native is the reference run for the
+`STATUS_SUCCESS` result.  Details in `docs/lwk_ke_alignment.md §8.26`.
+
+## 68. STATUS_SUCCESS com TSC/tempo reais e semântica dos envs (2026-12-18)
+
+`FATO` — o run sem os pins de tempo/TSC (`/tmp/opencode/real_default_native.log`:
+`GS_VARIANT=windows_minimal LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image
+LWK_NO_SINGLE_STEP=1 LWK_NO_FAULT_ENTRY_LOG=1`, sem `LWK_RDTSC_PIN`,
+`LWK_DETERMINISM_PROFILE`, `LWK_DETERMINISM`, `LWK_NTOSKRNL_PATH` nem bases)
+também termina em `driver_status=0x00000000 (STATUS_SUCCESS)`, `crashed=0`,
+`STUB_CALL_COUNTS total=345 unique=32`, com o kernel real do cache
+(`f231c783…`, build 28000.3779) e `RDTSC`/relógio reais do host.
+
+`FATO` — `LWK_RDTSC_PIN` emula/reescreve `RDTSC` (`0F31`/`RDTSCP`) para uma
+constante via `PR_SET_TSC` quando nativo; é opt-in e existe para igualar
+`KERNEMUL_RDTSC_VALUE` na comparação. `LWK_DETERMINISM_PROFILE` (opt-in) fixa
+KUSER/SystemTime/BootTime/TickCount/QPC/build/cookie/CPU count pelo JSON
+(`determinism-ke.json` = base `0x01DC000000000000`, tick_base 0, incremento
+10000); `LWK_DETERMINISM=1` é o fallback default sem profile (e redundante com
+profile). `LWK_NO_FAULT_ENTRY_LOG` só suprime o `[FAULT_ENTRY]` por presença;
+`LWK_NO_SINGLE_STEP=1` é modo de execução (sem TF), não input ambiental.
+Nenhum deles é necessário para o `STATUS_SUCCESS` atual; são para comparação
+reprodutível LWK×KE.
+
+Limites: os 4 `PsCreateSystemThread` criam 4 pares KTHREAD/ETHREAD + stacks,
+mas não são escalonados sem `LWK_SCHEDULE_SYSTEM_THREAD`; o harness para no
+retorno do `DriverEntry`. Fast-paths nativos `0x9F800`/`0x9F961`/`0x8E435`
+seguem ativos. Documentado em `docs/d449_investigation.md §35` e
+`docs/determinism_notes.md §3.1`.
+
+## 69. Análise preliminar das 4 system threads (2026-12-18)
+
+`FATO` — com `LWK_THREAD_CREATE_TRACE=1` (`/tmp/opencode/thread_create_trace.log`)
+as 4 chamadas a `PsCreateSystemThread` atuais usam 3 rotinas distintas:
+1. `0x14004C3D4` (context 0, handle `0x1014`) — wrapper `.text` → `.stub0`
+   `0xDAEA9`; candidata a **MonitorThread**;
+2. `0x14008379C` (context `0x1400BF4D0`, handle `0x1018`) — wrapper
+   `.grfn1` `0x1848E7`; candidata a **LBR Monitor**;
+3/4. `0x140005D04` (contexts `0x1400B3348`/`0x1400B3358`, handles
+   `0x1030`/`0x1034`) — mesma rotina, candidatas a **ScanThread #1/#2**.
+As duas chamadas de scan compartilham a rotina e ficam na região dos globais
+do scan loop atual (`B3458`/`B3490`/`B36D8`/`B36E0`); o head de scan conhecido
+é `RVA 0x5D38` → body `.stub0` `0xD19A5` (canary `0xA8DD9A92`).
+
+`OBSERVAÇÃO` — probe `LWK_SCHEDULE_SYSTEM_THREAD=1` (`/tmp/opencode/threads_autorun2.log`):
+thread 0 bloqueia em `KeWaitForMultipleObjects(6, WaitType=1)` (`WaitAny`;
+corrigido: `1=WaitAny`, `0=WaitAll`) sobre 6 KEVENTs
+(`B4058..B4120`, inicializados por 6 `KeInitializeEvent` antes da criação);
+thread 1 executa slices `ExAcquireSpinLockShared(B3AE8)` →
+`ExReleaseSpinLockShared(B3AE8)` → `KeDelayExecutionThread`; thread 2 inicia e
+morre em `rdmsr msr=0 rip=0x14023F952` por limitação de fault aninhado
+(`dispatch=0`) do harness. O run normal sem scheduler retorna
+`STATUS_SUCCESS`, `crashed=0`; a atribuição Monitor × LBR ainda é preliminar.
+Detalhes: `docs/threads_investigation.md`.
+
+`FATO` — contagem de blocos e primeira passada de desobfuscação: Monitor
+`.stub0` body `0xDAEA9..0xDB3D4` tem **63 blocos/301 ins** (67 segmentos
+lineares); Scan loop body `0xD19A5..0xD2646` tem **174 blocos/729 ins** (183
+lineares); LBR entry `0x1848E7` tem 2 blocos locais/7 ins e resolve para B2
+`0x12985D` (3 blocos/63 ins); Scan start `0x2FDE1F` tem 2/7 e resolve para
+VM_ENTER `0x172667` (3/64). `griffin_fast` já baixou Monitor (61/67 limpos;
+gaps `bts/bsf/bsr/btr`) e Scan loop (169/183 limpos; gaps `bts/bsf/movsd`) em
+0.76 s/1.39 s; entradas e state frames baixaram com 0 gaps. Artefatos em
+`/tmp/opencode/monitor_body_fast.json` e `/tmp/opencode/scan_loop_body_fast.json`.
+Detalhes: `docs/threads_investigation.md §3`.
+
+## 70. Suporte 1/2: gaps de lowering e resolvedor de cadeia `.grfn1` (2026-12-18)
+
+`FATO` — suporte 1: `lwk-tools/engineering/griffin_fast.py` ganhou
+`bt/bts/btr/btc`, `bsf/bsr`, `cld/std` e `movsb/movsw/movsd/movsq` (forma
+string; atualiza `rsi`/`rdi`). Testes: `lwk-tools/tests/test_griffin_fast_rules.py`
+(26 passando). Corpora agora **67/67** Monitor (0.73 s) e **183/183** Scan loop
+(1.58 s), ambos `deobf_score=1.0`, em `/tmp/opencode/monitor_body_fast.log` e
+`/tmp/opencode/scan_loop_body_fast.log`.
+
+`FATO` — suporte 2: novo `lwk-tools/griffin_chain.py` (testes em
+`lwk-tools/tests/test_griffin_chain.py`, 9 casos, incluindo o PE real) resolve
+cadeias `.grfn1`: `jmp`/`jcc`, constant folding de `lea`/`mov` para os
+trampolins `EB FF -> push; lea; lea; jmp reg`, `call rel32` para tail-resolver
+constante, e dispatch observado via `--dispatches` (`rip`/`actual_target` ou
+mapa `{site: [targets]}`). Frontiers `jmp reg` sem alvo permanecem explícitas.
+No alvo (`/tmp/opencode/thread_chain_static.json`): entrada `0x1401848E7` →
+`0x1401FF392 -> 0x14012985D` → `0x142B024B0`, **21 blocos/9171 ins**, frontier
+`0x142B07197` (`jmp rcx`); entrada `0x1402FDE1F` → `0x14012FB49 ->
+0x140172667` → `0x1423600E8`, **18 blocos/9089 ins**, frontier `0x142364D6E`
+(`jmp rcx`). Total combinado: 39 blocos/18260 ins, 51 arestas estáticas
+seguidas (2 `CALL_TAIL_RESOLVER`, 15 `DIRECT_JMP`, 18 `DIRECT_JCC_TAKEN`, 16
+`DIRECT_JCC_FALLTHROUGH`), 2 ramos podados e 4 registros de frontier. São
+blocos estáticos, não prova de alcance em runtime; alimentar os dois alvos
+observados de `jmp rcx` estende a mesma cadeia como `OBSERVED_AT_RUNTIME`.
+Detalhes: `docs/threads_investigation.md §3.3`.
+
+## 71. Doc dedicado das threads e lifecycle pós-DriverEntry (2026-12-18)
+
+`FATO` — a investigação das 4 system threads foi centralizada em
+`docs/threads_investigation.md` (escopo separado do alinhamento do
+`DriverEntry`). O doc consolida mapa das 4 instâncias, contagens nativas
+(Monitor 65, Scan loop 176), `griffin_fast`/`griffin_chain`, probe de scheduler,
+contextos/callers, hipóteses de interface `vgc.exe` e o contrato pós-load.
+`CORREÇÃO` — `KeWaitForMultipleObjects(..., WaitType=1)` é `WaitAny`, não
+`WAIT_ALL`.
+
+`FATO` — o `STATUS_SUCCESS` cobre apenas o retorno do `DriverEntry`; o Windows
+tem lifecycle pós-load (threads escalonáveis, device/symlink + IRPs,
+callbacks, timers/DPC/APC/work items, shutdown e unload). O LWK normal ainda
+para no return gate; falta a fase de runtime pós-load do alvo. Detalhes:
+`docs/threads_investigation.md §6–§7`.
+
+`OBSERVAÇÃO` — o subagent LBR (`/tmp/opencode/subagent_lbr_report.md`) ligou os
+MSRs `0x1D9`/`0x1DB`, os rings `0x5B8D80`/`0x57E40`, o delay de 500 ms e 3
+alvos observados para `0x142B07197`; a cadeia LBR expandida em
+`/tmp/opencode/thread_chain_lbr_obs.json` tem 80 blocos/36570 ins e frontiers
+`0x1412875C9`/`0x141B31914`/`0x141D2FFA2`.  A atribuição LBR continua
+inferencial (sem acesso observado a MSR/ring dentro da thread).
+Detalhes: `docs/threads_investigation.md §3.3/§5`.
+
+`HINT` — `gobbledygook` é o nome usado pela comunidade para o identificador
+aleatório/ofuscado do device de memória compartilhada (`\Device\gobbledygook`)
+usado pelo driver para falar com `vgc.exe` (`IoCreateDevice` →
+`MmAllocatePagesForMdl` → `MmMapLockedPagesSpecifyCache` → seção/
+`ZwCreateSection`).  O PE local tem o UTF-16 em `0x1400A0480`; os imports de
+MDL/mapa existem, mas o LWK ainda devolve `TotalBytes` em
+`MmAllocatePagesForMdl`, não modela `ZwCreateSection` e faz `ZwOpenSection`
+retornar `NOT_FOUND`.  Detalhes: `docs/threads_investigation.md §5/§6.1`.
+
+`TRIAGEM` — post externo UnKnoWnCheaTs (2026-02-15) é fonte não confiável
+(comentários apontam erros/LLM): RVAs de threads e offsets não batem com o PE
+atual; a RC4 key publicada para RVA `0x98260` é refutada no build atual (bytes
+de código); LBR MSR/rings e device `gobbledygook` são as partes corroboradas
+localmente; IOCTLs/SSDT/PatchGuard/section handle `0x133` ficam como
+hipóteses/pendências.  Tabela completa: `docs/threads_investigation.md §5.1`.
+
+`OBSERVAÇÃO` — o subagent Monitor (`/tmp/opencode/subagent_monitor_report.md`)
+mostrou que a rotina `0x14004C3D4` é um dispatcher de 6 eventos
+(`WaitAny` infinito): índice 0 termina a thread, 1–3 chamam `NtTraceControl`
+(códigos 1/2/4), 4–5 chamam helpers `.grfn1`; não há timer/heartbeat nem
+lock/MSR no corpo.  `NtTraceControl` não está em `src/nt/import_registry.c` e
+os helpers `0x4D514/4D614/4D3D0/4C6F4` ainda não têm semântica resolvida.
+Detalhes: `docs/threads_investigation.md §5/§7`.
+
+`OBSERVAÇÃO` — o subagent Scan (`/tmp/opencode/subagent_scan_report.md`)
+mostrou que o loop `0xD19A5..0xD2646` calcula o timeout uma vez em
+`[context+8]`: `r15 != 0` → 1,5 s, `r15 == 0` → 30 s (sem prova dos valores
+dos dois contextos); usa ring `B36E8` (32×`0x20`) sob lock `B3AE8`, evento
+`B3368`, timer `B3FB0`, e termina por wait/timeout.  O frontier
+`0x142364D6E` vem de `0x1423624CD` (744 outputs, 0 gaps em
+`/tmp/opencode/scan_frontier_fast2.json`), com `rcx` dependente de 33 slots +
+memória indireta; os 25 alvos observados em jumps logs são do dispatcher
+compartilhado, não prova da ScanThread.  Detalhes:
+`docs/threads_investigation.md §3.3/§5`.
+
+## 72. Pós-DriverEntry: threads cooperativas, timeouts reais e bindings internos (2026-12-18)
+
+`FATO` — a fase opt-in `LWK_SCHEDULE_SYSTEM_THREAD=1` agora inicia as 4
+threads após `DriverEntry` retornar `STATUS_SUCCESS` (`run_post_driver_phase` em
+`tests/test_target_driver_entry_experimental.c`, `log_mute(0)`, rounds via
+`LWK_POST_DRIVER_ROUNDS`).  A ordem `PsCreateSystemThread` foi corrigida
+(publica handle/ClientId antes de enfileirar; não executa scheduler dentro do
+stub) e `lwk_guest_read` cai para tradução de address space (unwind de
+exceções em stacks de thread).  O run canônico sem scheduler permanece no gate
+de retorno.
+
+`CORREÇÃO` — harness passou a emular `IN/OUT` privilegiados (`0xE4..0xE7`,
+`0xEC..0xEF`, porta não mapeada = `0xFF`; `OUT` descartado, log limitado) e
+ganhou stubs `PsIsProtectedProcessLight`/`PsIsProtectedProcess` (retorno 0).
+`ObReferenceProcessHandleTable` não é exportado: foi adicionado
+`lwk_guest_module_bind_internal_rva()` e binding por RVA `0x971D20` apenas para
+a imagem `f231c783...` (28000.3779, `TimeDateStamp=0xF9310087`, confirmado por
+PDB público `nt!ObReferenceProcessHandleTable`).  O stub retorna
+`EPROCESS+0x300` (hoje 0 no modelo, então o caller pula enumeração de handles).
+
+`CORREÇÃO` — waits com deadline real: `src/runtime/scheduler.c/.h` ganhou
+`lwk_scheduler_block_current_deadline()`/`wait_deadline_ns` (dorme em
+`CLOCK_MONOTONIC` até o menor deadline de wait ou timer quando não há thread
+READY); `src/nt/sync_stubs.c` interpreta timeout negativo (relativo 100 ns),
+positivo (absoluto NT) e zero em `KeWaitForSingleObject`/
+`KeWaitForMultipleObjects` (retornando `STATUS_TIMEOUT=0x102` no vencimento) e
+bloqueia `KeDelayExecutionThread` até o intervalo (retorno `STATUS_SUCCESS`).
+`src/nt/timer_stubs.c` passou a acompanhar deadlines de timers one-shot/
+periódicos (`lwk_timer_poll_due`/`lwk_timer_next_deadline_ns`), sinalizando
+`SignalState=1` no vencimento; `test_sync_stubs` cobre timer one-shot de 50 ms e
+`KeCancelTimer` (PASS).
+
+`OBSERVAÇÃO` — evidência: `/tmp/opencode/post_probe10.log` (8 rounds:
+`scan_tick` 0→4, thread 3/1,5 s e thread 1/500 ms ciclando),
+`/tmp/opencode/post_probe11.log` (64 rounds, ~32 s: thread 2/30 s reexecuta o
+helper de enumeração completo no round 57; `scan_tick=0x17`,
+`scan_flags=0x1000540`, `pending=4`, `crashed=0`,
+`driver_status=0x00000000`) e `/tmp/opencode/post_probe12.log` (8 rounds após
+timers: mesmos ciclos, `pending=4`, `crashed=0`).  Thread 0 (Monitor) está
+bloqueado em `WaitAny` sobre 6 KEVENTs sem sinalização (correto; faltam
+callbacks/DPC/`NtTraceControl` para seus handlers).  Detalhes:
+`docs/threads_investigation.md §4.1`.
+
+## 73. Monitor (eventos 0–5), callbacks e anel de scan vazio (2026-12-18)
+
+`FATO` — dispatch do Monitor via injeção opt-in
+`LWK_POST_DRIVER_SIGNAL_EVENT=<índice|lista>` (`post_monitor0.log`,
+`post_monitor1.log`, `post_monitor23.log`, `post_monitor4b.log`,
+`post_monitor5.log`): evento 0 → `PsTerminateSystemThread(0xC00002FE)`
+(thread 0 `state=2`, `pending=3`); eventos 1–3 → `NtTraceControl` com
+`RequestCode=1/2/4`, status `0xC00000BB` gravado no evento, evento limpo,
+thread 0 volta ao `WaitAny` (`pending=4`); evento 4 → helper chama
+`NtTraceControl(request=0x2B)` e `ZwSetSystemInformation(class=0x1F)`,
+ambos `STATUS_NOT_SUPPORTED`, thread termina com `0xC00000BB`; evento 5 →
+helper retorna `0xC00000AF` e a thread termina com esse status.  Em todos os
+casos sem crash/`GUEST_API_UNMAPPED`.  `NtTraceControl` e
+`ZwSetSystemInformation` foram adicionados a `system_stubs.c`/
+`import_registry.c` retornando `STATUS_NOT_SUPPORTED`; a semântica real
+(buffers/estruturas) continua pendente.
+
+`FATO` — callbacks registrados: `lwk_kernel_callbacks_invoke_kind` e
+diagnóstico `LWK_POST_DRIVER_INVOKE_CALLBACKS=1` invocam kinds 6/1/2/3
+(counters `process_legacy=1 process_ex=1 thread=1 image=1 object=1
+registry=1` em `post_callbacks14.log`).  Kind 6 (processo legado) seta
+`B36D8` de `0x540` para `0xD40` (bit `0x800`); kinds 1/2/3 executam seus
+caminhos (queries, attach, lock `B3AE8`, EPROCESS/ETHREAD sintéticos) e
+retornam sem crash.  O anel `0x1400B36E8` permanece `used=0` antes/depois
+dos callbacks e dos rounds; varredura `0x1400AF000..0x1400C4000` não acha
+os ponteiros sintéticos.  Portanto o produtor real do anel ainda não foi
+identificado.
+
+`OBSERVAÇÃO` — `LWK_POST_DRIVER_INJECT_RING=1` injeta 2 slots sintéticos
+(`type=7 vgc.exe reason=0x122`; `type=6 VALORANT reason=0x1FDF`), o scan lê
+`used=2` e entra no código real do consumidor
+(`/tmp/opencode/post_ringinject7.log`).  O caminho exigiu stubs de
+`PsGetProcessPeb`, `PsGetProcessExitProcessCalled`, `ObOpenObjectByPointer`
+(handle via object table) e `ZwQueryVirtualMemory` (`MEMORY_BASIC_INFORMATION`
+aproximado) e parou em `ZwQueryObject` (`0xFFFFF8001073A110`, RVA
+`0x73A110`), ainda sem stub.  Artefato/log em `/tmp/opencode/post_ringinject7.log`
+(9,8 MB, exit=139).  Também observado: imports/calls BCrypt (cng.sys) são
+17 chamadas de stub durante `DriverEntry` (nenhuma após o início do
+pós-driver nos probes atuais).

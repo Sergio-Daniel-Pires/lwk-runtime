@@ -30,6 +30,11 @@ __attribute__((ms_abi)) void KeReleaseSpinLock(PKSPIN_LOCK SpinLock, KIRQL OldIr
 __attribute__((ms_abi)) void KeAcquireSpinLockAtDpcLevel(PKSPIN_LOCK SpinLock);
 __attribute__((ms_abi)) void KeReleaseSpinLockFromDpcLevel(PKSPIN_LOCK SpinLock);
 __attribute__((ms_abi)) int KeAreAllApcsDisabled(void);
+__attribute__((ms_abi)) KIRQL ExAcquireSpinLockShared(PKSPIN_LOCK SpinLock);
+__attribute__((ms_abi)) KIRQL ExAcquireSpinLockExclusive(PKSPIN_LOCK SpinLock);
+__attribute__((ms_abi)) void ExReleaseSpinLockShared(PKSPIN_LOCK SpinLock, KIRQL OldIrql);
+__attribute__((ms_abi)) void ExReleaseSpinLockExclusive(PKSPIN_LOCK SpinLock, KIRQL OldIrql);
+__attribute__((ms_abi)) void ExInitializePushLock(void* PushLock);
 
 KIRQL runtime_get_current_irql(void);
 void runtime_update_irql(KIRQL Irql);
@@ -39,6 +44,22 @@ void runtime_set_current_irql(KIRQL Irql);
 void runtime_reset_irql(void);
 
 __attribute__((ms_abi)) void KeInitializeMutex(void* Mutex, ULONG Level);
+__attribute__((ms_abi)) void KeInitializeEvent(void* Event, uint32_t Type, uint8_t State);
+__attribute__((ms_abi)) int32_t KeSetEvent(void* Event, int32_t Increment, uint8_t Wait);
+__attribute__((ms_abi)) int32_t KeResetEvent(void* Event);
+__attribute__((ms_abi)) int32_t KeClearEvent(void* Event);
+__attribute__((ms_abi)) int32_t KeReadStateEvent(void* Event);
+__attribute__((ms_abi)) NTSTATUS KeWaitForSingleObject(
+    void* Object, uint32_t WaitReason, uint8_t WaitMode,
+    uint8_t Alertable, void* Timeout);
+__attribute__((ms_abi)) NTSTATUS KeWaitForMultipleObjects(
+    uint32_t Count, void** ObjectArray, uint32_t WaitType,
+    uint32_t WaitReason, uint8_t WaitMode, uint8_t Alertable,
+    void* Timeout, void* WaitBlockArray);
+__attribute__((ms_abi)) NTSTATUS ZwWaitForSingleObject(
+    void* Handle, uint8_t Alertable, void* Timeout);
+__attribute__((ms_abi)) NTSTATUS KeDelayExecutionThread(
+    uint8_t WaitMode, uint8_t Alertable, void* Interval);
 __attribute__((ms_abi)) ULONG KeReleaseMutex(void* Mutex, int Wait);
 __attribute__((ms_abi)) void KeInitializeMutant(void* Mutant, int InitialOwner);
 

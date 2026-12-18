@@ -11,7 +11,7 @@
 
 #define LWK_CONTEXT_STACK_SIZE 0x4000u
 #define LWK_CONTEXT_OBJECT_SIZE 0x1000u
-#define LWK_CONTEXT_DEFAULT_CR3 UINT64_C(0x1000)
+#define LWK_CONTEXT_DEFAULT_CR3 UINT64_C(0x100000000)
 
 static void lwk_context_thread_start(void* unused) { (void)unused; }
 
@@ -26,6 +26,52 @@ static int lwk_context_alloc(LWK_GUEST_OBJECT* object, const char* name) {
 static void lwk_context_write64(const LWK_GUEST_OBJECT* object, size_t offset, uint64_t value) {
     if (offset + sizeof(value) <= object->size)
         memcpy((uint8_t*)object->host_ptr + offset, &value, sizeof(value));
+}
+
+static void lwk_context_initialize_process_fields(LWK_KERNEL_EXECUTION_CONTEXT* c) {
+    uint64_t unique_pid = c->process_id;
+    lwk_context_write64(&c->eprocess_object,
+        LWK_CONTEXT_EPROCESS_UNIQUE_PROCESS_ID_OFFSET, unique_pid);
+    const char* image_name = (c->process_id == 4) ? "System" : "vgk.sys";
+    size_t offset = LWK_CONTEXT_EPROCESS_IMAGE_FILE_NAME_OFFSET;
+    size_t length = strlen(image_name);
+    size_t capacity = 15;
+    if (length > capacity) length = capacity;
+    if (offset + capacity <= c->eprocess_object.size)
+        memcpy((uint8_t*)c->eprocess_object.host_ptr + offset,
+               image_name, length);
+    lwk_context_write64(&c->eprocess_object,
+        LWK_CONTEXT_EPROCESS_ACTIVE_THREADS_OFFSET, 1);
+    lwk_context_write64(&c->kthread_object,
+        LWK_CONTEXT_KTHREAD_APC_STATE_PROCESS_OFFSET, c->eprocess_guest_va);
+    lwk_context_write64(&c->kthread_object,
+        LWK_CONTEXT_KTHREAD_PROCESS_OFFSET, c->eprocess_guest_va);
+    /* Seed the ntoskrnl system-process export when the image is present. */
+    uint64_t ps_initial = 0;
+    if (lwk_guest_module_find_export("ntoskrnl.exe",
+                                     "PsInitialSystemProcess",
+                                     &ps_initial) == 0 && ps_initial) {
+        guest_ptr_result_t slot = runtime_guest_to_host(
+            ps_initial, sizeof(uint64_t), GUEST_ACCESS_WRITE);
+        if (slot.host_ptr)
+            memcpy(slot.host_ptr, &c->eprocess_guest_va, sizeof(uint64_t));
+    }
+}
+
+static void lwk_context_bind_thread(LWK_KERNEL_EXECUTION_CONTEXT* c) {
+    LWK_KERNEL_OBJECT_GRAPH graph = { c->kpcr_guest_va, c->kprcb_guest_va,
+        c->kthread_guest_va, c->ethread_guest_va, c->eprocess_guest_va,
+        c->kthread_guest_va, c->eprocess_guest_va };
+    lwk_kernel_profile_set_object_graph(&graph);
+    LWK_THREAD_CONTEXT thread = {0};
+    thread.irql = c->irql;
+    thread.previous_mode_valid = c->previous_mode_valid;
+    thread.previous_mode = (KPROCESSOR_MODE)c->previous_mode;
+    thread.system_thread = c->system_thread;
+    thread.guest_kthread_va = c->kthread_guest_va;
+    thread.guest_process_va = c->eprocess_guest_va;
+    thread.gs_base = c->gsbase;
+    lwk_bind_thread_context(&thread);
 }
 
 int lwk_kernel_execution_context_build(const LWK_KERNEL_PROFILE* profile,
@@ -106,6 +152,8 @@ NTSTATUS lwk_kernel_execution_context_materialize(LWK_KERNEL_EXECUTION_CONTEXT* 
     lwk_context_write64(&c->ethread_object, LWK_CONTEXT_ETHREAD_KTHREAD_OFFSET, c->kthread_guest_va);
     lwk_context_write64(&c->eprocess_object,
                  LWK_CONTEXT_EPROCESS_DIRECTORY_TABLE_BASE_OFFSET, c->cr3);
+    lwk_context_initialize_process_fields(c);
+    lwk_context_bind_thread(c);
     memcpy((uint8_t*)c->stack_object.host_ptr + (c->rsp - c->stack_low),
            &c->return_pc_guest_va, sizeof(uint64_t));
     c->materialized = 1;
@@ -178,6 +226,8 @@ NTSTATUS lwk_kernel_execution_context_attach(
     lwk_context_write64(&c->eprocess_object,
                         LWK_CONTEXT_EPROCESS_DIRECTORY_TABLE_BASE_OFFSET,
                         c->cr3);
+    lwk_context_initialize_process_fields(c);
+    lwk_context_bind_thread(c);
     memcpy((uint8_t*)c->stack_object.host_ptr + (c->rsp - c->stack_low),
            &c->return_pc_guest_va, sizeof(uint64_t));
     guest_ptr_result_t slot = runtime_guest_to_host(

@@ -178,7 +178,8 @@ int lwk_guest_memory_operand_decode(const uint8_t* code, size_t available,
             ea = rip + off + (uint64_t)(int64_t)disp;
         } else {
             ea = arch_reg(regs, base);
-            if ((sib & 7) != 4 || (rex & 2))
+            /* SIB index field=4 means no index unless REX.X selects R12. */
+            if (((sib >> 3) & 7) != 4 || (rex & 2))
                 ea += arch_reg(regs, index) << scale;
         }
     } else if ((rm & 7) == 5 && mod == 0) {

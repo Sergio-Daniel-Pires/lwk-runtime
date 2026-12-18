@@ -45,7 +45,12 @@ _Static_assert(offsetof(LWK_WIN64_CONTEXT, rip) == 248, "CONTEXT RIP layout");
 _Static_assert(sizeof(LWK_WIN64_CONTEXT) == 1232, "CONTEXT size");
 _Static_assert(sizeof(LWK_WIN64_DISPATCHER_CONTEXT) == 80, "DISPATCHER_CONTEXT size");
 
-typedef enum _LWK_C_HANDLER_RESULT { LWK_C_HANDLER_CONTINUE_SEARCH = 0, LWK_C_HANDLER_CONTINUE_EXECUTION = 1, LWK_C_HANDLER_UNSUPPORTED = 2 } LWK_C_HANDLER_RESULT;
+typedef enum _LWK_C_HANDLER_RESULT {
+    LWK_C_HANDLER_CONTINUE_SEARCH = 0,
+    LWK_C_HANDLER_CONTINUE_EXECUTION = 1,
+    LWK_C_HANDLER_UNSUPPORTED = 2,
+    LWK_C_HANDLER_EXECUTE_HANDLER = 3
+} LWK_C_HANDLER_RESULT;
 
 typedef struct _LWK_HANDLER_DIAGNOSTIC {
     uint64_t handler_guest_va, handler_host_va;
@@ -57,6 +62,7 @@ typedef struct _LWK_HANDLER_DIAGNOSTIC {
 int lwk_handler_diagnostic_snapshot(LWK_HANDLER_DIAGNOSTIC* out);
 LWK_C_HANDLER_RESULT lwk_c_specific_handler_dispatch(const LWK_RUNTIME_FUNCTION* function,
                                                      const LWK_AMD64_CONTEXT* exception_context,
+                                                     const LWK_AMD64_CONTEXT* frame_context,
                                                      const LWK_AMD64_CONTEXT* unwind_context,
                                                      uint64_t establisher_frame,
                                                      const LWK_GUEST_EXCEPTION* exception,

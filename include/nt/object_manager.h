@@ -6,6 +6,7 @@
 
 #define LWK_OBJECT_TYPE_FILE    1
 #define LWK_OBJECT_TYPE_THREAD  2
+#define LWK_OBJECT_TYPE_SECTION 4
 #define LWK_MAX_HANDLES         256
 
 // === Object ownership ===
@@ -78,6 +79,8 @@ typedef struct _LWK_HANDLE_ENTRY {
 void lwk_object_manager_init(void);
 void* lwk_object_table_create_handle(void* object, uint32_t object_type, uint64_t* out_handle_value);
 NTSTATUS lwk_object_table_reference_by_handle(uint64_t handle, uint32_t expected_type, void** out_object);
+NTSTATUS lwk_object_table_reference_by_handle_any(uint64_t handle, void** out_object,
+                                                  uint32_t* out_type);
 void lwk_object_table_close_handle(uint64_t handle);
 int lwk_object_table_is_live_handle(uint64_t handle, uint32_t* out_type);
 const char* lwk_object_manager_describe_pointer(const void* ptr);

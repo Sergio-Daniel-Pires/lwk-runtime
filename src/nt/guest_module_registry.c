@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <string.h>
+#include <strings.h>
 
 #define LWK_GUEST_MODULE_MAX 16
 
@@ -13,13 +14,13 @@ typedef struct {
 typedef struct {
     uint64_t guest_va;
     void* host_target;
-    const char* module_name;
-    const char* symbol_name;
+    char module_name[64];
+    char symbol_name[128];
 } LWK_EXPORT_BINDING;
 
 static LWK_GUEST_MODULE g_modules[LWK_GUEST_MODULE_MAX];
 static size_t g_module_count;
-static LWK_EXPORT_BINDING g_bindings[128];
+static LWK_EXPORT_BINDING g_bindings[512];
 static size_t g_binding_count;
 
 void lwk_guest_module_registry_reset(void) {
@@ -65,7 +66,8 @@ int lwk_guest_module_find_export(const char* module_name, const char* symbol,
                                  uint64_t* guest_va) {
     for (size_t i = 0; i < g_module_count; ++i) {
         PE_EXPORT_KIND kind;
-        if (!g_modules[i].public_data.image || strcmp(g_modules[i].public_data.name, module_name) != 0)
+        if (!g_modules[i].public_data.image ||
+            strcasecmp(g_modules[i].public_data.name, module_name) != 0)
             continue;
         if (pe_find_export(g_modules[i].public_data.image, symbol, guest_va, &kind) != 0)
             return -1;
@@ -131,15 +133,54 @@ int lwk_guest_module_set_driver_section(const char* name, uint64_t guest_va) {
     return -1;
 }
 
+static void copy_name(char* dst, size_t capacity, const char* src) {
+    if (!dst || !capacity) return;
+    if (!src) { dst[0] = '\0'; return; }
+    strncpy(dst, src, capacity - 1);
+    dst[capacity - 1] = '\0';
+}
+
+static int bind_guest_va(const char* module_name, const char* symbol,
+                         uint64_t guest_va, void* host_target) {
+    if (!guest_va || !host_target) return -1;
+    /* Distinct exported names can share one RVA (the ntoskrnl image merges
+     * identical implementations, e.g. KeReadStateEvent/KeReadStateTimer or
+     * KeInitializeSpinLock/ExInitializeRundownProtection).  A re-bind of the
+     * same symbol updates the implementation; a different symbol at the same
+     * guest VA must not silently replace the canonical first binding. */
+    for (size_t i = 0; i < g_binding_count; ++i)
+        if (g_bindings[i].guest_va == guest_va) {
+            if (strcmp(g_bindings[i].module_name, module_name ? module_name : "") == 0 &&
+                strcmp(g_bindings[i].symbol_name, symbol ? symbol : "") == 0)
+                g_bindings[i].host_target = host_target;
+            return 0;
+        }
+    if (g_binding_count >= 512) return -1;
+    LWK_EXPORT_BINDING* binding = &g_bindings[g_binding_count++];
+    memset(binding, 0, sizeof(*binding));
+    binding->guest_va = guest_va;
+    binding->host_target = host_target;
+    copy_name(binding->module_name, sizeof(binding->module_name), module_name);
+    copy_name(binding->symbol_name, sizeof(binding->symbol_name), symbol);
+    return 0;
+}
+
 int lwk_guest_module_bind_export(const char* module_name, const char* symbol,
                                  void* host_target) {
     uint64_t guest_va = 0;
     int result = lwk_guest_module_find_export(module_name, symbol, &guest_va);
-    if (result != 0 || !guest_va || !host_target || g_binding_count >= 128)
+    if (result != 0 || !guest_va || !host_target)
         return -1;
-    g_bindings[g_binding_count++] = (LWK_EXPORT_BINDING){
-        guest_va, host_target, module_name, symbol};
-    return 0;
+    return bind_guest_va(module_name, symbol, guest_va, host_target);
+}
+
+int lwk_guest_module_bind_internal_rva(const char* module_name, const char* symbol,
+                                       uint64_t rva, void* host_target) {
+    LWK_MODULE module;
+    if (lwk_guest_module_find(module_name, &module) != 0) return -1;
+    if (rva >= module.guest_size) return -1;
+    return bind_guest_va(module_name, symbol, module.guest_base + rva,
+                         host_target);
 }
 
 void* lwk_guest_module_resolve_binding(uint64_t guest_va) {

@@ -1,4 +1,5 @@
 #include "nt/ntcrt_stubs.h"
+#include "nt/amd64_unwind.h"
 #include "nt/kuser_shared_data.h"
 #include "nt/pointer_provenance.h"
 #include "nt/runtime_event_trace.h"
@@ -11,8 +12,10 @@
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <stdio.h>
 #include "trace/trace_dfg.h"
 #include <stdarg.h>
+#include <inttypes.h>
 
 extern int g_dfg_enabled;
 extern void* pool_kernel_translate(void* addr);
@@ -44,6 +47,10 @@ extern void* pool_kernel_translate(void* addr);
 static inline const char* safe_str_ptr(const char* p) {
     if (!p) return NULL;
     uint64_t gp = (uint64_t)(uintptr_t)p;
+    const char* text = NULL;
+    size_t bytes = 0;
+    if (runtime_guest_string_span(gp, &text, &bytes) == 0 && text)
+        return text;
     guest_ptr_result_t gr = runtime_guest_to_host(gp, GUEST_STRING_MAX_BOUND, GUEST_ACCESS_STRING);
     if (gr.host_ptr && gr.exact) {
         if (gr.region == GUEST_REGION_STACK) {
@@ -71,6 +78,10 @@ static inline const char* safe_str_ptr(const char* p) {
 static inline const uint16_t* safe_wstr_ptr(const uint16_t* p) {
     if (!p) return NULL;
     uint64_t gp = (uint64_t)(uintptr_t)p;
+    const uint16_t* units = NULL;
+    size_t chars = 0;
+    if (runtime_guest_wstring_span(gp, &units, &chars) == 0 && units)
+        return units;
     guest_ptr_result_t gr = runtime_guest_to_host(gp, GUEST_STRING_MAX_BOUND, GUEST_ACCESS_WSTRING);
     if (gr.host_ptr && gr.exact) {
         return (const uint16_t*)gr.host_ptr;
@@ -589,9 +600,38 @@ int vswprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, m
 
     char fmt_preview[256];
     w16_format_preview(format, fmt_preview, sizeof(fmt_preview));
+    if (getenv("LWK_DUMP_SWPRINTF")) {
+        write(STDERR_FILENO, "[SWPRINTF_FMT] ", 15);
+        write(STDERR_FILENO, fmt_preview, strnlen(fmt_preview, sizeof(fmt_preview)));
+        write(STDERR_FILENO, "\n", 1);
+        const uint64_t* raw = (const uint64_t*)(uintptr_t)args;
+        for (int ri = 0; ri < 6; ++ri) {
+            char buf[64];
+            int n = snprintf(buf, sizeof(buf), "  [SWPRINTF_RAW] arg%d=0x%016" PRIx64 "\n",
+                             ri, raw ? raw[ri] : 0);
+            write(STDERR_FILENO, buf, (size_t)n);
+        }
+    }
 
     int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, args);
     if (ret < 0 && buffer && sizeOfBuffer) buffer[0] = 0;
+    if (getenv("LWK_DUMP_SWPRINTF") && ret > 0 && buffer) {
+        guest_ptr_result_t r = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)buffer, (size_t)(ret + 1) * 2,
+            GUEST_ACCESS_READ);
+        if (r.host_ptr && r.exact) {
+            char msgbuf[512]; int mpos = 0;
+            for (int wi = 0; wi < ret && wi < 256 && mpos < 500; wi++) {
+                uint16_t wc = ((const uint16_t*)r.host_ptr)[wi];
+                if (wc == 0) break;
+                msgbuf[mpos++] = (wc < 128) ? (char)wc : '?';
+            }
+            msgbuf[mpos] = 0;
+            write(STDERR_FILENO, "[SWPRINTF_V] ", 13);
+            write(STDERR_FILENO, msgbuf, (size_t)mpos);
+            write(STDERR_FILENO, "\n", 1);
+        }
+    }
     TRACE_STUB_EXIT(STUB_VSWPRINTF_S, ret);
     return ret;
 }
@@ -608,6 +648,11 @@ int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ..
 
     char fmt_preview[256];
     w16_format_preview(format, fmt_preview, sizeof(fmt_preview));
+    if (getenv("LWK_DUMP_SWPRINTF")) {
+        write(STDERR_FILENO, "[SWPRINTF_S_FMT] ", 17);
+        write(STDERR_FILENO, fmt_preview, strnlen(fmt_preview, sizeof(fmt_preview)));
+        write(STDERR_FILENO, "\n", 1);
+    }
 
     // Clamp garbage sizes: w16_vformat_minimal will crash with 14EB sizes
     if (sizeOfBuffer > 0x100000) {
@@ -719,6 +764,23 @@ int _vsnwprintf(uint16_t* buffer, size_t count, const uint16_t* format, ms_va_li
     int ret = w16_vformat_minimal((WCHAR16*)buffer, count, (const WCHAR16*)format, args);
 
     if (ret >= 0 && (size_t)ret >= count) return -1;
+    if (getenv("LWK_DUMP_SWPRINTF") && ret > 0 && buffer) {
+        guest_ptr_result_t r = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)buffer, (size_t)(ret + 1) * 2,
+            GUEST_ACCESS_READ);
+        if (r.host_ptr && r.exact) {
+            char msgbuf[512]; int mpos = 0;
+            for (int wi = 0; wi < ret && wi < 256 && mpos < 500; wi++) {
+                uint16_t wc = ((const uint16_t*)r.host_ptr)[wi];
+                if (wc == 0) break;
+                msgbuf[mpos++] = (wc < 128) ? (char)wc : '?';
+            }
+            msgbuf[mpos] = 0;
+            write(STDERR_FILENO, "[VSNWPRINTF_V] ", 15);
+            write(STDERR_FILENO, msgbuf, (size_t)mpos);
+            write(STDERR_FILENO, "\n", 1);
+        }
+    }
     return ret;
 }
 #endif
@@ -830,6 +892,12 @@ int runtime_strcmp(const char* a, const char* b) {
 
     runtime_trace_event("strcmp", (uintptr_t)ha, (uintptr_t)hb, 0, 0, 0, 0, NULL);
     int ret = runtime_strcmp_safe(ha, hb);
+    static int trace_strcmp = -1;
+    if (trace_strcmp < 0)
+        trace_strcmp = getenv("LWK_STRCMP_TRACE") != NULL;
+    if (trace_strcmp)
+        fprintf(stderr, "[STRCMP_TRACE] a=\"%s\" b=\"%s\" ret=%d\n",
+                ha, hb, ret);
     TRACE_STUB_EXIT(STUB_STRCMP, (uint64_t)ret);
     return ret;
 }
@@ -937,3 +1005,101 @@ NTSTATUS RtlMultiByteToUnicodeN(void* UnicodeString, ULONG MaxBytesInUnicodeStri
     if (BytesInUnicodeString) *BytesInUnicodeString = 0;
     return STATUS_SUCCESS;
 }
+
+#ifndef _WIN32
+static int32_t lwk_qsort_compare_guest(void* comparator, uint64_t base,
+                                       uint64_t width, size_t a, size_t b) {
+    if (!comparator || width == 0) return 0;
+    LWK_GUEST_CALL call = {
+        .entry = (uint64_t)(uintptr_t)comparator,
+        .rcx = base + (uint64_t)a * width,
+        .rdx = base + (uint64_t)b * width,
+    };
+    if (lwk_guest_call_msabi(&call) != 0) return 0;
+    return (int32_t)(uint32_t)call.result_rax;
+}
+
+__attribute__((ms_abi))
+void lwk_stub_qsort(void* Base, uint64_t NumOfElements,
+                    uint64_t SizeOfElements, void* PtFuncCompare) {
+    runtime_trace_stub_call("qsort");
+    if (!Base || !PtFuncCompare || SizeOfElements == 0 || NumOfElements < 2)
+        return;
+    if (NumOfElements > SIZE_MAX / SizeOfElements) return;
+    size_t total = (size_t)(NumOfElements * SizeOfElements);
+    guest_ptr_result_t mapping = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)Base, total, GUEST_ACCESS_WRITE);
+    if (!mapping.host_ptr || mapping.available_bytes < total) return;
+    uint8_t* elements = (uint8_t*)malloc(total);
+    size_t* order = (size_t*)malloc((size_t)NumOfElements * sizeof(size_t));
+    size_t* temp = (size_t*)malloc((size_t)NumOfElements * sizeof(size_t));
+    if (!elements || !order || !temp) {
+        free(elements); free(order); free(temp);
+        return;
+    }
+    memcpy(elements, mapping.host_ptr, total);
+    size_t count = (size_t)NumOfElements;
+    for (size_t i = 0; i < count; ++i) order[i] = i;
+    /* Stable bottom-up merge sort; the comparator is guest code. */
+    for (size_t width = 1; width < count; width <<= 1) {
+        for (size_t left = 0; left < count; left += 2 * width) {
+            size_t mid = left + width;
+            size_t right = mid + width;
+            if (mid > count) mid = count;
+            if (right > count) right = count;
+            size_t i = left, j = mid, k = left;
+            while (i < mid && j < right) {
+                int32_t cmp = lwk_qsort_compare_guest(
+                    PtFuncCompare, (uint64_t)(uintptr_t)Base,
+                    SizeOfElements, order[i], order[j]);
+                if (cmp <= 0) temp[k++] = order[i++];
+                else temp[k++] = order[j++];
+            }
+            while (i < mid) temp[k++] = order[i++];
+            while (j < right) temp[k++] = order[j++];
+        }
+        for (size_t i = 0; i < count; ++i) order[i] = temp[i];
+    }
+    uint8_t* sorted = (uint8_t*)malloc(total);
+    if (!sorted) {
+        free(elements); free(order); free(temp);
+        return;
+    }
+    for (size_t i = 0; i < count; ++i)
+        memcpy(sorted + i * (size_t)SizeOfElements,
+               elements + order[i] * (size_t)SizeOfElements,
+               (size_t)SizeOfElements);
+    memcpy(mapping.host_ptr, sorted, total);
+    fprintf(stderr, "[QSORT] base=0x%016" PRIx64 " count=%" PRIu64
+                    " width=%" PRIu64 " comparator=0x%016" PRIx64 "\n",
+            (uint64_t)(uintptr_t)Base, NumOfElements, SizeOfElements,
+            (uint64_t)(uintptr_t)PtFuncCompare);
+    free(sorted);
+    free(elements); free(order); free(temp);
+}
+
+__attribute__((ms_abi))
+void* lwk_stub_bsearch(const void* Key, const void* Base,
+                       uint64_t NumOfElements, uint64_t SizeOfElements,
+                       void* PtFuncCompare) {
+    runtime_trace_stub_call("bsearch");
+    if (!Key || !Base || !PtFuncCompare || SizeOfElements == 0 ||
+        NumOfElements == 0)
+        return NULL;
+    uint64_t low = 0, high = NumOfElements;
+    while (low < high) {
+        uint64_t mid = low + (high - low) / 2;
+        uint64_t at = (uint64_t)(uintptr_t)Base + mid * SizeOfElements;
+        LWK_GUEST_CALL call = {
+            .entry = (uint64_t)(uintptr_t)PtFuncCompare,
+            .rcx = (uint64_t)(uintptr_t)Key,
+            .rdx = at,
+        };
+        if (lwk_guest_call_msabi(&call) != 0) return NULL;
+        int32_t cmp = (int32_t)(uint32_t)call.result_rax;
+        if (cmp == 0) return (void*)(uintptr_t)at;
+        if (cmp < 0) high = mid; else low = mid + 1;
+    }
+    return NULL;
+}
+#endif

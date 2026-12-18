@@ -1,4 +1,5 @@
 #include "nt/cng_stubs.h"
+#include "nt/guest_ptr.h"
 #include "nt/runtime_trace.h"
 #include "nt/runtime_event_trace.h"
 #include "nt/stub_override.h"
@@ -42,14 +43,78 @@ typedef struct _LWK_CNG_HASH {
     uint64_t TotalBytes;
 } LWK_CNG_HASH;
 
-static int u16eq_ascii(const uint16_t* s, const char* ascii) {
-    if (!s || !ascii) return 0;
-    while (*s && *ascii) {
-        if ((char)(*s) != *ascii) return 0;
-        s++;
-        ascii++;
+static int cng_guest_read(const void* guest, void* dst, size_t len) {
+    if (!len) return 1;
+    if (!guest || !dst) return 0;
+    uint64_t cur = (uint64_t)(uintptr_t)guest;
+    uint8_t* out = (uint8_t*)dst;
+    size_t remaining = len;
+    while (remaining) {
+        guest_ptr_result_t r = runtime_guest_to_host(cur, remaining, GUEST_ACCESS_READ);
+        if (!r.host_ptr) {
+            r = runtime_guest_to_host(cur, 1, GUEST_ACCESS_READ);
+            if (!r.host_ptr) return 0;
+        }
+        size_t chunk = r.available_bytes ? r.available_bytes : remaining;
+        if (chunk > remaining) chunk = remaining;
+        memcpy(out, r.host_ptr, chunk);
+        cur += chunk;
+        out += chunk;
+        remaining -= chunk;
     }
-    return *s == 0 && *ascii == 0;
+    return 1;
+}
+
+static int cng_guest_write(void* guest, const void* src, size_t len) {
+    if (!len) return 1;
+    if (!guest || !src) return 0;
+    uint64_t cur = (uint64_t)(uintptr_t)guest;
+    const uint8_t* in = (const uint8_t*)src;
+    size_t remaining = len;
+    while (remaining) {
+        guest_ptr_result_t r = runtime_guest_to_host(cur, remaining, GUEST_ACCESS_WRITE);
+        if (!r.host_ptr) {
+            r = runtime_guest_to_host(cur, 1, GUEST_ACCESS_WRITE);
+            if (!r.host_ptr) return 0;
+        }
+        size_t chunk = r.available_bytes ? r.available_bytes : remaining;
+        if (chunk > remaining) chunk = remaining;
+        memcpy(r.host_ptr, in, chunk);
+        cur += chunk;
+        in += chunk;
+        remaining -= chunk;
+    }
+    return 1;
+}
+
+static int cng_guest_wstring_ascii(const uint16_t* guest, char* out, size_t cap) {
+    if (!guest || !out || !cap) return 0;
+    for (size_t i = 0; i + 1 < cap; ++i) {
+        uint16_t ch = 0;
+        guest_ptr_result_t r = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)guest + i * sizeof(uint16_t),
+            sizeof(ch), GUEST_ACCESS_READ);
+        if (!r.host_ptr) {
+            out[i] = '\0';
+            return i != 0;
+        }
+        memcpy(&ch, r.host_ptr, sizeof(ch));
+        if (ch == 0) {
+            out[i] = '\0';
+            return 1;
+        }
+        out[i] = ch < 0x80 ? (char)ch : '?';
+    }
+    out[cap - 1] = '\0';
+    return 1;
+}
+
+static int u16eq_ascii(const uint16_t* s, const char* ascii) {
+    char text[64];
+    if (!s || !ascii ||
+        !cng_guest_wstring_ascii(s, text, sizeof(text)))
+        return 0;
+    return strcmp(text, ascii) == 0;
 }
 
 static LWK_CNG_ALG_ID alg_from_name(const uint16_t* name, ULONG* hash_len) {
@@ -87,10 +152,16 @@ static void cng_init_verify_mode_from_environment(void) {
 static NTSTATUS write_ulong_property(
     unsigned char* out, ULONG out_len, ULONG* result, ULONG value)
 {
-    if (result) *result = sizeof(ULONG);
+    if (result) {
+        uint32_t length = sizeof(ULONG);
+        if (!cng_guest_write(result, &length, sizeof(length)))
+            return STATUS_INVALID_PARAMETER;
+    }
     if (!out || out_len < sizeof(ULONG))
         return STATUS_BUFFER_TOO_SMALL;
-    memcpy(out, &value, sizeof(value));
+    uint32_t stored = value;
+    if (!cng_guest_write(out, &stored, sizeof(stored)))
+        return STATUS_INVALID_PARAMETER;
     return STATUS_SUCCESS;
 }
 
@@ -138,7 +209,11 @@ NTSTATUS BCryptOpenAlgorithmProvider(
     alg->HashLength = hash_len;
     alg->ObjectLength = 128;
 
-    *phAlgorithm = alg;
+    BCRYPT_ALG_HANDLE handle = alg;
+    if (!cng_guest_write(phAlgorithm, &handle, sizeof(handle))) {
+        free(alg);
+        return STATUS_INVALID_PARAMETER;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -179,17 +254,10 @@ NTSTATUS BCryptGetProperty(
 
     if (!hObject || !pszProperty) return STATUS_INVALID_PARAMETER;
 
-    if (log_dev_enabled()) fprintf(stderr, "[BCryptGetProperty] hObject=%p prop='%c%c%c%c%c%c%c%c' cbOut=%lu\n",
-            hObject,
-            pszProperty[0] ? (char)pszProperty[0] : '?',
-            pszProperty[1] ? (char)pszProperty[1] : '?',
-            pszProperty[2] ? (char)pszProperty[2] : '?',
-            pszProperty[3] ? (char)pszProperty[3] : '?',
-            pszProperty[4] ? (char)pszProperty[4] : '?',
-            pszProperty[5] ? (char)pszProperty[5] : '?',
-            pszProperty[6] ? (char)pszProperty[6] : '?',
-            pszProperty[7] ? (char)pszProperty[7] : '?',
-            (unsigned long)cbOutput);
+    char property[64] = "?";
+    (void)cng_guest_wstring_ascii(pszProperty, property, sizeof(property));
+    if (log_dev_enabled()) fprintf(stderr, "[BCryptGetProperty] hObject=%p prop='%s' cbOut=%lu\n",
+            hObject, property, (unsigned long)cbOutput);
 
     uint32_t magic = *(uint32_t*)hObject;
     ULONG hash_len = 32;
@@ -213,7 +281,10 @@ NTSTATUS BCryptGetProperty(
         return write_ulong_property(pbOutput, cbOutput, pcbResult, hash_len);
 
     LOG_WARN("[CNG] unsupported property requested");
-    if (pcbResult) *pcbResult = 0;
+    if (pcbResult) {
+        uint32_t zero = 0;
+        (void)cng_guest_write(pcbResult, &zero, sizeof(zero));
+    }
     return STATUS_NOT_SUPPORTED;
 }
 
@@ -255,7 +326,12 @@ NTSTATUS BCryptCreateHash(
     }
     hash->TotalBytes = 0;
 
-    *phHash = hash;
+    BCRYPT_HASH_HANDLE handle = hash;
+    if (!cng_guest_write(phHash, &handle, sizeof(handle))) {
+        EVP_MD_CTX_free(hash->Context);
+        free(hash);
+        return STATUS_INVALID_PARAMETER;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -287,13 +363,34 @@ NTSTATUS BCryptHashData(
     }
 
     char hex_preview[129]; int ho = 0;
-    for (ULONG i = 0; i < cbInput && i < 64; i++)
-        ho += snprintf(hex_preview+ho, sizeof(hex_preview)-ho, "%02x", pbInput[i]);
+    unsigned char preview[64];
+    size_t preview_len = cbInput < sizeof(preview) ? cbInput : sizeof(preview);
+    if (preview_len && cng_guest_read(pbInput, preview, preview_len)) {
+        for (size_t i = 0; i < preview_len; i++)
+            ho += snprintf(hex_preview + ho, sizeof(hex_preview) - ho,
+                           "%02x", preview[i]);
+    }
+    hex_preview[ho] = '\0';
     if (log_dev_enabled()) fprintf(stderr, "[BCryptHashData] hHash=%p input=%p len=%lu hex=%s\n",
             hHash, pbInput, (unsigned long)cbInput, hex_preview);
 
-    if (EVP_DigestUpdate(hash->Context, pbInput, cbInput) != 1)
-        return STATUS_UNSUCCESSFUL;
+    uint64_t cur = (uint64_t)(uintptr_t)pbInput;
+    size_t remaining = cbInput;
+    while (remaining) {
+        guest_ptr_result_t r = runtime_guest_to_host(
+            cur, remaining, GUEST_ACCESS_READ);
+        if (!r.host_ptr) {
+            r = runtime_guest_to_host(cur, 1, GUEST_ACCESS_READ);
+            if (!r.host_ptr)
+                return STATUS_INVALID_PARAMETER;
+        }
+        size_t chunk = r.available_bytes ? r.available_bytes : remaining;
+        if (chunk > remaining) chunk = remaining;
+        if (EVP_DigestUpdate(hash->Context, r.host_ptr, chunk) != 1)
+            return STATUS_UNSUCCESSFUL;
+        cur += chunk;
+        remaining -= chunk;
+    }
     hash->TotalBytes += cbInput;
     return STATUS_SUCCESS;
 }
@@ -331,14 +428,19 @@ NTSTATUS BCryptFinishHash(
         return STATUS_BUFFER_TOO_SMALL;
     }
 
+    unsigned char digest[64];
+    if (hash->HashLength > sizeof(digest))
+        return STATUS_INVALID_PARAMETER;
     unsigned int digest_len = 0;
-    if (EVP_DigestFinal_ex(hash->Context, pbOutput, &digest_len) != 1 ||
+    if (EVP_DigestFinal_ex(hash->Context, digest, &digest_len) != 1 ||
         digest_len != hash->HashLength)
         return STATUS_UNSUCCESSFUL;
+    if (!cng_guest_write(pbOutput, digest, hash->HashLength))
+        return STATUS_INVALID_PARAMETER;
 
     char hex_out[129]; int ho2 = 0;
     for (ULONG i = 0; i < hash->HashLength && i < 64; i++)
-        ho2 += snprintf(hex_out+ho2, sizeof(hex_out)-ho2, "%02x", pbOutput[i]);
+        ho2 += snprintf(hex_out+ho2, sizeof(hex_out)-ho2, "%02x", digest[i]);
     if (log_dev_enabled()) fprintf(stderr, "[BCryptFinishHash] output hex (first %lu): %s\n",
             (unsigned long)hash->HashLength, hex_out);
 
@@ -409,19 +511,18 @@ NTSTATUS BCryptImportKeyPair(
     key->blob_size = cbInput;
 
     char blob_type_ascii[64] = "?";
-    if (pszBlobType) {
-        int bi = 0;
-        while (*pszBlobType && bi < 60) {
-            blob_type_ascii[bi++] = (char)*pszBlobType;
-            pszBlobType++;
-        }
-        blob_type_ascii[bi] = 0;
-    }
+    if (pszBlobType)
+        (void)cng_guest_wstring_ascii(pszBlobType, blob_type_ascii,
+                                      sizeof(blob_type_ascii));
 
     if (log_dev_enabled()) fprintf(stderr, "[BCryptImportKeyPair] alg=%p blobType=%s blobSize=%lu -> key=%p\n",
             hAlgorithm, blob_type_ascii, (unsigned long)cbInput, (void*)key);
 
-    *phKey = key;
+    BCRYPT_KEY_HANDLE handle = key;
+    if (!cng_guest_write(phKey, &handle, sizeof(handle))) {
+        free(key);
+        return STATUS_INVALID_PARAMETER;
+    }
     return STATUS_SUCCESS;
 }
 

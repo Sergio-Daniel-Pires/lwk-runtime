@@ -8,6 +8,17 @@
 int main(void) {
     log_set_level(LOG_LEVEL_WARN);
 
+    {
+        extern size_t kernel_pool_total_size(void);
+        size_t pool_bytes = kernel_pool_total_size();
+        const size_t need = (size_t)0x08001438u + (size_t)0x08001400u;
+        if (pool_bytes < need) {
+            printf("FAIL: default kernel pool too small: %zu < %zu\n",
+                   pool_bytes, need);
+            return 1;
+        }
+    }
+
     /* The stub-return probe is strictly opt-in (no asm on the default path), so
      * the regression test enables it explicitly. */
     setenv("LWK_TRACE_FREE_RAX", "1", 1);
@@ -64,6 +75,30 @@ int main(void) {
     if (!a || !b) { printf("FAIL: ExAllocatePoolWithTag multi\n"); return 1; }
     ExFreePoolWithTag(a, 0xAAAAAAAA);
     ExFreePoolWithTag(b, 0xBBBBBBBB);
+
+    /* More than 512 simultaneously live allocations used to exhaust the
+     * metadata table and fail ExAllocatePoolWithTag with STATUS_NO_MEMORY. */
+    enum { POOL_STRESS_COUNT = 600 };
+    void* live[POOL_STRESS_COUNT];
+    for (size_t i = 0; i < POOL_STRESS_COUNT; ++i) {
+        live[i] = ExAllocatePoolWithTag(0, 64, 0x53545253);
+        if (!live[i]) {
+            printf("FAIL: live pool allocation %zu/600\n", i);
+            return 1;
+        }
+    }
+    for (size_t i = 0; i < POOL_STRESS_COUNT; ++i)
+        ExFreePoolWithTag(live[i], 0x53545253);
+    /* Freed metadata slots must be reusable for a second live batch. */
+    for (size_t i = 0; i < POOL_STRESS_COUNT; ++i) {
+        live[i] = ExAllocatePoolWithTag(0, 64, 0x52455553);
+        if (!live[i]) {
+            printf("FAIL: reused pool allocation %zu/600\n", i);
+            return 1;
+        }
+    }
+    for (size_t i = 0; i < POOL_STRESS_COUNT; ++i)
+        ExFreePoolWithTag(live[i], 0x52455553);
 
     printf("PASS\n");
     return 0;

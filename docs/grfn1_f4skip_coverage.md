@@ -593,6 +593,15 @@ packer's verdict, materialised in its VM and carried through the same stack slot
 that LWK uses for `0xC0000365`; the runtime difference between the two is which
 VM path produced that verdict.
 
+`ATUALIZAÇÃO` (2026-12-17) — com as correções de ambiente de
+`docs/lwk_ke_alignment.md §8.19`, o LWK atual reproduz a rota C22 do KE
+(`0xFF5685 cmovne -> 0x300857 -> 0x272F8A8`, `0x20C798 mov r9,[rsp+0x1c0]`
+→ `r9=0xC0000022` em `0x18AD30`) e os watches de slots confirmam o
+transporte do veredito do packer (`0x7FD7C8` → `0x7FD340` → `0x7FD7B0`).
+Ver `docs/lwk_ke_alignment.md §8.20` e `docs/terminal_error_source_sop.md
+§1.2`.  A conclusão acima (sem stub/API retornando C22; 0 execuções dos 9
+imediatos) permanece válida.
+
 ### Alignment, trace modes and speed
 
 Moved to `docs/lwk_ke_alignment.md` (subsequence method, the measured

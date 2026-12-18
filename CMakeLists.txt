@@ -155,6 +155,17 @@ target_link_libraries(test_irp_get_device_control_info_buffered runtime m)
 add_executable(test_irp_direct_mdl_byte_count tests/irp/test_irp_direct_mdl_byte_count.c)
 target_link_libraries(test_irp_direct_mdl_byte_count runtime m)
 
+add_executable(test_irp_buffer_sentinel tests/irp/test_irp_buffer_sentinel.c)
+target_link_libraries(test_irp_buffer_sentinel runtime m)
+add_test(NAME irp_buffer_sentinel COMMAND test_irp_buffer_sentinel)
+
+add_executable(test_irp_completion_contract tests/irp/test_irp_completion_contract.c)
+target_link_libraries(test_irp_completion_contract runtime m)
+add_test(NAME irp_completion_contract COMMAND test_irp_completion_contract)
+
+add_executable(test_runtime_fixture_persistent tests/test_runtime_fixture_persistent.c)
+target_link_libraries(test_runtime_fixture_persistent runtime m)
+
 # Dispatch unit tests
 add_executable(test_dispatch_sets_stack_device_object tests/dispatch/test_dispatch_sets_stack_device_object.c)
 target_link_libraries(test_dispatch_sets_stack_device_object runtime m)
@@ -281,6 +292,10 @@ target_link_libraries(test_ntcrt_stubs runtime m)
 add_executable(test_pool_stubs tests/test_pool_stubs.c)
 target_link_libraries(test_pool_stubs runtime m)
 
+add_executable(test_ci_stubs tests/test_ci_stubs.c)
+target_link_libraries(test_ci_stubs runtime m)
+add_test(NAME ci_stubs COMMAND test_ci_stubs)
+
 add_executable(test_file_stubs tests/test_file_stubs.c)
 target_link_libraries(test_file_stubs runtime m)
 
@@ -317,9 +332,17 @@ add_executable(test_physical_memory tests/test_physical_memory.c)
 target_link_libraries(test_physical_memory runtime m)
 add_test(NAME physical_memory COMMAND test_physical_memory)
 
+add_executable(test_page_table tests/test_page_table.c)
+target_link_libraries(test_page_table runtime m)
+add_test(NAME page_table COMMAND test_page_table)
+
 add_executable(test_kernel_boot_state tests/test_kernel_boot_state.c)
 target_link_libraries(test_kernel_boot_state runtime m)
 add_test(NAME kernel_boot_state COMMAND test_kernel_boot_state)
+
+add_executable(test_kernel_runtime_globals tests/test_kernel_runtime_globals.c)
+target_link_libraries(test_kernel_runtime_globals runtime m)
+add_test(NAME kernel_runtime_globals COMMAND test_kernel_runtime_globals)
 
 add_executable(test_kernel_execution_context tests/test_kernel_execution_context.c)
 target_link_libraries(test_kernel_execution_context runtime m)

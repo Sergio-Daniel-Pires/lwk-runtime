@@ -1,4 +1,5 @@
 #include "nt/system_stubs.h"
+#include "nt/guest_module_registry.h"
 #include "nt/ntdef.h"
 #include <stdio.h>
 #include <string.h>
@@ -173,6 +174,65 @@ int main(void) {
             printf("FAIL: inconsistent PageSize\n");
             failures++;
         }
+    }
+
+    /* Test 17: SystemModuleInformationEx NULL probe reports the linked-list size */
+    {
+        lwk_guest_module_registry_reset();
+        if (lwk_guest_module_register("test-module-a.sys", UINT64_C(0x140000000), 0x2000) != 0 ||
+            lwk_guest_module_register("test-module-b.sys", UINT64_C(0xFFFFF80010000000), 0x4000) != 0) {
+            printf("FAIL: register modules for SystemModuleInformationEx\n");
+            failures++;
+        }
+        const size_t entry_size = sizeof(RTL_PROCESS_MODULE_INFORMATION_EX_LWK);
+        const ULONG expected = (ULONG)(2 * entry_size + sizeof(uint16_t));
+        ReturnLength = 0;
+        status = ZwQuerySystemInformation(SystemModuleInformationEx, NULL, 0, &ReturnLength);
+        if (status != (NTSTATUS)STATUS_INFO_LENGTH_MISMATCH) {
+            printf("FAIL: SystemModuleInformationEx NULL status: 0x%lx\n", (long)status);
+            failures++;
+        }
+        if (ReturnLength != expected || entry_size != 0x140) {
+            printf("FAIL: SystemModuleInformationEx required: got %lu expected %lu entry=0x%zx\n",
+                   (unsigned long)ReturnLength, (unsigned long)expected, entry_size);
+            failures++;
+        }
+
+        /* Test 18: the full buffer is a chain of 0x140-byte entries + zero tail */
+        uint8_t buffer[2 * sizeof(RTL_PROCESS_MODULE_INFORMATION_EX_LWK) + sizeof(uint16_t)];
+        memset(buffer, 0xAA, sizeof(buffer));
+        ULONG reported = 0;
+        status = ZwQuerySystemInformation(SystemModuleInformationEx, buffer, sizeof(buffer), &reported);
+        if (status != (NTSTATUS)STATUS_SUCCESS || reported != expected) {
+            printf("FAIL: SystemModuleInformationEx full status=0x%lx reported=%lu\n",
+                   (long)status, (unsigned long)reported);
+            failures++;
+        }
+        const RTL_PROCESS_MODULE_INFORMATION_EX_LWK* entries =
+            (const RTL_PROCESS_MODULE_INFORMATION_EX_LWK*)buffer;
+        if (entries[0].NextOffset != entry_size ||
+            entries[1].NextOffset != entry_size ||
+            entries[0].BaseInfo.ImageBase != (void*)(uintptr_t)UINT64_C(0x140000000) ||
+            entries[1].BaseInfo.ImageBase != (void*)(uintptr_t)UINT64_C(0xFFFFF80010000000) ||
+            entries[1].BaseInfo.LoadOrderIndex != 1 ||
+            strstr((const char*)entries[0].BaseInfo.FullPathName, "test-module-a.sys") == NULL ||
+            *(const uint16_t*)(buffer + 2 * entry_size) != 0) {
+            printf("FAIL: SystemModuleInformationEx chain contents\n");
+            failures++;
+        }
+
+        /* Test 19: a short buffer writes no partial entry and still reports size */
+        uint8_t small[8];
+        memset(small, 0xCC, sizeof(small));
+        ReturnLength = 0;
+        status = ZwQuerySystemInformation(SystemModuleInformationEx, small, sizeof(small), &ReturnLength);
+        if (status != (NTSTATUS)STATUS_INFO_LENGTH_MISMATCH ||
+            ReturnLength != expected ||
+            small[0] != 0xCC) {
+            printf("FAIL: SystemModuleInformationEx short buffer\n");
+            failures++;
+        }
+        lwk_guest_module_registry_reset();
     }
 
     if (failures > 0) {

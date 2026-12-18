@@ -113,8 +113,7 @@ NTSTATUS dispatch_irp(PDRIVER_OBJECT DriverObject,
         LOG_WARN("No handler registered for major function %d", MajorFunction);
 
         if (Irp) {
-            Irp->IoStatus.Status = STATUS_NOT_IMPLEMENTED;
-            Irp->IoStatus.Information = 0;
+            (void)irp_complete_ex(Irp, STATUS_NOT_IMPLEMENTED, 0);
         }
 
         return STATUS_NOT_IMPLEMENTED;
@@ -126,6 +125,14 @@ NTSTATUS dispatch_irp(PDRIVER_OBJECT DriverObject,
         Irp->Tail.Overlay.CurrentStackLocation->MajorFunction = (UCHAR)MajorFunction;
     }
 
+    if (irp_dispatch_begin(Irp) != STATUS_SUCCESS) {
+        LOG_ERROR("IRP %p cannot begin dispatch (request %llu)",
+                  Irp, (unsigned long long)irp_get_request_id(Irp));
+        Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+        Irp->IoStatus.Information = 0;
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+
     PDRIVER_DISPATCH call_handler = handler;
     if ((uint64_t)(uintptr_t)handler >= UINT64_C(0xFFFF900000000000)) {
         LWK_GUEST_CALL call = {
@@ -133,24 +140,25 @@ NTSTATUS dispatch_irp(PDRIVER_OBJECT DriverObject,
             .rcx = (uint64_t)(uintptr_t)DeviceObject,
             .rdx = (uint64_t)(uintptr_t)Irp,
         };
-        if (lwk_guest_call_msabi(&call) != 0) {
-            Irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
-            Irp->IoStatus.Information = 0;
+        int guest_rc = lwk_guest_call_msabi(&call);
+        irp_dispatch_end(Irp);
+        if (guest_rc != 0) {
+            if (!irp_is_completed(Irp)) {
+                Irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+                Irp->IoStatus.Information = 0;
+            }
             return STATUS_NOT_SUPPORTED;
         }
         NTSTATUS status = (NTSTATUS)(uint32_t)call.result_rax;
-        Irp->IoStatus.Status = status;
+        if (!irp_is_completed(Irp)) {
+            Irp->IoStatus.Status = status;
+            Irp->IoStatus.Information = 0;
+        }
         return status;
     }
 
     LOG_INFO("Invoking driver dispatch: MajorFunction=%d Handler=%p", MajorFunction, handler);
     LOG_DEBUG("Calling handler %p for IRP %p", handler, Irp);
-
-    if (Irp->Tail.Overlay.CurrentStackLocation) {
-        Irp->Tail.Overlay.CurrentStackLocation->DeviceObject = DeviceObject;
-        Irp->Tail.Overlay.CurrentStackLocation->FileObject = Irp->Tail.Overlay.OriginalFileObject;
-        Irp->Tail.Overlay.CurrentStackLocation->MajorFunction = (UCHAR)MajorFunction;
-    }
 
     // Dump stack location for debugging
     if (Irp->Tail.Overlay.CurrentStackLocation) {
@@ -177,6 +185,7 @@ NTSTATUS dispatch_irp(PDRIVER_OBJECT DriverObject,
     }
 
     NTSTATUS status = call_handler(DeviceObject, Irp);
+    irp_dispatch_end(Irp);
 
     LOG_DEBUG("Handler returned status: 0x%08X (%s)", status, ntstatus_to_string(status));
     return status;

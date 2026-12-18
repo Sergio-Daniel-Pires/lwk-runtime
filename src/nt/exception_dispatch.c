@@ -112,9 +112,10 @@ LWK_EXCEPTION_DISPATCH_RESULT lwk_exception_dispatch(const LWK_GUEST_EXCEPTION* 
             LOG_INFO("guest exception handler frame=%u unwind_rva=0x%x flags=0x%x",
                      depth, f.unwind_info_address, f.unwind_flags);
             LWK_AMD64_CONTEXT handler_live = *c;
-            LWK_C_HANDLER_RESULT h = lwk_c_specific_handler_dispatch(&f, c, &next, next_frame, e, &handler_live);
+            LWK_C_HANDLER_RESULT h = lwk_c_specific_handler_dispatch(
+                &f, c, &current, &next, next_frame, e, &handler_live);
             if (h == LWK_C_HANDLER_UNSUPPORTED) return LWK_EXCEPTION_DISPATCH_UNSUPPORTED;
-            if (h == LWK_C_HANDLER_CONTINUE_EXECUTION) {
+            if (h == LWK_C_HANDLER_CONTINUE_EXECUTION || h == LWK_C_HANDLER_EXECUTE_HANDLER) {
                 *u = handler_live;
                 if (frame) *frame = next_frame;
                 return LWK_EXCEPTION_DISPATCH_CONTINUE_EXECUTION;

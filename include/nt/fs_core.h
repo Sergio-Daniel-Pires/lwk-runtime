@@ -117,6 +117,9 @@ void lwk_fs_close(LWK_FILE_OPEN* open);
  * FILE_OBJECT, never a host pointer. */
 void* lwk_fs_reference_object(void* object);
 void lwk_fs_dereference_object(void* object);
+NTSTATUS lwk_fs_query_object(void* object, uint32_t information_class,
+                             void* buffer, size_t capacity, size_t* written);
+LWK_FILE_OPEN* lwk_fs_open_from_object(void* object);
 
 /* Inspection for tests. */
 size_t lwk_fs_node_count(void);

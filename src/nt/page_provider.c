@@ -75,6 +75,14 @@ int lwk_page_provider_lookup(uint64_t guest_va, LWK_PAGE_INFO* out) {
     return -1;
 }
 
+size_t lwk_page_provider_count(void) {
+    return g_page_count;
+}
+
+const LWK_PAGE_INFO* lwk_page_provider_at(size_t index) {
+    return index < g_page_count ? &g_pages[index] : NULL;
+}
+
 NTSTATUS lwk_page_provider_read(uint64_t guest_va, void* out, size_t length) {
     if (!out || !length) return STATUS_INVALID_PARAMETER;
     while (length) {

@@ -1,6 +1,8 @@
 # Investigação do magic `0xD4494E49`
 
-> **ESTADO ATUAL: ver as seções P0..P7 no final deste arquivo.**
+> **ESTADO ATUAL (2026-12-18): ver também §35 no final — o target retorna
+> `STATUS_SUCCESS` no ambiente modelado; `D449 reached=NO`.**
+> **Ver as seções P0..P7 no final deste arquivo.**
 > As seções acima são o histórico evolutivo; quando houver conflito, a consolidação final vale.
 >
 > A tabela normativa de claims esta consolidada na secao final deste arquivo.
@@ -5021,3 +5023,124 @@ qual dos dois multiplicadores aplicar ao estado.
 **Próxima redução**: resolver `rcx` e `rax` da cauda pelo mesmo caminho. Se os
 três vierem do slot-array, a cauda vira `R8 = F(slot_array)` e o mixer fica
 fechado.
+
+## 35. STATUS_SUCCESS ambiental e semântica dos pins de tempo/TSC (2026-12-18)
+
+`FATO` — depois das correções ambientais desta rodada (CPUID/HWBP, globais de
+objeto/ntoskrnl, `moffs64`/KUSER, emulação XCHG + correção SIB e binding de
+`ZwCreateFile`/`NtCreateFile`), o run pinned nativo
+(`/tmp/opencode/fix_zwcreate_native.log`) termina em:
+
+```text
+[NATIVE_DRIVER_ENTRY] entry=0x0000000142CBE13C guest_rsp=0x00006000007FDFD8 gate=0x0000670000000000 gate_seen=1 gate_error=0 status=0x00000000
+driver_status=0x00000000 (STATUS_SUCCESS)
+crashed=0 trace_active=0 trace_done=0 trace_lost=0 steps_captured=0
+[STUB_CALL_COUNTS] total=345 unique=32
+[HOST_LEAK_AUDIT] modeled_regions=3 leaks=0
+[ENV_MILESTONE] D449 reached=NO value=0x00000000
+environment_milestones=FAIL strict=YES
+exit=4
+```
+
+O `0` é o `RAX` real capturado no return gate do `DriverEntry`
+(`gate_seen=1`, `gate_error=0`), não um valor injetado. O `exit=4` do processo
+é só o gate legado `environment_milestones` (milestones do caminho D449), não o
+status do driver. O target permanece com SHA-256
+`04a449c0ff862b87d3f0c67201d2f9264d0965591b45feae30ba1eedc28dc188`.
+
+`FATO` — a rota que produzia `D4494E49`/C22/C7A não é percorrida neste ambiente
+modelado: `D449 reached=NO value=0x00000000`. As seções históricas de origem,
+gate, encoder e cadeia de slots de D449 continuam válidas para os traces em que
+aquela rota era selecionada; não são removidas nem promovidas a “causa única”.
+
+`FATO` — **não é necessário** pinar TSC/relógio para o alvo chegar a
+`STATUS_SUCCESS`. O run de dia a dia
+`/tmp/opencode/real_default_native.log`, com apenas:
+
+```text
+GS_VARIANT=windows_minimal
+LWK_ADDRESS_MODE=hybrid
+LWK_NT_MODE=image
+LWK_NO_SINGLE_STEP=1
+LWK_NO_FAULT_ENTRY_LOG=1
+./build-opt/test_target_driver_entry_experimental
+```
+
+(sem `LWK_RDTSC_PIN`, sem `LWK_DETERMINISM_PROFILE`, sem `LWK_DETERMINISM`, sem
+`LWK_NTOSKRNL_PATH` e sem pins de base) também termina com:
+
+```text
+[NATIVE_DRIVER_ENTRY] ... gate_seen=1 gate_error=0 status=0x00000000
+driver_status=0x00000000 (STATUS_SUCCESS)
+crashed=0
+[STUB_CALL_COUNTS] total=345 unique=32
+D449 reached=NO value=0x00000000
+exit=4
+```
+
+Esse run usou o kernel real do cache (`current.json`, sha `f231c783…`,
+build `10.0.28000.3779`) em `guest=0xFFFFF80010000000`; não há linha
+`[RDTSC_PIN_CONFIG]` nem `[RDTSC_PIN_NATIVE]`/`PR_SET_TSC`: o `RDTSC` executou
+nativamente com o TSC real do host, e o relógio/KUSER vieram do host. Portanto
+os pins de TSC/determinismo são para **reprodutibilidade/comparação LWK×KE**,
+não uma dependência funcional do caminho atual.
+
+### 35.1 O que cada variável desta config faz
+
+- **`LWK_NO_SINGLE_STEP=1`** — modo de execução, não input de ambiente: desliga
+  TF/single-step (limpa trace flag, usa execução nativa com faults/HWBP) e
+  liga os traps nativos de CPUID e, se houver pin, de `RDTSC`. Sem ela o
+  harness ainda entra no modo traçado legado; isso deveria idealmente ser
+  invertido (nativo default, single-step opt-in), mas o default atual ainda
+  não foi alterado.
+- **`LWK_RDTSC_PIN=0x...`** — opt-in; com `LWK_NO_SINGLE_STEP=1`, arma
+  `prctl(PR_SET_TSC, PR_TSC_SIGSEGV)` e emula/reescreve `RDTSC` (`0F 31`,
+  e `RDTSCP` `0F 01 F9` com `RCX=0`) para o valor fixo `EDX:EAX` informado
+  (no modo TF, reescreve após a instrução aposentada). O valor
+  `0x186529B8A004E0` é o mesmo `KERNEMUL_RDTSC_VALUE` do `run_pinned.sh`; o
+  pacote usa TSC como entropia/estado de VM, então fixar dos dois lados é
+  necessário para comparar chunks/flags. Sem a variável, o `RDTSC` é real.
+- **`LWK_DETERMINISM_PROFILE=...`** — opt-in; carrega o JSON
+  (`tests/profiles/determinism-ke.json`) e ativa o perfil determinístico:
+  `system_time_base_100ns = boot_time_100ns = 0x01DC000000000000`,
+  `tick_base_ms=0`, `clock_increment_100ns=10000`, usado por
+  `KeQuerySystemTimePrecise`, `KeQueryPerformanceCounter`,
+  `ExSystemTimeToLocalTime`, `SystemTimeOfDayInformation`, KUSER
+  (`SystemTime`/`InterruptTime`/`TickCount`/TimeZone/Qpc/build/cookie/processor
+  count) e stubs de ambiente correspondentes. É o perfil que casa com os
+  defaults do Kernemul para comparação.
+- **`LWK_DETERMINISM=1`** — fallback opt-in quando **não** há profile: ativa os
+  defaults internos (base `0x01DC000000000000` com 1 hora de uptime,
+  `tick_base_ms=3600000`, pid 4, tid 372, 4 processadores, build 19045,
+  cookie `0x12345678`, RNG determinístico). Quando `LWK_DETERMINISM_PROFILE`
+  está presente, o profile já seta `enabled=1`; `LWK_DETERMINISM=1` é
+  redundante (o `run_pinned.sh` mantém os dois). Sem ambos, os stubs usam
+  relógio/KUSER reais do host.
+- **`LWK_NO_FAULT_ENTRY_LOG=1`** — só log: por presença
+  (`getenv(...) == NULL ? 1 : 0`; qualquer valor, inclusive `0`, desliga),
+  suprime a linha `[FAULT_ENTRY]` por fault no handler de SIGSEGV. Não altera
+  memória, registradores, fluxo nem status.
+
+### 35.2 Limites e escopo do resultado
+
+- `PsCreateSystemThread` foi chamado 4 vezes no run pinned e no run real
+  (4 pares `SystemThread.KTHREAD/ETHREAD` + 4 stacks guest). O stub apenas
+  enfileira no scheduler cooperativo; `LWK_SCHEDULE_SYSTEM_THREAD` não estava
+  setado, então nenhuma das 4 threads foi escalonada/executada
+  (`PsTerminateSystemThread` ausente, sem marcadores de scheduler). O harness
+  inicia o `DriverEntry`, para no return gate e destrói o estado guest; não
+  modela o driver carregado depois nem IRQs/dispatch. Logo, `STATUS_SUCCESS`
+  aqui é o retorno do `DriverEntry`, não validação das 4 worker threads
+  pós-load.  Investigação dedicada das 4 threads e das fases de runtime
+  pós-load ausentes: `docs/threads_investigation.md`.
+- Em modo nativo o harness ativa por default os fast-paths direcionados para
+  os loops `0x9F800`/`0x9F961` (cópia/fill SSE) e o helper de busca `0x8E435`;
+  eles reproduzem a semântica de memória em bloco, mas não constituem um
+  emulador genérico instruction-by-instruction nessas regiões. Não havia
+  mutações/forçamento ativos (`manual semantic patches=0`,
+  `force_zero_predicates=0`, `sgm_mutation=0`, `invert_zf_at_cmov=0`,
+  `mut_route_r15_bit54=0`, `KUSER byte rewriting=0`).
+- A validação single-step do mesmo input pinned estourou timeout de 300 s
+  (`exit=124`) no loop de virtualização de `PUSHFQ` em
+  `0x142D3F939`/`0x142D3F94E`; o run nativo é a referência deste resultado.
+  Detalhes em `docs/lwk_ke_alignment.md §8.26–§8.27`.

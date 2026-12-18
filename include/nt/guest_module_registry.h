@@ -40,6 +40,8 @@ int lwk_guest_module_lookup_export(const char* module_name, const char* symbol,
                                    PE_EXPORT_RESULT* out);
 int lwk_guest_module_bind_export(const char* module_name, const char* symbol,
                                   void* host_target);
+int lwk_guest_module_bind_internal_rva(const char* module_name, const char* symbol,
+                                       uint64_t rva, void* host_target);
 void* lwk_guest_module_resolve_binding(uint64_t guest_va);
 size_t lwk_guest_module_count(void);
 int lwk_guest_module_get(size_t index, LWK_MODULE* out);

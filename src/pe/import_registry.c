@@ -1,4 +1,5 @@
 #include "pe/import_registry.h"
+#include "nt/guest_module_registry.h"
 #include "nt/ntcrt_stubs.h"
 #include "nt/pool_stubs.h"
 #include "nt/file_stubs.h"
@@ -10,6 +11,7 @@
 #include "nt/data_exports.h"
 #include "nt/timer_stubs.h"
 #include "nt/cng_stubs.h"
+#include "nt/ci_stubs.h"
 #include "nt/cpu_environment.h"
 #include "nt/kernel_callbacks.h"
 #include <string.h>
@@ -28,20 +30,24 @@ static void *import_function_address(IMPORT_FUNCTION_POINTER function) {
 IMPORT_BACKEND_KIND g_import_backend = IMPORT_BACKEND_EMULATED;
 
 extern int DbgPrint(const char* fmt);
+extern uint32_t DbgPrompt(const char* Prompt, void* Response, uint32_t Length);
 
 // Avoid exporting Windows-conflicting names from our C objects.
 extern void lwk_stub_RtlInitUnicodeString(void* dst, const void* src);
+extern void lwk_stub_RtlInitAnsiString(void* dst, const void* src);
 extern void lwk_stub_RtlFreeUnicodeString(void* us);
 
 #ifndef _WIN32
 extern unsigned int lwk_stub_RtlCopyUnicodeString(void* dest, const void* src);
 extern unsigned int lwk_stub_RtlAppendUnicodeStringToString(void* dest, const void* src);
-extern unsigned int lwk_stub_RtlAnsiStringToUnicodeString(void* dest, const void* src, int allocate);
+extern unsigned int lwk_stub_RtlAnsiStringToUnicodeString(void* dest, const void* src, uint8_t allocate);
 #endif
 extern int IoCreateDevice(void* DriverObject, ULONG DeviceExtensionSize,
                           void* DeviceName, ULONG DeviceType,
                           ULONG DeviceCharacteristics,
                           int Exclusive, void** DeviceObject);
+extern int IoRegisterShutdownNotification(void* DeviceObject);
+extern void IoUnregisterShutdownNotification(void* DeviceObject);
 extern int IoCreateSymbolicLink(void* SymbolicLinkName, void* DeviceName);
 extern void IofCompleteRequest(void* Irp, unsigned char PriorityBoost);
 extern int IoDeleteDevice(void* DeviceObject);
@@ -72,6 +78,8 @@ extern void MmUnmapLockedPages(void* BaseAddress, void* Mdl);
 extern unsigned long long MmAllocatePagesForMdl(long long LowAddress, long long HighAddress,
                                                   long long SkipBytes, unsigned long long TotalBytes);
 extern void MmFreePagesFromMdl(void* MemoryDescriptorList);
+extern void MmBuildMdlForNonPagedPool(void* MemoryDescriptorList);
+extern uint32_t RtlRandomEx(uint32_t* Seed);
 
 
 #define IMPORT_STUB_FUNCTION IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_FUNCTION
@@ -79,10 +87,16 @@ extern void MmFreePagesFromMdl(void* MemoryDescriptorList);
 
 static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "DbgPrint", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "DbgPrompt", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "RtlInitUnicodeString", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "RtlInitAnsiString", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "RtlInitString", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "RtlAnsiStringToUnicodeString", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "RtlFreeUnicodeString", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "KeGetCurrentIrql", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "IoCreateDevice", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "IoRegisterShutdownNotification", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "IoUnregisterShutdownNotification", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "IoCreateSymbolicLink", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "IofCompleteRequest", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "IoDeleteDevice", NULL, IMPORT_STUB_FUNCTION},
@@ -95,6 +109,8 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "MmUnlockPages", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "MmMapLockedPagesSpecifyCache", NULL, IMPORT_STUB_FUNCTION},
 
+    {"ntoskrnl.exe", "qsort", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "bsearch", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "strcmp", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "strlen", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "memcpy", NULL, IMPORT_STUB_FUNCTION},
@@ -111,9 +127,14 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "KeDeregisterBugCheckReasonCallback", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ZwTerminateProcess", NULL, IMPORT_TRAP_FUNCTION},
     {"ntoskrnl.exe", "IoCreateFileEx", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ZwCreateFile", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "NtCreateFile", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ZwQuerySystemInformation", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "NtQuerySystemInformation", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "PsCreateSystemThread", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "PsTerminateSystemThread", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "PsGetProcessDebugPort", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "PsSetCreateProcessNotifyRoutine", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "PsSetCreateProcessNotifyRoutineEx", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "PsSetCreateThreadNotifyRoutine", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "PsRemoveCreateThreadNotifyRoutine", NULL, IMPORT_STUB_FUNCTION},
@@ -123,10 +144,14 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "ObUnRegisterCallbacks", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "CmRegisterCallbackEx", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "CmUnRegisterCallback", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ExCreateCallback", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ExRegisterCallback", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ExUnregisterCallback", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ExNotifyCallback", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "KdDebuggerEnabled", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
     {"ntoskrnl.exe", "KdDebuggerNotPresent", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
     {"ntoskrnl.exe", "KdEnteredDebugger", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
-    {"ntoskrnl.exe", "KdChangeOption", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
+    {"ntoskrnl.exe", "KdChangeOption", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ObReferenceObjectByHandle", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ExAllocatePoolWithTag", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ExAllocatePool", NULL, IMPORT_STUB_FUNCTION},
@@ -134,13 +159,21 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "ExFreePool", NULL, IMPORT_STUB_FUNCTION},
 
     {"ntoskrnl.exe", "ZwClose", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "NtClose", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ZwOpenKey", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ZwQueryValueKey", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ZwSetValueKey", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "NtSetValueKey", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ZwOpenFile", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "NtOpenFile", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ZwQueryInformationFile", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "NtQueryInformationFile", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ZwFlushBuffersFile", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "NtFlushBuffersFile", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ZwReadFile", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "NtReadFile", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ZwWriteFile", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "NtWriteFile", NULL, IMPORT_STUB_FUNCTION},
 
     {"ntoskrnl.exe", "KeNumberProcessors", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
     {"ntoskrnl.exe", "MmHighestUserAddress", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
@@ -149,18 +182,59 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "RtlPrefixUnicodeString", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "RtlMultiByteToUnicodeN", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ObfDereferenceObject", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ObfReferenceObject", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "IoGetCurrentProcess", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "PsGetCurrentProcessId", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "PsGetCurrentThreadProcessId", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "PsGetProcessId", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "PsGetProcessImageFileName", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "PsGetProcessSectionBaseAddress", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "PsGetProcessSessionId", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "PsLookupProcessByProcessId", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "PsLookupThreadByThreadId", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "PsGetThreadProcess", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "PsGetProcessWin32Process", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "PsGetProcessPeb", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "PsGetProcessExitProcessCalled", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "PsIsProtectedProcessLight", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "PsIsProtectedProcess", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "NtTraceControl", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ZwSetSystemInformation", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ObOpenObjectByPointer", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ZwQueryObject", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ZwQueryVirtualMemory", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ExGetFirmwareEnvironmentVariable", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "MmIsAddressValid", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "MmGetPhysicalAddress", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "MmGetPhysicalMemoryRanges", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeCapturePersistentThreadState", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeStackAttachProcess", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeUnstackDetachProcess", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "IoQueryFileInformation", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "IoAllocateWorkItem", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "IoInitializeWorkItem", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "IoQueueWorkItem", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "KeInitializeMutex", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeInitializeEvent", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeSetEvent", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeResetEvent", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeClearEvent", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeReadStateEvent", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeWaitForSingleObject", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeWaitForMultipleObjects", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ZwWaitForSingleObject", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "NtWaitForSingleObject", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeDelayExecutionThread", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "KeReleaseMutex", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "KeInitializeMutant", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "KeInitializeDpc", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "KeInsertQueueDpc", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "KeInitializeTimer", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeInitializeTimerEx", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "KeSetTimer", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeSetTimerEx", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeCancelTimer", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeReadStateTimer", NULL, IMPORT_STUB_FUNCTION},
 
     {"ntoskrnl.exe", "RtlTimeToTimeFields", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ExSystemTimeToLocalTime", NULL, IMPORT_STUB_FUNCTION},
@@ -185,6 +259,11 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"cng.sys", "BCryptVerifySignature", NULL, IMPORT_STUB_FUNCTION},
     {"cng.sys", "BCryptImportKeyPair", NULL, IMPORT_STUB_FUNCTION},
 
+    {"ci.dll", "CiCheckSignedFile", NULL, IMPORT_STUB_FUNCTION},
+    {"ci.dll", "CiFreePolicyInfo", NULL, IMPORT_STUB_FUNCTION},
+    {"ci.dll", "CiVerifyHashInCatalog", NULL, IMPORT_STUB_FUNCTION},
+    {"ci.dll", "CiValidateFileObject", NULL, IMPORT_STUB_FUNCTION},
+
     {"HAL.dll", "KeQueryPerformanceCounter", NULL, IMPORT_STUB_FUNCTION},
 
     {"ntoskrnl.exe", "KeInitializeSpinLock", NULL, IMPORT_STUB_FUNCTION},
@@ -192,6 +271,11 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "KeReleaseSpinLock", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "KeAcquireSpinLockAtDpcLevel", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "KeReleaseSpinLockFromDpcLevel", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ExAcquireSpinLockShared", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ExAcquireSpinLockExclusive", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ExReleaseSpinLockShared", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ExReleaseSpinLockExclusive", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ExInitializePushLock", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "KeLowerIrql", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "KfRaiseIrql", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "KeAreAllApcsDisabled", NULL, IMPORT_STUB_FUNCTION},
@@ -200,6 +284,8 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "KeInsertQueueApc", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ZwOpenDirectoryObject", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ZwQueryDirectoryObject", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ZwOpenSection", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "NtOpenSection", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "KeIpiGenericCall", NULL, IMPORT_STUB_FUNCTION},
 
     {"ntoskrnl.exe", "RtlPcToFileHeader", NULL, IMPORT_STUB_FUNCTION},
@@ -213,6 +299,14 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "MmUnmapLockedPages", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "MmAllocatePagesForMdl", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "MmFreePagesFromMdl", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "MmBuildMdlForNonPagedPool", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "MmCreateSection", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ZwCreateSection", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ZwMapViewOfSection", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ZwUnmapViewOfSection", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "MmMapViewInSystemSpace", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "MmUnmapViewInSystemSpace", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "RtlRandomEx", NULL, IMPORT_STUB_FUNCTION},
 
     {NULL, NULL, NULL, IMPORT_UNRESOLVED, IMPORT_SYMBOL_FUNCTION}
 };
@@ -221,8 +315,13 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
     if (e->DllName && strcmp(e->DllName, "ntoskrnl.exe") == 0 && e->SymbolName) {
         if (strcmp(e->SymbolName, "DbgPrint") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&DbgPrint);
+        else if (strcmp(e->SymbolName, "DbgPrompt") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&DbgPrompt);
         else if (strcmp(e->SymbolName, "RtlInitUnicodeString") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&lwk_stub_RtlInitUnicodeString);
+        else if (strcmp(e->SymbolName, "RtlInitAnsiString") == 0 ||
+                 strcmp(e->SymbolName, "RtlInitString") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&lwk_stub_RtlInitAnsiString);
 #ifndef _WIN32
         else if (strcmp(e->SymbolName, "RtlCopyUnicodeString") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&lwk_stub_RtlCopyUnicodeString);
@@ -239,6 +338,10 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeGetCurrentIrql);
         else if (strcmp(e->SymbolName, "IoCreateDevice") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&IoCreateDevice);
+        else if (strcmp(e->SymbolName, "IoRegisterShutdownNotification") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&IoRegisterShutdownNotification);
+        else if (strcmp(e->SymbolName, "IoUnregisterShutdownNotification") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&IoUnregisterShutdownNotification);
         else if (strcmp(e->SymbolName, "IoCreateSymbolicLink") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&IoCreateSymbolicLink);
         else if (strcmp(e->SymbolName, "IofCompleteRequest") == 0)
@@ -261,6 +364,12 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&MmUnlockPages);
         else if (strcmp(e->SymbolName, "MmMapLockedPagesSpecifyCache") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&MmMapLockedPagesSpecifyCache);
+#ifndef _WIN32
+        else if (strcmp(e->SymbolName, "qsort") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&lwk_stub_qsort);
+        else if (strcmp(e->SymbolName, "bsearch") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&lwk_stub_bsearch);
+#endif
         else if (strcmp(e->SymbolName, "strcmp") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&runtime_strcmp);
         else if (strcmp(e->SymbolName, "strlen") == 0)
@@ -297,12 +406,17 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExAllocatePool);
         else if (strcmp(e->SymbolName, "ExFreePool") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExFreePool);
-        else if (strcmp(e->SymbolName, "ZwQuerySystemInformation") == 0)
+        else if (strcmp(e->SymbolName, "ZwQuerySystemInformation") == 0 ||
+                 strcmp(e->SymbolName, "NtQuerySystemInformation") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwQuerySystemInformation);
         else if (strcmp(e->SymbolName, "PsCreateSystemThread") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsCreateSystemThread);
+        else if (strcmp(e->SymbolName, "PsTerminateSystemThread") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsTerminateSystemThread);
         else if (strcmp(e->SymbolName, "PsGetProcessDebugPort") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsGetProcessDebugPort);
+        else if (strcmp(e->SymbolName, "PsSetCreateProcessNotifyRoutine") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsSetCreateProcessNotifyRoutine);
         else if (strcmp(e->SymbolName, "PsSetCreateProcessNotifyRoutineEx") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsSetCreateProcessNotifyRoutineEx);
         else if (strcmp(e->SymbolName, "PsSetCreateThreadNotifyRoutine") == 0)
@@ -321,6 +435,14 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&CmRegisterCallbackEx);
         else if (strcmp(e->SymbolName, "CmUnRegisterCallback") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&CmUnRegisterCallback);
+        else if (strcmp(e->SymbolName, "ExCreateCallback") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExCreateCallback);
+        else if (strcmp(e->SymbolName, "ExRegisterCallback") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExRegisterCallback);
+        else if (strcmp(e->SymbolName, "ExUnregisterCallback") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExUnregisterCallback);
+        else if (strcmp(e->SymbolName, "ExNotifyCallback") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExNotifyCallback);
         else if (strcmp(e->SymbolName, "KdDebuggerEnabled") == 0)
             e->Address = &KdDebuggerEnabled;
         else if (strcmp(e->SymbolName, "KdDebuggerNotPresent") == 0)
@@ -328,25 +450,37 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
         else if (strcmp(e->SymbolName, "KdEnteredDebugger") == 0)
             e->Address = &KdEnteredDebugger;
         else if (strcmp(e->SymbolName, "KdChangeOption") == 0)
-            e->Address = &KdChangeOption;
-        else if (strcmp(e->SymbolName, "ZwClose") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KdChangeOption);
+        else if (strcmp(e->SymbolName, "ZwClose") == 0 ||
+                 strcmp(e->SymbolName, "NtClose") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwClose);
         else if (strcmp(e->SymbolName, "ZwOpenKey") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwOpenKey);
         else if (strcmp(e->SymbolName, "ZwQueryValueKey") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwQueryValueKey);
-        else if (strcmp(e->SymbolName, "ZwOpenFile") == 0)
+        else if (strcmp(e->SymbolName, "ZwSetValueKey") == 0 ||
+                 strcmp(e->SymbolName, "NtSetValueKey") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwSetValueKey);
+        else if (strcmp(e->SymbolName, "ZwOpenFile") == 0 ||
+                 strcmp(e->SymbolName, "NtOpenFile") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwOpenFile);
-        else if (strcmp(e->SymbolName, "ZwQueryInformationFile") == 0)
+        else if (strcmp(e->SymbolName, "ZwQueryInformationFile") == 0 ||
+                 strcmp(e->SymbolName, "NtQueryInformationFile") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwQueryInformationFile);
-        else if (strcmp(e->SymbolName, "ZwFlushBuffersFile") == 0)
+        else if (strcmp(e->SymbolName, "ZwFlushBuffersFile") == 0 ||
+                 strcmp(e->SymbolName, "NtFlushBuffersFile") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwFlushBuffersFile);
-        else if (strcmp(e->SymbolName, "ZwReadFile") == 0)
+        else if (strcmp(e->SymbolName, "ZwReadFile") == 0 ||
+                 strcmp(e->SymbolName, "NtReadFile") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwReadFile);
-        else if (strcmp(e->SymbolName, "ZwWriteFile") == 0)
+        else if (strcmp(e->SymbolName, "ZwWriteFile") == 0 ||
+                 strcmp(e->SymbolName, "NtWriteFile") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwWriteFile);
         else if (strcmp(e->SymbolName, "IoCreateFileEx") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&IoCreateFileEx);
+        else if (strcmp(e->SymbolName, "ZwCreateFile") == 0 ||
+                 strcmp(e->SymbolName, "NtCreateFile") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwCreateFile);
         else if (strcmp(e->SymbolName, "ObReferenceObjectByHandle") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ObReferenceObjectByHandle);
         else if (strcmp(e->SymbolName, "KeNumberProcessors") == 0)
@@ -363,8 +497,62 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&RtlMultiByteToUnicodeN);
         else if (strcmp(e->SymbolName, "ObfDereferenceObject") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ObfDereferenceObject);
+        else if (strcmp(e->SymbolName, "ObfReferenceObject") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ObfReferenceObject);
         else if (strcmp(e->SymbolName, "IoGetCurrentProcess") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&IoGetCurrentProcess);
+        else if (strcmp(e->SymbolName, "PsGetCurrentProcessId") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsGetCurrentProcessId);
+        else if (strcmp(e->SymbolName, "PsGetCurrentThreadProcessId") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsGetCurrentThreadProcessId);
+        else if (strcmp(e->SymbolName, "PsGetProcessId") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsGetProcessId);
+        else if (strcmp(e->SymbolName, "PsGetProcessImageFileName") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsGetProcessImageFileName);
+        else if (strcmp(e->SymbolName, "PsGetProcessSectionBaseAddress") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsGetProcessSectionBaseAddress);
+        else if (strcmp(e->SymbolName, "PsGetProcessSessionId") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsGetProcessSessionId);
+        else if (strcmp(e->SymbolName, "PsLookupProcessByProcessId") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsLookupProcessByProcessId);
+        else if (strcmp(e->SymbolName, "PsLookupThreadByThreadId") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsLookupThreadByThreadId);
+        else if (strcmp(e->SymbolName, "PsGetThreadProcess") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsGetThreadProcess);
+        else if (strcmp(e->SymbolName, "PsGetProcessWin32Process") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsGetProcessWin32Process);
+        else if (strcmp(e->SymbolName, "PsGetProcessPeb") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsGetProcessPeb);
+        else if (strcmp(e->SymbolName, "PsGetProcessExitProcessCalled") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsGetProcessExitProcessCalled);
+        else if (strcmp(e->SymbolName, "PsIsProtectedProcessLight") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsIsProtectedProcessLight);
+        else if (strcmp(e->SymbolName, "PsIsProtectedProcess") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsIsProtectedProcess);
+        else if (strcmp(e->SymbolName, "NtTraceControl") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&NtTraceControl);
+        else if (strcmp(e->SymbolName, "ZwSetSystemInformation") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwSetSystemInformation);
+        else if (strcmp(e->SymbolName, "ObOpenObjectByPointer") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ObOpenObjectByPointer);
+        else if (strcmp(e->SymbolName, "ZwQueryObject") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwQueryObject);
+        else if (strcmp(e->SymbolName, "ZwQueryVirtualMemory") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwQueryVirtualMemory);
+        else if (strcmp(e->SymbolName, "ExGetFirmwareEnvironmentVariable") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExGetFirmwareEnvironmentVariable);
+        else if (strcmp(e->SymbolName, "MmIsAddressValid") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&MmIsAddressValid);
+        else if (strcmp(e->SymbolName, "MmGetPhysicalAddress") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&MmGetPhysicalAddress);
+        else if (strcmp(e->SymbolName, "MmGetPhysicalMemoryRanges") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&MmGetPhysicalMemoryRanges);
+        else if (strcmp(e->SymbolName, "KeCapturePersistentThreadState") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeCapturePersistentThreadState);
+        else if (strcmp(e->SymbolName, "KeStackAttachProcess") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeStackAttachProcess);
+        else if (strcmp(e->SymbolName, "KeUnstackDetachProcess") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeUnstackDetachProcess);
         else if (strcmp(e->SymbolName, "IoQueryFileInformation") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&IoQueryFileInformation);
         else if (strcmp(e->SymbolName, "IoAllocateWorkItem") == 0)
@@ -375,6 +563,25 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&IoQueueWorkItem);
         else if (strcmp(e->SymbolName, "KeInitializeMutex") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeInitializeMutex);
+        else if (strcmp(e->SymbolName, "KeInitializeEvent") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeInitializeEvent);
+        else if (strcmp(e->SymbolName, "KeSetEvent") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeSetEvent);
+        else if (strcmp(e->SymbolName, "KeResetEvent") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeResetEvent);
+        else if (strcmp(e->SymbolName, "KeClearEvent") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeClearEvent);
+        else if (strcmp(e->SymbolName, "KeReadStateEvent") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeReadStateEvent);
+        else if (strcmp(e->SymbolName, "KeWaitForSingleObject") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeWaitForSingleObject);
+        else if (strcmp(e->SymbolName, "KeWaitForMultipleObjects") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeWaitForMultipleObjects);
+        else if (strcmp(e->SymbolName, "ZwWaitForSingleObject") == 0 ||
+                 strcmp(e->SymbolName, "NtWaitForSingleObject") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwWaitForSingleObject);
+        else if (strcmp(e->SymbolName, "KeDelayExecutionThread") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeDelayExecutionThread);
         else if (strcmp(e->SymbolName, "KeReleaseMutex") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeReleaseMutex);
         else if (strcmp(e->SymbolName, "KeInitializeMutant") == 0)
@@ -385,8 +592,16 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeInsertQueueDpc);
         else if (strcmp(e->SymbolName, "KeInitializeTimer") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeInitializeTimer);
+        else if (strcmp(e->SymbolName, "KeInitializeTimerEx") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeInitializeTimerEx);
         else if (strcmp(e->SymbolName, "KeSetTimer") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeSetTimer);
+        else if (strcmp(e->SymbolName, "KeSetTimerEx") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeSetTimerEx);
+        else if (strcmp(e->SymbolName, "KeCancelTimer") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeCancelTimer);
+        else if (strcmp(e->SymbolName, "KeReadStateTimer") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeReadStateTimer);
         else if (strcmp(e->SymbolName, "RtlTimeToTimeFields") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&lwk_stub_RtlTimeToTimeFields);
         else if (strcmp(e->SymbolName, "ExSystemTimeToLocalTime") == 0)
@@ -415,6 +630,16 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeAcquireSpinLockAtDpcLevel);
         else if (strcmp(e->SymbolName, "KeReleaseSpinLockFromDpcLevel") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeReleaseSpinLockFromDpcLevel);
+        else if (strcmp(e->SymbolName, "ExAcquireSpinLockShared") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExAcquireSpinLockShared);
+        else if (strcmp(e->SymbolName, "ExAcquireSpinLockExclusive") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExAcquireSpinLockExclusive);
+        else if (strcmp(e->SymbolName, "ExReleaseSpinLockShared") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExReleaseSpinLockShared);
+        else if (strcmp(e->SymbolName, "ExReleaseSpinLockExclusive") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExReleaseSpinLockExclusive);
+        else if (strcmp(e->SymbolName, "ExInitializePushLock") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExInitializePushLock);
         else if (strcmp(e->SymbolName, "KeLowerIrql") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeLowerIrql);
         else if (strcmp(e->SymbolName, "KfRaiseIrql") == 0)
@@ -429,6 +654,9 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwOpenDirectoryObject);
         else if (strcmp(e->SymbolName, "ZwQueryDirectoryObject") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwQueryDirectoryObject);
+        else if (strcmp(e->SymbolName, "ZwOpenSection") == 0 ||
+                 strcmp(e->SymbolName, "NtOpenSection") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwOpenSection);
         else if (strcmp(e->SymbolName, "KeIpiGenericCall") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeIpiGenericCall);
         else if (strcmp(e->SymbolName, "RtlPcToFileHeader") == 0)
@@ -453,6 +681,22 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&MmAllocatePagesForMdl);
         else if (strcmp(e->SymbolName, "MmFreePagesFromMdl") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&MmFreePagesFromMdl);
+        else if (strcmp(e->SymbolName, "MmBuildMdlForNonPagedPool") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&MmBuildMdlForNonPagedPool);
+        else if (strcmp(e->SymbolName, "MmCreateSection") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&MmCreateSection);
+        else if (strcmp(e->SymbolName, "ZwCreateSection") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwCreateSection);
+        else if (strcmp(e->SymbolName, "ZwMapViewOfSection") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwMapViewOfSection);
+        else if (strcmp(e->SymbolName, "ZwUnmapViewOfSection") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwUnmapViewOfSection);
+        else if (strcmp(e->SymbolName, "MmMapViewInSystemSpace") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&MmMapViewInSystemSpace);
+        else if (strcmp(e->SymbolName, "MmUnmapViewInSystemSpace") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&MmUnmapViewInSystemSpace);
+        else if (strcmp(e->SymbolName, "RtlRandomEx") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&RtlRandomEx);
     }
     if (e->DllName && strcmp(e->DllName, "HAL.dll") == 0 && e->SymbolName) {
         if (strcmp(e->SymbolName, "KeQueryPerformanceCounter") == 0)
@@ -477,6 +721,16 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&BCryptImportKeyPair);
         else if (strcmp(e->SymbolName, "BCryptVerifySignature") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&BCryptVerifySignature);
+    }
+    if (e->DllName && strcmp(e->DllName, "ci.dll") == 0 && e->SymbolName) {
+        if (strcmp(e->SymbolName, "CiCheckSignedFile") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&CiCheckSignedFile);
+        else if (strcmp(e->SymbolName, "CiFreePolicyInfo") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&CiFreePolicyInfo);
+        else if (strcmp(e->SymbolName, "CiVerifyHashInCatalog") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&CiVerifyHashInCatalog);
+        else if (strcmp(e->SymbolName, "CiValidateFileObject") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&CiValidateFileObject);
     }
 }
 
@@ -517,6 +771,42 @@ int import_registry_has_module(const char* dll_name) {
         if (strcmp(e->DllName, dll_name) == 0) return 1;
     }
     return 0;
+}
+
+void import_registry_bind_guest_exports(const char* dll_name) {
+    if (!dll_name || !*dll_name) return;
+    if (!g_initialized) {
+        for (IMPORT_REGISTRY_ENTRY* e = g_imports; e->DllName != NULL; e++) {
+            init_registry_entry(e);
+        }
+        g_initialized = 1;
+    }
+    for (IMPORT_REGISTRY_ENTRY* e = g_imports; e->DllName != NULL; e++) {
+        if (strcmp(e->DllName, dll_name) != 0 || !e->SymbolName || !e->Address)
+            continue;
+        (void)lwk_guest_module_bind_export(dll_name, e->SymbolName, e->Address);
+    }
+    if (strcmp(dll_name, "ntoskrnl.exe") == 0) {
+        LWK_MODULE module;
+        if (lwk_guest_module_find("ntoskrnl.exe", &module) == 0 &&
+            module.image && module.image->host_backing) {
+            const uint8_t* bytes = (const uint8_t*)module.image->host_backing;
+            uint32_t lfanew = 0;
+            memcpy(&lfanew, bytes + 0x3c, sizeof(lfanew));
+            uint32_t timestamp = 0;
+            if (lfanew + 8 + sizeof(timestamp) <= module.image->image_size)
+                memcpy(&timestamp, bytes + lfanew + 8, sizeof(timestamp));
+            /* Non-exported ntoskrnl functions are build-specific.  The
+             * current cached Windows 11 28000.3779 image resolves
+             * ObReferenceProcessHandleTable to RVA 0x971D20 (confirmed by
+             * its public PDB); other builds must not bind that address. */
+            if (timestamp == 0xF9310087u) {
+                (void)lwk_guest_module_bind_internal_rva(
+                    "ntoskrnl.exe", "ObReferenceProcessHandleTable",
+                    0x971D20u, import_function_address((IMPORT_FUNCTION_POINTER)&ObReferenceProcessHandleTable));
+            }
+        }
+    }
 }
 
 const char* import_resolution_kind_to_string(IMPORT_RESOLUTION_KIND kind) {

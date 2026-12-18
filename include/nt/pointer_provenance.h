@@ -43,10 +43,13 @@ typedef struct {
 
 // Assert that a pointer is a valid host pointer (safe to pass to libc).
 // Crashes immediately with a diagnostic message if the pointer is a guest ptr.
+// Identity-mapped guest regions (stack/image) are valid host addresses too;
+// ptr_is_host_addressable() distinguishes them from decoupled guest VAs.
 #define ASSERT_HOST_PTR(ptr, stub_name) do { \
     uintptr_t _p = (uintptr_t)(ptr); \
     ptr_class_t _c = ptr_classify(_p); \
-    if (_c != PTR_CLASS_HOST && _c != PTR_CLASS_LIBC) { \
+    if (_c != PTR_CLASS_HOST && _c != PTR_CLASS_LIBC && \
+        !ptr_is_host_addressable(_p)) { \
         ptr_die(_p, _c, stub_name, __FILE__, __LINE__, "ASSERT_HOST_PTR"); \
     } \
 } while(0)
@@ -66,6 +69,11 @@ typedef struct {
 
 // Classify a pointer value
 ptr_class_t ptr_classify(uintptr_t p);
+
+// True when the numeric address lies in a live guest region's host range.
+// This includes identity-mapped guest stack/image addresses, which are valid
+// host addresses for libc even though ptr_classify reports their guest class.
+int ptr_is_host_addressable(uintptr_t p);
 
 // Initialize classification context (call once at startup)
 void ptr_classify_init(uintptr_t image_base, uintptr_t image_end,

@@ -5,6 +5,7 @@
 #include "driver/mdl.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 #ifndef _WIN32
 #include <sys/mman.h>
 #endif
@@ -42,48 +43,72 @@ typedef struct _IOCTL_INFO {
 
     size_t LowInputAllocSize;
     size_t LowOutputAllocSize;
-    int completed;
-    int contract_violation;
 } IOCTL_INFO;
 
+/*
+ * Host-only owner/request state. This is deliberately kept outside the guest
+ * IRP layout (IRP remains 0xC8 bytes); the irp->IoStatus fields are outputs,
+ * never the source of truth for whether the driver explicitly completed.
+ */
 typedef struct _IRP_PRIVATE_STATE {
     PIRP irp;
     IOCTL_INFO* info;
+    uint64_t request_id;
+    int completed;
+    int finalized;
+    int dispatched;
+    int dispatch_active;
+    int pending;
+    int contract_violation;
+    int completion_violation;
+    unsigned dispatch_count;
+    unsigned completion_count;
+    unsigned duplicate_completions;
+    NTSTATUS completion_status;
+    uint64_t completion_information;
     struct _IRP_PRIVATE_STATE* next;
 } IRP_PRIVATE_STATE;
 
 static IRP_PRIVATE_STATE* g_irp_private_states;
+static uint64_t g_next_request_id = 1;
 
-static IOCTL_INFO* irp_private_lookup(PIRP irp) {
+static IRP_PRIVATE_STATE* irp_state_lookup(PIRP irp) {
+    if (!irp) return NULL;
     for (IRP_PRIVATE_STATE* state = g_irp_private_states; state; state = state->next) {
-        if (state->irp == irp) return state->info;
+        if (state->irp == irp) return state;
     }
     return NULL;
 }
 
-static int irp_private_insert(PIRP irp, IOCTL_INFO* info) {
-    IRP_PRIVATE_STATE* state = (IRP_PRIVATE_STATE*)malloc(sizeof(*state));
-    if (!state) return 0;
+static IRP_PRIVATE_STATE* irp_state_insert(PIRP irp) {
+    IRP_PRIVATE_STATE* state = (IRP_PRIVATE_STATE*)calloc(1, sizeof(*state));
+    if (!state) return NULL;
     state->irp = irp;
-    state->info = info;
+    state->request_id = g_next_request_id++;
+    if (state->request_id == 0) state->request_id = g_next_request_id++;
     state->next = g_irp_private_states;
     g_irp_private_states = state;
-    return 1;
+    return state;
 }
 
-static IOCTL_INFO* irp_private_remove(PIRP irp) {
+static IRP_PRIVATE_STATE* irp_state_remove(PIRP irp) {
+    if (!irp) return NULL;
     IRP_PRIVATE_STATE** link = &g_irp_private_states;
     while (*link) {
         if ((*link)->irp == irp) {
             IRP_PRIVATE_STATE* state = *link;
-            IOCTL_INFO* info = state->info;
             *link = state->next;
-            free(state);
-            return info;
+            state->next = NULL;
+            return state;
         }
         link = &(*link)->next;
     }
     return NULL;
+}
+
+static IOCTL_INFO* irp_private_lookup(PIRP irp) {
+    IRP_PRIVATE_STATE* state = irp_state_lookup(irp);
+    return state ? state->info : NULL;
 }
 
 void irp_free(PIRP Irp);
@@ -113,6 +138,12 @@ PIRP irp_create(void) {
     PIO_STACK_LOCATION stack = (PIO_STACK_LOCATION)((char*)irp + sizeof(IRP));
     irp->Tail.Overlay.CurrentStackLocation = stack;
 
+    if (!irp_state_insert(irp)) {
+        LOG_ERROR("Failed to allocate private IRP state");
+        free(irp);
+        return NULL;
+    }
+
     LOG_DEBUG("IRP created at %p (stack location at %p)", irp, stack);
     return irp;
 }
@@ -123,6 +154,14 @@ PIRP irp_create_device_control(ULONG IoControlCode,
                                void* OutputBuffer,
                                ULONG OutputBufferLength) {
     LOG_DEBUG("Creating device control IRP (IOCTL: 0x%08X)", IoControlCode);
+
+    if ((InputBufferLength > 0 && !InputBuffer) ||
+        (OutputBufferLength > 0 && !OutputBuffer)) {
+        LOG_ERROR("Invalid IOCTL buffer contract: input=%p/%lu output=%p/%lu",
+                  InputBuffer, (unsigned long)InputBufferLength,
+                  OutputBuffer, (unsigned long)OutputBufferLength);
+        return NULL;
+    }
 
     PIRP irp = irp_create();
     if (!irp) {
@@ -145,7 +184,7 @@ PIRP irp_create_device_control(ULONG IoControlCode,
 
     IOCTL_INFO* ioctl_info = (IOCTL_INFO*)alloc_low32(sizeof(IOCTL_INFO));
     if (!ioctl_info) {
-        free(irp);
+        irp_free(irp);
         LOG_ERROR("Failed to allocate IOCTL info");
         return NULL;
     }
@@ -155,8 +194,8 @@ PIRP irp_create_device_control(ULONG IoControlCode,
     if (method == METHOD_BUFFERED) {
         /*
          * METHOD_BUFFERED uses a single system buffer for both input and output.
-         * The input is copied into AssociatedIrp.SystemBuffer; the driver may
-         * overwrite the same buffer with output before completing the IRP.
+         * Allocate exactly max(input, output); the input is copied first and
+         * final output is bounded by the original OutputBufferLength.
          */
         size_t system_alloc_size = input_alloc_size > output_alloc_size
             ? input_alloc_size : output_alloc_size;
@@ -187,8 +226,8 @@ PIRP irp_create_device_control(ULONG IoControlCode,
         /*
          * Temporary fallback for non-buffered methods.
          *
-         * This keeps the old behavior for METHOD_IN_DIRECT, METHOD_OUT_DIRECT
-         * and METHOD_NEITHER until they get proper per-method semantics.
+         * This keeps the old behavior for METHOD_IN_DIRECT and
+         * METHOD_OUT_DIRECT until they get proper per-method semantics.
          */
         if (InputBuffer && InputBufferLength > 0) {
             input_low = alloc_low32(input_alloc_size);
@@ -238,18 +277,31 @@ PIRP irp_create_device_control(ULONG IoControlCode,
     ioctl_info->LowInputAllocSize = input_alloc_size;
     ioctl_info->LowOutputAllocSize = output_alloc_size;
 
-    if (!irp_private_insert(irp, ioctl_info)) {
+    IRP_PRIVATE_STATE* state = irp_state_lookup(irp);
+    if (!state || state->info) {
         free_low32(input_low, input_alloc_size);
         if (output_low && output_low != input_low)
             free_low32(output_low, output_alloc_size);
         free_low32(ioctl_info, sizeof(IOCTL_INFO));
-        free(irp);
+        irp_free(irp);
         return NULL;
     }
+    state->info = ioctl_info;
 
-    // Runtime-modeled MDL for METHOD_IN_DIRECT
-    void* runtime_mdl = method == METHOD_NEITHER ? NULL : alloc_low32(RUNTIME_MDL_SIZE);
-    if (runtime_mdl) {
+    // Runtime-modeled MDL for METHOD_IN_DIRECT / METHOD_OUT_DIRECT
+    void* runtime_mdl = NULL;
+    if (method != METHOD_NEITHER && method != METHOD_BUFFERED) {
+        runtime_mdl = alloc_low32(RUNTIME_MDL_SIZE);
+        if (!runtime_mdl) {
+            state->info = NULL;
+            free_low32(input_low, input_alloc_size);
+            if (output_low && output_low != input_low)
+                free_low32(output_low, output_alloc_size);
+            free_low32(ioctl_info, sizeof(IOCTL_INFO));
+            irp_free(irp);
+            LOG_ERROR("Failed to allocate runtime MDL");
+            return NULL;
+        }
         mdl_runtime_init(runtime_mdl, output_low, OutputBufferLength);
         LOG_DEBUG("runtime MDL:");
         LOG_DEBUG("  mdl        = %p", runtime_mdl);
@@ -257,9 +309,7 @@ PIRP irp_create_device_control(ULONG IoControlCode,
         LOG_DEBUG("  byte_count = %lu (logical)", (unsigned long)OutputBufferLength);
         LOG_DEBUG("  alloc_size = %zu (internal)", output_alloc_size);
     }
-    irp->MdlAddress = method == METHOD_BUFFERED ? NULL : runtime_mdl;
-    if (method == METHOD_BUFFERED && runtime_mdl)
-        free_low32(runtime_mdl, RUNTIME_MDL_SIZE);
+    irp->MdlAddress = runtime_mdl;
 
     irp->AssociatedIrp.SystemBuffer = input_low;
 
@@ -305,47 +355,205 @@ NTSTATUS irp_get_device_control_info(PIRP Irp,
     return STATUS_SUCCESS;
 }
 
+uint64_t irp_get_request_id(PIRP Irp) {
+    IRP_PRIVATE_STATE* state = irp_state_lookup(Irp);
+    return state ? state->request_id : 0;
+}
+
+static NTSTATUS irp_complete_state(IRP_PRIVATE_STATE* state,
+                                   NTSTATUS Status,
+                                   uint64_t Information) {
+    if (!state) return STATUS_INVALID_HANDLE;
+
+    if (state->completed) {
+        state->duplicate_completions++;
+        state->contract_violation = 1;
+        LOG_ERROR("IRP %p (request %llu) completed more than once",
+                  state->irp, (unsigned long long)state->request_id);
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    if (Status == STATUS_PENDING) {
+        state->pending = 1;
+        state->contract_violation = 1;
+        LOG_ERROR("IRP %p (request %llu) completion status cannot be STATUS_PENDING",
+                  state->irp, (unsigned long long)state->request_id);
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+
+    state->completed = 1;
+    state->completion_count++;
+    state->completion_status = Status;
+    state->completion_information = Information;
+
+    PIRP irp = state->irp;
+    if (irp) {
+        irp->IoStatus.Status = Status;
+        irp->IoStatus.Information = Information;
+    }
+
+    IOCTL_INFO* info = state->info;
+    if (info) {
+        if (Information > (uint64_t)info->OutputBufferLength ||
+            Information > (uint64_t)UINT32_MAX) {
+            state->contract_violation = 1;
+            state->completion_violation = 1;
+            LOG_ERROR("IRP %p completion Information=%llu exceeds OutputBufferLength=%lu",
+                      state->irp, (unsigned long long)Information,
+                      (unsigned long)info->OutputBufferLength);
+        }
+    } else if (Information > (uint64_t)UINT32_MAX) {
+        state->contract_violation = 1;
+        state->completion_violation = 1;
+        LOG_ERROR("IRP %p completion Information=%llu exceeds 32-bit width",
+                  state->irp, (unsigned long long)Information);
+    }
+
+    LOG_DEBUG("Completed IRP %p (request %llu, Status: 0x%08X %s, Information: %llu)",
+              state->irp,
+              (unsigned long long)state->request_id,
+              Status,
+              ntstatus_to_string(Status),
+              (unsigned long long)Information);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS irp_complete_ex(PIRP Irp, NTSTATUS Status, uint64_t Information) {
+    IRP_PRIVATE_STATE* state = irp_state_lookup(Irp);
+    if (!state) {
+        LOG_ERROR("Cannot complete unknown/stale IRP %p", Irp);
+        return STATUS_INVALID_HANDLE;
+    }
+    return irp_complete_state(state, Status, Information);
+}
+
+NTSTATUS irp_complete_request(PIRP Irp,
+                              uint64_t RequestId,
+                              NTSTATUS Status,
+                              uint64_t Information) {
+    IRP_PRIVATE_STATE* state = irp_state_lookup(Irp);
+    if (!state || RequestId == 0 || state->request_id != RequestId) {
+        LOG_ERROR("Completion rejected: IRP %p request_id=%llu (expected live token)",
+                  Irp, (unsigned long long)RequestId);
+        return STATUS_INVALID_HANDLE;
+    }
+    return irp_complete_state(state, Status, Information);
+}
+
+NTSTATUS irp_finalize(PIRP Irp) {
+    IRP_PRIVATE_STATE* state = irp_state_lookup(Irp);
+    if (!state) return STATUS_INVALID_HANDLE;
+    if (!state->completed) return STATUS_INVALID_DEVICE_REQUEST;
+    if (state->finalized) {
+        return state->completion_violation ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+    }
+
+    IOCTL_INFO* info = state->info;
+    if (info && !state->completion_violation) {
+        uint64_t information = state->completion_information;
+        if (information > (uint64_t)info->OutputBufferLength ||
+            information > (uint64_t)UINT32_MAX) {
+            state->contract_violation = 1;
+            state->completion_violation = 1;
+            LOG_ERROR("IRP %p finalize rejected oversized Information=%llu (OutputBufferLength=%lu)",
+                      Irp, (unsigned long long)information,
+                      (unsigned long)info->OutputBufferLength);
+        } else if (information > 0) {
+            void* source = info->Method == METHOD_BUFFERED
+                ? info->LowInputBuffer : info->LowOutputBuffer;
+            if (!source || !info->OriginalOutputBuffer) {
+                state->contract_violation = 1;
+                state->completion_violation = 1;
+                LOG_ERROR("IRP %p finalize missing output backing (source=%p output=%p)",
+                          Irp, source, info->OriginalOutputBuffer);
+            } else {
+                memcpy(info->OriginalOutputBuffer, source, (size_t)information);
+            }
+        }
+    }
+
+    state->finalized = 1;
+    return state->completion_violation ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+}
+
 void irp_complete(PIRP Irp, NTSTATUS Status, ULONG Information) {
     if (!Irp) {
         LOG_ERROR("Cannot complete NULL IRP");
         return;
     }
+    if (NT_SUCCESS(irp_complete_ex(Irp, Status, Information)))
+        (void)irp_finalize(Irp);
+}
 
-    LOG_DEBUG("Completing IRP %p (Status: 0x%08X %s, Information: %lu)",
-              Irp,
-              Status,
-              ntstatus_to_string(Status),
-              Information);
+int irp_is_completed(PIRP Irp) {
+    IRP_PRIVATE_STATE* state = irp_state_lookup(Irp);
+    return state ? state->completed : 0;
+}
 
-    IOCTL_INFO* info = irp_private_lookup(Irp);
-    if (info && info->completed) {
-        LOG_ERROR("IRP %p completed more than once", Irp);
-        return;
+int irp_is_finalized(PIRP Irp) {
+    IRP_PRIVATE_STATE* state = irp_state_lookup(Irp);
+    return state ? state->finalized : 0;
+}
+
+int irp_has_completion_violation(PIRP Irp) {
+    IRP_PRIVATE_STATE* state = irp_state_lookup(Irp);
+    return state ? state->contract_violation : 0;
+}
+
+NTSTATUS irp_get_completion_status(PIRP Irp) {
+    IRP_PRIVATE_STATE* state = irp_state_lookup(Irp);
+    if (!state || !state->completed) return STATUS_INVALID_DEVICE_REQUEST;
+    return state->completion_status;
+}
+
+uint64_t irp_get_completion_information(PIRP Irp) {
+    IRP_PRIVATE_STATE* state = irp_state_lookup(Irp);
+    if (!state || !state->completed) return 0;
+    return state->completion_information;
+}
+
+unsigned irp_get_duplicate_completion_count(PIRP Irp) {
+    IRP_PRIVATE_STATE* state = irp_state_lookup(Irp);
+    return state ? state->duplicate_completions : 0;
+}
+
+NTSTATUS irp_dispatch_begin(PIRP Irp) {
+    IRP_PRIVATE_STATE* state = irp_state_lookup(Irp);
+    if (!state || state->completed || state->finalized ||
+        state->dispatch_active) {
+        return STATUS_INVALID_DEVICE_REQUEST;
     }
-    Irp->IoStatus.Status = Status;
-    Irp->IoStatus.Information = Information;
-    if (info) {
-        info->completed = 1;
-        if ((uint64_t)Information > info->OutputBufferLength) {
-            info->contract_violation = 1;
-            LOG_ERROR("IRP completion Information=%u exceeds OutputBufferLength=%u",
-                      Information, info->OutputBufferLength);
-        } else if (info->OriginalOutputBuffer && Information > 0) {
-            void* source = info->Method == METHOD_BUFFERED
-                ? info->LowInputBuffer : info->LowOutputBuffer;
-            if (source)
-                memcpy(info->OriginalOutputBuffer, source, Information);
-        }
-    }
+    state->dispatch_active = 1;
+    state->dispatched = 1;
+    state->dispatch_count++;
+    return STATUS_SUCCESS;
+}
+
+void irp_dispatch_end(PIRP Irp) {
+    IRP_PRIVATE_STATE* state = irp_state_lookup(Irp);
+    if (state) state->dispatch_active = 0;
 }
 
 void irp_free(PIRP Irp) {
     if (!Irp) return;
 
+    IRP_PRIVATE_STATE* precheck = irp_state_lookup(Irp);
+    if (!precheck) {
+        LOG_ERROR("Refusing to free unknown/stale IRP %p", Irp);
+        return;
+    }
+    if (precheck->dispatch_active) {
+        LOG_ERROR("Refusing to free IRP %p while dispatch is active (request %llu)",
+                  Irp, (unsigned long long)precheck->request_id);
+        return;
+    }
+
     LOG_DEBUG("Freeing IRP %p", Irp);
 
-    IOCTL_INFO* info = irp_private_remove(Irp);
+    IRP_PRIVATE_STATE* state = irp_state_remove(Irp);
+    if (!state) return;
 
+    IOCTL_INFO* info = state->info;
     if (info) {
         if (info->LowInputBuffer && info->LowInputAllocSize) {
             free_low32(info->LowInputBuffer, info->LowInputAllocSize);
@@ -361,7 +569,24 @@ void irp_free(PIRP Irp) {
 
     if (Irp->MdlAddress) free_low32(Irp->MdlAddress, RUNTIME_MDL_SIZE);
 
+    free(state);
     free(Irp);
+}
+
+NTSTATUS irp_free_request(PIRP Irp, uint64_t RequestId) {
+    IRP_PRIVATE_STATE* state = irp_state_lookup(Irp);
+    if (!state || RequestId == 0 || state->request_id != RequestId) {
+        LOG_ERROR("Free rejected: IRP %p request_id=%llu",
+                  Irp, (unsigned long long)RequestId);
+        return STATUS_INVALID_HANDLE;
+    }
+    if (state->dispatch_active) {
+        LOG_ERROR("Free rejected while dispatch active: IRP %p request_id=%llu",
+                  Irp, (unsigned long long)RequestId);
+        return STATUS_UNSUCCESSFUL;
+    }
+    irp_free(Irp);
+    return STATUS_SUCCESS;
 }
 
 void irp_print(PIRP Irp) {
@@ -372,14 +597,23 @@ void irp_print(PIRP Irp) {
 
     LOG_INFO("=== IRP %p ===", Irp);
     LOG_INFO("  Type: %d, Size: %u", Irp->Type, Irp->Size);
-    LOG_INFO("  IoStatus: Status=0x%08X, Information=%lu",
-             Irp->IoStatus.Status, Irp->IoStatus.Information);
+    LOG_INFO("  IoStatus: Status=0x%08X, Information=%llu",
+             Irp->IoStatus.Status,
+             (unsigned long long)Irp->IoStatus.Information);
     LOG_INFO("  StackCount: %d, CurrentLocation: %d",
              Irp->StackCount, Irp->CurrentLocation);
     LOG_INFO("  Cancel: %d, CancelIrql: %d", Irp->Cancel, Irp->CancelIrql);
     LOG_INFO("  UserBuffer: %p, MdlAddress: %p", Irp->UserBuffer, Irp->MdlAddress);
 
-    IOCTL_INFO* info = irp_private_lookup(Irp);
+    IRP_PRIVATE_STATE* state = irp_state_lookup(Irp);
+    if (state) {
+        LOG_INFO("  Request: id=%llu completed=%d finalized=%d dispatch_active=%d violations=%d dup=%u",
+                 (unsigned long long)state->request_id,
+                 state->completed, state->finalized, state->dispatch_active,
+                 state->contract_violation, state->duplicate_completions);
+    }
+
+    IOCTL_INFO* info = state ? state->info : NULL;
     if (info) {
         LOG_INFO("  IOCTL Info:");
         LOG_INFO("    Code: 0x%08X", info->IoControlCode);

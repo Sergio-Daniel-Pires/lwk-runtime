@@ -13,6 +13,7 @@
 #include "nt/platform/platform.h"
 #include "nt/thread_environment.h"
 #include "nt/sync_stubs.h"
+#include "nt/ntstatus_decode.h"
 #include "driver/driver_entry_env.h"
 #include "nt/utf16.h"
 #include "nt/guest_ptr.h"
@@ -20,6 +21,7 @@
 #include "runtime/execution_domain.h"
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
 
 #ifndef _WIN32
 #include <signal.h>
@@ -240,6 +242,8 @@ static NTSTATUS native_driver_entry_call(DRIVER_RUNTIME* runtime,
     return result;
 }
 #endif
+
+static uint32_t driver_runtime_published_device_count(PDRIVER_OBJECT DriverObject);
 
 static NTSTATUS driver_runtime_load_internal(
     DRIVER_RUNTIME* Runtime, const char* DriverPath,
@@ -542,6 +546,9 @@ static NTSTATUS driver_runtime_load_internal(
     runtime_reset_thread_environment();
 #endif
 
+    Runtime->Stages.EntryStatus = result;
+    Runtime->Stages.EntryStatusValid = 1;
+
     if (!NT_SUCCESS(result)) {
         LOG_ERROR("DriverEntry returned 0x%08X", result);
 
@@ -568,6 +575,12 @@ static NTSTATUS driver_runtime_load_internal(
         if (device_translation.host_ptr)
             Runtime->DeviceObject = (PDEVICE_OBJECT)device_translation.host_ptr;
     }
+    Runtime->Stages.PublishedDevices =
+        driver_runtime_published_device_count(driver_host);
+    Runtime->Stages.PublishedDevicesValid = 1;
+    Runtime->Stages.DeviceIoAvailable =
+        (Runtime->DeviceObject != NULL &&
+         driver_host->MajorFunction[IRP_MJ_DEVICE_CONTROL] != NULL) ? 1 : 0;
     Runtime->Loaded = 1;
 
     LOG_DEBUG("Driver loaded: DeviceObject=%p, DEVICE_CONTROL handler=%p",
@@ -577,18 +590,71 @@ static NTSTATUS driver_runtime_load_internal(
     return STATUS_SUCCESS;
 }
 
+static void driver_runtime_log_stages(const DRIVER_RUNTIME* Runtime,
+                                      const char* Where) {
+    if (!Runtime) return;
+    const LWK_DRIVER_RUNTIME_STAGES* s = &Runtime->Stages;
+    char entry[32];
+    char load[32];
+    char published[32];
+    if (s->EntryStatusValid)
+        snprintf(entry, sizeof(entry), "0x%08X", (unsigned)s->EntryStatus);
+    else
+        snprintf(entry, sizeof(entry), "ABSENT");
+    if (s->LoadStatusValid)
+        snprintf(load, sizeof(load), "0x%08X", (unsigned)s->LoadStatus);
+    else
+        snprintf(load, sizeof(load), "ABSENT");
+    if (s->PublishedDevicesValid)
+        snprintf(published, sizeof(published), "%u", s->PublishedDevices);
+    else
+        snprintf(published, sizeof(published), "ABSENT");
+    LOG_INFO("[RUNTIME_STAGE:%s] entry_status=%s load_status=%s published_devices=%s device_io_available=%d",
+             Where ? Where : "runtime", entry, load, published,
+             s->DeviceIoAvailable);
+}
+
+static NTSTATUS driver_runtime_finish_load(DRIVER_RUNTIME* Runtime,
+                                           NTSTATUS Status,
+                                           const char* Where) {
+    if (Runtime) {
+        Runtime->Stages.LoadStatus = Status;
+        Runtime->Stages.LoadStatusValid = 1;
+        driver_runtime_log_stages(Runtime, Where ? Where : "load");
+    }
+    return Status;
+}
+
+static uint32_t driver_runtime_published_device_count(PDRIVER_OBJECT DriverObject) {
+    uint32_t count = 0;
+    PDEVICE_OBJECT current = DriverObject ? DriverObject->DeviceObject : NULL;
+    while (current && count < 1024u) {
+        count++;
+        current = current->NextDevice;
+    }
+    return count;
+}
+
 NTSTATUS driver_runtime_load(DRIVER_RUNTIME* Runtime, const char* DriverPath) {
-    return driver_runtime_load_internal(Runtime, DriverPath, NULL);
+    if (!Runtime) return STATUS_INVALID_PARAMETER;
+    return driver_runtime_finish_load(Runtime,
+        driver_runtime_load_internal(Runtime, DriverPath, NULL), "load");
 }
 
 NTSTATUS driver_runtime_load_with_kernel(DRIVER_RUNTIME* Runtime,
                                           const char* DriverPath,
                                           const LWK_KERNEL_RUNTIME* Kernel) {
+    if (!Runtime) return STATUS_INVALID_PARAMETER;
     if (!Kernel || !Kernel->bootstrapped ||
         !NT_SUCCESS(lwk_kernel_runtime_validate(Kernel)))
-        return STATUS_INVALID_PARAMETER;
-    if (lwk_kernel_profile_set(&Kernel->profile) != 0) return STATUS_INVALID_PARAMETER;
-    return driver_runtime_load_internal(Runtime, DriverPath, Kernel);
+        return driver_runtime_finish_load(Runtime, STATUS_INVALID_PARAMETER,
+                                          "load_with_kernel");
+    if (lwk_kernel_profile_set(&Kernel->profile) != 0)
+        return driver_runtime_finish_load(Runtime, STATUS_INVALID_PARAMETER,
+                                          "load_with_kernel");
+    return driver_runtime_finish_load(Runtime,
+        driver_runtime_load_internal(Runtime, DriverPath, Kernel),
+        "load_with_kernel");
 }
 
 NTSTATUS driver_runtime_device_io_control(
@@ -627,6 +693,7 @@ NTSTATUS driver_runtime_device_io_control(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    uint64_t request_id = irp_get_request_id(irp);
     PDRIVER_OBJECT driver_host = Runtime->DriverObjectHost
         ? Runtime->DriverObjectHost : &Runtime->DriverObject;
     PDEVICE_OBJECT dispatch_device = Runtime->DeviceObjectGuest
@@ -638,18 +705,53 @@ NTSTATUS driver_runtime_device_io_control(
         IRP_MJ_DEVICE_CONTROL,
         irp
     );
+    Runtime->Stages.DispatchStatus = dispatch_status;
+    Runtime->Stages.DispatchStatusValid = 1;
 
-    NTSTATUS io_status = irp->IoStatus.Status;
-    ULONG information = (ULONG)irp->IoStatus.Information;
+    if (!irp_is_completed(irp)) {
+        if (dispatch_status == STATUS_PENDING ||
+            irp->IoStatus.Status == STATUS_PENDING) {
+            /* Do not infer completion or destroy a pending IRP. The v1
+             * synchronous runtime cannot drain it; the request remains
+             * owned by the IRP state until an async lifecycle handles it. */
+            LOG_WARN("IRP request %llu is pending (dispatch=0x%08X); not finalizing or freeing",
+                     (unsigned long long)request_id, (unsigned)dispatch_status);
+            runtime_set_previous_mode(previous_mode);
+            return STATUS_PENDING;
+        }
+
+        LOG_ERROR("IRP request %llu dispatch 0x%08X returned without explicit completion",
+                  (unsigned long long)request_id, (unsigned)dispatch_status);
+        (void)irp_free_request(irp, request_id);
+        runtime_set_previous_mode(previous_mode);
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+
+    NTSTATUS finalize_status = irp_finalize(irp);
+    NTSTATUS io_status = irp_get_completion_status(irp);
+    uint64_t info64 = irp_get_completion_information(irp);
+    Runtime->Stages.CompletionStatus = io_status;
+    Runtime->Stages.CompletionStatusValid = 1;
+
+    ULONG information = 0;
+    if (info64 > (uint64_t)UINT32_MAX || finalize_status != STATUS_SUCCESS ||
+        irp_has_completion_violation(irp)) {
+        information = 0;
+        if (finalize_status != STATUS_SUCCESS)
+            io_status = finalize_status;
+    } else {
+        information = (ULONG)info64;
+    }
 
     if (BytesReturned) {
         *BytesReturned = information;
     }
 
-    LOG_INFO("  dispatch: 0x%08X, io: 0x%08X, bytes: %lu",
-             dispatch_status, io_status, (unsigned long)information);
+    LOG_INFO("  dispatch: 0x%08X, io: 0x%08X, bytes: %lu (req=%llu finalized=%d)",
+             dispatch_status, io_status, (unsigned long)information,
+             (unsigned long long)request_id, irp_is_finalized(irp));
 
-    irp_free(irp);
+    (void)irp_free_request(irp, request_id);
     runtime_set_previous_mode(previous_mode);
 
     return io_status;
@@ -672,7 +774,10 @@ void driver_runtime_unload(DRIVER_RUNTIME* Runtime) {
 
     Runtime->Loaded = 0;
     Runtime->DeviceObject = NULL;
+    Runtime->Stages.ShutdownStatus = STATUS_SUCCESS;
+    Runtime->Stages.ShutdownStatusValid = 1;
     lwk_driver_entry_free_guest_objects(&Runtime->DriverEntryObjects);
+    driver_runtime_log_stages(Runtime, "shutdown");
 }
 
 void driver_runtime_print_info(DRIVER_RUNTIME* Runtime) {
@@ -687,6 +792,20 @@ void driver_runtime_print_info(DRIVER_RUNTIME* Runtime) {
     LOG_INFO("  Image size: %zu", Runtime->Image.image_size);
     LOG_INFO("  Entry point: %p", Runtime->Image.entry_point);
     LOG_INFO("  DeviceObject: %p", Runtime->DeviceObject);
+    LOG_INFO("  Stages: entry=%s", Runtime->Stages.EntryStatusValid ? "present" : "ABSENT");
+    if (Runtime->Stages.EntryStatusValid)
+        LOG_INFO("    entry_status=0x%08X", (unsigned)Runtime->Stages.EntryStatus);
+    LOG_INFO("    load_status=%s", Runtime->Stages.LoadStatusValid ? "present" : "ABSENT");
+    if (Runtime->Stages.LoadStatusValid)
+        LOG_INFO("    load_status_value=0x%08X", (unsigned)Runtime->Stages.LoadStatus);
+    LOG_INFO("    published_devices=%s%u",
+             Runtime->Stages.PublishedDevicesValid ? "" : "ABSENT:",
+             Runtime->Stages.PublishedDevicesValid ? Runtime->Stages.PublishedDevices : 0u);
+    LOG_INFO("    device_io_available=%d", Runtime->Stages.DeviceIoAvailable);
+    LOG_INFO("    open_status=%s", Runtime->Stages.OpenStatusValid ? "present" : "ABSENT");
+    LOG_INFO("    dispatch_status=%s", Runtime->Stages.DispatchStatusValid ? "present" : "ABSENT");
+    LOG_INFO("    completion_status=%s", Runtime->Stages.CompletionStatusValid ? "present" : "ABSENT");
+    LOG_INFO("    shutdown_status=%s", Runtime->Stages.ShutdownStatusValid ? "present" : "ABSENT");
 
     if (Runtime->Loaded) {
         dispatch_print_table(Runtime->DriverObjectHost

@@ -14,6 +14,8 @@
 #include "driver/log.h"
 #include "nt/guest_module_registry.h"
 #include "nt/guest_ptr.h"
+#include "nt/amd64_unwind.h"
+#include "nt/c_specific_handler.h"
 #include "nt/pool_stubs.h"
 #include "nt/sync_stubs.h"
 #include "nt/thread_environment.h"
@@ -53,6 +55,16 @@ int DbgPrint(const char* fmt) {
     return 0;
 }
 
+// DbgPrompt raises a debug-service breakpoint; with no debugger handler the
+// guest sees no prompt response and receives 0 bytes (Kernemul contract).
+__attribute__((ms_abi))
+uint32_t DbgPrompt(const char* Prompt, void* Response, uint32_t Length) {
+    (void)Prompt;
+    (void)Response;
+    (void)Length;
+    return 0;
+}
+
 // RtlInitUnicodeString stub
 __attribute__((ms_abi))
 void lwk_stub_RtlInitUnicodeString(PUNICODE_STRING dst, const uint16_t* src) {
@@ -73,6 +85,41 @@ void lwk_stub_RtlInitUnicodeString(PUNICODE_STRING dst, const uint16_t* src) {
     dst->Length = (uint16_t)byte_len;
     dst->MaximumLength = (uint16_t)(byte_len + sizeof(uint16_t));
     dst->Buffer = (uint16_t*)src;
+}
+
+// RtlInitAnsiString / RtlInitString (same ntoskrnl export RVA 0x47EDB0)
+__attribute__((ms_abi))
+void lwk_stub_RtlInitAnsiString(PANSI_STRING dst, const char* src) {
+    if (!dst) return;
+    ANSI_STRING out;
+    memset(&out, 0, sizeof(out));
+    out.Buffer = (char*)src;
+    if (src) {
+        const char* text = NULL;
+        size_t len = 0;
+        if (runtime_guest_string_span((uint64_t)(uintptr_t)src,
+                                      &text, &len) != 0 || !text) {
+            guest_ptr_result_t tr = runtime_guest_to_host(
+                (uint64_t)(uintptr_t)src, GUEST_STRING_MAX_BOUND,
+                GUEST_ACCESS_STRING);
+            if (tr.host_ptr) {
+                text = (const char*)tr.host_ptr;
+                size_t cap = tr.available_bytes < GUEST_STRING_MAX_BOUND
+                    ? tr.available_bytes : GUEST_STRING_MAX_BOUND;
+                len = strnlen(text, cap);
+            }
+        }
+        if (text) {
+            out.Length = (USHORT)len;
+            out.MaximumLength = (USHORT)(len + 1);
+        } else {
+            out.Buffer = NULL;
+        }
+    }
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)dst, sizeof(out), GUEST_ACCESS_WRITE);
+    if (tr.host_ptr && tr.available_bytes >= sizeof(out))
+        memcpy(tr.host_ptr, &out, sizeof(out));
 }
 
 // IRQL stub
@@ -178,6 +225,32 @@ int IoCreateSymbolicLink(
     return 0; // STATUS_SUCCESS
 }
 
+__attribute__((ms_abi))
+int IoRegisterShutdownNotification(void* DeviceObject) {
+    if (!DeviceObject) return STATUS_INVALID_PARAMETER;
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)DeviceObject, sizeof(DEVICE_OBJECT),
+        GUEST_ACCESS_WRITE);
+    if (!tr.host_ptr) return STATUS_INVALID_PARAMETER;
+    PDEVICE_OBJECT dev = (PDEVICE_OBJECT)tr.host_ptr;
+    dev->Flags |= 0x00000800u; /* DO_SHUTDOWN_REGISTERED */
+    if (log_dev_enabled())
+        printf("[IoRegisterShutdownNotification] device=%p flags=0x%x\n",
+               DeviceObject, dev->Flags);
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+void IoUnregisterShutdownNotification(void* DeviceObject) {
+    if (!DeviceObject) return;
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)DeviceObject, sizeof(DEVICE_OBJECT),
+        GUEST_ACCESS_WRITE);
+    if (!tr.host_ptr) return;
+    PDEVICE_OBJECT dev = (PDEVICE_OBJECT)tr.host_ptr;
+    dev->Flags &= ~0x00000800u;
+}
+
 // IofCompleteRequest stub
 // Completes an IRP with current status
 __attribute__((ms_abi))
@@ -188,10 +261,15 @@ void IofCompleteRequest(
     if (log_dev_enabled()) printf("[IofCompleteRequest] Completing IRP %p (PriorityBoost: %u)\n",
            Irp, PriorityBoost);
 
-    // Complete the IRP using our IRP management system
+    // Complete the IRP using our IRP management system, preserving the full
+    // 64-bit Information width for explicit finalization by the runtime.
     if (Irp) {
         PIRP real_irp = (PIRP)Irp;
-        irp_complete(real_irp, real_irp->IoStatus.Status, real_irp->IoStatus.Information);
+        if (!NT_SUCCESS(irp_complete_ex(real_irp,
+                                        real_irp->IoStatus.Status,
+                                        real_irp->IoStatus.Information))) {
+            LOG_ERROR("IofCompleteRequest rejected for IRP %p", Irp);
+        }
     }
 }
 
@@ -389,9 +467,63 @@ void lwk_stub_RtlFreeUnicodeString(PUNICODE_STRING us) {
 
 #ifndef _WIN32
 __attribute__((ms_abi))
-NTSTATUS lwk_stub_RtlAnsiStringToUnicodeString(PUNICODE_STRING dest, const void* src, int allocate) {
-    (void)dest; (void)src; (void)allocate;
-    return 0xC00000BB;
+NTSTATUS lwk_stub_RtlAnsiStringToUnicodeString(PUNICODE_STRING dest,
+                                               const void* src,
+                                               uint8_t allocate) {
+    if (!dest || !src) return NTSTATUS_VALUE(0xC000000D); /* STATUS_INVALID_PARAMETER */
+
+    ANSI_STRING source;
+    guest_ptr_result_t src_struct = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)src, sizeof(source), GUEST_ACCESS_READ);
+    if (!src_struct.host_ptr || src_struct.available_bytes < sizeof(source))
+        return NTSTATUS_VALUE(0xC0000005); /* STATUS_ACCESS_VIOLATION */
+    memcpy(&source, src_struct.host_ptr, sizeof(source));
+
+    uint8_t* narrow = NULL;
+    size_t narrow_len = source.Length;
+    if (narrow_len && source.Buffer) {
+        guest_ptr_result_t src_buf = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)source.Buffer, narrow_len, GUEST_ACCESS_READ);
+        if (!src_buf.host_ptr || src_buf.available_bytes < narrow_len)
+            return NTSTATUS_VALUE(0xC0000005); /* STATUS_ACCESS_VIOLATION */
+        narrow = (uint8_t*)src_buf.host_ptr;
+    } else if (!source.Buffer) {
+        narrow_len = 0;
+    }
+
+    size_t length = narrow_len * sizeof(uint16_t);
+    size_t needed = length + sizeof(uint16_t);
+    if (needed > 0xFFFFu) return NTSTATUS_VALUE(0xC00000F0); /* STATUS_INVALID_PARAMETER_2 */
+
+    guest_ptr_result_t dst_struct = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)dest, sizeof(UNICODE_STRING), GUEST_ACCESS_WRITE);
+    if (!dst_struct.host_ptr || dst_struct.available_bytes < sizeof(UNICODE_STRING))
+        return NTSTATUS_VALUE(0xC0000005); /* STATUS_ACCESS_VIOLATION */
+    UNICODE_STRING out;
+    memcpy(&out, dst_struct.host_ptr, sizeof(out));
+
+    if (allocate) {
+        uint16_t* guest_buffer = (uint16_t*)ExAllocatePoolWithTag(
+            0, needed, UINT32_C(0x67727453));
+        if (!guest_buffer) return NTSTATUS_VALUE(0xC0000017); /* STATUS_NO_MEMORY */
+        out.Buffer = (WCHAR*)guest_buffer;
+        out.MaximumLength = (USHORT)needed;
+    } else if (needed > out.MaximumLength || !out.Buffer) {
+        return NTSTATUS_VALUE(0x80000005); /* STATUS_BUFFER_OVERFLOW */
+    }
+
+    guest_ptr_result_t dst_buf = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)out.Buffer, needed, GUEST_ACCESS_WRITE);
+    if (!dst_buf.host_ptr || dst_buf.available_bytes < needed)
+        return NTSTATUS_VALUE(0xC0000005); /* STATUS_ACCESS_VIOLATION */
+    uint16_t* wide = (uint16_t*)dst_buf.host_ptr;
+    for (size_t i = 0; i < narrow_len; ++i)
+        wide[i] = (uint16_t)narrow[i];
+    wide[narrow_len] = 0;
+
+    out.Length = (USHORT)length;
+    memcpy(dst_struct.host_ptr, &out, sizeof(out));
+    return STATUS_SUCCESS;
 }
 #endif
 
@@ -399,19 +531,80 @@ NTSTATUS lwk_stub_RtlAnsiStringToUnicodeString(PUNICODE_STRING dest, const void*
 
 __attribute__((ms_abi))
 int lwk_stub_C_specific_handler(void* ExceptionRecord, void* EstablisherFrame,
-                                  void* ContextRecord, void* DispatcherContext) {
-    (void)ExceptionRecord; (void)EstablisherFrame;
-    (void)ContextRecord; (void)DispatcherContext;
-    return 0;
+                                void* ContextRecord, void* DispatcherContext) {
+    runtime_trace_stub_call("__C_specific_handler");
+    fprintf(stderr, "[C_SPECIFIC_ENTER] er=%p est=%p ctx=%p dc=%p\n",
+            ExceptionRecord, EstablisherFrame, ContextRecord, DispatcherContext);
+    if (!ExceptionRecord || !DispatcherContext) return 1;
+    LWK_WIN64_DISPATCHER_CONTEXT dc;
+    LWK_WIN64_EXCEPTION_RECORD er;
+    if (lwk_guest_read((uint64_t)(uintptr_t)DispatcherContext, &dc, sizeof(dc)) != STATUS_SUCCESS ||
+        lwk_guest_read((uint64_t)(uintptr_t)ExceptionRecord, &er, sizeof(er)) != STATUS_SUCCESS) {
+        fprintf(stderr, "[C_SPECIFIC_DBG] read failed\n");
+        return 1;
+    }
+    if (!dc.handler_data) { fprintf(stderr, "[C_SPECIFIC_DBG] no handler_data dc=0x%llx\n", (unsigned long long)dc.control_pc); return 1; }
+    uint32_t count = 0;
+    if (!lwk_guest_read_u32(dc.handler_data, &count) || count > 65536) {
+        fprintf(stderr, "[C_SPECIFIC_DBG] count read failed hd=0x%llx\n", (unsigned long long)dc.handler_data);
+        return 1;
+    }
+    fprintf(stderr, "[C_SPECIFIC_DBG] control=0x%llx image=0x%llx hd=0x%llx count=%u flags=0x%x\n",
+            (unsigned long long)dc.control_pc, (unsigned long long)dc.image_base,
+            (unsigned long long)dc.handler_data, count, er.exception_flags);
+    uint64_t control_rva = dc.control_pc >= dc.image_base ?
+        dc.control_pc - dc.image_base : 0;
+    uint32_t flags = er.exception_flags;
+    if (flags & 0x66u) {
+        /* Unwinding passes are routed by RtlUnwindEx; nothing to dispatch on
+         * this first-chance path.  Returning ContinueSearch matches the
+         * language-handler contract without inventing finally execution. */
+        return 1;
+    }
+    for (uint32_t i = dc.scope_index; i < count; ++i) {
+        uint32_t rec[4];
+        uint64_t rec_addr = dc.handler_data + 4 + (uint64_t)i * 16;
+        if (lwk_guest_read(rec_addr, rec, sizeof(rec)) != STATUS_SUCCESS) break;
+        if (control_rva < rec[0] || control_rva >= rec[1]) continue;
+        if (rec[3] == 0) continue; /* __finally scope: runs only on unwind */
+        int verdict = 1; /* EXCEPTION_EXECUTE_HANDLER */
+        if (rec[2] != 1) {
+            struct { void* ExceptionRecord; void* ContextRecord; } ep = {
+                ExceptionRecord, ContextRecord
+            };
+            LWK_GUEST_CALL filter = {
+                dc.image_base + rec[2],
+                (uint64_t)(uintptr_t)&ep,
+                (uint64_t)(uintptr_t)EstablisherFrame,
+                0, 0, 0, 0, 0
+            };
+            if (lwk_guest_call_msabi(&filter) != 0) return 1;
+            verdict = (int32_t)(uint32_t)filter.result_rax;
+        }
+        if (verdict < 0) return 0; /* EXCEPTION_CONTINUE_EXECUTION */
+        if (verdict == 0) continue; /* EXCEPTION_CONTINUE_SEARCH */
+        uint64_t target_ip = dc.image_base + rec[3];
+        uint64_t target_field =
+            (uint64_t)(uintptr_t)DispatcherContext +
+            offsetof(LWK_WIN64_DISPATCHER_CONTEXT, target_ip);
+        if (!guest_ptr_write(target_field, &target_ip, sizeof(target_ip)))
+            return 1;
+        fprintf(stderr,
+                "[C_SPECIFIC_HANDLER] scope=%u control_rva=0x%llx -> target=0x%016" PRIx64
+                " establisher=0x%016" PRIx64 " filter=0x%x\n",
+                i, (unsigned long long)control_rva, target_ip,
+                (uint64_t)(uintptr_t)EstablisherFrame, rec[2]);
+        return 2;
+    }
+    return 1;
 }
 
 #ifndef _WIN32
 __attribute__((ms_abi))
 int __C_specific_handler(void* ExceptionRecord, void* EstablisherFrame,
                           void* ContextRecord, void* DispatcherContext) {
-    (void)ExceptionRecord; (void)EstablisherFrame;
-    (void)ContextRecord; (void)DispatcherContext;
-    return 0;
+    return lwk_stub_C_specific_handler(ExceptionRecord, EstablisherFrame,
+                                       ContextRecord, DispatcherContext);
 }
 #endif
 
@@ -453,7 +646,21 @@ void* RtlPcToFileHeader(void* PcValue, void** BaseOfImage) {
 
 __attribute__((ms_abi))
 void KeInitializeGuardedMutex(void* Mutex) {
-    (void)Mutex;
+    if (!Mutex) return;
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)Mutex, 0x30, GUEST_ACCESS_WRITE);
+    if (!tr.host_ptr || tr.available_bytes < 0x30) return;
+    uint8_t* body = (uint8_t*)tr.host_ptr;
+    memset(body, 0, 0x30);
+    uint32_t count = 1;
+    uint16_t header_size = 1;
+    uint8_t header_type = 6;
+    uint64_t self = (uint64_t)(uintptr_t)Mutex + 0x20;
+    memcpy(body + 0x00, &count, sizeof(count));
+    memcpy(body + 0x18, &header_size, sizeof(header_size));
+    body[0x1a] = header_type;
+    memcpy(body + 0x20, &self, sizeof(self));
+    memcpy(body + 0x28, &self, sizeof(self));
 }
 
 __attribute__((ms_abi))
@@ -473,7 +680,14 @@ char ExGetPreviousMode(void) {
 
 __attribute__((ms_abi))
 void ExInitializeRundownProtection(void* RunRef) {
-    (void)RunRef;
+    if (!RunRef) return;
+    /* Shared ntoskrnl implementation at the collapsed RVA:
+     *   mov qword ptr [rcx], 0; ret */
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)RunRef, sizeof(uint64_t), GUEST_ACCESS_WRITE);
+    if (!tr.host_ptr || tr.available_bytes < sizeof(uint64_t)) return;
+    uint64_t zero = 0;
+    memcpy(tr.host_ptr, &zero, sizeof(zero));
 }
 
 __attribute__((ms_abi))
@@ -507,4 +721,47 @@ uint64_t MmAllocatePagesForMdl(int64_t LowAddress, int64_t HighAddress,
 __attribute__((ms_abi))
 void MmFreePagesFromMdl(void* MemoryDescriptorList) {
     (void)MemoryDescriptorList;
+}
+
+__attribute__((ms_abi))
+void MmBuildMdlForNonPagedPool(void* MemoryDescriptorList) {
+    if (!MemoryDescriptorList) return;
+    /* Nonpaged pool pages are already resident; building the MDL locks them
+     * and fills the PFN array from the modeled page tables. */
+    mdl_runtime_set_pages_locked(MemoryDescriptorList);
+    RUNTIME_MDL_VIEW* mdl = (RUNTIME_MDL_VIEW*)MemoryDescriptorList;
+    uint64_t start = (uint64_t)(uintptr_t)mdl->StartVa;
+    uint64_t span = (uint64_t)mdl->ByteOffset + mdl->ByteCount;
+    size_t pages = (size_t)((span + 0xFFFu) >> 12);
+    uint64_t* pfns = (uint64_t*)((uint8_t*)MemoryDescriptorList + 0x30u);
+    for (size_t i = 0; i < pages; ++i) {
+        uint64_t pa = 0;
+        (void)lwk_page_table_translate_current(start + (uint64_t)i * 0x1000u,
+                                               &pa);
+        /* Keep a deterministic non-zero PFN even for unmodeled backing. */
+        pfns[i] = pa ? (pa >> 12) : ((start >> 12) + i);
+    }
+    if (log_dev_enabled())
+        printf("[MmBuildMdlForNonPagedPool] MDL=%p VA=%p Length=%lu pages=%zu\n",
+               MemoryDescriptorList, mdl->StartVa,
+               (unsigned long)mdl->ByteCount, pages);
+}
+
+__attribute__((ms_abi))
+uint32_t RtlRandomEx(uint32_t* Seed) {
+    if (!Seed) return 0;
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)Seed, sizeof(uint32_t), GUEST_ACCESS_READ);
+    if (!tr.host_ptr || tr.available_bytes < sizeof(uint32_t)) return 0;
+    uint32_t seed = 0;
+    memcpy(&seed, tr.host_ptr, sizeof(seed));
+    const uint32_t multiplier = 0x7FFFFFEDu;
+    const uint32_t increment = 0x7FFFFFC3u;
+    const uint32_t modulus = 0x7FFFFFFFu;
+    uint32_t value = (uint32_t)(((uint64_t)seed * multiplier + increment) % modulus);
+    guest_ptr_result_t tw = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)Seed, sizeof(uint32_t), GUEST_ACCESS_WRITE);
+    if (tw.host_ptr && tw.available_bytes >= sizeof(uint32_t))
+        memcpy(tw.host_ptr, &value, sizeof(value));
+    return value;
 }

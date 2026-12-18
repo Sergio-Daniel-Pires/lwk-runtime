@@ -24,6 +24,7 @@ typedef struct _LWK_RUNTIME_FUNCTION {
     uint64_t handler_data_guest_va;
     uint64_t handler_field_guest_va;
     uint32_t handler_rva;
+    uint64_t runtime_function_guest_va;
     uint8_t handler_slots;
     uint8_t epilog_unwound;
 } LWK_RUNTIME_FUNCTION;

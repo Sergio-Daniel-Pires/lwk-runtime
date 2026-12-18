@@ -2,6 +2,7 @@
 #include "nt/file_stubs.h"
 #include "nt/nt_file_defs.h"
 #include "nt/object_manager.h"
+#include "nt/system_stubs.h"
 #include "runtime/address_space.h"
 
 #include <inttypes.h>
@@ -384,6 +385,29 @@ int main(void) {
     }
     CHECK(api_query(api_handle(&queried), 999, &query_buffer, &status) == 0 &&
           status == STATUS_INVALID_INFO_CLASS, "unknown info class");
+    {
+        LWK_GUEST_OBJECT object_out, returned_length;
+        CHECK(lwk_guest_kernel_alloc(8, 8, "api.file_object", &object_out) == 0 &&
+              lwk_guest_kernel_alloc(4, 4, "api.returned_length",
+                                     &returned_length) == 0,
+              "IoQueryFileInformation buffers");
+        status = ObReferenceObjectByHandle(
+            (void*)(uintptr_t)api_handle(&queried), 0, NULL, 0,
+            (void**)(uintptr_t)object_out.guest_va, NULL);
+        CHECK(status == STATUS_SUCCESS,
+              "ObReferenceObjectByHandle for file object");
+        void* file_object = *(void**)object_out.host_ptr;
+        memset(query_buffer.host_ptr, 0, query_buffer.size);
+        status = IoQueryFileInformation(
+            file_object, LWK_FILE_STANDARD_INFORMATION,
+            sizeof(uint64_t) * 3, (void*)(uintptr_t)query_buffer.guest_va,
+            (ULONG*)(uintptr_t)returned_length.guest_va);
+        CHECK(status == STATUS_SUCCESS &&
+              *(uint32_t*)returned_length.host_ptr == 24 &&
+              *(uint64_t*)((uint8_t*)query_buffer.host_ptr + 0x08) == 8,
+              "IoQueryFileInformation(FileStandardInformation) layout");
+        ObfDereferenceObject(file_object);
+    }
     CHECK(ZwClose((void*)(uintptr_t)api_handle(&queried)) == 0, "close queried");
 
     if (failures) {

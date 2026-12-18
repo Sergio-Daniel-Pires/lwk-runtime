@@ -5,8 +5,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#define LWK_MAX_GUEST_REGIONS 256
-#define LWK_MAX_POINTER_EVENTS 256
+#define LWK_MAX_GUEST_REGIONS 4096
+#define LWK_MAX_POINTER_EVENTS 4096
 
 static LwkGuestRegion g_regions[LWK_MAX_GUEST_REGIONS];
 /* The region table is small but every translate/lookup walks it linearly, and
@@ -14,7 +14,7 @@ static LwkGuestRegion g_regions[LWK_MAX_GUEST_REGIONS];
  * keyed cache keeps repeated lookups of the same address O(1) without ever
  * serving a stale region. */
 static uint64_t g_region_epoch = 1;
-#define LWK_LOOKUP_CACHE 8
+#define LWK_LOOKUP_CACHE 64
 typedef struct {
     uint64_t epoch;
     uint64_t address;
@@ -23,11 +23,18 @@ typedef struct {
 static LWK_LOOKUP_SLOT g_guest_lookup_cache[LWK_LOOKUP_CACHE];
 static LWK_LOOKUP_SLOT g_host_lookup_cache[LWK_LOOKUP_CACHE];
 static size_t g_region_count;
+/* Disjoint guest ranges, indexed lazily by guest_base so streaming guest
+ * accesses (large copies) do not linear-scan every allocation per fault. */
+static size_t g_region_order[LWK_MAX_GUEST_REGIONS];
+static int g_region_order_dirty = 1;
 static uint64_t g_next_generation = 1;
 static LwkAddressSpaceMetrics g_metrics;
 static LwkGuestPointerEvent g_pointer_events[LWK_MAX_POINTER_EVENTS];
 static size_t g_pointer_event_count;
 static LwkGuestPointerLifecycle g_pointer_lifecycles[LWK_MAX_POINTER_EVENTS];
+#define LWK_POINTER_EVENT_HASH 8192
+static size_t g_pointer_event_hash[LWK_POINTER_EVENT_HASH]; /* index + 1 */
+static int g_pointer_event_duplicate;
 
 static int g_initialized;
 static lwk_address_mode_t g_mode;
@@ -109,10 +116,51 @@ void lwk_address_space_reset(void) {
     memset(&g_metrics, 0, sizeof(g_metrics));
     memset(g_pointer_events, 0, sizeof(g_pointer_events));
     memset(g_pointer_lifecycles, 0, sizeof(g_pointer_lifecycles));
+    memset(g_pointer_event_hash, 0, sizeof(g_pointer_event_hash));
+    g_pointer_event_duplicate = 0;
     g_region_count = 0;
+    g_region_order_dirty = 1;
     g_pointer_event_count = 0;
     g_next_generation = 1;
     g_region_epoch++;
+}
+
+static void ensure_region_order(void) {
+    if (!g_region_order_dirty) return;
+    for (size_t i = 0; i < g_region_count; ++i)
+        g_region_order[i] = i;
+    for (size_t i = 1; i < g_region_count; ++i) {
+        size_t key = g_region_order[i];
+        uint64_t key_base = g_regions[key].guest_base;
+        size_t j = i;
+        while (j > 0 &&
+               g_regions[g_region_order[j - 1]].guest_base > key_base) {
+            g_region_order[j] = g_region_order[j - 1];
+            --j;
+        }
+        g_region_order[j] = key;
+    }
+    g_region_order_dirty = 0;
+}
+
+static LwkGuestRegion* find_guest_region(uint64_t guest_address,
+                                         size_t access_size) {
+    if (!g_region_count) return NULL;
+    ensure_region_order();
+    size_t lo = 0, hi = g_region_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (g_regions[g_region_order[mid]].guest_base <= guest_address)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (!lo) return NULL;
+    LwkGuestRegion* region = &g_regions[g_region_order[lo - 1]];
+    if (!range_contains_u64(region->guest_base, region->size,
+                            guest_address, access_size))
+        return NULL;
+    return region;
 }
 
 int lwk_address_space_register(uint64_t guest_base, void* host_base, size_t size,
@@ -142,6 +190,7 @@ int lwk_address_space_register(uint64_t guest_base, void* host_base, size_t size
 
     LwkGuestRegion* region = &g_regions[g_region_count++];
     g_region_epoch++;
+    g_region_order_dirty = 1;
     region->guest_base = guest_base;
     region->host_base = host_base;
     region->size = size;
@@ -161,6 +210,7 @@ int lwk_address_space_unregister(uint64_t guest_base) {
         memset(&g_regions[g_region_count - 1], 0, sizeof(g_regions[0]));
         g_region_count--;
         g_region_epoch++;
+        g_region_order_dirty = 1;
         for (size_t j = 0; j < g_pointer_event_count; j++)
             if (g_pointer_events[j].guest_address == guest_base)
                 g_pointer_events[j].active = 0;
@@ -226,21 +276,15 @@ const LwkGuestRegion* lwk_address_space_region_at(size_t index) {
 }
 
 static LWK_LOOKUP_SLOT* lookup_slot(LWK_LOOKUP_SLOT* cache, uint64_t address) {
-    return &cache[(address >> 3) % LWK_LOOKUP_CACHE];
+    uint64_t hash = (address >> 4) ^ (address >> 16) ^ (address >> 28);
+    return &cache[hash % LWK_LOOKUP_CACHE];
 }
 
 const LwkGuestRegion* lwk_address_space_lookup_guest(uint64_t guest_address) {
     LWK_LOOKUP_SLOT* slot = lookup_slot(g_guest_lookup_cache, guest_address);
     if (slot->epoch == g_region_epoch && slot->address == guest_address)
         return slot->region;
-    const LwkGuestRegion* found = NULL;
-    for (size_t i = 0; i < g_region_count; i++) {
-        if (range_contains_u64(g_regions[i].guest_base, g_regions[i].size,
-                               guest_address, 1)) {
-            found = &g_regions[i];
-            break;
-        }
-    }
+    const LwkGuestRegion* found = find_guest_region(guest_address, 1);
     slot->epoch = g_region_epoch;
     slot->address = guest_address;
     slot->region = found;
@@ -266,28 +310,50 @@ const LwkGuestRegion* lwk_address_space_lookup_host(const void* host_address) {
     return found;
 }
 
-static void* translate(uint64_t guest_address, size_t size, uint32_t permission,
-                       uint64_t* success_counter, uint64_t* fault_counter) {
-    for (size_t i = 0; i < g_region_count; i++) {
-        LwkGuestRegion* region = &g_regions[i];
-        if (!range_contains_u64(region->guest_base, region->size,
-                                guest_address, size))
-            continue;
-        if ((region->permissions & permission) != permission) break;
-        *success_counter += 1;
-        for (size_t j = 0; j < g_pointer_event_count; j++) {
+static void mark_pointer_first_use(const LwkGuestRegion* region,
+                                   uint32_t permission) {
+    if (!g_pointer_event_count) return;
+    if (!g_pointer_event_duplicate) {
+        uint64_t hash = (region->guest_base * UINT64_C(0x9E3779B97F4A7C15)) >>
+                        51;
+        for (size_t probe = 0; probe < LWK_POINTER_EVENT_HASH; ++probe) {
+            size_t slot = (hash + probe) % LWK_POINTER_EVENT_HASH;
+            size_t encoded = g_pointer_event_hash[slot];
+            if (!encoded) return;
+            size_t j = encoded - 1;
+            if (g_pointer_events[j].guest_address != region->guest_base)
+                continue;
             LwkGuestPointerEvent* event = &g_pointer_events[j];
-            if (event->guest_address == region->guest_base && !event->has_first_use) {
+            if (!event->has_first_use) {
                 event->has_first_use = 1;
                 event->access_kind = permission;
                 g_pointer_lifecycles[j].state = LWK_POINTER_FIRST_USE;
-                break;
             }
+            return;
         }
-        return (uint8_t*)region->host_base + (guest_address - region->guest_base);
+        return;
     }
-    *fault_counter += 1;
-    return NULL;
+    for (size_t j = 0; j < g_pointer_event_count; j++) {
+        LwkGuestPointerEvent* event = &g_pointer_events[j];
+        if (event->guest_address == region->guest_base && !event->has_first_use) {
+            event->has_first_use = 1;
+            event->access_kind = permission;
+            g_pointer_lifecycles[j].state = LWK_POINTER_FIRST_USE;
+            break;
+        }
+    }
+}
+
+static void* translate(uint64_t guest_address, size_t size, uint32_t permission,
+                       uint64_t* success_counter, uint64_t* fault_counter) {
+    LwkGuestRegion* region = find_guest_region(guest_address, size);
+    if (!region || (region->permissions & permission) != permission) {
+        *fault_counter += 1;
+        return NULL;
+    }
+    *success_counter += 1;
+    mark_pointer_first_use(region, permission);
+    return (uint8_t*)region->host_base + (guest_address - region->guest_base);
 }
 
 void* lwk_address_space_translate_read(uint64_t guest_address, size_t size) {
@@ -333,7 +399,28 @@ int lwk_address_space_record_producer(uint64_t guest_base, void* host_base,
     if (!guest_base || !host_base || !size ||
         g_pointer_event_count >= LWK_MAX_POINTER_EVENTS)
         return -1;
-    LwkGuestPointerEvent* event = &g_pointer_events[g_pointer_event_count++];
+    LwkGuestPointerEvent* event = &g_pointer_events[g_pointer_event_count];
+    {
+        uint64_t hash = (guest_base * UINT64_C(0x9E3779B97F4A7C15)) >> 51;
+        int inserted = 0;
+        for (size_t probe = 0; probe < LWK_POINTER_EVENT_HASH; ++probe) {
+            size_t slot = (hash + probe) % LWK_POINTER_EVENT_HASH;
+            if (!g_pointer_event_hash[slot]) {
+                g_pointer_event_hash[slot] = g_pointer_event_count + 1;
+                inserted = 1;
+                break;
+            }
+            size_t existing = g_pointer_event_hash[slot] - 1;
+            if (g_pointer_events[existing].guest_address == guest_base) {
+                /* Preserve first-matching-unmarked semantics with a linear
+                 * fallback only when a producer base was reused. */
+                g_pointer_event_duplicate = 1;
+                break;
+            }
+        }
+        (void)inserted;
+    }
+    g_pointer_event_count++;
     event->guest_address = guest_base;
     event->host_address = host_base;
     event->size = size;
