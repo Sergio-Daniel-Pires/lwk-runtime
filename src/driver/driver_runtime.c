@@ -679,13 +679,22 @@ NTSTATUS driver_runtime_device_io_control(
              (unsigned long)InputBufferLength,
              (unsigned long)OutputBufferLength);
 
-    PIRP irp = irp_create_device_control(
-        IoControlCode,
-        InputBuffer,
-        InputBufferLength,
-        OutputBuffer,
-        OutputBufferLength
-    );
+    PDRIVER_OBJECT driver_host = Runtime->DriverObjectHost
+        ? Runtime->DriverObjectHost : &Runtime->DriverObject;
+    PDRIVER_DISPATCH handler = dispatch_lookup(driver_host, IRP_MJ_DEVICE_CONTROL);
+    PDEVICE_OBJECT dispatch_device = Runtime->DeviceObjectGuest
+        ? (PDEVICE_OBJECT)(uintptr_t)Runtime->DeviceObjectGuest
+        : Runtime->DeviceObject;
+    int use_guest_irp = Runtime->DeviceObjectGuest && handler &&
+        dispatch_handler_is_guest(handler) &&
+        IOCTL_METHOD(IoControlCode) == METHOD_BUFFERED;
+    PIRP irp = use_guest_irp
+        ? irp_create_guest_device_control(
+              IoControlCode, InputBuffer, InputBufferLength,
+              OutputBuffer, OutputBufferLength)
+        : irp_create_device_control(
+              IoControlCode, InputBuffer, InputBufferLength,
+              OutputBuffer, OutputBufferLength);
 
     if (!irp) {
         LOG_ERROR("irp_create_device_control failed");
@@ -694,11 +703,6 @@ NTSTATUS driver_runtime_device_io_control(
     }
 
     uint64_t request_id = irp_get_request_id(irp);
-    PDRIVER_OBJECT driver_host = Runtime->DriverObjectHost
-        ? Runtime->DriverObjectHost : &Runtime->DriverObject;
-    PDEVICE_OBJECT dispatch_device = Runtime->DeviceObjectGuest
-        ? (PDEVICE_OBJECT)(uintptr_t)Runtime->DeviceObjectGuest
-        : Runtime->DeviceObject;
     NTSTATUS dispatch_status = dispatch_irp(
         driver_host,
         dispatch_device,
@@ -755,6 +759,88 @@ NTSTATUS driver_runtime_device_io_control(
     runtime_set_previous_mode(previous_mode);
 
     return io_status;
+}
+
+static NTSTATUS driver_runtime_dispatch_simple_irp(DRIVER_RUNTIME* Runtime,
+                                                   int MajorFunction,
+                                                   const char* DevicePath) {
+    if (!Runtime || !Runtime->Loaded)
+        return STATUS_INVALID_PARAMETER;
+
+    PDRIVER_OBJECT driver_host = Runtime->DriverObjectHost
+        ? Runtime->DriverObjectHost : &Runtime->DriverObject;
+    PDEVICE_OBJECT device_host = Runtime->DeviceObject;
+    uint64_t device_guest = Runtime->DeviceObjectGuest;
+    if (DevicePath && *DevicePath) {
+        char resolved[256];
+        device_host = device_resolve_name(DevicePath, resolved, sizeof(resolved));
+        if (!device_host) return STATUS_OBJECT_NAME_NOT_FOUND;
+        device_guest = device_get_guest_address(device_host);
+    }
+    if (!device_host) return STATUS_OBJECT_NAME_NOT_FOUND;
+
+    PDRIVER_DISPATCH handler = dispatch_lookup(driver_host, MajorFunction);
+    int use_guest_irp = device_guest && handler &&
+        dispatch_handler_is_guest(handler);
+    PDEVICE_OBJECT dispatch_device = use_guest_irp
+        ? (PDEVICE_OBJECT)(uintptr_t)device_guest : device_host;
+
+    KPROCESSOR_MODE previous_mode = runtime_get_previous_mode();
+    runtime_set_previous_mode(UserMode);
+    PIRP irp = use_guest_irp ? irp_create_guest() : irp_create();
+    if (!irp) {
+        runtime_set_previous_mode(previous_mode);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    uint64_t request_id = irp_get_request_id(irp);
+    NTSTATUS dispatch_status = dispatch_irp(driver_host, dispatch_device,
+                                            MajorFunction, irp);
+    if (MajorFunction == IRP_MJ_CREATE) {
+        Runtime->Stages.OpenStatus = dispatch_status;
+        Runtime->Stages.OpenStatusValid = 1;
+    }
+    if (!irp_is_completed(irp)) {
+        if (dispatch_status == STATUS_PENDING ||
+            irp->IoStatus.Status == STATUS_PENDING) {
+            LOG_WARN("simple IRP %llu major=0x%02X pending; not finalizing",
+                     (unsigned long long)request_id, MajorFunction);
+            runtime_set_previous_mode(previous_mode);
+            return STATUS_PENDING;
+        }
+        LOG_ERROR("simple IRP %llu major=0x%02X returned without completion",
+                  (unsigned long long)request_id, MajorFunction);
+        (void)irp_free_request(irp, request_id);
+        runtime_set_previous_mode(previous_mode);
+        if (MajorFunction == IRP_MJ_CREATE) {
+            Runtime->Stages.OpenStatus = STATUS_INVALID_DEVICE_REQUEST;
+            Runtime->Stages.OpenStatusValid = 1;
+        }
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    NTSTATUS finalize_status = irp_finalize(irp);
+    NTSTATUS io_status = irp_get_completion_status(irp);
+    if (finalize_status != STATUS_SUCCESS || irp_has_completion_violation(irp))
+        io_status = finalize_status != STATUS_SUCCESS
+            ? finalize_status : STATUS_BUFFER_TOO_SMALL;
+    (void)irp_free_request(irp, request_id);
+    runtime_set_previous_mode(previous_mode);
+    if (MajorFunction == IRP_MJ_CREATE) {
+        Runtime->Stages.OpenStatus = io_status;
+        Runtime->Stages.OpenStatusValid = 1;
+    }
+    return io_status;
+}
+
+NTSTATUS driver_runtime_device_open(DRIVER_RUNTIME* Runtime,
+                                    const char* DevicePath) {
+    return driver_runtime_dispatch_simple_irp(Runtime, IRP_MJ_CREATE,
+                                              DevicePath);
+}
+
+NTSTATUS driver_runtime_device_close(DRIVER_RUNTIME* Runtime,
+                                     const char* DevicePath) {
+    return driver_runtime_dispatch_simple_irp(Runtime, IRP_MJ_CLOSE,
+                                              DevicePath);
 }
 
 void driver_runtime_unload(DRIVER_RUNTIME* Runtime) {

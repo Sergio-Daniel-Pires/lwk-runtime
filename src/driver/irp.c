@@ -1,11 +1,14 @@
 #include "nt/ntdef.h"
 #include "nt/ioctl_decode.h"
 #include "nt/ntstatus_decode.h"
+#include "nt/guest_ptr.h"
+#include "driver/driver_entry_env.h"
 #include "driver/log.h"
 #include "driver/mdl.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <inttypes.h>
 #ifndef _WIN32
 #include <sys/mman.h>
 #endif
@@ -43,6 +46,14 @@ typedef struct _IOCTL_INFO {
 
     size_t LowInputAllocSize;
     size_t LowOutputAllocSize;
+
+    /* Guest-visible addresses and backing objects for guest-backed IRPs. */
+    uint64_t GuestInputBuffer;
+    uint64_t GuestOutputBuffer;
+    LWK_GUEST_OBJECT GuestInputObject;
+    LWK_GUEST_OBJECT GuestOutputObject;
+    int GuestInputAllocated;
+    int GuestOutputAllocated;
 } IOCTL_INFO;
 
 /*
@@ -66,6 +77,10 @@ typedef struct _IRP_PRIVATE_STATE {
     unsigned duplicate_completions;
     NTSTATUS completion_status;
     uint64_t completion_information;
+    /* Guest-backed IRP storage (guest_irp == 0 for host malloc IRPs). */
+    uint64_t guest_irp;
+    LWK_GUEST_OBJECT guest_object;
+    PIO_STACK_LOCATION guest_stack_host;
     struct _IRP_PRIVATE_STATE* next;
 } IRP_PRIVATE_STATE;
 
@@ -113,14 +128,27 @@ static IOCTL_INFO* irp_private_lookup(PIRP irp) {
 
 void irp_free(PIRP Irp);
 
-PIRP irp_create(void) {
-    LOG_DEBUG("Creating new IRP");
+static PIRP irp_create_internal(int guest_backed) {
+    LOG_DEBUG("Creating new %s IRP", guest_backed ? "guest-backed" : "host");
 
     size_t total_size = sizeof(IRP) + sizeof(IO_STACK_LOCATION);
-    PIRP irp = (PIRP)malloc(total_size);
-    if (!irp) {
-        LOG_ERROR("Failed to allocate memory for IRP");
-        return NULL;
+    LWK_GUEST_OBJECT guest_object = {0};
+    uint64_t guest_irp = 0;
+    PIRP irp = NULL;
+    if (guest_backed) {
+        if (lwk_guest_kernel_alloc(total_size, 0x10, "IRP",
+                                   &guest_object) != 0) {
+            LOG_ERROR("Failed to allocate guest-backed IRP");
+            return NULL;
+        }
+        irp = (PIRP)guest_object.host_ptr;
+        guest_irp = guest_object.guest_va;
+    } else {
+        irp = (PIRP)malloc(total_size);
+        if (!irp) {
+            LOG_ERROR("Failed to allocate memory for IRP");
+            return NULL;
+        }
     }
 
     memset(irp, 0, total_size);
@@ -135,25 +163,100 @@ PIRP irp_create(void) {
     irp->CancelIrql = 0;
     irp->RequestorMode = (char)runtime_get_previous_mode();
 
-    PIO_STACK_LOCATION stack = (PIO_STACK_LOCATION)((char*)irp + sizeof(IRP));
-    irp->Tail.Overlay.CurrentStackLocation = stack;
+    PIO_STACK_LOCATION stack_host =
+        (PIO_STACK_LOCATION)((char*)irp + sizeof(IRP));
+    if (guest_backed)
+        irp->Tail.Overlay.CurrentStackLocation =
+            (PIO_STACK_LOCATION)(uintptr_t)(guest_irp + sizeof(IRP));
+    else
+        irp->Tail.Overlay.CurrentStackLocation = stack_host;
 
-    if (!irp_state_insert(irp)) {
+    IRP_PRIVATE_STATE* state = irp_state_insert(irp);
+    if (!state) {
         LOG_ERROR("Failed to allocate private IRP state");
-        free(irp);
+        if (guest_backed)
+            lwk_driver_entry_free_object(&guest_object);
+        else
+            free(irp);
         return NULL;
     }
+    state->guest_irp = guest_irp;
+    if (guest_backed) {
+        state->guest_object = guest_object;
+        state->guest_stack_host = stack_host;
+    }
 
-    LOG_DEBUG("IRP created at %p (stack location at %p)", irp, stack);
+    LOG_DEBUG("IRP created at %p (stack location at %p, guest=%s)",
+              irp, stack_host, guest_backed ? "yes" : "no");
     return irp;
 }
 
-PIRP irp_create_device_control(ULONG IoControlCode,
-                               void* InputBuffer,
-                               ULONG InputBufferLength,
-                               void* OutputBuffer,
-                               ULONG OutputBufferLength) {
-    LOG_DEBUG("Creating device control IRP (IOCTL: 0x%08X)", IoControlCode);
+PIRP irp_create(void) {
+    return irp_create_internal(0);
+}
+
+PIRP irp_create_guest(void) {
+    return irp_create_internal(1);
+}
+
+PIO_STACK_LOCATION irp_get_current_stack_location(PIRP Irp) {
+    IRP_PRIVATE_STATE* state = irp_state_lookup(Irp);
+    if (state && state->guest_irp && state->guest_stack_host)
+        return state->guest_stack_host;
+    return Irp ? Irp->Tail.Overlay.CurrentStackLocation : NULL;
+}
+
+int irp_is_guest_backed(PIRP Irp) {
+    IRP_PRIVATE_STATE* state = irp_state_lookup(Irp);
+    return state ? (state->guest_irp != 0) : 0;
+}
+
+uint64_t irp_get_guest_va(PIRP Irp) {
+    IRP_PRIVATE_STATE* state = irp_state_lookup(Irp);
+    return state ? state->guest_irp : 0;
+}
+
+PIRP irp_resolve_pointer(void* MaybeGuestIrp) {
+    if (!MaybeGuestIrp) return NULL;
+    PIRP direct = (PIRP)MaybeGuestIrp;
+    if (irp_state_lookup(direct)) return direct;
+    uint64_t address = (uint64_t)(uintptr_t)MaybeGuestIrp;
+    for (IRP_PRIVATE_STATE* state = g_irp_private_states; state; state = state->next) {
+        if (state->guest_irp && state->guest_irp == address)
+            return state->irp;
+    }
+    guest_ptr_result_t translated = runtime_guest_to_host(
+        address, sizeof(IRP), GUEST_ACCESS_READ);
+    if (translated.host_ptr) {
+        PIRP candidate = (PIRP)translated.host_ptr;
+        if (irp_state_lookup(candidate)) return candidate;
+    }
+    return NULL;
+}
+
+static void ioctl_info_release_buffers(IOCTL_INFO* info) {
+    if (!info) return;
+    if (info->GuestInputAllocated)
+        lwk_driver_entry_free_object(&info->GuestInputObject);
+    if (info->GuestOutputAllocated)
+        lwk_driver_entry_free_object(&info->GuestOutputObject);
+    if (!info->GuestInputAllocated && info->LowInputBuffer &&
+        info->LowInputAllocSize)
+        free_low32(info->LowInputBuffer, info->LowInputAllocSize);
+    if (!info->GuestOutputAllocated && info->LowOutputBuffer &&
+        info->LowOutputAllocSize &&
+        info->LowOutputBuffer != info->LowInputBuffer)
+        free_low32(info->LowOutputBuffer, info->LowOutputAllocSize);
+}
+
+static PIRP irp_create_device_control_internal(ULONG IoControlCode,
+                                               void* InputBuffer,
+                                               ULONG InputBufferLength,
+                                               void* OutputBuffer,
+                                               ULONG OutputBufferLength,
+                                               int guest_backed) {
+    LOG_DEBUG("Creating %s device control IRP (IOCTL: 0x%08X)",
+              guest_backed ? "guest-backed" : "host", IoControlCode);
 
     if ((InputBufferLength > 0 && !InputBuffer) ||
         (OutputBufferLength > 0 && !OutputBuffer)) {
@@ -163,14 +266,22 @@ PIRP irp_create_device_control(ULONG IoControlCode,
         return NULL;
     }
 
-    PIRP irp = irp_create();
+    ULONG method = IOCTL_METHOD(IoControlCode);
+    if (guest_backed && method != METHOD_BUFFERED) {
+        LOG_ERROR("Guest-backed IRP only supports METHOD_BUFFERED (method=%lu)",
+                  (unsigned long)method);
+        return NULL;
+    }
+
+    PIRP irp = irp_create_internal(guest_backed);
     if (!irp) {
         return NULL;
     }
 
     void* input_low = NULL;
     void* output_low = NULL;
-    ULONG method = IOCTL_METHOD(IoControlCode);
+    size_t input_alloc_size = InputBufferLength;
+    size_t output_alloc_size = OutputBufferLength;
 
     LOG_DEBUG("IOCTL decode:");
     LOG_DEBUG("  code        = 0x%08X", IoControlCode);
@@ -179,16 +290,12 @@ PIRP irp_create_device_control(ULONG IoControlCode,
     LOG_DEBUG("  method      = %s (%lu)", ioctl_method_to_string(method), (unsigned long)method);
     LOG_DEBUG("  access      = %s (%lu)", ioctl_access_to_string(IOCTL_ACCESS(IoControlCode)), (unsigned long)IOCTL_ACCESS(IoControlCode));
 
-    size_t input_alloc_size = InputBufferLength;
-    size_t output_alloc_size = OutputBufferLength;
-
     IOCTL_INFO* ioctl_info = (IOCTL_INFO*)alloc_low32(sizeof(IOCTL_INFO));
     if (!ioctl_info) {
         irp_free(irp);
         LOG_ERROR("Failed to allocate IOCTL info");
         return NULL;
     }
-
     memset(ioctl_info, 0, sizeof(IOCTL_INFO));
 
     if (method == METHOD_BUFFERED) {
@@ -200,23 +307,48 @@ PIRP irp_create_device_control(ULONG IoControlCode,
         size_t system_alloc_size = input_alloc_size > output_alloc_size
             ? input_alloc_size : output_alloc_size;
 
-        input_low = system_alloc_size ? alloc_low32(system_alloc_size) : NULL;
-        if (system_alloc_size && !input_low) {
-            free_low32(ioctl_info, sizeof(IOCTL_INFO));
-            irp_free(irp);
-            LOG_ERROR("Failed to allocate low32 METHOD_BUFFERED system buffer");
-            return NULL;
+        if (guest_backed) {
+            if (system_alloc_size) {
+                if (lwk_guest_kernel_alloc(system_alloc_size, 0x10,
+                                           "IRP.SystemBuffer",
+                                           &ioctl_info->GuestInputObject) != 0) {
+                    free_low32(ioctl_info, sizeof(IOCTL_INFO));
+                    irp_free(irp);
+                    LOG_ERROR("Failed to allocate guest METHOD_BUFFERED system buffer");
+                    return NULL;
+                }
+                ioctl_info->GuestInputAllocated = 1;
+                input_low = ioctl_info->GuestInputObject.host_ptr;
+                ioctl_info->GuestInputBuffer =
+                    ioctl_info->GuestInputObject.guest_va;
+                ioctl_info->GuestOutputBuffer =
+                    ioctl_info->GuestInputObject.guest_va;
+                memset(input_low, 0, system_alloc_size);
+                if (InputBuffer && InputBufferLength > 0)
+                    memcpy(input_low, InputBuffer, InputBufferLength);
+            }
+            output_low = input_low;
+            input_alloc_size = system_alloc_size;
+            output_alloc_size = system_alloc_size;
+        } else {
+            input_low = system_alloc_size ? alloc_low32(system_alloc_size) : NULL;
+            if (system_alloc_size && !input_low) {
+                free_low32(ioctl_info, sizeof(IOCTL_INFO));
+                irp_free(irp);
+                LOG_ERROR("Failed to allocate low32 METHOD_BUFFERED system buffer");
+                return NULL;
+            }
+
+            if (input_low) memset(input_low, 0, system_alloc_size);
+
+            if (input_low && InputBuffer && InputBufferLength > 0) {
+                memcpy(input_low, InputBuffer, InputBufferLength);
+            }
+
+            output_low = input_low;
+            input_alloc_size = system_alloc_size;
+            output_alloc_size = system_alloc_size;
         }
-
-        if (input_low) memset(input_low, 0, system_alloc_size);
-
-        if (input_low && InputBuffer && InputBufferLength > 0) {
-            memcpy(input_low, InputBuffer, InputBufferLength);
-        }
-
-        output_low = input_low;
-        input_alloc_size = system_alloc_size;
-        output_alloc_size = system_alloc_size;
     } else if (method == METHOD_NEITHER) {
         input_low = InputBuffer;
         output_low = OutputBuffer;
@@ -279,9 +411,7 @@ PIRP irp_create_device_control(ULONG IoControlCode,
 
     IRP_PRIVATE_STATE* state = irp_state_lookup(irp);
     if (!state || state->info) {
-        free_low32(input_low, input_alloc_size);
-        if (output_low && output_low != input_low)
-            free_low32(output_low, output_alloc_size);
+        ioctl_info_release_buffers(ioctl_info);
         free_low32(ioctl_info, sizeof(IOCTL_INFO));
         irp_free(irp);
         return NULL;
@@ -294,9 +424,7 @@ PIRP irp_create_device_control(ULONG IoControlCode,
         runtime_mdl = alloc_low32(RUNTIME_MDL_SIZE);
         if (!runtime_mdl) {
             state->info = NULL;
-            free_low32(input_low, input_alloc_size);
-            if (output_low && output_low != input_low)
-                free_low32(output_low, output_alloc_size);
+            ioctl_info_release_buffers(ioctl_info);
             free_low32(ioctl_info, sizeof(IOCTL_INFO));
             irp_free(irp);
             LOG_ERROR("Failed to allocate runtime MDL");
@@ -311,15 +439,20 @@ PIRP irp_create_device_control(ULONG IoControlCode,
     }
     irp->MdlAddress = runtime_mdl;
 
-    irp->AssociatedIrp.SystemBuffer = input_low;
-
-    if (method == METHOD_BUFFERED) {
+    if (guest_backed) {
+        irp->AssociatedIrp.SystemBuffer =
+            (void*)(uintptr_t)ioctl_info->GuestInputBuffer;
         irp->UserBuffer = NULL;
     } else {
-        irp->UserBuffer = output_low;
+        irp->AssociatedIrp.SystemBuffer = input_low;
+        if (method == METHOD_BUFFERED) {
+            irp->UserBuffer = NULL;
+        } else {
+            irp->UserBuffer = output_low;
+        }
     }
 
-    PIO_STACK_LOCATION stack = irp->Tail.Overlay.CurrentStackLocation;
+    PIO_STACK_LOCATION stack = irp_get_current_stack_location(irp);
     stack->MajorFunction = IRP_MJ_DEVICE_CONTROL;
     stack->MinorFunction = 0;
     stack->Flags = 0;
@@ -327,11 +460,35 @@ PIRP irp_create_device_control(ULONG IoControlCode,
     stack->OutputBufferLength = OutputBufferLength;
     stack->InputBufferLength = InputBufferLength;
     stack->IoControlCode = IoControlCode;
-    stack->Type3InputBuffer = method == METHOD_NEITHER ? InputBuffer : NULL;
+    stack->Type3InputBuffer =
+        (method == METHOD_NEITHER) ? InputBuffer : NULL;
 
     LOG_DEBUG("IOCTL method=%lu", method);
-    LOG_DEBUG("Device control IRP created at %p (IOCTL info at %p)", irp, ioctl_info);
+    LOG_DEBUG("Device control IRP created at %p (IOCTL info at %p)",
+              irp, ioctl_info);
     return irp;
+}
+
+PIRP irp_create_device_control(ULONG IoControlCode,
+                               void* InputBuffer,
+                               ULONG InputBufferLength,
+                               void* OutputBuffer,
+                               ULONG OutputBufferLength) {
+    return irp_create_device_control_internal(IoControlCode, InputBuffer,
+                                              InputBufferLength,
+                                              OutputBuffer, OutputBufferLength,
+                                              0);
+}
+
+PIRP irp_create_guest_device_control(ULONG IoControlCode,
+                                     void* InputBuffer,
+                                     ULONG InputBufferLength,
+                                     void* OutputBuffer,
+                                     ULONG OutputBufferLength) {
+    return irp_create_device_control_internal(IoControlCode, InputBuffer,
+                                              InputBufferLength,
+                                              OutputBuffer, OutputBufferLength,
+                                              1);
 }
 
 NTSTATUS irp_get_device_control_info(PIRP Irp,
@@ -555,22 +712,19 @@ void irp_free(PIRP Irp) {
 
     IOCTL_INFO* info = state->info;
     if (info) {
-        if (info->LowInputBuffer && info->LowInputAllocSize) {
-            free_low32(info->LowInputBuffer, info->LowInputAllocSize);
-        }
-
-        if (info->LowOutputBuffer && info->LowOutputAllocSize &&
-            info->LowOutputBuffer != info->LowInputBuffer) {
-            free_low32(info->LowOutputBuffer, info->LowOutputAllocSize);
-        }
-
+        ioctl_info_release_buffers(info);
         free_low32(info, sizeof(IOCTL_INFO));
     }
 
     if (Irp->MdlAddress) free_low32(Irp->MdlAddress, RUNTIME_MDL_SIZE);
 
+    uint64_t guest_irp = state->guest_irp;
+    LWK_GUEST_OBJECT guest_object = state->guest_object;
     free(state);
-    free(Irp);
+    if (guest_irp)
+        lwk_driver_entry_free_object(&guest_object);
+    else
+        free(Irp);
 }
 
 NTSTATUS irp_free_request(PIRP Irp, uint64_t RequestId) {
@@ -607,10 +761,11 @@ void irp_print(PIRP Irp) {
 
     IRP_PRIVATE_STATE* state = irp_state_lookup(Irp);
     if (state) {
-        LOG_INFO("  Request: id=%llu completed=%d finalized=%d dispatch_active=%d violations=%d dup=%u",
+        LOG_INFO("  Request: id=%llu completed=%d finalized=%d dispatch_active=%d violations=%d dup=%u guest=0x%016" PRIX64,
                  (unsigned long long)state->request_id,
                  state->completed, state->finalized, state->dispatch_active,
-                 state->contract_violation, state->duplicate_completions);
+                 state->contract_violation, state->duplicate_completions,
+                 state->guest_irp);
     }
 
     IOCTL_INFO* info = state ? state->info : NULL;

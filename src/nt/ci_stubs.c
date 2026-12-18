@@ -4,14 +4,24 @@
 #include "nt/runtime_trace.h"
 #include "nt/runtime_event_trace.h"
 #include "nt/stub_override.h"
+#include "driver/driver_entry_env.h"
 #include "driver/log.h"
+#include "runtime/address_space.h"
+#include "../../tests/fixtures/vgc_chain_fixture.h"
 #include <inttypes.h>
 #include <openssl/evp.h>
 #include <stdlib.h>
 #include <string.h>
 
-_Static_assert(sizeof(LWK_CI_POLICY_INFO) == 40,
-               "ci policy_info must match Kernemul layout");
+_Static_assert(sizeof(LWK_CI_POLICY_INFO) == 48,
+               "ci policy_info must match Windows PolicyInfo layout");
+_Static_assert(LWK_VGC_CHAIN_LEAF_DER_SIZE <= 0x800u,
+               "leaf DER must fit before intermediate DER offset");
+_Static_assert(LWK_VGC_CHAIN_INTERMEDIATE_DER_SIZE <= 0x1000u,
+               "intermediate DER must fit in chain buffer");
+
+static LWK_GUEST_OBJECT g_vgc_chain;
+static int g_vgc_chain_ready;
 
 static void ci_write_optional(void* guest, const void* src, size_t size) {
     if (guest && size)
@@ -24,6 +34,133 @@ static void ci_write_policy_info(void* guest) {
     memset(&info, 0, sizeof(info));
     info.StructureSize = sizeof(info);
     ci_write_optional(guest, &info, sizeof(info));
+}
+
+static void ci_write_signed_policy_info(void* guest, uint64_t chain_va) {
+    if (!guest) return;
+    LWK_CI_POLICY_INFO info;
+    memset(&info, 0, sizeof(info));
+    info.StructureSize = sizeof(info);
+    info.CertChainInfo = chain_va;
+    info.RevocationTime = 0;
+    info.NotBeforeTime = LWK_VGC_CHAIN_NOT_BEFORE;
+    info.NotAfterTime = LWK_VGC_CHAIN_NOT_AFTER;
+    ci_write_optional(guest, &info, sizeof(info));
+}
+
+static int ci_vgc_chain_region_valid(void) {
+    if (!g_vgc_chain_ready || !g_vgc_chain.guest_va ||
+        !g_vgc_chain.host_ptr)
+        return 0;
+    const LwkGuestRegion* region =
+        lwk_address_space_lookup_guest(g_vgc_chain.guest_va);
+    return region && region->host_base == g_vgc_chain.host_ptr &&
+           region->size >= LWK_CI_CERT_CHAIN_BUFFER_SIZE;
+}
+
+static int ci_digest_sha256(const void* data, size_t len, uint8_t out[32]) {
+    unsigned int digest_len = 0;
+    return EVP_Digest(data, len, out, &digest_len, EVP_sha256(), NULL) == 1 &&
+           digest_len == 32;
+}
+
+/* Modeled signed-vgc chain fixture pending real Authenticode PE parsing.
+ * Allocate once and keep the chain guest-visible for target and tests. */
+static uint64_t ci_ensure_vgc_chain(void) {
+    if (ci_vgc_chain_region_valid()) return g_vgc_chain.guest_va;
+    if (g_vgc_chain.host_ptr) {
+        if (g_vgc_chain.guest_va)
+            (void)lwk_address_space_unregister(g_vgc_chain.guest_va);
+        free(g_vgc_chain.host_ptr);
+        memset(&g_vgc_chain, 0, sizeof(g_vgc_chain));
+        g_vgc_chain_ready = 0;
+    }
+    if (lwk_guest_kernel_alloc(LWK_CI_CERT_CHAIN_BUFFER_SIZE, 0x10,
+                               "CiValidate.VgcChain", &g_vgc_chain) != 0)
+        return 0;
+
+    uint8_t* buf = (uint8_t*)g_vgc_chain.host_ptr;
+    memset(buf, 0, LWK_CI_CERT_CHAIN_BUFFER_SIZE);
+    uint64_t base = g_vgc_chain.guest_va;
+    uint64_t public_keys = base + 0x40;
+    uint64_t ekus = base + 0x60;
+    uint64_t members = base + 0x100;
+    uint64_t leaf_subject = base + 0x300;
+    uint64_t leaf_issuer = base + 0x340;
+    uint64_t intermediate_subject = base + 0x380;
+    uint64_t intermediate_issuer = base + 0x3C0;
+    uint64_t leaf_der = base + 0x800;
+    uint64_t intermediate_der = base + 0x1000;
+
+    uint8_t leaf_hash[32];
+    uint8_t intermediate_hash[32];
+    if (!ci_digest_sha256(LWK_VGC_CHAIN_LEAF_DER,
+                          LWK_VGC_CHAIN_LEAF_DER_SIZE, leaf_hash) ||
+        !ci_digest_sha256(LWK_VGC_CHAIN_INTERMEDIATE_DER,
+                          LWK_VGC_CHAIN_INTERMEDIATE_DER_SIZE,
+                          intermediate_hash)) {
+        lwk_driver_entry_free_object(&g_vgc_chain);
+        return 0;
+    }
+
+    LWK_CI_CERT_CHAIN_HEADER header;
+    memset(&header, 0, sizeof(header));
+    header.BufferSize = (int32_t)LWK_CI_CERT_CHAIN_BUFFER_SIZE;
+    header.PublicKeys = public_keys;
+    header.NumberOfPublicKeys = 0;
+    header.Ekus = ekus;
+    header.NumberOfEkus = 0;
+    header.CertChainMembers = members;
+    header.NumberOfCertChainMembers = 2;
+    header.Unknown = 0;
+    memcpy(buf, &header, sizeof(header));
+
+    LWK_CI_CERT_CHAIN_MEMBER member;
+    memset(&member, 0, sizeof(member));
+    member.DigestIdentifier = LWK_CI_CALG_SHA256;
+    member.DigestSize = 32;
+    memcpy(member.DigestBuffer, leaf_hash, sizeof(leaf_hash));
+    member.SubjectName.Name = leaf_subject;
+    member.SubjectName.NameLen =
+        (int16_t)strlen(LWK_VGC_CHAIN_LEAF_NAME);
+    member.IssuerName.Name = leaf_issuer;
+    member.IssuerName.NameLen =
+        (int16_t)strlen(LWK_VGC_CHAIN_CA1_NAME);
+    member.Certificate.Size = (int32_t)LWK_VGC_CHAIN_LEAF_DER_SIZE;
+    member.Certificate.Data = leaf_der;
+    memcpy(buf + 0x100, &member, sizeof(member));
+
+    memset(&member, 0, sizeof(member));
+    member.DigestIdentifier = LWK_CI_CALG_SHA256;
+    member.DigestSize = 32;
+    memcpy(member.DigestBuffer, intermediate_hash,
+           sizeof(intermediate_hash));
+    member.SubjectName.Name = intermediate_subject;
+    member.SubjectName.NameLen =
+        (int16_t)strlen(LWK_VGC_CHAIN_CA1_NAME);
+    member.IssuerName.Name = intermediate_issuer;
+    member.IssuerName.NameLen =
+        (int16_t)strlen(LWK_VGC_CHAIN_ROOT_NAME);
+    member.Certificate.Size =
+        (int32_t)LWK_VGC_CHAIN_INTERMEDIATE_DER_SIZE;
+    member.Certificate.Data = intermediate_der;
+    memcpy(buf + 0x178, &member, sizeof(member));
+
+    memcpy(buf + 0x300, LWK_VGC_CHAIN_LEAF_NAME,
+           sizeof(LWK_VGC_CHAIN_LEAF_NAME));
+    memcpy(buf + 0x340, LWK_VGC_CHAIN_CA1_NAME,
+           sizeof(LWK_VGC_CHAIN_CA1_NAME));
+    memcpy(buf + 0x380, LWK_VGC_CHAIN_CA1_NAME,
+           sizeof(LWK_VGC_CHAIN_CA1_NAME));
+    memcpy(buf + 0x3C0, LWK_VGC_CHAIN_ROOT_NAME,
+           sizeof(LWK_VGC_CHAIN_ROOT_NAME));
+    memcpy(buf + 0x800, LWK_VGC_CHAIN_LEAF_DER,
+           LWK_VGC_CHAIN_LEAF_DER_SIZE);
+    memcpy(buf + 0x1000, LWK_VGC_CHAIN_INTERMEDIATE_DER,
+           LWK_VGC_CHAIN_INTERMEDIATE_DER_SIZE);
+
+    g_vgc_chain_ready = 1;
+    return g_vgc_chain.guest_va;
 }
 
 __attribute__((ms_abi))
@@ -144,6 +281,17 @@ NTSTATUS CiValidateFileObject(
                 digest_identifier ? *digest_identifier : 0);
     const int signature_valid =
         lwk_fs_object_signature_valid(file_object);
+    if (signature_valid) {
+        uint64_t chain_va = ci_ensure_vgc_chain();
+        if (chain_va)
+            ci_write_signed_policy_info(policy_info, chain_va);
+        if (signing_time) {
+            uint64_t signing_time_value = LWK_VGC_CHAIN_NOT_BEFORE;
+            ci_write_optional((void*)(uintptr_t)signing_time,
+                              &signing_time_value,
+                              sizeof(signing_time_value));
+        }
+    }
     if (signature_valid && digest && digest_size) {
         LWK_FILE_OPEN* open = lwk_fs_open_from_object(file_object);
         uint64_t size = open ? lwk_fs_node_size(open->node) : 0;
@@ -162,10 +310,12 @@ NTSTATUS CiValidateFileObject(
         }
         free(bytes);
         if (have_hash) {
-            ci_write_optional(digest_size, &hash_size, sizeof(hash_size));
+            uint32_t out_size = 32;
+            uint32_t out_identifier = LWK_CI_CALG_SHA256;
+            ci_write_optional(digest_size, &out_size, sizeof(out_size));
             if (digest_identifier)
-                ci_write_optional(digest_identifier, &hash_size,
-                                  sizeof(hash_size));
+                ci_write_optional(digest_identifier, &out_identifier,
+                                  sizeof(out_identifier));
         }
     } else if (digest_size) {
         uint32_t zero = 0;
@@ -177,7 +327,6 @@ NTSTATUS CiValidateFileObject(
     }
     (void)unknown1;
     (void)unknown2;
-    (void)signing_time;
     (void)digest;
 
     if (signature_valid) {

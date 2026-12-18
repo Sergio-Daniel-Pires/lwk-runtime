@@ -285,7 +285,7 @@ modelada (referência Kernemul + enum `ETWTRACECONTROLCODE` do phnt):
 | 2 | `0x1400B40A8` | `NtTraceControl(request=2)` → `STATUS_SUCCESS`; limpa evento | idem (`post_monitor123_success.log`) |
 | 3 | `0x1400B40D0` | `NtTraceControl(request=4)` → `STATUS_SUCCESS`; limpa evento | idem (`post_monitor123_success.log`) |
 | 4 | `0x1400B40F8` | `NtTraceControl(request=0x2B)` devolve `MaximumPmcCounter=4` com `ReturnLength=4`; helper chama `ZwSetSystemInformation(class=0x1F)` duas vezes (buffers de 0x14 B, previews `0F0000000B56...` e `0E0000000400...`), ambos `STATUS_SUCCESS` | status `0`, thread 0 continua no wait, `pending=4` (`post_monitor4d.log`) |
-| 5 | `0x1400B4120` | helper retorna `0xC00000AF` (`STATUS_ILLEGAL_FUNCTION`) | limpa evento, termina a thread com `0xC00000AF`, `pending=3` (`post_monitor5.log`) |
+| 5 | `0x1400B4120` | helper `0x14004C6F4` → `.grfn1 0x1402669CE`: com `[0x1400B4160]==0` retorna `0xC00000AF`; após o evento 4 preencher `[0x1400B4160]=0xFFFFF80010AD9F30` e instalar `0x14004D36C` em `HalPrivateDispatchTable+0x248` (`0xFFFFF80010E00A38`), restaura o ponteiro original e retorna `0` (`event4_then5.log`) | standalone: limpa evento, termina thread com `0xC00000AF`, `pending=3`; após evento 4: status `0`, `pending=4` (`post_monitor5.log`, `event4_then5.log`) |
 
 `FATO` — referência do contrato: `NtTraceControl` é o controle de ETW; código
 1/2/4 = StartLogger/StopLogger/UpdateLogger (buffer `WMI_LOGGER_INFORMATION`);
@@ -297,9 +297,36 @@ helper retornar `STATUS_INVALID_PARAMETER=0xC000000D`; com o ULONG e
 e terminou com sucesso.  `ZwSetSystemInformation` classe 0x1F =
 `SystemPerformanceTraceInformation` (estruturas de profile/PMC do ETW).
 Em todos os casos o KEVENT é limpo (`signal=0` no `final`) e não há
-`GUEST_API_UNMAPPED`/crash.  Eventos 1–4 agora preservam a thread 0; eventos
-0 e 5 ainda terminam a thread (0 é pedido de término; 5 depende de contexto
-sintético/estado ainda não modelado).
+`GUEST_API_UNMAPPED`/crash.  Eventos 1–4 preservam a thread 0.  Evento 0 é o
+pedido de término.  `FATO` (deobf/`sa_event5_report.md`, 2026-12-18): o
+evento 5 é o **par de desinstalação** do hook HAL PMC do evento 4; o
+`0xC00000AF` standalone é guarda intencional, não falta de contexto:
+- o handler 5 (`0x1400DB2E3..0x1400DB336`) chama `0x14004C6F4` → `.grfn1
+  0x1402669CE`, grava o status em `[event+0x1c]`, limpa o KEVENT e chama
+  `PsTerminateSystemThread` se o status for negativo;
+- o argumento de contexto `[event+0x20]` **não é lido** nem no caminho de
+  falha nem no de sucesso (rastro de 41.721/87.015 passos); pode ser NULL;
+- a condição real é `[0x1400B4160] != 0`: standalone é `0`; depois do evento 4
+  vale `0xFFFFF80010AD9F30` (ponteiro original salvo do
+  `HalPrivateDispatchTable+0x248`, onde o evento 4 instalou o hook
+  `0x14004D36C`).  Primeira divergência entre os traces: leitura de
+  `0x1400B4160` no passo 14.554; `0` → `0x1402FFF3D` (falha), valor do evento 4
+  → `0x1405B2709` (sucesso); no sucesso o `xchg` em `0x1401F9F07` restaura
+  `0xFFFFF80010AD9F30` em `0xFFFFF80010E00A38` e retorna `0` (passo 87.015).
+- Evidence: `/tmp/opencode/sa_event5_report.md`; logs
+  `/tmp/opencode/sa_event5/event4_then5.log`,
+  `/tmp/opencode/sa_event5/event5_only_base.log`,
+  `/tmp/opencode/sa_event5/event4_only_base.log`, RKTRACE
+  `/tmp/opencode/sa_event5/event5_after4.rktrace` (238.739 registros) e
+  verificação no build atual `/tmp/opencode/event45_verify.log`
+  (`LWK_POST_DRIVER_SIGNAL_EVENT=4,5`, `rounds=3`: eventos 4/5 com
+  `status=0`, `pending=4`, `driver_status=0`, `crashed=0`, `exit=4`).
+- Fontes naturais dos 6 KEVENTs ainda **não observadas** nos 20 logs
+  pós-DriverEntry nem por xrefs diretos (os signalers calculam o alvo em código
+  virtualizado); mapeamento por contrato em `sa_event5_report.md §5`:
+  evento 0 = shutdown/stop; 1–3 = `NtTraceControl` 1/2/4 (start/stop/update
+  ETW com `WMI_LOGGER_INFORMATION`); 4 = enable/instalação do hook PMC HAL;
+  5 = disable/restauração (sempre após 4).
 
 `OBSERVAÇÃO` — callbacks registrados e anel de scan (diagnóstico opt-in
 `LWK_POST_DRIVER_INVOKE_CALLBACKS=1`; API `lwk_kernel_callbacks_invoke_kind`
@@ -424,6 +451,38 @@ thread=1 image=1 object=1 registry=1` (`post_callbacks14.log`).
   `B36E8` segue vazio.  Próximo bloqueio: contrato pós-CI de `0x1400781D8` e do
   fallback `0x14007963C` (campos de `policy_info`/digest/`signing_time` ou
   estado adicional).
+
+`FATO` — contrato real de `0x1400781D8`/classificador e fix de CI/CNG
+(2026-12-18, `sa_classifier_report.md`, `sa_classifier_impl_report.md`):
+- `0x1400781D8` não falhava só pelo `CiValidateFileObject`: ele revalida
+  `PolicyInfo` 48 B + `CertChainInfo`/`CertChainMember[]` com DERs reais,
+  faz `strcmp` do `issuerName` do último membro contra 16 roots hard-coded,
+  importa a chave RSA pública do root (`BCryptImportKeyPair`/`RSAPUBLICBLOB`,
+  blob 539 B) e verifica com `BCryptVerifySignature` a assinatura PKCS#1
+  v1.5/SHA-384 do certificado intermediário.
+- Lacunas anteriores: `LWK_CI_POLICY_INFO` tinha 40 B (Windows usa 48 B:
+  `certChainInfo +0x10`, `revocation +0x18`, `notBefore +0x20`,
+  `notAfter +0x28`); `CiValidateFileObject` não populava cadeia; CNG não
+  aceitava `"RSA"`, não retinha o blob importado e `BCryptVerifySignature`
+  retornava `STATUS_NOT_SUPPORTED`.
+- Correção implementada (`include/nt/ci_stubs.h`, `src/nt/ci_stubs.c`,
+  `src/nt/cng_stubs.c`, `tests/fixtures/vgc_chain_fixture.h`,
+  `tests/test_ci_stubs.c`): `PolicyInfo` 48 B; cadeia modelada persistente
+  (leaf Riot `cert1.der` + intermediário DigiCert `cert0.der`, 2 membros,
+  `CALG_SHA_256=0x800c`, `digest_size=32`); `digest_identifier=0x800c`,
+  `signing_time` e `NotBefore/After` preenchidos; CNG aceita RSA, retém o
+  blob e faz `RSA_verify` real via OpenSSL (overrides preservados). A cadeia
+  é fixture modelada de vgc assinado; parsing Authenticode arbitrário continua
+  pendente.
+- Prova: `test_ci_stubs`, `test_cng_verify_modes`, `test_stub_override` PASS;
+  probe `classifier_fix_probe.log`: `fn=0x14007fdc0` retorna `rax=1`,
+  `out0=7` (type 7), `out10=0x122` (code 0x122) para `synth_vgc`;
+  `driver_status=0`, `crashed=0`, `exit=4`.
+- Correção de premissa: `0x14007963C` **não** é chamado quando
+  `0x1400781D8` retorna falso; `0x14007A4B4` retorna falso diretamente.
+  `0x14007963C` só aparece em falhas anteriores do precheck. `0x140080028` é
+  helper separado de dedup/thread-ring (`0x1400B3AF0`), não o classificador
+  de `vgc.exe`.
 
 ## 5. Callers, contextos e contratos observados
 
@@ -679,35 +738,39 @@ shutdown, e só então validar o handshake com `vgc.exe`.
    `ReturnLength=4`; `ZwSetSystemInformation(class=0x1F
    SystemPerformanceTraceInformation)` aceita os buffers de 0x14 B.  Com isso
    eventos 1–4 do Monitor retornam `STATUS_SUCCESS` e a thread 0 permanece no
-   wait (`pending=4`); evento 5 ainda retorna `0xC00000AF`
-   (`STATUS_ILLEGAL_FUNCTION`) e termina a thread — falta modelar o contexto
-   real de `[evento+0x20]`/estado que o helper espera.  Falta também uma fonte
-   real que sinalize os 6 KEVENTs de `0x1400B4058..B4120`.
-6. **P5** — parcial: `lwk_kernel_callbacks_invoke_kind` invoca kinds 6/1/2/3
-   sem crash; kind 6 liga `B36D8 |= 0x800`, mas o anel `0x1400B36E8`
-   continua vazio (`used=0`).  Produtor localizado: wrapper `0x14007EE10` e
-   call sites `0x1400D9304`/`0x1400D934F` (processo legado/exit) e
-   `0x14010E871`/`0x14010EE95` (classificador/inserção em `0x14010E7C6`).
-   `B3AF0` (anel secundário/thread) já tem 4 slots naturais antes dos
-   callbacks; `B36E8` (processo, consumido pelo Scan) segue vazio.  O
-   classificador exige `MZ/PE` + `"RIOT"` em `image_base+0xE` e usa
-   `ZwQueryInformationProcess`/`SeLocateProcessImageName`/`IoCreateFileEx`;
-   os stubs e a guest stack foram adicionados, o arquivo sintético `vgc.exe`
-   é registrado no FS e marcado com assinatura válida, e `CiValidateFileObject`
-   retorna `STATUS_SUCCESS` (SHA-256/32/32) em `post_classify_probe13.log`.
-   Ainda assim `0x1400781D8` e o fallback `0x14007963C` retornam falso; falta
-   determinar o contrato pós-CI desses dois caminhos e observar a inserção
-   natural em `B36E8`.  Com injeção opt-in `LWK_POST_DRIVER_INJECT_RING=1`, o
-   consumidor do anel foi validado até o fim (`post_ringinject10.log`): slots
-   7/6 passam por `IoCreateFileEx` → `ZwCreateSection` →
-   `ZwMapViewOfSection` → `ZwUnmapViewOfSection` → `ZwClose`, sem
-   crash/unmapped, atualizando `scan_tick`/flags e mantendo `pending=4`.
-   Ainda falta exercitar a branch de slot obsoleto/idade (120 s).
-7. **P6** — namespace de device/symbolic-link + dispatch IRP do alvo + memória
-   compartilhada/section nomeada (`MmAllocatePagesForMdl` real, MDL/mapa
-   coerente, `ZwCreateSection`/`ZwOpenSection`) + APC.
-8. **P7** — só então validar protocolo IOCTL/RC4/handshake reportado, sem
-   otimizar por `STATUS_SUCCESS` ou `D449`.
+   wait (`pending=4`).  Evento 5 standalone retorna `0xC00000AF` porque
+   `[0x1400B4160]==0` (`0xC00000AF` é guarda intencional do helper 5; o
+   contexto `[event+0x20]` não é lido).  Após o evento 4 (que instala o hook
+   HAL PMC `0x14004D36C` e salva `0xFFFFF80010AD9F30` em `0x1400B4160`),
+   `LWK_POST_DRIVER_SIGNAL_EVENT=4,5` faz o evento 5 restaurar o ponteiro e
+   retornar `0`, mantendo `pending=4` (`event4_then5.log`,
+   `sa_event5_report.md`).  Falta localizar/observar uma fonte **natural** que
+   sinalize os 6 KEVENTs de `0x1400B4058..B4120` (nenhuma observada nos 20
+   logs pós-DriverEntry; signalers calculam alvos em código virtualizado).
+6. **P5** — concluído em 2026-12-19 para o caminho principal: classificador
+   corrigido (PolicyInfo 48 B + cadeia de certificados real + CNG RSA verify)
+   retorna `AL=1/type=7/code=0x122` para `vgc.exe`; callback real de load-image
+   (`kind=3`) executa o classificador/insert do alvo e preenche o anel
+   `B36E8` naturalmente (`used=1`, slot type 7/reason 0x122/EPROCESS
+   `0x70001219FAA0`, `callbacks_natural.log`); `B3AF0` mantém `used=4`.
+   Permanecem: branch de slot obsoleto/idade (120 s) e o protocolo completo
+   dos demais IOCTLs/RC4 (o `0x22C000` já foi validado até o handler real e
+   pelo bridge Wine, ver §10).
+7. **P6** — em grande parte coberto em 2026-12-19: namespace de
+   device/symbolic-link (`\Device\vgk_PLNOHACK`/`\??\vgk`), dispatch IRP guest
+   (CREATE/DEVICE_CONTROL/CLOSE), MDL/páginas reais, seções nomeadas com
+   abertura/views coerentes aliases e `driver_runtime` open/close foram
+   implementados e testados; o harness expõe `LWK_POST_DRIVER_IPC_SOCKET` e o
+   bridge Wine `lwkdev` (protocolo `lwk_ipc_proto.h`) comunicou ponta a ponta
+   com o device/IOCTL `0x22C000` real do alvo (§10). Permanecem: DPC/APC/work
+   items executáveis, shutdown IRP/cleanup/unload validados no alvo, parsing
+   Authenticode arbitrário (hoje fixture modelada), nomes/handles de seção
+   específicos do VGK e acesso `ZwQueryObject` de SECTION.
+8. **P7** — parcial: o IOCTL `0x22C000` foi validado no alvo (input>=8,
+   output=493, `STATUS_SUCCESS`, `info=493`) e pelo bridge Wine; protocolo
+   completo/RC4 dos demais códigos `0x22Cxxx`, whitelist/validador e handshake
+   real do `vgc.exe` ainda precisam ser capturados e validados sem otimizar
+   por `STATUS_SUCCESS`/`D449`.
 
 ## 8. Artefatos e reprodução
 
@@ -825,3 +888,193 @@ shutdown, e só então validar o handshake com `vgc.exe`.
 - `archive/docs/vgk_driver_re_analysis.md`,
   `archive/docs/olhar_depois/thread_wait.md` — análise histórica das rotinas e
   waits (endereços históricos não coincidem com o build atual).
+
+## 10. Device/symbolic-link e IRP/IOCTL (2026-12-18)
+
+`CORREÇÃO` — biblioteca de dispositivo/namespace e IRP guest:
+
+- `src/driver/device.c`/`include/driver/device.h`: nomes de device e links
+  simbólicos (`\DosDevices\x`, `\??\x`, `\\.\x` canonicalizados para `\??\x`),
+  lookup por nome sem diferenciar caixa, remoção em `IoDeleteDevice` com
+  metadados guest, e `device_read_guest_unicode_string()` para ler
+  `UNICODE_STRING` guest (stack/objeto).
+- `src/nt/ntoskrnl_stubs.c`: `IoCreateDevice` registra `DeviceName` quando
+  presente; `IoCreateSymbolicLink` registra o link e o alvo (em vez de no-op);
+  `IoDeleteDevice`/`IoDeleteSymbolicLink` removem do namespace; `IofCompleteRequest`
+  resolve IRP guest VA para o estado privado host.
+- `src/driver/irp.c`/`include/driver/irp.h`: `irp_create_guest()` e
+  `irp_create_guest_device_control()` (METHOD_BUFFERED) alocam IRP/IO_STACK/
+  system buffer no guest (VAs guest nos campos), com `irp_get_guest_va`,
+  `irp_resolve_pointer` e `irp_get_current_stack_location`.
+- `src/driver/dispatch.c`: `dispatch_handler_is_guest()` cobre handlers em
+  módulos guest (não só endereços `>= 0xFFFF9000...`); IRP guest é passado por
+  guest VA; `lwk_guest_call_msabi` executa o handler guest. Limite: ainda usa
+  stack host (`rsp=0`); se o handler passar ponteiros de stack a APIs, precisa
+  de guest stack.
+- `src/driver/driver_runtime.c`: IOCTL usa IRP guest quando `DeviceObjectGuest`
+  e handler guest; novos `driver_runtime_device_open/close` despacham
+  `IRP_MJ_CREATE`/`IRP_MJ_CLOSE` resolvendo o namespace (ou `DevicePath=NULL`).
+
+`FATO` — provas unitárias: `test_device_namespace` e `test_irp_guest_dispatch`
+PASS (`/tmp/opencode/sa_test_device_namespace.log`,
+`/tmp/opencode/sa_test_irp_guest_dispatch.log`); regressão de IRP/dispatch/
+runtime/api PASS. Diagnóstico opt-in adicionado ao harness:
+`LWK_POST_DRIVER_DUMP_DEVICE=1` imprime namespace, symlinks, `DeviceObject`
+(host/guest), `DRIVER_OBJECT` e `MajorFunction[]` com RVAs;
+`LWK_POST_DRIVER_PROBE_IOCTL=<code>` (+ `LWK_POST_DRIVER_PROBE_MAJOR`) cria IRP
+guest e despacha ao handler real do alvo.
+
+`FATO` — evidência atual do alvo (logs já existentes): `IoCreateDevice`
+recebeu `DriverObject=0xFFFF900000007000`, `DeviceName=0x60000007FD518`,
+`DeviceType=0x22`, ret `0x140287381`; `DeviceObject` guest
+`0xFFFF9000002AB000`; `IoRegisterShutdownNotification` ret `0x140204866`
+(`Flags=0x800`); `IoCreateSymbolicLink` recebeu `rcx=0x60000007FD590` (link),
+`rdx=0x60000007FD518` (device), ret `0x142A0974`
+(`/tmp/opencode/post_classify_probe11.log:37272-37290` e `:56421`).
+
+`FATO` — dump de runtime capturado em `device_ns_probe.log`
+(`LWK_POST_DRIVER_DUMP_DEVICE=1`, 2026-12-18):
+- `devices=1 links=1`; device registrado no namespace:
+  `name=\Device\vgk_PLZNOHACK`, guest `0xFFFF9000002AB000`
+  (`type=0x3`, `flags=0x0`, `device_type=0x0` **antes do fix de
+  `IoCreateDevice` armazenar `DeviceType`; passou a `0x22` no follow-up**,
+  `characteristics=0x100`, `extension=(nil)`; guest view `flags=0x804`).
+- symlink registrado: `link=\??\vgk` → `target=\Device\vgk_PLZNOHACK`.
+- `DRIVER_OBJECT`: host/guest `0xFFFF900000007000`, `type=4`, `size=0x150`,
+  `DeviceObject=0xFFFF9000002AB000`, `DriverUnload=0x14004A7AC`.
+- `MajorFunction[]`: `major=0x00` (CREATE) → `0x14005702C` (RVA `0x5702C`);
+  `major=0x0E` (DEVICE_CONTROL) → `0x1400556F8` (RVA `0x556F8`);
+  `major=0x10` → `0x14005A484` (RVA `0x5A484`).  O literal UTF-16
+  `\Device\gobbledygook` em RVA `0xA0480` existe no PE, mas o nome de runtime
+  efetivamente registrado pelo stub `IoCreateDevice` é
+  `\Device\vgk_PLZNOHACK` (medido no dump).
+- Probe `LWK_POST_DRIVER_PROBE_IOCTL=0x22C000` (`METHOD_BUFFERED`, input 19 B,
+  output 256 B) chamou o handler real `0x1400556F8` e obteve
+  `dispatch=0xC0000022` (`STATUS_ACCESS_DENIED`), `io=0xC0000022`, `info=0`,
+  `finalize=0`; o handler executou `PsGetProcessImageFileName`/lock/imagem do
+  chamador antes de negar acesso.  O log está em
+  `/tmp/opencode/device_ns_probe.log` (e cópia comprimida em
+  `out/postdriver_evidence/device_ns_probe.log.gz`).
+- Estático no build atual: árvore de decisão de IOCTL em `.stub0`
+  `0xDBB8E..0xDD24E` com 22 códigos `0x22C000..0x22C178` (lista no relatório
+  `/tmp/opencode/sa_device_ioctl_report.md`); offsets externos antigos
+  (`0x53694`, `0x112D1F`, `0x572A4`, `0x7A68C`) não são código válido no build
+  atual. `0x53CB8` é prólogo de função válido chamado pelo wrapper
+  `0x14009F560`, mas ainda não provado como `MajorFunction[IRP_MJ_DEVICE_CONTROL]`.
+  Próximo passo: modelar a identidade/contexto de chamador esperado pelo
+  handler (`vgc.exe`/EPROCESS/FileObject) ou probe CREATE/CLOSE para destravar
+  o `STATUS_ACCESS_DENIED` do IOCTL alvo.
+
+`FATO` — follow-up CREATE/IOCTL (2026-12-18, evidência
+`/tmp/opencode/device_fix_probe2.log`, `sa_device_ioctl_report.md §7`):
+- Causas raiz: o CREATE `0xC0000010` vinha de `IrpSp->FileObject`/
+  `OriginalFileObject` nulos, `RequestorMode=KernelMode`, parâmetros/flags de
+  CREATE ausentes e `DeviceType=0` (stub `IoCreateDevice` não salvava o tipo);
+  o IOCTL `0xC0000022` vinha do check do EPROCESS chamador contra o anel
+  `B36E8` sob lock `B3AE8`: o processo corrente do harness era o EPROCESS
+  `0xFFFF90000000D000` (PID 4 `"System"`) e o anel estava vazio.
+- Correções de biblioteca: `IoCreateDevice` salva `DeviceType` (0x22);
+  `LWK_DEVICE_FILE_OBJECT` + `device_file_object_create/destroy` em
+  `include/driver/device.h`/`src/driver/device.c`; `dispatch_irp` preserva
+  `IrpSp->FileObject` fornecido pelo chamador; testes
+  `test_device_namespace`/`test_irp_guest_dispatch` estendidos e PASS.
+- No probe diagnóstico (`LWK_POST_DRIVER_PROBE_IOCTL=0x22C000`): o processo
+  sintético/modelo `vgc.exe` (`0xFFFF9000002D4000`, PID 164) é bindado no
+  thread/KTHREAD e um slot sintético (`type=7`, `reason=0x122`, EPROCESS
+  `0x2D4000`) é inserido em `B36E8` para o probe (restaurado depois — isto é
+  injeção diagnóstica, não produtor natural). Um FILE_OBJECT de device é
+  criado; `RequestorMode=UserMode`, flags/parâmetros de CREATE, `UserIosb` e
+  CREATE antes do IOCTL são montados.
+- Resultado: CREATE (`tag=open`, major 0x00) → `dispatch=0x0`, `io=0x0`,
+  `info=0`; IOCTL `0x22C000` (`tag=ioctl`, major 0x0E) **passou pelo check do
+  anel** e chegou ao handler, retornando
+  `dispatch=0xC0000004 (STATUS_INFO_LENGTH_MISMATCH)`, `io=0xC0000004`,
+  `info=8`, bytes de saída `9A383DBA14E5039F` para o payload dummy de 19 B.
+  Isso ainda é validação de comprimento/protocolo do handler real, não sucesso
+  do protocolo.
+- Pendências do track: descobrir o payload/RC4 esperado para `0x22C000` (e
+  códigos `0x22Cxxx`); produtor natural do anel `B36E8`; dispatch guest ainda
+  em host stack (avisos de ponteiro host em `w16_format_preview`/FS);
+  seção nomeada/MDL + transporte IPC Wine↔LWK.
+
+`FATO` — protocolo do IOCTL `0x22C000` decodificado (2026-12-18,
+`sa_ioctl_protocol_report.md`, matrizes em `ioctl_matrix_{in,out}.log.gz`):
+- `InputBufferLength` precisa ser `>= 8` (0..7 → `0xC000000D`; conteúdo é
+  ignorado para este código; 8+ → passa).
+- `OutputBufferLength` precisa ser **exatamente 493 (`0x1ED`)**; outros
+  valores (8..492, 496/512/600/1024) retornam `0xC0000004`
+  (`STATUS_INFO_LENGTH_MISMATCH`). Com 493: `STATUS_SUCCESS`,
+  `IoStatus.Information=493`.
+- O `info=8` nas falhas é só o header de 8 bytes: o wrapper externo lê
+  `RDTSC` em `0x1400DD49B`, escreve `SystemBuffer[0..7]` e soma +8 em
+  `IoStatus.Information` em `0x1400DD6CC`; em sucesso `info=493 = 8 + 485`.
+- Os bytes `0..7` são `RDTSC ^ RC4_keystream[0..7]`; o wrapper copia o estado
+  RC4 runtime de 258 bytes de RVA `0xB3530` (`0x1400B3530`, S[256]+i+j) e faz
+  PRGA XOR sobre `OutputBufferLength` bytes (`0x1400DD5FF..0x1400DD6C6`).
+  O RVA antigo `0x98260` não vale para este build. Bytes `8..492` são o
+  payload de 485 bytes (hipótese estrutural: `uint32_t count` + 5×97 bytes de
+  disk IDs; nos traces atuais os primeiros bytes escritos são zero).
+- Caminho do handler: `0x22C000` → leaf `0x1400DBC0B` → `0x140058208` (jmp
+  `0x14018A39A`), argumentos `rcx=SystemBuffer+8`,
+  `edx=OutputBufferLength-8`, `r8=&IRP->IoStatus`, `r9d=0x22C000`; outros
+  códigos da árvore têm handlers próprios (lista no relatório; não assumir 493
+  para os demais). `0x22C018` foi verificado como `STATUS_NOT_IMPLEMENTED`.
+- Harness ganhou `LWK_POST_DRIVER_PROBE_OUTPUT_LEN` (buffer de saída até
+  4096); verificado no build atual em `/tmp/opencode/ioctl_493.log`
+  (`LWK_POST_DRIVER_PROBE_IOCTL=0x22C000`, `..._OUTPUT_LEN=493`):
+  CREATE `tag=open` → `dispatch=0 io=0 info=0`; IOCTL `tag=ioctl` →
+  `dispatch=0x00000000`, `io=0x00000000`, `info=493`, `finalize=0`, primeiros
+  32 bytes `DE59774EEBDF039F3DC0D041F11A1F32789E4FCFB2A35CCFE9AF34CF161D6BC9`
+  (RDTSC^RC4 + payload); `driver_status=0x00000000`, `crashed=0`, `exit=4`.
+  Evidência comprimida em `out/postdriver_evidence/ioctl_493.log.gz`.
+
+`FATO` — servidor IPC no harness do alvo + validação Python (2026-12-19):
+- O harness ganhou `LWK_POST_DRIVER_IPC_SOCKET=<path>` (modo servidor AF_UNIX,
+  protocolo `lwk_ipc_proto.h`: OPEN/IOCTL/CLOSE/PING) e
+  `LWK_POST_DRIVER_IPC_MAX_REQUESTS=<n>`; antes de servir ele modela o
+  processo/imagem `vgc.exe` disparando os callbacks reais registrados
+  (`post_driver_invoke_callbacks`), preenchendo `B36E8` naturalmente
+  (`used=1`), e vincula o contexto ao EPROCESS `vgc.exe` para o handler.
+- Cliente Python (`/tmp/opencode/test_ipc_client.py`) com o alvo real
+  (`target_ipc_harness.log`, `target_ipc_client.log`):
+  `OPEN status=0x0 handle=1`; `IOCTL 0x22C000` com input 8 B/output 493 B →
+  `status=0x0 bytes_returned=493 output_len=493`; primeiros bytes
+  `96d15aaf7edc039f3dc0d041f11a1f32789e4fcfb2a35ccfe9af34cf161d6bc9`;
+  `CLOSE` chamou major 0x02, que o alvo não registra (`MajorFunction[2]=NULL`)
+  → `0xC0000002` (não afeta o resultado do IOCTL); `driver_status=0`,
+  `crashed=0`, `exit=4`. O log do servidor mostra `POST_DRIVER_IPC_LISTEN`,
+  `POST_DRIVER_DEVICE_IOCTL_RESULT tag=ipc-ioctl ... info=493` e
+  `POST_DRIVER_IPC_DONE served=3`.
+- **Ponta a ponta Wine → LWK alvo validado** (2026-12-19,
+  `target_wine2_harness.log` e `wine_vgk_client2.log`):
+  - prefixo descartável `lwkdev-vgk-test` (snapshot btrfs CoW de `S04`,
+    removido depois), serviço `lwkdev` (`lwkdev.sys` builtin via
+    `WINEDLLPATH`), `LWK_DEVICE_NAME=\Device\vgk_PLNOHACK`,
+    `LWK_LINK_NAME=\DosDevices\vgk`, socket
+    `/mnt/lwk/bridge/lwkdev/lwk-vgk.sock`.
+  - cliente Wine: `lwkdev_client.exe \\.\vgk 0x22C000 AAAAAAAA 493`:
+    `CreateFileA(\\.\vgk) ok handle=0x3C`;
+    `DeviceIoControl(0x0022C000) ok=1 err=0 bytes=493`; primeiros bytes
+    `32 FE 24 AA B2 DD 03 9F 3D C0 D0 41 F1 1A 1F 32 78 9E 4F CF B2 A3 5C
+    CF E9 AF 34 CF 16 1D 6B C9 53 ...` (RDTSC^RC4 + payload do handler real).
+  - no harness alvo: `B36E8 used=1` via callback real; `tag=ipc-open` CREATE
+    `0x0`; `tag=ipc-ioctl` major `0x0E` code `0x0022C000` input 9 B output 493
+    B → `dispatch=0x0`, `io=0x0`, `info=493`; bytes do servidor
+    `32FE24AAB2DD039F3DC0D041F11A1F32789E4FCFB2A35CCFE9AF34CF161D6BC9` batem
+    com o cliente Wine; `tag=ipc-close` major `0x02` devolve `0xC0000002`
+    (major sem handler no alvo, não afeta o IOCTL); `POST_DRIVER_IPC_DONE
+    served=3`; `driver_status=0`, `crashed=0`, `exit=4`.
+  - Observação: o `lwk_ipc_server` genérico continua baseado em
+    `driver_runtime_load` (validado com `sioctl.sys`); o alvo `vgk.sys`
+    empacotado é carregado pelo harness customizado, que agora expõe o
+    mesmo protocolo `lwk_ipc_proto.h` via `LWK_POST_DRIVER_IPC_SOCKET`.
+  - Evidências comprimidas: `out/postdriver_evidence/target_wine2_harness.log.gz`,
+    `out/postdriver_evidence/wine_vgk_client2.log`,
+    `out/postdriver_evidence/target_ipc_harness.log.gz`. Prefixo
+    `lwkdev-vgk-test` e socket temporário removidos após o teste.
+- Regressão canônica final (2026-12-19, `canon_final.summary.txt`):
+  `driver_status=0x00000000 (STATUS_SUCCESS)`, `crashed=0`,
+  `D449 reached=NO`, `STUB_CALL_COUNTS total=345 unique=32`,
+  `HOST_LEAK_AUDIT leaks=0`, `exit=4`. `ctest` 39/40 PASS; a única falha é
+  `debug_flags` pré-existente (`tests/test_debug_flags.c:21`), arquivo não
+  alterado por este trabalho.

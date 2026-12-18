@@ -11,6 +11,12 @@
 PIRP irp_create(void);
 
 /**
+ * @brief Create a guest-backed IRP whose storage lives in the guest kernel
+ * address space (the host pointer is only the backing view).
+ */
+PIRP irp_create_guest(void);
+
+/**
  * @brief Create an IRP for device control (IOCTL)
  * 
  * @param IoControlCode The IOCTL code
@@ -25,6 +31,20 @@ PIRP irp_create_device_control(ULONG IoControlCode,
                                ULONG InputBufferLength,
                                void* OutputBuffer,
                                ULONG OutputBufferLength);
+
+/** Guest-backed METHOD_BUFFERED device-control IRP (guest VA fields). */
+PIRP irp_create_guest_device_control(ULONG IoControlCode,
+                                     void* InputBuffer,
+                                     ULONG InputBufferLength,
+                                     void* OutputBuffer,
+                                     ULONG OutputBufferLength);
+
+/** Host-view stack location for both host and guest-backed IRPs. */
+PIO_STACK_LOCATION irp_get_current_stack_location(PIRP Irp);
+int irp_is_guest_backed(PIRP Irp);
+uint64_t irp_get_guest_va(PIRP Irp);
+/** Resolve a host pointer or guest VA to the live host-view IRP. */
+PIRP irp_resolve_pointer(void* MaybeGuestIrp);
 
 /**
  * @brief Get IOCTL information from an IRP

@@ -98,6 +98,16 @@ static void patch_security_cookie(void* base, const NT_HEADERS64* nt,
     }
 
     uint64_t* cookie = (uint64_t*)((uint8_t*)base + cookie_rva);
+    const uint64_t default_cookie = UINT64_C(0x2B992DDFA232);
+    if (*cookie == 0 || *cookie == default_cookie) {
+        /* Windows' loader initializes the default /GS cookie before DriverEntry.
+         * Some drivers call __security_init_cookie(), which fastfails if the
+         * image still carries the compile-time default value. */
+        uint64_t new_cookie = default_cookie ^ (uint64_t)(uintptr_t)base;
+        if (new_cookie == 0 || new_cookie == default_cookie)
+            new_cookie = default_cookie + 1;
+        *cookie = new_cookie;
+    }
     LOG_INFO("[SECURITY_COOKIE] rva=0x%X value=0x%016llX section=%.8s",
              cookie_rva, (unsigned long long)*cookie, cookie_section->Name);
 }

@@ -8,6 +8,8 @@
 #include "nt/stub_override.h"
 #include "driver/driver_runtime.h"
 #include "driver/dispatch.h"
+#include "driver/device.h"
+#include "driver/irp.h"
 #include "driver/log.h"
 #include "trace/lwk_chunk.h"
 #include "runtime/memory_region.h"
@@ -53,6 +55,7 @@
 
 #include "nt/kernel_callbacks.h"
 #include "nt/system_stubs.h"
+#include "lwk_ipc_proto.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -81,6 +84,9 @@ extern uint32_t DbgPrompt(const char* Prompt, void* Response, uint32_t Length);
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <fcntl.h>
 #include <linux/perf_event.h>
 #include <linux/hw_breakpoint.h>
@@ -962,6 +968,7 @@ static uint64_t g_guest_exec_faults = 0;
 static uint64_t g_guest_unknown_faults = 0;
 static uintptr_t g_host_image_base = 0;
 static uintptr_t g_driver_object_host = 0;
+static uint64_t g_post_driver_vgc_process = 0;
 static uintptr_t g_registry_path_host = 0;
 static uintptr_t g_registry_buffer_host = 0;
 static uintptr_t g_driver_object_guest = 0;
@@ -4993,6 +5000,8 @@ static void post_driver_write_utf16(uint64_t guest_va, size_t capacity_chars,
     }
 }
 
+static void post_driver_register_synthetic_vgc_image(void);
+
 static uint64_t post_driver_alloc_synthetic_process(const char* image_name,
                                                     uint64_t pid) {
     uint64_t process = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
@@ -5000,8 +5009,9 @@ static uint64_t post_driver_alloc_synthetic_process(const char* image_name,
     if (!process) return 0;
     (void)post_driver_zero_guest(process, 0x1000);
     uint64_t section_base = UINT64_C(0x140000000);
-    if (getenv("LWK_SYNTH_PROCESS_RIOT_HEADER") &&
-        *getenv("LWK_SYNTH_PROCESS_RIOT_HEADER")) {
+    const char* riot_env = getenv("LWK_SYNTH_PROCESS_RIOT_HEADER");
+    if (riot_env && *riot_env) {
+        post_driver_register_synthetic_vgc_image();
         uint64_t image = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
             0, 0x1000, 0x474D4952u); /* 'RIMG' */
         if (image) {
@@ -5074,6 +5084,9 @@ static void post_driver_find_pointer(const char* phase, uint64_t value) {
 }
 
 static void post_driver_register_synthetic_vgc_image(void) {
+    static int registered = 0;
+    if (registered) return;
+    registered = 1;
     static uint8_t image[0x2000];
     memset(image, 0, sizeof(image));
     static const uint8_t dos[0x20] = {
@@ -5175,6 +5188,7 @@ static void post_driver_invoke_callbacks(void) {
     post_driver_log_scan_ring("before-callbacks");
 
     uint64_t vgc_process = post_driver_alloc_synthetic_process("vgc.exe", 12);
+    g_post_driver_vgc_process = vgc_process;
     uint64_t val_process = post_driver_alloc_synthetic_process(
         "VALORANT-Win64-Shipping.exe", 16);
     const char* callback_pid_env = getenv("LWK_POST_DRIVER_CALLBACK_PID");
@@ -5396,6 +5410,740 @@ static void post_driver_phase_log(const char* phase) {
             lwk_process_registry_thread_count(), tick, flags, mailbox,
             mailbox_prev, scan1, scan1_cfg, scan2, scan2_cfg, scan_event);
 }
+
+static void post_driver_log_device_namespace(const char* phase) {
+    if (!phase) phase = "?";
+    const size_t devices = device_count();
+    const size_t links = device_symbolic_link_count();
+    fprintf(stderr,
+            "[POST_DRIVER_DEVICE_NAMESPACE] phase=%s devices=%zu links=%zu\n",
+            phase, devices, links);
+    for (size_t i = 0; i < devices; ++i) {
+        PDEVICE_OBJECT device = device_at(i);
+        if (!device) continue;
+        const char* name = device_get_name(device);
+        uint64_t guest_va = device_get_guest_address(device);
+        fprintf(stderr,
+                "[POST_DRIVER_DEVICE] phase=%s index=%zu name=%s"
+                " host=%p guest=0x%016" PRIX64 " type=0x%X flags=0x%X"
+                " device_type=0x%X characteristics=0x%X extension=%p\n",
+                phase, i, name ? name : "<unnamed>", (void*)device, guest_va,
+                (unsigned)device->Type, (unsigned)device->Flags,
+                (unsigned)device->DeviceType,
+                (unsigned)device->Characteristics, device->DeviceExtension);
+        if (guest_va) {
+            uint64_t guest_flags = post_driver_read_u32(guest_va + 0x30);
+            uint64_t guest_type = post_driver_read_u32(guest_va + 0x48);
+            uint64_t guest_extension = post_driver_read_u64(guest_va + 0x40);
+            fprintf(stderr,
+                    "[POST_DRIVER_DEVICE_GUEST_VIEW] phase=%s index=%zu"
+                    " flags=0x%llX device_type=0x%llX extension=0x%016" PRIX64
+                    "\n",
+                    phase, i, (unsigned long long)guest_flags,
+                    (unsigned long long)guest_type, guest_extension);
+        }
+    }
+    for (size_t i = 0; i < links; ++i) {
+        const char* link_name = NULL;
+        const char* target_name = NULL;
+        PDEVICE_OBJECT target = NULL;
+        if (device_symbolic_link_at(i, &link_name, &target_name, &target) == 0) {
+            fprintf(stderr,
+                    "[POST_DRIVER_SYMLINK] phase=%s index=%zu link=%s"
+                    " target=%s device=%p\n",
+                    phase, i, link_name ? link_name : "<null>",
+                    target_name ? target_name : "<null>", (void*)target);
+        }
+    }
+    if (g_driver_object_host) {
+        PDRIVER_OBJECT live = (PDRIVER_OBJECT)(uintptr_t)g_driver_object_host;
+        fprintf(stderr,
+                "[POST_DRIVER_DRIVER_OBJECT] phase=%s host=%p guest=0x%016" PRIX64
+                " type=%u size=0x%X flags=0x%X DeviceObject=%p"
+                " DriverUnload=%p\n",
+                phase, (void*)live, (uint64_t)g_driver_object_guest,
+                (unsigned)live->Type, (unsigned)live->Size,
+                (unsigned)live->Flags, (void*)live->DeviceObject,
+                (void*)(uintptr_t)live->DriverUnload);
+        for (int i = 0; i < IRP_MJ_FUNCTION_COUNT; ++i) {
+            uint64_t handler = (uint64_t)(uintptr_t)live->MajorFunction[i];
+            if (!handler) continue;
+            fprintf(stderr,
+                    "[POST_DRIVER_MAJOR_FUNCTION] phase=%s major=0x%02X"
+                    " handler=0x%016" PRIX64,
+                    phase, i, handler);
+            if (g_image_base && handler >= g_image_base &&
+                handler < g_image_end)
+                fprintf(stderr, " rva=0x%016" PRIX64,
+                        handler - (uint64_t)g_image_base);
+            fprintf(stderr, "\n");
+        }
+    }
+}
+
+typedef struct _POST_DRIVER_PROBE_PROCESS {
+    int bound;
+    uint64_t saved_thread_process;
+    uint64_t kthread_va;
+    uint64_t saved_kthread_process;
+    uint64_t saved_kthread_apc_process;
+    int kthread_modified;
+    uint64_t probe_process;
+} POST_DRIVER_PROBE_PROCESS;
+
+static uint64_t post_driver_bind_probe_process(
+    const char* image_name, POST_DRIVER_PROBE_PROCESS* context) {
+    memset(context, 0, sizeof(*context));
+    if (!image_name || !*image_name || strcmp(image_name, "none") == 0)
+        return 0;
+
+    /* Use an EPROCESS that PsLookupProcessByProcessId() also resolves, so
+     * a driver that cross-checks current-process pid/name sees one object. */
+    uint64_t pid = 164;
+    void* looked_up = NULL;
+    uint64_t process = 0;
+    if (NT_SUCCESS(PsLookupProcessByProcessId(pid, &looked_up)) && looked_up)
+        process = (uint64_t)(uintptr_t)looked_up;
+    if (!process)
+        process = post_driver_alloc_synthetic_process(image_name, pid);
+    if (!process) return 0;
+
+    (void)post_driver_write_guest(
+        process + LWK_CONTEXT_EPROCESS_UNIQUE_PROCESS_ID_OFFSET,
+        &pid, sizeof(pid));
+    char truncated[16];
+    memset(truncated, 0, sizeof(truncated));
+    size_t name_len = strlen(image_name);
+    if (name_len > 15) name_len = 15;
+    memcpy(truncated, image_name, name_len);
+    (void)post_driver_zero_guest(
+        process + LWK_CONTEXT_EPROCESS_IMAGE_FILE_NAME_OFFSET,
+        sizeof(truncated));
+    (void)post_driver_write_guest(
+        process + LWK_CONTEXT_EPROCESS_IMAGE_FILE_NAME_OFFSET,
+        truncated, sizeof(truncated));
+    uint64_t section_base = UINT64_C(0x140000000);
+    (void)post_driver_write_guest(
+        process + LWK_CONTEXT_EPROCESS_SECTION_BASE_ADDRESS_OFFSET,
+        &section_base, sizeof(section_base));
+
+    LWK_THREAD_CONTEXT* thread = lwk_current_thread_context();
+    context->saved_thread_process = thread->guest_process_va;
+    context->kthread_va = thread->guest_kthread_va;
+    context->probe_process = process;
+    if (context->kthread_va) {
+        context->saved_kthread_process = post_driver_read_u64(
+            context->kthread_va + LWK_CONTEXT_KTHREAD_PROCESS_OFFSET);
+        context->saved_kthread_apc_process = post_driver_read_u64(
+            context->kthread_va +
+                LWK_CONTEXT_KTHREAD_APC_STATE_PROCESS_OFFSET);
+        (void)post_driver_write_guest(
+            context->kthread_va + LWK_CONTEXT_KTHREAD_PROCESS_OFFSET,
+            &process, sizeof(process));
+        (void)post_driver_write_guest(
+            context->kthread_va +
+                LWK_CONTEXT_KTHREAD_APC_STATE_PROCESS_OFFSET,
+            &process, sizeof(process));
+        context->kthread_modified = 1;
+    }
+    thread->guest_process_va = process;
+    context->bound = 1;
+    fprintf(stderr,
+            "[POST_DRIVER_DEVICE_PROCESS] phase=bind guest=0x%016" PRIX64
+            " pid=%" PRIu64 " name=%s saved_process=0x%016" PRIX64
+            " kthread=0x%016" PRIX64 "\n",
+            process, pid, truncated, context->saved_thread_process,
+            context->kthread_va);
+    return process;
+}
+
+static void post_driver_restore_probe_process(
+    POST_DRIVER_PROBE_PROCESS* context) {
+    if (!context || !context->bound) return;
+    LWK_THREAD_CONTEXT* thread = lwk_current_thread_context();
+    thread->guest_process_va = context->saved_thread_process;
+    if (context->kthread_modified && context->kthread_va) {
+        (void)post_driver_write_guest(
+            context->kthread_va + LWK_CONTEXT_KTHREAD_PROCESS_OFFSET,
+            &context->saved_kthread_process,
+            sizeof(context->saved_kthread_process));
+        (void)post_driver_write_guest(
+            context->kthread_va +
+                LWK_CONTEXT_KTHREAD_APC_STATE_PROCESS_OFFSET,
+            &context->saved_kthread_apc_process,
+            sizeof(context->saved_kthread_apc_process));
+    }
+    fprintf(stderr,
+            "[POST_DRIVER_DEVICE_PROCESS] phase=restore process=0x%016" PRIX64
+            "\n", context->saved_thread_process);
+    context->bound = 0;
+}
+
+static int post_driver_probe_ring_add_process(const char* image_name,
+                                              uint64_t process,
+                                              uint8_t saved_slot[0x20],
+                                              uint64_t* slot_out) {
+    if (!process || !saved_slot || !slot_out) return 0;
+    const uint64_t ring_base = UINT64_C(0x1400B36E8);
+    for (unsigned i = 0; i < 32; ++i) {
+        uint64_t slot = ring_base + (uint64_t)i * 0x20u;
+        if (post_driver_read_u64(slot) || post_driver_read_u64(slot + 8) ||
+            post_driver_read_u64(slot + 0x10) ||
+            post_driver_read_u64(slot + 0x18))
+            continue;
+        if (lwk_guest_read(slot, saved_slot, 0x20) != STATUS_SUCCESS) return 0;
+        uint16_t type = 7;
+        uint32_t reason = 0x122u;
+        if (image_name && strstr(image_name, "VALORANT")) {
+            type = 6;
+            reason = 0x1FDFu;
+        }
+        uint32_t sub_record = 0x18u;
+        uint64_t stamp = 0;
+        (void)post_driver_zero_guest(slot, 0x20);
+        (void)post_driver_write_guest(slot + 0x00, &type, sizeof(type));
+        (void)post_driver_write_guest(slot + 0x08, &reason, sizeof(reason));
+        (void)post_driver_write_guest(slot + 0x0c, &sub_record,
+                                      sizeof(sub_record));
+        (void)post_driver_write_guest(slot + 0x10, &process,
+                                      sizeof(process));
+        (void)post_driver_write_guest(slot + 0x18, &stamp, sizeof(stamp));
+        *slot_out = slot;
+        fprintf(stderr,
+                "[POST_DRIVER_DEVICE_RING] phase=insert slot=0x%016" PRIX64
+                " process=0x%016" PRIX64 " type=%u reason=0x%X\n",
+                slot, process, (unsigned)type, reason);
+        return 1;
+    }
+    fprintf(stderr, "[POST_DRIVER_DEVICE_RING] no empty ring slot\n");
+    return 0;
+}
+
+static void post_driver_probe_ring_remove_process(uint64_t slot,
+                                                  const uint8_t saved_slot[0x20]) {
+    if (!slot || !saved_slot) return;
+    (void)post_driver_write_guest(slot, saved_slot, 0x20);
+    fprintf(stderr, "[POST_DRIVER_DEVICE_RING] phase=remove slot=0x%016"
+                    PRIX64 "\n", slot);
+}
+
+static void post_driver_log_device_file_object(const char* phase,
+                                               uint64_t file_object_guest) {
+    if (!file_object_guest) return;
+    uint64_t device = post_driver_read_u64(file_object_guest + 0x08);
+    uint64_t fs_context = post_driver_read_u64(file_object_guest + 0x18);
+    uint64_t fs_context2 = post_driver_read_u64(file_object_guest + 0x20);
+    uint64_t flags = post_driver_read_u64(file_object_guest + 0x50);
+    uint32_t type = post_driver_read_u32(file_object_guest + 0x00);
+    uint32_t size = post_driver_read_u32(file_object_guest + 0x02);
+    fprintf(stderr,
+            "[POST_DRIVER_DEVICE_FILE_OBJECT] phase=%s guest=0x%016" PRIX64
+            " type=0x%X size=0x%X device=0x%016" PRIX64
+            " fs_context=0x%016" PRIX64 " fs_context2=0x%016" PRIX64
+            " flags=0x%016" PRIX64 "\n",
+            phase, file_object_guest, type, size & 0xFFFF, device,
+            fs_context, fs_context2, flags);
+}
+
+static uint64_t g_post_driver_probe_irp_information = 0;
+
+static NTSTATUS post_driver_dispatch_probe_irp(
+    PDRIVER_OBJECT live, uint64_t device_guest, int major, ULONG code,
+    const char* input, ULONG input_length, uint8_t* output,
+    ULONG output_length, uint64_t file_object_guest,
+    uint32_t create_options, const char* tag) {
+    g_post_driver_probe_irp_information = 0;
+    uint64_t handler = (uint64_t)(uintptr_t)live->MajorFunction[major];
+    KPROCESSOR_MODE previous_mode = runtime_get_previous_mode();
+    runtime_set_previous_mode(UserMode);
+    PIRP irp = NULL;
+    if (major == IRP_MJ_DEVICE_CONTROL) {
+        irp = irp_create_guest_device_control(
+            code, (void*)input, input_length, output, output_length);
+    } else {
+        irp = irp_create_guest();
+    }
+    runtime_set_previous_mode(previous_mode);
+    fprintf(stderr,
+            "[POST_DRIVER_DEVICE_IOCTL_START] tag=%s major=0x%02X"
+            " code=0x%08X device=0x%016" PRIX64 " handler=0x%016" PRIX64
+            " input_len=%lu output_len=%lu file_object=0x%016" PRIX64
+            " requestor_mode=%d\n",
+            tag ? tag : "", major, code, device_guest, handler,
+            (unsigned long)input_length, (unsigned long)output_length,
+            file_object_guest, (int)UserMode);
+    if (!irp) {
+        fprintf(stderr, "[POST_DRIVER_DEVICE_IOCTL] IRP creation failed\n");
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    irp->RequestorMode = (char)UserMode;
+    if (major == IRP_MJ_CREATE)
+        irp->Flags |= 0x80u;  /* IRP_CREATE_OPERATION */
+    else if (major == IRP_MJ_CLOSE)
+        irp->Flags |= 0x400u; /* IRP_CLOSE_OPERATION */
+    else if (major == IRP_MJ_DEVICE_CONTROL) {
+        irp->Flags |= 0x10u;  /* IRP_BUFFERED_IO */
+        if (input_length) irp->Flags |= 0x40u; /* IRP_INPUT_OPERATION */
+    }
+    if (file_object_guest)
+        irp->Tail.Overlay.OriginalFileObject =
+            (PVOID)(uintptr_t)file_object_guest;
+
+    PIO_STACK_LOCATION stack = irp_get_current_stack_location(irp);
+    if (stack) {
+        if (file_object_guest && !stack->FileObject)
+            stack->FileObject = (PVOID)(uintptr_t)file_object_guest;
+        if (major == IRP_MJ_CREATE) {
+            /* IO_STACK_LOCATION.Parameters.Create (Win64 offsets). */
+            uint8_t* raw = (uint8_t*)stack;
+            uint64_t security_context = 0;
+            uint16_t file_attributes = 0x80;
+            uint16_t share_access = 3;
+            ULONG ea_length = 0;
+            memcpy(raw + 0x08, &security_context, sizeof(security_context));
+            memcpy(raw + 0x10, &create_options, sizeof(create_options));
+            memcpy(raw + 0x14, &file_attributes, sizeof(file_attributes));
+            memcpy(raw + 0x16, &share_access, sizeof(share_access));
+            memcpy(raw + 0x18, &ea_length, sizeof(ea_length));
+        }
+    }
+
+    LWK_GUEST_OBJECT iosb_object = {0};
+    uint64_t iosb_guest = 0;
+    if (lwk_guest_kernel_alloc(sizeof(IO_STATUS_BLOCK), 8,
+                               "ProbeIrp.IoStatus", &iosb_object) == 0) {
+        iosb_guest = iosb_object.guest_va;
+        irp->UserIosb = (PVOID)(uintptr_t)iosb_guest;
+    }
+
+    NTSTATUS dispatch_status = dispatch_irp(
+        live, (PDEVICE_OBJECT)(uintptr_t)device_guest, major, irp);
+    NTSTATUS io_status = dispatch_status;
+    uint64_t information = 0;
+    if (irp_is_completed(irp)) {
+        NTSTATUS finalize_status = irp_finalize(irp);
+        io_status = irp_get_completion_status(irp);
+        information = irp_get_completion_information(irp);
+        g_post_driver_probe_irp_information = information;
+        fprintf(stderr,
+                "[POST_DRIVER_DEVICE_IOCTL_RESULT] tag=%s major=0x%02X"
+                " dispatch=0x%08X io=0x%08X"
+                " info=%" PRIu64 " finalize=0x%08X bytes=",
+                tag ? tag : "", major, (unsigned)dispatch_status,
+                (unsigned)io_status, information, (unsigned)finalize_status);
+        if (major == IRP_MJ_DEVICE_CONTROL) {
+            size_t shown = information < 32 ? (size_t)information : 32;
+            for (size_t i = 0; i < shown; ++i)
+                fprintf(stderr, "%02X", output[i]);
+        }
+        fprintf(stderr, "\n");
+        (void)irp_free_request(irp, irp_get_request_id(irp));
+    } else {
+        fprintf(stderr,
+                "[POST_DRIVER_DEVICE_IOCTL_RESULT] tag=%s major=0x%02X"
+                " dispatch=0x%08X io=0x%08X completed=0 (left owned)\n",
+                tag ? tag : "", major, (unsigned)dispatch_status,
+                (unsigned)irp->IoStatus.Status);
+        if (dispatch_status != STATUS_PENDING)
+            (void)irp_free_request(irp, irp_get_request_id(irp));
+    }
+    if (iosb_guest) (void)iosb_guest;
+    if (iosb_object.host_ptr) lwk_driver_entry_free_object(&iosb_object);
+    return io_status;
+}
+
+static void post_driver_probe_device_ioctl(void) {
+    const char* code_env = getenv("LWK_POST_DRIVER_PROBE_IOCTL");
+    if (!code_env || !*code_env) return;
+    if (!g_driver_object_host) {
+        fprintf(stderr, "[POST_DRIVER_DEVICE_IOCTL] no live DriverObject\n");
+        return;
+    }
+    PDRIVER_OBJECT live = (PDRIVER_OBJECT)(uintptr_t)g_driver_object_host;
+    ULONG code = (ULONG)strtoul(code_env, NULL, 0);
+    int major = IRP_MJ_DEVICE_CONTROL;
+    const char* major_env = getenv("LWK_POST_DRIVER_PROBE_MAJOR");
+    if (major_env && *major_env) major = (int)strtol(major_env, NULL, 0);
+    if (major < 0 || major >= IRP_MJ_FUNCTION_COUNT) major = IRP_MJ_DEVICE_CONTROL;
+
+    const char* input_env = getenv("LWK_POST_DRIVER_PROBE_INPUT");
+    const char* input = (input_env && *input_env) ? input_env
+                                                   : "device-ioctl-probe";
+    ULONG input_length = (ULONG)(strlen(input) + 1);
+    uint8_t output[4096];
+    memset(output, 0xCC, sizeof(output));
+    ULONG output_length = 256;
+    const char* output_len_env = getenv("LWK_POST_DRIVER_PROBE_OUTPUT_LEN");
+    if (output_len_env && *output_len_env) {
+        unsigned long parsed = strtoul(output_len_env, NULL, 0);
+        if (parsed > 0 && parsed <= sizeof(output))
+            output_length = (ULONG)parsed;
+    }
+
+    uint64_t device_guest = (uint64_t)(uintptr_t)live->DeviceObject;
+    if (!device_guest && device_count() > 0)
+        device_guest = device_get_guest_address(device_at(0));
+    if (!device_guest) {
+        fprintf(stderr, "[POST_DRIVER_DEVICE_IOCTL] no device object\n");
+        return;
+    }
+    PDEVICE_OBJECT host_device = NULL;
+    for (size_t i = 0; i < device_count(); ++i) {
+        PDEVICE_OBJECT candidate = device_at(i);
+        if (candidate && device_get_guest_address(candidate) == device_guest) {
+            host_device = candidate;
+            break;
+        }
+    }
+    if (!host_device && device_count() > 0) host_device = device_at(0);
+
+    POST_DRIVER_PROBE_PROCESS process_context;
+    const char* process_env = getenv("LWK_POST_DRIVER_PROBE_PROCESS");
+    const char* process_name =
+        (process_env && *process_env) ? process_env : "vgc.exe";
+    uint64_t probe_process =
+        post_driver_bind_probe_process(process_name, &process_context);
+    uint8_t saved_ring_slot[0x20];
+    uint64_t probe_ring_slot = 0;
+    if (probe_process)
+        (void)post_driver_probe_ring_add_process(
+            process_name, probe_process, saved_ring_slot,
+            &probe_ring_slot);
+
+    LWK_GUEST_OBJECT file_object = {0};
+    uint64_t file_object_guest = 0;
+    const char* fileobj_env = getenv("LWK_POST_DRIVER_PROBE_FILEOBJECT");
+    if (host_device &&
+        device_file_object_create(host_device, &file_object) ==
+            STATUS_SUCCESS) {
+        file_object_guest = file_object.guest_va;
+        post_driver_log_device_file_object("created", file_object_guest);
+    } else if (fileobj_env && *fileobj_env) {
+        file_object_guest = strtoull(fileobj_env, NULL, 0);
+    }
+
+    ULONG create_options = 0x20; /* FILE_SYNCHRONOUS_IO_NONALERT */
+    const char* options_env = getenv("LWK_POST_DRIVER_PROBE_CREATE_OPTIONS");
+    if (options_env && *options_env)
+        create_options = (ULONG)strtoul(options_env, NULL, 0);
+    int no_create = getenv("LWK_POST_DRIVER_PROBE_NO_CREATE") &&
+                    *getenv("LWK_POST_DRIVER_PROBE_NO_CREATE");
+    int do_close = getenv("LWK_POST_DRIVER_PROBE_CLOSE") &&
+                   *getenv("LWK_POST_DRIVER_PROBE_CLOSE");
+
+    NTSTATUS open_status = STATUS_SUCCESS;
+    int ran_open = 0;
+    if (major == IRP_MJ_CREATE ||
+        (major == IRP_MJ_DEVICE_CONTROL && !no_create)) {
+        open_status = post_driver_dispatch_probe_irp(
+            live, device_guest, IRP_MJ_CREATE, 0, input, input_length,
+            output, output_length, file_object_guest, create_options,
+            "open");
+        ran_open = 1;
+        post_driver_log_device_file_object("after-create", file_object_guest);
+    }
+    if (major != IRP_MJ_CREATE) {
+        if (major == IRP_MJ_DEVICE_CONTROL) {
+            (void)post_driver_dispatch_probe_irp(
+                live, device_guest, major, code, input, input_length,
+                output, output_length, file_object_guest,
+                create_options, "ioctl");
+        } else {
+            (void)post_driver_dispatch_probe_irp(
+                live, device_guest, major, code, input, input_length,
+                output, output_length, file_object_guest,
+                create_options, "major");
+        }
+        post_driver_log_device_file_object("after-major", file_object_guest);
+        if (major != IRP_MJ_CLOSE && do_close) {
+            (void)post_driver_dispatch_probe_irp(
+                live, device_guest, IRP_MJ_CLOSE, 0, input, input_length,
+                output, output_length, file_object_guest,
+                create_options, "close");
+            post_driver_log_device_file_object("after-close",
+                                               file_object_guest);
+        }
+    }
+    fprintf(stderr,
+            "[POST_DRIVER_DEVICE_PROBE_SUMMARY] process=%s open_ran=%d"
+            " open_status=0x%08X file_object=0x%016" PRIX64 "\n",
+            process_name, ran_open, (unsigned)open_status, file_object_guest);
+
+    post_driver_probe_ring_remove_process(probe_ring_slot, saved_ring_slot);
+    post_driver_restore_probe_process(&process_context);
+    if (file_object.guest_va)
+        device_file_object_destroy(&file_object);
+}
+
+#ifndef _WIN32
+static int post_driver_bind_explicit_process(uint64_t process,
+                                             POST_DRIVER_PROBE_PROCESS* context) {
+    memset(context, 0, sizeof(*context));
+    if (!process) return 0;
+    LWK_THREAD_CONTEXT* thread = lwk_current_thread_context();
+    context->saved_thread_process = thread->guest_process_va;
+    context->kthread_va = thread->guest_kthread_va;
+    context->probe_process = process;
+    if (context->kthread_va) {
+        context->saved_kthread_process = post_driver_read_u64(
+            context->kthread_va + LWK_CONTEXT_KTHREAD_PROCESS_OFFSET);
+        context->saved_kthread_apc_process = post_driver_read_u64(
+            context->kthread_va +
+                LWK_CONTEXT_KTHREAD_APC_STATE_PROCESS_OFFSET);
+        (void)post_driver_write_guest(
+            context->kthread_va + LWK_CONTEXT_KTHREAD_PROCESS_OFFSET,
+            &process, sizeof(process));
+        (void)post_driver_write_guest(
+            context->kthread_va +
+                LWK_CONTEXT_KTHREAD_APC_STATE_PROCESS_OFFSET,
+            &process, sizeof(process));
+        context->kthread_modified = 1;
+    }
+    thread->guest_process_va = process;
+    context->bound = 1;
+    return 1;
+}
+
+static int post_driver_ipc_read_full(int fd, void* buffer, size_t length) {
+    uint8_t* p = (uint8_t*)buffer;
+    while (length) {
+        ssize_t n = read(fd, p, length);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return length ? 0 : 1;
+        p += (size_t)n;
+        length -= (size_t)n;
+    }
+    return 1;
+}
+
+static int post_driver_ipc_write_full(int fd, const void* buffer, size_t length) {
+    const uint8_t* p = (const uint8_t*)buffer;
+    while (length) {
+        ssize_t n = write(fd, p, length);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        p += (size_t)n;
+        length -= (size_t)n;
+    }
+    return 0;
+}
+
+static void post_driver_ipc_server(void) {
+    const char* path = getenv("LWK_POST_DRIVER_IPC_SOCKET");
+    if (!path || !*path) return;
+    if (!g_driver_object_host) {
+        fprintf(stderr, "[POST_DRIVER_IPC] no live DriverObject\n");
+        return;
+    }
+    PDRIVER_OBJECT live = (PDRIVER_OBJECT)(uintptr_t)g_driver_object_host;
+    uint64_t device_guest = (uint64_t)(uintptr_t)live->DeviceObject;
+    if (!device_guest && device_count() > 0)
+        device_guest = device_get_guest_address(device_at(0));
+    PDEVICE_OBJECT host_device = NULL;
+    for (size_t i = 0; i < device_count(); ++i) {
+        PDEVICE_OBJECT candidate = device_at(i);
+        if (candidate && device_get_guest_address(candidate) == device_guest) {
+            host_device = candidate;
+            break;
+        }
+    }
+    if (!host_device && device_count() > 0) host_device = device_at(0);
+    if (!host_device || !device_guest) {
+        fprintf(stderr, "[POST_DRIVER_IPC] no device object\n");
+        return;
+    }
+
+    /* Model vgc.exe process/load notifications through the driver's real
+     * registered callbacks; the classifier/insert path fills B36E8 naturally. */
+    if (!g_post_driver_vgc_process) post_driver_invoke_callbacks();
+    uint64_t vgc_process = g_post_driver_vgc_process;
+    post_driver_log_scan_ring("ipc-setup");
+    if (!vgc_process) {
+        fprintf(stderr, "[POST_DRIVER_IPC] no vgc process model\n");
+        return;
+    }
+    POST_DRIVER_PROBE_PROCESS process_context;
+    post_driver_bind_explicit_process(vgc_process, &process_context);
+    fprintf(stderr,
+            "[POST_DRIVER_IPC_SETUP] path=%s device=%s guest=0x%016" PRIX64
+            " process=0x%016" PRIX64 "\n", path,
+            device_get_name(host_device) ? device_get_name(host_device) : "?",
+            device_guest, vgc_process);
+
+    struct sockaddr_un addr;
+    if (strlen(path) >= sizeof(addr.sun_path)) {
+        fprintf(stderr, "[POST_DRIVER_IPC] socket path too long\n");
+        post_driver_restore_probe_process(&process_context);
+        return;
+    }
+    int listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listen_fd < 0) {
+        fprintf(stderr, "[POST_DRIVER_IPC] socket failed errno=%d\n", errno);
+        post_driver_restore_probe_process(&process_context);
+        return;
+    }
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+    unlink(path);
+    if (bind(listen_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0 ||
+        listen(listen_fd, 8) < 0) {
+        fprintf(stderr, "[POST_DRIVER_IPC] bind/listen failed errno=%d\n", errno);
+        close(listen_fd);
+        post_driver_restore_probe_process(&process_context);
+        return;
+    }
+    chmod(path, 0666);
+    unsigned long max_requests = 0;
+    const char* max_env = getenv("LWK_POST_DRIVER_IPC_MAX_REQUESTS");
+    if (max_env && *max_env) max_requests = strtoul(max_env, NULL, 0);
+    fprintf(stderr, "[POST_DRIVER_IPC_LISTEN] path=%s max_requests=%lu\n",
+            path, max_requests);
+    fflush(stderr);
+
+    LWK_GUEST_OBJECT file_object;
+    memset(&file_object, 0, sizeof(file_object));
+    uint64_t file_object_guest = 0;
+    unsigned long served = 0;
+    int stop = 0;
+    while (!stop) {
+        int client_fd = accept(listen_fd, NULL, NULL);
+        if (client_fd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        for (;;) {
+            struct lwk_ipc_header request;
+            struct lwk_ipc_header response;
+            memset(&request, 0, sizeof(request));
+            int rr = post_driver_ipc_read_full(client_fd, &request, sizeof(request));
+            if (rr <= 0) break;
+            memset(&response, 0, sizeof(response));
+            response.magic = LWK_IPC_MAGIC;
+            response.op = request.op;
+            response.code = request.code;
+            response.handle = request.handle;
+            uint8_t* input = NULL;
+            uint8_t* output = NULL;
+            if (request.magic != LWK_IPC_MAGIC ||
+                request.input_len > LWK_IPC_MAX_PAYLOAD ||
+                request.output_len > LWK_IPC_MAX_PAYLOAD) {
+                response.status = LWK_NT_INVALID_DEVICE_REQUEST;
+                (void)post_driver_ipc_write_full(client_fd, &response,
+                                                 sizeof(response));
+                served++;
+                if (max_requests && served >= max_requests) stop = 1;
+                break;
+            }
+            if (request.input_len) {
+                input = (uint8_t*)malloc(request.input_len);
+                if (!input ||
+                    post_driver_ipc_read_full(client_fd, input,
+                                              request.input_len) <= 0) {
+                    free(input);
+                    break;
+                }
+            }
+            if (request.output_len) {
+                output = (uint8_t*)calloc(1, request.output_len);
+                if (!output) {
+                    free(input);
+                    response.status = LWK_NT_UNSUCCESSFUL;
+                    (void)post_driver_ipc_write_full(client_fd, &response,
+                                                     sizeof(response));
+                    served++;
+                    if (max_requests && served >= max_requests) stop = 1;
+                    break;
+                }
+            }
+            NTSTATUS status = STATUS_SUCCESS;
+            switch (request.op) {
+                case LWK_IPC_OP_PING:
+                    status = STATUS_SUCCESS;
+                    break;
+                case LWK_IPC_OP_OPEN:
+                    if (!file_object_guest) {
+                        if (device_file_object_create(host_device, &file_object) !=
+                            STATUS_SUCCESS) {
+                            status = STATUS_INSUFFICIENT_RESOURCES;
+                            break;
+                        }
+                        file_object_guest = file_object.guest_va;
+                        status = post_driver_dispatch_probe_irp(
+                            live, device_guest, IRP_MJ_CREATE, 0, NULL, 0,
+                            NULL, 0, file_object_guest, 0x20, "ipc-open");
+                    }
+                    if (NT_SUCCESS(status)) response.handle = 1;
+                    break;
+                case LWK_IPC_OP_IOCTL:
+                    if (!file_object_guest) {
+                        status = STATUS_INVALID_HANDLE;
+                        break;
+                    }
+                    status = post_driver_dispatch_probe_irp(
+                        live, device_guest, IRP_MJ_DEVICE_CONTROL,
+                        request.code, (const char*)input, request.input_len,
+                        output, request.output_len, file_object_guest, 0x20,
+                        "ipc-ioctl");
+                    if (NT_SUCCESS(status)) {
+                        uint64_t info = g_post_driver_probe_irp_information;
+                        if (info > request.output_len) {
+                            status = STATUS_INFO_LENGTH_MISMATCH;
+                        } else {
+                            response.bytes_returned = (uint32_t)info;
+                            response.output_len = (uint32_t)info;
+                        }
+                    }
+                    break;
+                case LWK_IPC_OP_CLOSE:
+                    if (file_object_guest) {
+                        status = post_driver_dispatch_probe_irp(
+                            live, device_guest, IRP_MJ_CLOSE, 0, NULL, 0,
+                            NULL, 0, file_object_guest, 0x20, "ipc-close");
+                        device_file_object_destroy(&file_object);
+                        file_object_guest = 0;
+                    }
+                    break;
+                default:
+                    status = LWK_NT_NOT_IMPLEMENTED;
+                    break;
+            }
+            response.status = (int32_t)status;
+            if (post_driver_ipc_write_full(client_fd, &response,
+                                           sizeof(response)) < 0) {
+                free(input);
+                free(output);
+                break;
+            }
+            if (response.output_len &&
+                post_driver_ipc_write_full(client_fd, output,
+                                           response.output_len) < 0) {
+                free(input);
+                free(output);
+                break;
+            }
+            free(input);
+            free(output);
+            served++;
+            if (max_requests && served >= max_requests) {
+                stop = 1;
+                break;
+            }
+        }
+        close(client_fd);
+    }
+    close(listen_fd);
+    unlink(path);
+    if (file_object.guest_va) device_file_object_destroy(&file_object);
+    post_driver_restore_probe_process(&process_context);
+    fprintf(stderr, "[POST_DRIVER_IPC_DONE] served=%lu\n", served);
+}
+#endif
 
 /* Opt-in post-DriverEntry phase.  The canonical daily run leaves
  * LWK_SCHEDULE_SYSTEM_THREAD unset and still stops at the return gate; setting
@@ -16595,6 +17343,16 @@ int main(void) {
         }
         status = g_driver_status;
         run_post_driver_phase(g_driver_status);
+        {
+            const char* dump_devices =
+                getenv("LWK_POST_DRIVER_DUMP_DEVICE");
+            if (dump_devices && *dump_devices)
+                post_driver_log_device_namespace("after-driver");
+            post_driver_probe_device_ioctl();
+#ifndef _WIN32
+            post_driver_ipc_server();
+#endif
+        }
         g_target_host_backing_leaks = g_host_backing_leaks_total;
         run_strict_unsupported_negative_test();
         if (lwk_address_mode_is_strict() && getenv("LWK_IMAGE_EXEC_ALIAS")) {

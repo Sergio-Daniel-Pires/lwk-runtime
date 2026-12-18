@@ -6,6 +6,7 @@
 #include "nt/runtime_trace.h"
 #include "nt/runtime_event_trace.h"
 #include "nt/object_manager.h"
+#include "nt/system_stubs.h"
 #include "nt/guest_ptr.h"
 #include "driver/log.h"
 #include "nt/trace_ring.h"
@@ -621,6 +622,9 @@ NTSTATUS ZwClose(void* Handle)
     } else if (NT_SUCCESS(ref_status) && object_type == LWK_OBJECT_TYPE_THREAD) {
         lwk_object_table_close_handle((uint64_t)(uintptr_t)Handle);
         status = STATUS_SUCCESS;
+    } else if (NT_SUCCESS(ref_status) && object_type == LWK_OBJECT_TYPE_SECTION) {
+        lwk_section_close_handle(Handle, object);
+        status = STATUS_SUCCESS;
     } else if (NT_SUCCESS(ref_status)) {
         lwk_object_table_close_handle((uint64_t)(uintptr_t)Handle);
         status = STATUS_SUCCESS;
@@ -720,24 +724,6 @@ NTSTATUS ZwOpenSection(void** SectionHandle, ULONG DesiredAccess,
                        void* ObjectAttributes)
 {
     runtime_trace_stub_call("ZwOpenSection");
-    if (SectionHandle) fs_store_u64(SectionHandle, 0, 0);
-    LWK_NT_PATH parsed;
-    char utf8[256] = "?";
-    if (NT_SUCCESS(lwk_nt_path_from_guest((uint64_t)(uintptr_t)ObjectAttributes,
-                                          &parsed))) {
-        lwk_nt_path_to_utf8(parsed.units, parsed.chars, utf8, sizeof(utf8));
-        lwk_nt_path_free(&parsed);
-    }
-    if (getenv("LWK_OPEN_SECTION_TRACE"))
-        fprintf(stderr, "[OPEN_SECTION_TRACE] path='%s' access=0x%lx"
-                        " handle_slot=0x%llx attrs=0x%llx\n",
-                utf8, (unsigned long)DesiredAccess,
-                (unsigned long long)(uintptr_t)SectionHandle,
-                (unsigned long long)(uintptr_t)ObjectAttributes);
-    NTSTATUS status = STATUS_OBJECT_NAME_NOT_FOUND;
-    runtime_trace_event("ZwOpenSection", (uintptr_t)SectionHandle,
-                        DesiredAccess, 0, 0, 0, status, utf8);
-    LOG_WARN("[ZwOpenSection] path='%s' access=0x%lx status=0x%08X",
-             utf8, (unsigned long)DesiredAccess, (unsigned)status);
-    return status;
+    return lwk_section_open_guest(SectionHandle, DesiredAccess,
+                                  ObjectAttributes);
 }

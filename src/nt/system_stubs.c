@@ -9,6 +9,7 @@
 #include "nt/runtime_event_trace.h"
 #include "nt/object_manager.h"
 #include "nt/fs_core.h"
+#include "nt/file_names.h"
 #include "nt/data_exports.h"
 #include "nt/trace_ring.h"
 #include "nt/process_registry.h"
@@ -876,6 +877,12 @@ NTSTATUS ObReferenceObjectByHandle(
                                        STATUS_INVALID_HANDLE);
             return STATUS_INVALID_HANDLE;
         }
+    } else if (obj_type == LWK_OBJECT_TYPE_SECTION) {
+        if (!lwk_section_reference_object(obj, &result_object)) {
+            runtime_trace_stub_failure("ObReferenceObjectByHandle",
+                                       STATUS_INVALID_HANDLE);
+            return STATUS_INVALID_HANDLE;
+        }
     } else {
         /* Hand the guest the guest VA of the modeled FILE_OBJECT, never the
          * host pointer of the internal open. */
@@ -890,7 +897,9 @@ NTSTATUS ObReferenceObjectByHandle(
     guest_ptr_result_t object_out = runtime_guest_to_host(
         (uint64_t)(uintptr_t)Object, sizeof(uint64_t), GUEST_ACCESS_WRITE);
     if (!object_out.host_ptr || object_out.available_bytes < sizeof(uint64_t)) {
-        if (obj_type != LWK_OBJECT_TYPE_THREAD)
+        if (obj_type == LWK_OBJECT_TYPE_SECTION)
+            lwk_section_dereference_object((void*)(uintptr_t)result_object);
+        else if (obj_type != LWK_OBJECT_TYPE_THREAD)
             lwk_fs_dereference_object((void*)(uintptr_t)result_object);
         runtime_trace_stub_failure("ObReferenceObjectByHandle",
                                    STATUS_ACCESS_VIOLATION);
@@ -943,6 +952,7 @@ unsigned KeDeregisterBugCheckReasonCallback(
 
 __attribute__((ms_abi))
 void ObfDereferenceObject(void* Object) {
+    if (lwk_section_dereference_object(Object)) return;
     lwk_fs_dereference_object(Object);
 }
 
@@ -2025,6 +2035,10 @@ NTSTATUS IoQueryFileInformation(void* FileObject, ULONG FileInformationClass,
 #define LWK_SECTION_SEC_IMAGE 0x01000000u
 #define LWK_SECTION_BODY_SIZE 0x40u
 #define LWK_SECTION_BODY_SIZE_OFFSET 0x30u
+#define LWK_SECTION_WRITE_PROTECTIONS \
+    (0x04u | 0x08u | 0x40u | 0x80u) /* PAGE_READWRITE / WRITECOPY / EXEC variants */
+#define LWK_SECTION_EXEC_PROTECTIONS \
+    (0x10u | 0x20u | 0x40u | 0x80u)
 
 typedef struct _LWK_SECTION_RECORD {
     int in_use;
@@ -2032,8 +2046,15 @@ typedef struct _LWK_SECTION_RECORD {
     LWK_GUEST_OBJECT object;
     uint8_t* data;
     size_t size;
+    size_t allocation_size;
     uint32_t protection;
     uint32_t attributes;
+    uint16_t* name;
+    size_t name_chars;
+    unsigned handle_count;
+    unsigned view_count;
+    unsigned ref_count;
+    int writable;
 } LWK_SECTION_RECORD;
 
 typedef struct _LWK_SECTION_VIEW_RECORD {
@@ -2041,7 +2062,8 @@ typedef struct _LWK_SECTION_VIEW_RECORD {
     uint64_t base_va;
     uint64_t size;
     uint64_t rounded_size;
-    LWK_GUEST_OBJECT object;
+    uint64_t offset;
+    LWK_SECTION_RECORD* section;
 } LWK_SECTION_VIEW_RECORD;
 
 static LWK_SECTION_RECORD g_sections[LWK_SECTION_MAX];
@@ -2065,6 +2087,11 @@ static int lwk_guest_read_u64_value(void* in_ptr, uint64_t* value) {
     return 1;
 }
 
+static size_t lwk_section_round_up(size_t value) {
+    if (value > SIZE_MAX - (LWK_PAGE_SIZE - 1)) return 0;
+    return (value + LWK_PAGE_SIZE - 1) & ~(size_t)(LWK_PAGE_SIZE - 1);
+}
+
 static LWK_SECTION_RECORD* lwk_section_find(uint64_t section_va) {
     for (size_t i = 0; i < LWK_SECTION_MAX; ++i)
         if (g_sections[i].in_use && g_sections[i].section_va == section_va)
@@ -2078,6 +2105,92 @@ static LWK_SECTION_VIEW_RECORD* lwk_section_view_find(uint64_t base_va) {
             g_section_views[i].base_va == base_va)
             return &g_section_views[i];
     return NULL;
+}
+
+/* Reads an optional ObjectName from OBJECT_ATTRIBUTES.  NULL ObjectAttributes
+ * and an OBJECT_ATTRIBUTES with ObjectName == NULL both denote an unnamed
+ * section.  A named object is stored as its normalized absolute path. */
+static NTSTATUS lwk_section_object_name(void* ObjectAttributes,
+                                        uint16_t** name_out,
+                                        size_t* chars_out) {
+    if (!name_out || !chars_out) return STATUS_INVALID_PARAMETER;
+    *name_out = NULL;
+    *chars_out = 0;
+    if (!ObjectAttributes) return STATUS_SUCCESS;
+
+    uint64_t oa_guest = (uint64_t)(uintptr_t)ObjectAttributes;
+    guest_ptr_result_t oa = runtime_guest_to_host(oa_guest, 0x20,
+                                                  GUEST_ACCESS_READ);
+    if (!oa.host_ptr || oa.status != LWK_TRANSLATE_OK ||
+        oa.available_bytes < 0x1cu) {
+        oa = runtime_guest_to_host(oa_guest, 0x1cu, GUEST_ACCESS_READ);
+        if (!oa.host_ptr || oa.status != LWK_TRANSLATE_OK ||
+            oa.available_bytes < 0x1cu)
+            return STATUS_ACCESS_VIOLATION;
+    }
+    const uint8_t* header = (const uint8_t*)oa.host_ptr;
+    uint32_t length = *(const uint32_t*)(header + 0x00);
+    uint64_t object_name = *(const uint64_t*)(header + 0x10);
+    if (length != 0 && length < 0x18u) return STATUS_OBJECT_NAME_INVALID;
+    if (!object_name) return STATUS_SUCCESS;
+
+    LWK_NT_PATH parsed;
+    NTSTATUS status = lwk_nt_path_from_guest(oa_guest, &parsed);
+    if (!NT_SUCCESS(status)) return status;
+    LWK_RESOLVED_PATH resolved;
+    memset(&resolved, 0, sizeof(resolved));
+    status = lwk_nt_path_resolve(&parsed, NULL, 0, &resolved);
+    lwk_nt_path_free(&parsed);
+    if (!NT_SUCCESS(status)) return status;
+    if (!resolved.chars || !resolved.units) {
+        lwk_nt_resolved_free(&resolved);
+        return STATUS_OBJECT_NAME_INVALID;
+    }
+    *name_out = resolved.units;
+    *chars_out = resolved.chars;
+    resolved.units = NULL;
+    lwk_nt_resolved_free(&resolved);
+    return STATUS_SUCCESS;
+}
+
+static LWK_SECTION_RECORD* lwk_section_find_by_name(const uint16_t* name,
+                                                    size_t chars) {
+    if (!name || !chars) return NULL;
+    for (size_t i = 0; i < LWK_SECTION_MAX; ++i) {
+        LWK_SECTION_RECORD* rec = &g_sections[i];
+        if (!rec->in_use || !rec->name || rec->name_chars != chars) continue;
+        if (lwk_nt_path_equals_ci(rec->name, rec->name_chars, name, chars))
+            return rec;
+    }
+    return NULL;
+}
+
+static void lwk_section_try_free(LWK_SECTION_RECORD* rec) {
+    if (!rec || !rec->in_use) return;
+    if (rec->handle_count || rec->view_count || rec->ref_count) return;
+    if (rec->data) free(rec->data);
+    free(rec->name);
+    lwk_driver_entry_free_object(&rec->object);
+    memset(rec, 0, sizeof(*rec));
+}
+
+void lwk_section_reset(void) {
+    for (size_t i = 0; i < LWK_SECTION_VIEW_MAX; ++i) {
+        LWK_SECTION_VIEW_RECORD* view = &g_section_views[i];
+        if (!view->in_use) continue;
+        lwk_page_provider_unregister_range(view->base_va,
+                                           (size_t)view->rounded_size);
+        lwk_address_space_unregister(view->base_va);
+    }
+    memset(g_section_views, 0, sizeof(g_section_views));
+    for (size_t i = 0; i < LWK_SECTION_MAX; ++i) {
+        LWK_SECTION_RECORD* rec = &g_sections[i];
+        if (!rec->in_use) continue;
+        if (rec->data) free(rec->data);
+        free(rec->name);
+        if (rec->object.host_ptr) lwk_driver_entry_free_object(&rec->object);
+    }
+    memset(g_sections, 0, sizeof(g_sections));
 }
 
 static uint8_t* lwk_section_build_image(const uint8_t* raw, size_t raw_size,
@@ -2102,7 +2215,9 @@ static uint8_t* lwk_section_build_image(const uint8_t* raw, size_t raw_size,
         sec_count > (raw_size - sec_offset) / sizeof(SECTION_HEADER))
         return NULL;
     const SECTION_HEADER* secs = (const SECTION_HEADER*)sec_base;
-    uint8_t* image = (uint8_t*)calloc(1, image_size);
+    size_t allocation_size = lwk_section_round_up(image_size);
+    if (!allocation_size) return NULL;
+    uint8_t* image = (uint8_t*)calloc(1, allocation_size);
     if (!image) return NULL;
     size_t headers = nt->OptionalHeader.SizeOfHeaders;
     if (headers > raw_size) headers = raw_size;
@@ -2136,56 +2251,100 @@ static LWK_FILE_OPEN* lwk_section_file_open(void* FileHandle, void* FileObject) 
     return NULL;
 }
 
-__attribute__((ms_abi))
-NTSTATUS MmCreateSection(void** SectionObject, uint32_t DesiredAccess,
-                         void* ObjectAttributes, int64_t* MaximumSize,
-                         uint32_t SectionPageProtection,
-                         uint32_t AllocationAttributes, void* FileHandle,
-                         void* FileObject) {
-    runtime_trace_stub_call("MmCreateSection");
+static NTSTATUS lwk_section_create_internal(
+    uint32_t DesiredAccess, void* ObjectAttributes, int64_t* MaximumSize,
+    uint32_t SectionPageProtection, uint32_t AllocationAttributes,
+    void* FileHandle, void* FileObject, LWK_SECTION_RECORD** out_rec) {
+    if (!out_rec) return STATUS_INVALID_PARAMETER;
+    *out_rec = NULL;
     (void)DesiredAccess;
-    (void)ObjectAttributes;
-    if (!SectionObject) return STATUS_INVALID_PARAMETER;
+
+    uint16_t* name = NULL;
+    size_t name_chars = 0;
+    NTSTATUS name_status = lwk_section_object_name(ObjectAttributes, &name,
+                                                    &name_chars);
+    if (!NT_SUCCESS(name_status)) return name_status;
+    if (name_chars && lwk_section_find_by_name(name, name_chars)) {
+        free(name);
+        return STATUS_OBJECT_NAME_COLLISION;
+    }
 
     uint64_t max_size = 0;
-    if (MaximumSize && !lwk_guest_read_u64_value(MaximumSize, &max_size))
+    if (MaximumSize && !lwk_guest_read_u64_value(MaximumSize, &max_size)) {
+        free(name);
         return STATUS_ACCESS_VIOLATION;
+    }
 
     LWK_FILE_OPEN* open = lwk_section_file_open(FileHandle, FileObject);
-    if ((FileHandle || FileObject) && !open)
+    if ((FileHandle || FileObject) && !open) {
+        free(name);
         return STATUS_INVALID_HANDLE;
+    }
 
     size_t file_size = open ? (size_t)lwk_fs_node_size(open->node) : 0;
-    if (open && file_size == 0) return STATUS_MAPPED_FILE_SIZE_ZERO;
-    if (!open && max_size == 0) return STATUS_INVALID_PARAMETER;
+    if (open && file_size == 0) {
+        free(name);
+        return STATUS_MAPPED_FILE_SIZE_ZERO;
+    }
+    if (!open && max_size == 0) {
+        free(name);
+        return STATUS_INVALID_PARAMETER;
+    }
 
     uint8_t* raw = NULL;
+    size_t raw_allocation = 0;
     if (open) {
-        raw = (uint8_t*)malloc(file_size);
-        if (!raw) return STATUS_INSUFFICIENT_RESOURCES;
+        raw_allocation = lwk_section_round_up(file_size);
+        if (!raw_allocation) {
+            free(name);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        raw = (uint8_t*)calloc(1, raw_allocation);
+        if (!raw) {
+            free(name);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
         size_t actual = 0;
         NTSTATUS st = lwk_fs_read(open, 0, raw, file_size, &actual);
         if (!NT_SUCCESS(st) || actual != file_size) {
             free(raw);
+            free(name);
             return NT_SUCCESS(st) ? STATUS_INVALID_PARAMETER : st;
         }
     }
 
     uint8_t* data = NULL;
     size_t section_size = 0;
+    size_t allocation_size = 0;
     int is_image = (AllocationAttributes & LWK_SECTION_SEC_IMAGE) != 0;
     if (is_image && raw) {
         data = lwk_section_build_image(raw, file_size, &section_size);
         free(raw);
-        if (!data) return STATUS_INVALID_IMAGE_FORMAT;
+        if (!data) {
+            free(name);
+            return STATUS_INVALID_IMAGE_FORMAT;
+        }
+        allocation_size = lwk_section_round_up(section_size);
     } else if (raw) {
         data = raw;
         section_size = file_size;
+        allocation_size = raw_allocation;
     } else {
-        if (max_size > (uint64_t)SIZE_MAX) return STATUS_INVALID_PARAMETER;
+        if (max_size > (uint64_t)SIZE_MAX) {
+            free(name);
+            return STATUS_INVALID_PARAMETER;
+        }
         section_size = (size_t)max_size;
-        data = (uint8_t*)calloc(1, section_size);
-        if (!data) return STATUS_INSUFFICIENT_RESOURCES;
+        allocation_size = lwk_section_round_up(section_size);
+        if (!allocation_size) {
+            free(name);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        data = (uint8_t*)calloc(1, allocation_size);
+        if (!data) {
+            free(name);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
     }
 
     LWK_SECTION_RECORD* rec = NULL;
@@ -2193,13 +2352,16 @@ NTSTATUS MmCreateSection(void** SectionObject, uint32_t DesiredAccess,
         if (!g_sections[i].in_use) { rec = &g_sections[i]; break; }
     if (!rec) {
         free(data);
+        free(name);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     LWK_GUEST_OBJECT body;
+    memset(&body, 0, sizeof(body));
     if (lwk_guest_kernel_alloc(LWK_SECTION_BODY_SIZE, 0x10, "SectionObject",
                                &body) != 0) {
         free(data);
+        free(name);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     uint8_t* body_host = (uint8_t*)body.host_ptr;
@@ -2207,27 +2369,51 @@ NTSTATUS MmCreateSection(void** SectionObject, uint32_t DesiredAccess,
     int64_t size64 = (int64_t)section_size;
     memcpy(body_host + LWK_SECTION_BODY_SIZE_OFFSET, &size64, sizeof(size64));
 
-    if (!lwk_guest_write_pointer(SectionObject, body.guest_va)) {
-        lwk_driver_entry_free_object(&body);
-        free(data);
-        return STATUS_ACCESS_VIOLATION;
-    }
-
     memset(rec, 0, sizeof(*rec));
     rec->in_use = 1;
     rec->section_va = body.guest_va;
     rec->object = body;
     rec->data = data;
     rec->size = section_size;
+    rec->allocation_size = allocation_size;
     rec->protection = SectionPageProtection;
     rec->attributes = AllocationAttributes;
+    rec->name = name;
+    rec->name_chars = name_chars;
+    rec->writable = (SectionPageProtection & LWK_SECTION_WRITE_PROTECTIONS) != 0;
+    rec->ref_count = 1; /* creator reference returned through SectionObject */
 
+    char utf8[256] = "-";
+    if (rec->name && rec->name_chars)
+        lwk_nt_path_to_utf8(rec->name, rec->name_chars, utf8, sizeof(utf8));
     fprintf(stderr, "[MM_CREATE_SECTION] section=0x%016" PRIX64
                     " file=0x%016llx object=0x%016llx size=0x%zX image=%d"
-                    " protection=0x%X attrs=0x%X\n",
+                    " protection=0x%X attrs=0x%X name='%s'\n",
             body.guest_va, (unsigned long long)(uintptr_t)FileHandle,
             (unsigned long long)(uintptr_t)FileObject, section_size,
-            is_image, SectionPageProtection, AllocationAttributes);
+            is_image, SectionPageProtection, AllocationAttributes, utf8);
+    *out_rec = rec;
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS MmCreateSection(void** SectionObject, uint32_t DesiredAccess,
+                         void* ObjectAttributes, int64_t* MaximumSize,
+                         uint32_t SectionPageProtection,
+                         uint32_t AllocationAttributes, void* FileHandle,
+                         void* FileObject) {
+    runtime_trace_stub_call("MmCreateSection");
+    if (!SectionObject) return STATUS_INVALID_PARAMETER;
+    LWK_SECTION_RECORD* rec = NULL;
+    NTSTATUS status = lwk_section_create_internal(
+        DesiredAccess, ObjectAttributes, MaximumSize, SectionPageProtection,
+        AllocationAttributes, FileHandle, FileObject, &rec);
+    if (!NT_SUCCESS(status)) return status;
+    if (!lwk_guest_write_pointer(SectionObject, rec->section_va)) {
+        if (rec->ref_count) --rec->ref_count;
+        lwk_section_try_free(rec);
+        return STATUS_ACCESS_VIOLATION;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -2238,11 +2424,12 @@ NTSTATUS ZwCreateSection(void** SectionHandle, ULONG DesiredAccess,
                          ULONG AllocationAttributes, void* FileHandle) {
     runtime_trace_stub_call("ZwCreateSection");
     if (!SectionHandle) return STATUS_INVALID_PARAMETER;
-    void* section_object = NULL;
-    NTSTATUS st = MmCreateSection(&section_object, DesiredAccess,
-                                  ObjectAttributes, (int64_t*)MaximumSize,
-                                  SectionPageProtection, AllocationAttributes,
-                                  FileHandle, NULL);
+    if (!lwk_guest_write_pointer(SectionHandle, 0))
+        return STATUS_ACCESS_VIOLATION;
+    LWK_SECTION_RECORD* rec = NULL;
+    NTSTATUS st = lwk_section_create_internal(
+        DesiredAccess, ObjectAttributes, (int64_t*)MaximumSize,
+        SectionPageProtection, AllocationAttributes, FileHandle, NULL, &rec);
     if (!NT_SUCCESS(st)) {
         fprintf(stderr,
                 "[ZwCreateSection] access=0x%lX attrs=0x%lX prot=0x%lX"
@@ -2254,21 +2441,217 @@ NTSTATUS ZwCreateSection(void** SectionHandle, ULONG DesiredAccess,
         return st;
     }
     uint64_t handle_value = 0;
-    if (!lwk_object_table_create_handle(section_object,
+    if (!lwk_object_table_create_handle((void*)(uintptr_t)rec->section_va,
                                         LWK_OBJECT_TYPE_SECTION,
-                                        &handle_value))
+                                        &handle_value)) {
+        if (rec->ref_count) --rec->ref_count;
+        lwk_section_try_free(rec);
         return STATUS_INSUFFICIENT_RESOURCES;
-    if (!lwk_guest_write_pointer(SectionHandle, handle_value))
+    }
+    /* The creator reference is transferred into the returned handle. */
+    rec->handle_count++;
+    if (rec->ref_count) --rec->ref_count;
+    if (!lwk_guest_write_pointer(SectionHandle, handle_value)) {
+        rec->handle_count--;
+        lwk_object_table_close_handle(handle_value);
+        lwk_section_try_free(rec);
         return STATUS_ACCESS_VIOLATION;
+    }
+    char utf8[256] = "-";
+    if (rec->name && rec->name_chars)
+        lwk_nt_path_to_utf8(rec->name, rec->name_chars, utf8, sizeof(utf8));
     fprintf(stderr,
             "[ZwCreateSection] access=0x%lX attrs=0x%lX prot=0x%lX"
             " file=0x%016" PRIX64 " -> section=0x%016" PRIX64
-            " handle=0x%" PRIX64 "\n",
+            " handle=0x%" PRIX64 " name='%s'\n",
             (unsigned long)DesiredAccess,
             (unsigned long)AllocationAttributes,
             (unsigned long)SectionPageProtection,
             (uint64_t)(uintptr_t)FileHandle,
-            (uint64_t)(uintptr_t)section_object, handle_value);
+            (uint64_t)(uintptr_t)rec->section_va, handle_value, utf8);
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS lwk_section_open_guest(void** SectionHandle, ULONG DesiredAccess,
+                                void* ObjectAttributes) {
+    if (!SectionHandle) return STATUS_INVALID_PARAMETER;
+    if (!lwk_guest_write_pointer(SectionHandle, 0))
+        return STATUS_ACCESS_VIOLATION;
+    uint16_t* name = NULL;
+    size_t name_chars = 0;
+    NTSTATUS status = lwk_section_object_name(ObjectAttributes, &name,
+                                              &name_chars);
+    if (!NT_SUCCESS(status)) return status;
+    if (!name_chars || !name) {
+        free(name);
+        return STATUS_OBJECT_NAME_INVALID;
+    }
+    LWK_SECTION_RECORD* rec = lwk_section_find_by_name(name, name_chars);
+    char utf8[256] = "?";
+    lwk_nt_path_to_utf8(name, name_chars, utf8, sizeof(utf8));
+    free(name);
+    if (!rec) {
+        if (getenv("LWK_OPEN_SECTION_TRACE"))
+            fprintf(stderr, "[OPEN_SECTION_TRACE] path='%s' access=0x%lx"
+                            " handle_slot=0x%llx attrs=0x%llx -> NOT_FOUND\n",
+                    utf8, (unsigned long)DesiredAccess,
+                    (unsigned long long)(uintptr_t)SectionHandle,
+                    (unsigned long long)(uintptr_t)ObjectAttributes);
+        runtime_trace_event("ZwOpenSection", (uintptr_t)SectionHandle,
+                            DesiredAccess, 0, 0, 0,
+                            STATUS_OBJECT_NAME_NOT_FOUND, utf8);
+        LOG_WARN("[ZwOpenSection] path='%s' access=0x%lx status=0x%08X",
+                 utf8, (unsigned long)DesiredAccess,
+                 (unsigned)STATUS_OBJECT_NAME_NOT_FOUND);
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    uint64_t handle_value = 0;
+    if (!lwk_object_table_create_handle((void*)(uintptr_t)rec->section_va,
+                                        LWK_OBJECT_TYPE_SECTION,
+                                        &handle_value))
+        return STATUS_INSUFFICIENT_RESOURCES;
+    rec->handle_count++;
+    if (!lwk_guest_write_pointer(SectionHandle, handle_value)) {
+        rec->handle_count--;
+        lwk_object_table_close_handle(handle_value);
+        lwk_section_try_free(rec);
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if (getenv("LWK_OPEN_SECTION_TRACE"))
+        fprintf(stderr, "[OPEN_SECTION_TRACE] path='%s' access=0x%lx"
+                        " handle_slot=0x%llx attrs=0x%llx -> handle=0x%"
+                        PRIX64 "\n",
+                utf8, (unsigned long)DesiredAccess,
+                (unsigned long long)(uintptr_t)SectionHandle,
+                (unsigned long long)(uintptr_t)ObjectAttributes,
+                handle_value);
+    runtime_trace_event("ZwOpenSection", (uintptr_t)SectionHandle,
+                        DesiredAccess, 0, rec->section_va, handle_value,
+                        STATUS_SUCCESS, utf8);
+    LOG_INFO("[ZwOpenSection] path='%s' access=0x%lx -> handle=0x%" PRIX64,
+             utf8, (unsigned long)DesiredAccess, handle_value);
+    return STATUS_SUCCESS;
+}
+
+void lwk_section_close_handle(void* Handle, void* Object) {
+    uint64_t handle = (uint64_t)(uintptr_t)Handle;
+    LWK_SECTION_RECORD* rec =
+        lwk_section_find((uint64_t)(uintptr_t)Object);
+    lwk_object_table_close_handle(handle);
+    if (!rec) return;
+    if (rec->handle_count) --rec->handle_count;
+    lwk_section_try_free(rec);
+}
+
+int lwk_section_reference_object(void* Object, uint64_t* out_object) {
+    if (!Object || !out_object) return 0;
+    LWK_SECTION_RECORD* rec =
+        lwk_section_find((uint64_t)(uintptr_t)Object);
+    if (!rec) return 0;
+    ++rec->ref_count;
+    *out_object = rec->section_va;
+    return 1;
+}
+
+int lwk_section_dereference_object(void* Object) {
+    if (!Object) return 0;
+    LWK_SECTION_RECORD* rec =
+        lwk_section_find((uint64_t)(uintptr_t)Object);
+    if (!rec) return 0;
+    if (rec->ref_count) --rec->ref_count;
+    lwk_section_try_free(rec);
+    return 1;
+}
+
+static NTSTATUS lwk_section_map_view(LWK_SECTION_RECORD* rec, uint64_t offset,
+                                     uint64_t requested_size,
+                                     uint64_t* out_base, uint64_t* out_size) {
+    if (!rec || !rec->in_use || !out_base || !out_size)
+        return STATUS_INVALID_PARAMETER;
+    if (offset & (LWK_PAGE_SIZE - 1)) return STATUS_INVALID_PARAMETER;
+    if (offset >= rec->size) return STATUS_INVALID_PARAMETER;
+    uint64_t available = (uint64_t)rec->size - offset;
+    uint64_t view_size = requested_size ? requested_size : available;
+    if (view_size > available) view_size = available;
+    if (!view_size) return STATUS_INVALID_PARAMETER;
+    size_t rounded_size = lwk_section_round_up((size_t)view_size);
+    if (!rounded_size) return STATUS_INSUFFICIENT_RESOURCES;
+
+    LWK_SECTION_VIEW_RECORD* view = NULL;
+    for (size_t i = 0; i < LWK_SECTION_VIEW_MAX; ++i)
+        if (!g_section_views[i].in_use) {
+            view = &g_section_views[i];
+            break;
+        }
+    if (!view) return STATUS_INSUFFICIENT_RESOURCES;
+
+    LWK_GUEST_OBJECT slot;
+    memset(&slot, 0, sizeof(slot));
+    if (lwk_guest_kernel_alloc(rounded_size, LWK_PAGE_SIZE, "SectionView",
+                               &slot) != 0)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    uint64_t base_va = slot.guest_va;
+    lwk_address_space_unregister(base_va);
+    free(slot.host_ptr);
+
+    int exec = (rec->protection & LWK_SECTION_EXEC_PROTECTIONS) != 0;
+    uint32_t perms = LWK_REGION_PERM_READ |
+        (rec->writable ? LWK_REGION_PERM_WRITE : 0) |
+        (exec ? LWK_REGION_PERM_EXEC : 0);
+    if (lwk_address_space_register(base_va, rec->data + offset,
+                                   (size_t)view_size, perms,
+                                   LWK_REGION_BUFFER, 0, NULL) != 0)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    size_t pages = rounded_size / LWK_PAGE_SIZE;
+    for (size_t i = 0; i < pages; ++i) {
+        LWK_PAGE_INFO page;
+        memset(&page, 0, sizeof(page));
+        page.guest_page = base_va + (uint64_t)i * LWK_PAGE_SIZE;
+        page.physical_page = page.guest_page;
+        page.permissions = LWK_PAGE_PRESENT |
+            (rec->writable ? LWK_PAGE_WRITE : 0) |
+            (exec ? LWK_PAGE_EXEC : 0);
+        page.source = LWK_PAGE_MODELED;
+        page.host_page = rec->data + offset + (uint64_t)i * LWK_PAGE_SIZE;
+        if (lwk_page_provider_register(&page) != 0) {
+            lwk_page_provider_unregister_range(base_va, rounded_size);
+            lwk_address_space_unregister(base_va);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    lwk_address_space_record_producer(base_va, rec->data + offset,
+                                      (size_t)view_size, LWK_REGION_BUFFER,
+                                      "SectionView");
+    memset(view, 0, sizeof(*view));
+    view->in_use = 1;
+    view->base_va = base_va;
+    view->size = view_size;
+    view->rounded_size = rounded_size;
+    view->offset = offset;
+    view->section = rec;
+    ++rec->view_count;
+    fprintf(stderr, "[MM_MAP_VIEW] section=0x%016" PRIX64
+                    " base=0x%016" PRIX64 " size=0x%zX offset=0x%" PRIX64 "\n",
+            rec->section_va, view->base_va, (size_t)view_size, offset);
+    *out_base = base_va;
+    *out_size = view_size;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS lwk_section_unmap_view(uint64_t base_va) {
+    LWK_SECTION_VIEW_RECORD* view = lwk_section_view_find(base_va);
+    if (!view) return STATUS_INVALID_PARAMETER;
+    LWK_SECTION_RECORD* rec = view->section;
+    lwk_page_provider_unregister_range(view->base_va,
+                                       (size_t)view->rounded_size);
+    lwk_address_space_unregister(view->base_va);
+    fprintf(stderr, "[MM_UNMAP_VIEW] base=0x%016" PRIX64 " size=0x%" PRIX64
+                    "\n", view->base_va, view->size);
+    if (rec && rec->view_count) --rec->view_count;
+    memset(view, 0, sizeof(*view));
+    lwk_section_try_free(rec);
     return STATUS_SUCCESS;
 }
 
@@ -2280,8 +2663,7 @@ NTSTATUS ZwMapViewOfSection(void* SectionHandle, void* ProcessHandle,
                             ULONG AllocationType, ULONG Win32Protect) {
     runtime_trace_stub_call("ZwMapViewOfSection");
     (void)ProcessHandle; (void)ZeroBits; (void)CommitSize;
-    (void)SectionOffset; (void)InheritDisposition;
-    (void)AllocationType; (void)Win32Protect;
+    (void)InheritDisposition; (void)AllocationType; (void)Win32Protect;
     if (!BaseAddress) return STATUS_INVALID_PARAMETER;
     void* obj = NULL;
     uint32_t type = 0;
@@ -2293,32 +2675,51 @@ NTSTATUS ZwMapViewOfSection(void* SectionHandle, void* ProcessHandle,
                 (uint64_t)(uintptr_t)SectionHandle, (unsigned)st);
         return st;
     }
-    uint64_t section_va = (uint64_t)(uintptr_t)obj;
-    if (!lwk_section_find(section_va)) {
+    if (type != LWK_OBJECT_TYPE_SECTION) {
+        fprintf(stderr, "[ZwMapViewOfSection] handle=0x%016" PRIX64
+                        " -> object type mismatch (type=%u)\n",
+                (uint64_t)(uintptr_t)SectionHandle, type);
+        return STATUS_OBJECT_TYPE_MISMATCH;
+    }
+    LWK_SECTION_RECORD* rec = lwk_section_find((uint64_t)(uintptr_t)obj);
+    if (!rec) {
         fprintf(stderr, "[ZwMapViewOfSection] section=0x%016" PRIX64
                         " handle=0x%016" PRIX64 " -> not a section\n",
-                section_va, (uint64_t)(uintptr_t)SectionHandle);
+                (uint64_t)(uintptr_t)obj,
+                (uint64_t)(uintptr_t)SectionHandle);
         return STATUS_INVALID_HANDLE;
     }
-    void* base = NULL;
-    st = MmMapViewInSystemSpace(obj, &base, (uint64_t*)ViewSize);
+    uint64_t offset = 0;
+    if (SectionOffset &&
+        !lwk_guest_read_u64_value(SectionOffset, &offset))
+        return STATUS_ACCESS_VIOLATION;
+    if (offset & (LWK_PAGE_SIZE - 1)) return STATUS_INVALID_PARAMETER;
+    uint64_t requested = 0;
+    if (ViewSize && !lwk_guest_read_u64_value(ViewSize, &requested))
+        return STATUS_ACCESS_VIOLATION;
+    uint64_t base_va = 0;
+    uint64_t mapped_size = 0;
+    st = lwk_section_map_view(rec, offset, requested, &base_va, &mapped_size);
     if (!NT_SUCCESS(st)) {
         fprintf(stderr, "[ZwMapViewOfSection] section=0x%016" PRIX64
                         " -> map failed 0x%08X\n",
-                section_va, (unsigned)st);
+                rec->section_va, (unsigned)st);
         return st;
     }
-    if (!lwk_guest_write_pointer(BaseAddress,
-                                 (uint64_t)(uintptr_t)base))
+    if (!lwk_guest_write_pointer(BaseAddress, base_va)) {
+        lwk_section_unmap_view(base_va);
         return STATUS_ACCESS_VIOLATION;
-    uint64_t vs = 0;
-    if (ViewSize && lwk_guest_read_u64_value(ViewSize, &vs)) {}
+    }
+    if (ViewSize && !lwk_guest_write_pointer(ViewSize, mapped_size)) {
+        lwk_section_unmap_view(base_va);
+        return STATUS_ACCESS_VIOLATION;
+    }
     fprintf(stderr,
             "[ZwMapViewOfSection] section=0x%016" PRIX64
-            " handle=0x%016" PRIX64 " -> base=0x%016" PRIX64
-            " view_size=0x%" PRIX64 "\n",
-            section_va, (uint64_t)(uintptr_t)SectionHandle,
-            (uint64_t)(uintptr_t)base, vs);
+            " handle=0x%016" PRIX64 " base=0x%016" PRIX64
+            " view_size=0x%" PRIX64 " offset=0x%" PRIX64 "\n",
+            rec->section_va, (uint64_t)(uintptr_t)SectionHandle,
+            base_va, mapped_size, offset);
     return STATUS_SUCCESS;
 }
 
@@ -2326,7 +2727,7 @@ __attribute__((ms_abi))
 NTSTATUS ZwUnmapViewOfSection(void* ProcessHandle, void* BaseAddress) {
     runtime_trace_stub_call("ZwUnmapViewOfSection");
     (void)ProcessHandle;
-    NTSTATUS st = MmUnmapViewInSystemSpace(BaseAddress);
+    NTSTATUS st = lwk_section_unmap_view((uint64_t)(uintptr_t)BaseAddress);
     fprintf(stderr, "[ZwUnmapViewOfSection] base=0x%016" PRIX64 " -> 0x%08X\n",
             (uint64_t)(uintptr_t)BaseAddress, (unsigned)st);
     return st;
@@ -2336,6 +2737,7 @@ __attribute__((ms_abi))
 NTSTATUS MmMapViewInSystemSpace(void* Section, void** MappedBase,
                                 uint64_t* ViewSize) {
     runtime_trace_stub_call("MmMapViewInSystemSpace");
+    if (!MappedBase) return STATUS_INVALID_PARAMETER;
     LWK_SECTION_RECORD* rec = lwk_section_find((uint64_t)(uintptr_t)Section);
     if (!rec) return STATUS_INVALID_PARAMETER;
     uint64_t requested_size = 0;
@@ -2343,67 +2745,40 @@ NTSTATUS MmMapViewInSystemSpace(void* Section, void** MappedBase,
         if (getenv("LWK_ALLOC_DIAG"))
             fprintf(stderr, "[MM_MAP_VIEW_FAIL] reason=read_view_size section=0x%016" PRIX64
                             " ViewSize=%p page_count=%zu regions=%zu\n",
-                    (uint64_t)(uintptr_t)Section, (void*)ViewSize,
+                    rec->section_va, (void*)ViewSize,
                     lwk_page_provider_count(), lwk_address_space_region_count());
         return STATUS_ACCESS_VIOLATION;
     }
-    size_t view_size = requested_size ? (size_t)requested_size : rec->size;
-    if (!view_size) return STATUS_INVALID_PARAMETER;
-    LWK_GUEST_OBJECT view_obj;
-    if (lwk_guest_kernel_alloc_paged(view_size, LWK_PAGE_SIZE,
-                                     "SectionView", &view_obj) != 0) {
+    uint64_t base_va = 0;
+    uint64_t mapped_size = 0;
+    NTSTATUS st = lwk_section_map_view(rec, 0, requested_size, &base_va,
+                                       &mapped_size);
+    if (!NT_SUCCESS(st)) {
         if (getenv("LWK_ALLOC_DIAG"))
-            fprintf(stderr, "[MM_MAP_VIEW_FAIL] reason=alloc section=0x%016" PRIX64
-                            " rec_size=0x%zx requested=0x%llx view_size=0x%zx"
-                            " page_count=%zu regions=%zu\n",
-                    (uint64_t)(uintptr_t)Section, rec->size,
-                    (unsigned long long)requested_size, view_size,
-                    lwk_page_provider_count(), lwk_address_space_region_count());
-        return STATUS_INSUFFICIENT_RESOURCES;
+            fprintf(stderr, "[MM_MAP_VIEW_FAIL] reason=map section=0x%016" PRIX64
+                            " rec_size=0x%zx requested=0x%llx"
+                            " page_count=%zu regions=%zu status=0x%08X\n",
+                    rec->section_va, rec->size,
+                    (unsigned long long)requested_size,
+                    lwk_page_provider_count(), lwk_address_space_region_count(),
+                    (unsigned)st);
+        return st;
     }
-    size_t copy_size = view_size < rec->size ? view_size : rec->size;
-    if (copy_size && rec->data)
-        memcpy(view_obj.host_ptr, rec->data, copy_size);
-    if (!lwk_guest_write_pointer(MappedBase, view_obj.guest_va)) {
-        lwk_driver_entry_free_object(&view_obj);
+    if (!lwk_guest_write_pointer(MappedBase, base_va)) {
+        lwk_section_unmap_view(base_va);
         return STATUS_ACCESS_VIOLATION;
     }
-    if (ViewSize && !lwk_guest_write_pointer(ViewSize, view_size)) {
-        lwk_driver_entry_free_object(&view_obj);
+    if (ViewSize && !lwk_guest_write_pointer(ViewSize, mapped_size)) {
+        lwk_section_unmap_view(base_va);
         return STATUS_ACCESS_VIOLATION;
     }
-    LWK_SECTION_VIEW_RECORD* view = NULL;
-    for (size_t i = 0; i < LWK_SECTION_VIEW_MAX; ++i)
-        if (!g_section_views[i].in_use) { view = &g_section_views[i]; break; }
-    if (!view) {
-        lwk_driver_entry_free_object(&view_obj);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    memset(view, 0, sizeof(*view));
-    view->in_use = 1;
-    view->base_va = view_obj.guest_va;
-    view->size = view_size;
-    view->rounded_size = (view_size + LWK_PAGE_SIZE - 1) &
-                         ~(uint64_t)(LWK_PAGE_SIZE - 1);
-    view->object = view_obj;
-    fprintf(stderr, "[MM_MAP_VIEW] section=0x%016" PRIX64
-                    " base=0x%016" PRIX64 " size=0x%zX\n",
-            (uint64_t)(uintptr_t)Section, view->base_va, view_size);
     return STATUS_SUCCESS;
 }
 
 __attribute__((ms_abi))
 NTSTATUS MmUnmapViewInSystemSpace(void* MappedBase) {
     runtime_trace_stub_call("MmUnmapViewInSystemSpace");
-    LWK_SECTION_VIEW_RECORD* view =
-        lwk_section_view_find((uint64_t)(uintptr_t)MappedBase);
-    if (!view) return STATUS_INVALID_PARAMETER;
-    lwk_page_provider_unregister_range(view->base_va, (size_t)view->rounded_size);
-    lwk_driver_entry_free_object(&view->object);
-    fprintf(stderr, "[MM_UNMAP_VIEW] base=0x%016" PRIX64 " size=0x%" PRIX64
-                    "\n", view->base_va, view->size);
-    memset(view, 0, sizeof(*view));
-    return STATUS_SUCCESS;
+    return lwk_section_unmap_view((uint64_t)(uintptr_t)MappedBase);
 }
 
 __attribute__((ms_abi))

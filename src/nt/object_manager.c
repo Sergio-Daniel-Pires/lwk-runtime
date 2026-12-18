@@ -136,6 +136,8 @@ const char* lwk_object_manager_describe_pointer(const void* ptr) {
             switch (g_handle_table[i].ObjectType) {
                 case LWK_OBJECT_TYPE_FILE: return "FILE_OBJECT (active handle)";
                 case LWK_OBJECT_TYPE_THREAD: return "THREAD_OBJECT (active handle)";
+                case LWK_OBJECT_TYPE_SECTION: return "SECTION_OBJECT (active handle)";
+                case LWK_OBJECT_TYPE_DEVICE: return "DEVICE_OBJECT (active handle)";
                 default: return "OBJECT (active handle, unknown type)";
             }
         }

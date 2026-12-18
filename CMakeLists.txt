@@ -68,6 +68,12 @@ add_executable(run_driver
 
 target_link_libraries(run_driver runtime m)
 
+add_executable(lwk_ipc_server
+    src/tools/lwk_ipc_server.c
+)
+
+target_link_libraries(lwk_ipc_server runtime m)
+
 # ========================
 # Tests
 # ========================
@@ -188,6 +194,14 @@ target_link_libraries(test_abi_integrity runtime m)
 
 add_executable(test_driver_runtime_api tests/test_driver_runtime_api.c)
 target_link_libraries(test_driver_runtime_api runtime m)
+
+add_executable(test_device_namespace tests/test_device_namespace.c)
+target_link_libraries(test_device_namespace runtime m)
+add_test(NAME device_namespace COMMAND test_device_namespace)
+
+add_executable(test_irp_guest_dispatch tests/irp/test_irp_guest_dispatch.c)
+target_link_libraries(test_irp_guest_dispatch runtime m)
+add_test(NAME irp_guest_dispatch COMMAND test_irp_guest_dispatch)
 
 add_executable(test_runtime_mdl_helpers tests/test_runtime_mdl_helpers.c)
 target_link_libraries(test_runtime_mdl_helpers runtime m)

@@ -3,6 +3,7 @@
 #include "nt/nt_file_defs.h"
 #include "nt/object_manager.h"
 #include "nt/system_stubs.h"
+#include "nt/guest_ptr.h"
 #include "runtime/address_space.h"
 
 #include <inttypes.h>
@@ -136,6 +137,258 @@ static uint64_t api_query(uint64_t handle, uint32_t info_class,
                                      (void*)(uintptr_t)buffer->guest_va,
                                      (ULONG)buffer->size, info_class);
     return ((uint64_t*)io_status.host_ptr)[1];
+}
+
+static int section_make_attributes(const char* path, LWK_GUEST_OBJECT* oa) {
+    LWK_GUEST_OBJECT name_holder;
+    memset(&name_holder, 0, sizeof(name_holder));
+    if (path && make_ustring(path, &name_holder) != 0) return -1;
+    if (lwk_guest_kernel_alloc(0x30, 8, "section.oa", oa) != 0) return -1;
+    uint8_t* header = (uint8_t*)oa->host_ptr;
+    memset(header, 0, 0x30);
+    *(uint32_t*)(header + 0x00) = 0x30;
+    if (path) *(uint64_t*)(header + 0x10) = name_holder.guest_va;
+    *(uint32_t*)(header + 0x18) = LWK_OBJ_CASE_INSENSITIVE;
+    return 0;
+}
+
+static void section_test_write(LWK_GUEST_OBJECT* base, uint64_t offset,
+                               const void* data, size_t length) {
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        *(uint64_t*)base->host_ptr + offset, length, GUEST_ACCESS_WRITE);
+    if (tr.host_ptr && tr.available_bytes >= length)
+        memcpy(tr.host_ptr, data, length);
+}
+
+static int section_test_matches(LWK_GUEST_OBJECT* base, uint64_t offset,
+                                const void* expected, size_t length) {
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        *(uint64_t*)base->host_ptr + offset, length, GUEST_ACCESS_READ);
+    return tr.host_ptr && tr.available_bytes >= length &&
+           memcmp(tr.host_ptr, expected, length) == 0;
+}
+
+static void test_section_names_and_views(void) {
+    lwk_section_reset();
+    const char* name = "\\BaseNamedObjects\\vgk_shared_test";
+    const char* missing = "\\BaseNamedObjects\\vgk_missing_test";
+
+    LWK_GUEST_OBJECT oa, oa_missing, max_size, handle_slot, handle2_slot;
+    LWK_GUEST_OBJECT unknown_handle, base1, base2, base3, base4;
+    LWK_GUEST_OBJECT view1, view2, view3, offset_obj;
+    LWK_GUEST_OBJECT object_out, sec_out, sys_base, sys_vsize, oa_unnamed;
+    CHECK(section_make_attributes(name, &oa) == 0, "section oa");
+    CHECK(section_make_attributes(missing, &oa_missing) == 0,
+          "missing section oa");
+    CHECK(lwk_guest_kernel_alloc(8, 8, "section.max", &max_size) == 0,
+          "max size slot");
+    *(uint64_t*)max_size.host_ptr = 0x2000;
+    CHECK(lwk_guest_kernel_alloc(8, 8, "section.handle", &handle_slot) == 0 &&
+          lwk_guest_kernel_alloc(8, 8, "section.handle2", &handle2_slot) == 0 &&
+          lwk_guest_kernel_alloc(8, 8, "section.unknown", &unknown_handle) == 0,
+          "section handles");
+    CHECK(lwk_guest_kernel_alloc(8, 8, "section.base1", &base1) == 0 &&
+          lwk_guest_kernel_alloc(8, 8, "section.base2", &base2) == 0 &&
+          lwk_guest_kernel_alloc(8, 8, "section.base3", &base3) == 0 &&
+          lwk_guest_kernel_alloc(8, 8, "section.base4", &base4) == 0 &&
+          lwk_guest_kernel_alloc(8, 8, "section.view1", &view1) == 0 &&
+          lwk_guest_kernel_alloc(8, 8, "section.view2", &view2) == 0 &&
+          lwk_guest_kernel_alloc(8, 8, "section.view3", &view3) == 0 &&
+          lwk_guest_kernel_alloc(8, 8, "section.offset", &offset_obj) == 0,
+          "section map slots");
+    *(uint64_t*)view1.host_ptr = 0;
+    *(uint64_t*)view2.host_ptr = 0;
+    *(uint64_t*)view3.host_ptr = 0x1000;
+    *(uint64_t*)offset_obj.host_ptr = 0;
+
+    NTSTATUS status = ZwCreateSection(
+        (void**)(uintptr_t)handle_slot.guest_va, 0x000F001F,
+        (void*)(uintptr_t)oa.guest_va, (void*)(uintptr_t)max_size.guest_va,
+        0x04u /* PAGE_READWRITE */, 0x08000000u /* SEC_COMMIT */, NULL);
+    CHECK(status == STATUS_SUCCESS, "ZwCreateSection named");
+    uint64_t h1 = *(uint64_t*)handle_slot.host_ptr;
+    uint32_t obj_type = 0;
+    CHECK(h1 != 0 && lwk_object_table_is_live_handle(h1, &obj_type) &&
+          obj_type == LWK_OBJECT_TYPE_SECTION,
+          "named section handle live with SECTION type");
+
+    /* Duplicate named creation collides. */
+    *(uint64_t*)unknown_handle.host_ptr = 0xDEAD;
+    status = ZwCreateSection(
+        (void**)(uintptr_t)unknown_handle.guest_va, 0x000F001F,
+        (void*)(uintptr_t)oa.guest_va, (void*)(uintptr_t)max_size.guest_va,
+        0x04u, 0x08000000u, NULL);
+    CHECK(status == STATUS_OBJECT_NAME_COLLISION,
+          "duplicate section name is STATUS_OBJECT_NAME_COLLISION");
+    CHECK(*(uint64_t*)unknown_handle.host_ptr == 0,
+          "failed create publishes NULL handle");
+
+    /* Unknown section name is NOT_FOUND and publishes NULL. */
+    *(uint64_t*)unknown_handle.host_ptr = 0xDEAD;
+    status = ZwOpenSection((void**)(uintptr_t)unknown_handle.guest_va,
+                           0x000F001F,
+                           (void*)(uintptr_t)oa_missing.guest_va);
+    CHECK(status == STATUS_OBJECT_NAME_NOT_FOUND,
+          "ZwOpenSection missing returns NOT_FOUND");
+    CHECK(*(uint64_t*)unknown_handle.host_ptr == 0,
+          "failed open publishes NULL handle");
+
+    /* Open the named section by a second handle. */
+    status = ZwOpenSection((void**)(uintptr_t)handle2_slot.guest_va,
+                           0x000F001F, (void*)(uintptr_t)oa.guest_va);
+    CHECK(status == STATUS_SUCCESS, "ZwOpenSection named succeeds");
+    uint64_t h2 = *(uint64_t*)handle2_slot.host_ptr;
+    CHECK(h2 != 0 && h2 != h1, "second section handle is distinct");
+
+    /* Map two views and verify they alias the same backing. */
+    status = ZwMapViewOfSection(
+        (void*)(uintptr_t)h1, NULL, (void**)(uintptr_t)base1.guest_va,
+        0, 0, NULL, (SIZE_T*)(uintptr_t)view1.guest_va, 0, 0, 0x04u);
+    CHECK(status == STATUS_SUCCESS &&
+          *(uint64_t*)base1.host_ptr != 0 &&
+          *(uint64_t*)view1.host_ptr == 0x2000,
+          "map view 1 size 0x2000");
+    status = ZwMapViewOfSection(
+        (void*)(uintptr_t)h2, NULL, (void**)(uintptr_t)base2.guest_va,
+        0, 0, NULL, (SIZE_T*)(uintptr_t)view2.guest_va, 0, 0, 0x04u);
+    CHECK(status == STATUS_SUCCESS &&
+          *(uint64_t*)base2.host_ptr != 0 &&
+          *(uint64_t*)base2.host_ptr != *(uint64_t*)base1.host_ptr &&
+          *(uint64_t*)view2.host_ptr == 0x2000,
+          "map view 2 distinct base size 0x2000");
+    const char* pattern = "VGC-SHARED-1234";
+    section_test_write(&base1, 0, pattern, 16);
+    CHECK(section_test_matches(&base2, 0, pattern, 16),
+          "second section view aliases first view writes");
+    const char* update = "UPDATE";
+    section_test_write(&base2, 4, update, 6);
+    CHECK(section_test_matches(&base1, 4, update, 6),
+          "first section view observes second view writes");
+
+    /* Offset view aliases the same backing at page 1. */
+    *(uint64_t*)offset_obj.host_ptr = 0x1000;
+    section_test_write(&base1, 0x1000, "PAGE2-DATA", 10);
+    status = ZwMapViewOfSection(
+        (void*)(uintptr_t)h1, NULL, (void**)(uintptr_t)base3.guest_va,
+        0, 0, (void*)(uintptr_t)offset_obj.guest_va,
+        (SIZE_T*)(uintptr_t)view3.guest_va, 0, 0, 0x04u);
+    CHECK(status == STATUS_SUCCESS &&
+          *(uint64_t*)base3.host_ptr != 0 &&
+          *(uint64_t*)view3.host_ptr == 0x1000,
+          "offset view maps 0x1000 bytes");
+    CHECK(section_test_matches(&base3, 0, "PAGE2-DATA", 10),
+          "offset view aliases backing at page 1");
+    CHECK(ZwUnmapViewOfSection(
+              NULL, (void*)(uintptr_t)*(uint64_t*)base3.host_ptr) ==
+              STATUS_SUCCESS,
+          "unmap offset view");
+    CHECK(lwk_address_space_lookup_guest(*(uint64_t*)base3.host_ptr) == NULL,
+          "unmapped offset view region removed");
+
+    /* Unaligned SectionOffset is rejected. */
+    *(uint64_t*)offset_obj.host_ptr = 0x100;
+    status = ZwMapViewOfSection(
+        (void*)(uintptr_t)h1, NULL, (void**)(uintptr_t)base4.guest_va,
+        0, 0, (void*)(uintptr_t)offset_obj.guest_va,
+        (SIZE_T*)(uintptr_t)view3.guest_va, 0, 0, 0x04u);
+    CHECK(status == STATUS_INVALID_PARAMETER,
+          "unaligned section offset rejected");
+    *(uint64_t*)offset_obj.host_ptr = 0;
+
+    /* ObReferenceObjectByHandle on the section object is not a FILE_OBJECT. */
+    CHECK(lwk_guest_kernel_alloc(8, 8, "section.object_out", &object_out) == 0,
+          "object out slot");
+    status = ObReferenceObjectByHandle(
+        (void*)(uintptr_t)h1, 0, NULL, 0,
+        (void**)(uintptr_t)object_out.guest_va, NULL);
+    CHECK(status == STATUS_SUCCESS &&
+          *(uint64_t*)object_out.host_ptr != 0,
+          "ObReferenceObjectByHandle section returns object VA");
+    uint64_t section_object = *(uint64_t*)object_out.host_ptr;
+    ObfDereferenceObject((void*)(uintptr_t)section_object);
+
+    /* Unmap first view; the second keeps the section alive. */
+    uint64_t b1 = *(uint64_t*)base1.host_ptr;
+    uint64_t b2 = *(uint64_t*)base2.host_ptr;
+    CHECK(ZwUnmapViewOfSection(NULL, (void*)(uintptr_t)b1) == STATUS_SUCCESS,
+          "unmap view 1");
+    CHECK(lwk_address_space_lookup_guest(b1) == NULL,
+          "view 1 region removed");
+    CHECK(ZwUnmapViewOfSection(NULL, (void*)(uintptr_t)b1) ==
+              STATUS_INVALID_PARAMETER,
+          "double unmap rejected");
+    CHECK(section_test_matches(&base2, 0, pattern, 4),
+          "view 2 survives view 1 unmap");
+    CHECK(ZwUnmapViewOfSection(NULL, (void*)(uintptr_t)b2) == STATUS_SUCCESS,
+          "unmap view 2");
+
+    /* Close handles; last close removes the name. */
+    CHECK(ZwClose((void*)(uintptr_t)h1) == STATUS_SUCCESS, "close section h1");
+    CHECK(ZwClose((void*)(uintptr_t)h2) == STATUS_SUCCESS, "close section h2");
+    CHECK(ZwClose((void*)(uintptr_t)h2) == STATUS_INVALID_HANDLE,
+          "double close section handle rejected");
+    *(uint64_t*)unknown_handle.host_ptr = 0xDEAD;
+    status = ZwOpenSection((void**)(uintptr_t)unknown_handle.guest_va,
+                           0x000F001F, (void*)(uintptr_t)oa.guest_va);
+    CHECK(status == STATUS_OBJECT_NAME_NOT_FOUND &&
+          *(uint64_t*)unknown_handle.host_ptr == 0,
+          "closed named section is not openable");
+
+    /* Unnamed section: empty OBJECT_ATTRIBUTES (ObjectName == NULL). */
+    CHECK(section_make_attributes(NULL, &oa_unnamed) == 0,
+          "unnamed section oa");
+    status = ZwCreateSection(
+        (void**)(uintptr_t)handle_slot.guest_va, 0x000F001F,
+        (void*)(uintptr_t)oa_unnamed.guest_va,
+        (void*)(uintptr_t)max_size.guest_va, 0x04u, 0x08000000u, NULL);
+    CHECK(status == STATUS_SUCCESS, "ZwCreateSection unnamed");
+    uint64_t hu = *(uint64_t*)handle_slot.host_ptr;
+    CHECK(hu != 0, "unnamed section handle");
+    *(uint64_t*)view1.host_ptr = 0;
+    status = ZwMapViewOfSection(
+        (void*)(uintptr_t)hu, NULL, (void**)(uintptr_t)base1.guest_va,
+        0, 0, NULL, (SIZE_T*)(uintptr_t)view1.guest_va, 0, 0, 0x04u);
+    CHECK(status == STATUS_SUCCESS && *(uint64_t*)view1.host_ptr == 0x2000,
+          "unnamed section maps");
+    CHECK(ZwUnmapViewOfSection(
+              NULL, (void*)(uintptr_t)*(uint64_t*)base1.host_ptr) ==
+              STATUS_SUCCESS, "unmap unnamed view");
+    CHECK(ZwClose((void*)(uintptr_t)hu) == STATUS_SUCCESS,
+          "close unnamed section");
+
+    /* Direct MmCreateSection + MmMapViewInSystemSpace + ObfDereferenceObject. */
+    CHECK(lwk_guest_kernel_alloc(8, 8, "section.sec_out", &sec_out) == 0 &&
+          lwk_guest_kernel_alloc(8, 8, "section.sys_base", &sys_base) == 0 &&
+          lwk_guest_kernel_alloc(8, 8, "section.sys_vsize", &sys_vsize) == 0,
+          "direct section slots");
+    *(uint64_t*)sys_vsize.host_ptr = 0;
+    status = MmCreateSection(
+        (void**)(uintptr_t)sec_out.guest_va, 0x000F001F, NULL,
+        (int64_t*)(uintptr_t)max_size.guest_va, 0x04u, 0x08000000u, NULL,
+        NULL);
+    CHECK(status == STATUS_SUCCESS && *(uint64_t*)sec_out.host_ptr != 0,
+          "direct MmCreateSection");
+    uint64_t direct_section = *(uint64_t*)sec_out.host_ptr;
+    status = MmMapViewInSystemSpace(
+        (void*)(uintptr_t)direct_section,
+        (void**)(uintptr_t)sys_base.guest_va,
+        (uint64_t*)(uintptr_t)sys_vsize.guest_va);
+    CHECK(status == STATUS_SUCCESS &&
+          *(uint64_t*)sys_base.host_ptr != 0 &&
+          *(uint64_t*)sys_vsize.host_ptr == 0x2000,
+          "direct MmMapViewInSystemSpace");
+    uint64_t sys_base_va = *(uint64_t*)sys_base.host_ptr;
+    CHECK(MmUnmapViewInSystemSpace((void*)(uintptr_t)sys_base_va) ==
+              STATUS_SUCCESS,
+          "direct MmUnmapViewInSystemSpace");
+    ObfDereferenceObject((void*)(uintptr_t)direct_section);
+    CHECK(MmMapViewInSystemSpace(
+              (void*)(uintptr_t)direct_section,
+              (void**)(uintptr_t)sys_base.guest_va,
+              (uint64_t*)(uintptr_t)sys_vsize.guest_va) ==
+              STATUS_INVALID_PARAMETER,
+          "dereferenced direct section is freed");
+    lwk_section_reset();
 }
 
 int main(void) {
@@ -409,6 +662,8 @@ int main(void) {
         ObfDereferenceObject(file_object);
     }
     CHECK(ZwClose((void*)(uintptr_t)api_handle(&queried)) == 0, "close queried");
+
+    test_section_names_and_views();
 
     if (failures) {
         fprintf(stderr, "file-api: %d failure(s)\n", failures);

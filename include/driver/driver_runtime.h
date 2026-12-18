@@ -72,6 +72,14 @@ NTSTATUS driver_runtime_device_io_control(
     ULONG* BytesReturned
 );
 
+/* Dispatch IRP_MJ_CREATE / IRP_MJ_CLOSE to the runtime's device handler.
+ * DevicePath may be NULL to use the single loaded device, or a named path
+ * resolvable through the device/symbolic-link namespace. */
+NTSTATUS driver_runtime_device_open(DRIVER_RUNTIME* Runtime,
+                                    const char* DevicePath);
+NTSTATUS driver_runtime_device_close(DRIVER_RUNTIME* Runtime,
+                                     const char* DevicePath);
+
 void driver_runtime_unload(DRIVER_RUNTIME* Runtime);
 
 void driver_runtime_print_info(DRIVER_RUNTIME* Runtime);

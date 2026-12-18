@@ -238,6 +238,12 @@ __attribute__((ms_abi)) NTSTATUS ZwUnmapViewOfSection(
 __attribute__((ms_abi)) NTSTATUS MmMapViewInSystemSpace(void* Section, void** MappedBase,
     uint64_t* ViewSize);
 __attribute__((ms_abi)) NTSTATUS MmUnmapViewInSystemSpace(void* MappedBase);
+__attribute__((ms_abi)) NTSTATUS lwk_section_open_guest(
+    void** SectionHandle, ULONG DesiredAccess, void* ObjectAttributes);
+void lwk_section_close_handle(void* Handle, void* Object);
+int lwk_section_reference_object(void* Object, uint64_t* out_object);
+int lwk_section_dereference_object(void* Object);
+void lwk_section_reset(void);
 __attribute__((ms_abi)) void* IoAllocateWorkItem(void* DeviceObject);
 __attribute__((ms_abi)) void IoInitializeWorkItem(void* DeviceObject, void* IoWorkItem);
 __attribute__((ms_abi)) void IoQueueWorkItem(void* IoWorkItem, void* WorkerRoutine, ULONG QueueType, void* Context);

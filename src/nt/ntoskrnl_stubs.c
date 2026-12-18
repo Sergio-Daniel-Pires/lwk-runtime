@@ -142,10 +142,19 @@ int IoCreateDevice(
     int Exclusive,           // IN: Exclusive device
     void** DeviceObject      // OUT: Created device object
 ) {
-    (void)DeviceName;
     (void)Exclusive;
-    if (log_dev_enabled()) printf("[IoCreateDevice] Creating device object (Type: 0x%X, Char: 0x%X)\n",
-           DeviceType, DeviceCharacteristics);
+    char device_name[256];
+    int have_device_name = DeviceName &&
+        device_read_guest_unicode_string((uint64_t)(uintptr_t)DeviceName,
+                                         device_name, sizeof(device_name)) == 0;
+    if (log_dev_enabled()) {
+        if (have_device_name)
+            printf("[IoCreateDevice] Creating device object name=\"%s\" (Type: 0x%X, Char: 0x%X)\n",
+                   device_name, DeviceType, DeviceCharacteristics);
+        else
+            printf("[IoCreateDevice] Creating device object (Type: 0x%X, Char: 0x%X)\n",
+                   DeviceType, DeviceCharacteristics);
+    }
     runtime_trace_event("IoCreateDevice",
         (uintptr_t)DriverObject, DeviceType, DeviceCharacteristics,
         (uintptr_t)DeviceObject, 0, 0, NULL);
@@ -176,6 +185,7 @@ int IoCreateDevice(
     // Set device type and characteristics
     device->Flags = 0;
     device->Characteristics = DeviceCharacteristics;
+    device->DeviceType = DeviceType;
     if (guest_device) {
         guest_ptr_result_t guest_device_translation = runtime_guest_to_host(
             guest_device, sizeof(DEVICE_OBJECT), GUEST_ACCESS_WRITE);
@@ -198,6 +208,12 @@ int IoCreateDevice(
         return status;
     }
     if (guest_driver) driver_host->DeviceObject = (PDEVICE_OBJECT)(uintptr_t)guest_device;
+    if (have_device_name) {
+        NTSTATUS name_status = device_set_name(device, device_name);
+        if (!NT_SUCCESS(name_status) && log_dev_enabled())
+            printf("[IoCreateDevice] name registration failed: 0x%08X\n",
+                   (unsigned)name_status);
+    }
 
     // Set output parameter
     if (DeviceObject) {
@@ -213,16 +229,31 @@ int IoCreateDevice(
 }
 
 // IoCreateSymbolicLink stub
-// Returns STATUS_SUCCESS (0)
+// Registers the symbolic link in the modeled namespace and returns status.
 __attribute__((ms_abi))
 int IoCreateSymbolicLink(
     void* SymbolicLinkName,  // IN: Symbolic link name
     void* DeviceName         // IN: Device name
 ) {
-    (void)SymbolicLinkName;
-    (void)DeviceName;
-    if (log_dev_enabled()) printf("[IoCreateSymbolicLink] Creating modeled symbolic link\n");
-    return 0; // STATUS_SUCCESS
+    char link_name[256];
+    char target_name[256];
+    int have_link = SymbolicLinkName &&
+        device_read_guest_unicode_string((uint64_t)(uintptr_t)SymbolicLinkName,
+                                         link_name, sizeof(link_name)) == 0;
+    int have_target = DeviceName &&
+        device_read_guest_unicode_string((uint64_t)(uintptr_t)DeviceName,
+                                         target_name, sizeof(target_name)) == 0;
+    if (!have_link || !have_target) {
+        if (log_dev_enabled())
+            printf("[IoCreateSymbolicLink] name unreadable (link=%d target=%d); "
+                   "keeping legacy success\n", have_link, have_target);
+        return STATUS_SUCCESS;
+    }
+    NTSTATUS status = device_create_symbolic_link(link_name, target_name);
+    if (log_dev_enabled())
+        printf("[IoCreateSymbolicLink] %s -> %s status=0x%08X\n",
+               link_name, target_name, (unsigned)status);
+    return status;
 }
 
 __attribute__((ms_abi))
@@ -264,7 +295,8 @@ void IofCompleteRequest(
     // Complete the IRP using our IRP management system, preserving the full
     // 64-bit Information width for explicit finalization by the runtime.
     if (Irp) {
-        PIRP real_irp = (PIRP)Irp;
+        PIRP real_irp = irp_resolve_pointer(Irp);
+        if (!real_irp) real_irp = (PIRP)Irp;
         if (!NT_SUCCESS(irp_complete_ex(real_irp,
                                         real_irp->IoStatus.Status,
                                         real_irp->IoStatus.Information))) {
@@ -281,17 +313,19 @@ int IoDeleteDevice(void* DeviceObject) {
 
     // Use device management system to properly destroy the device
     if (DeviceObject) {
-        guest_ptr_result_t translation = runtime_guest_to_host(
-            (uint64_t)(uintptr_t)DeviceObject, sizeof(DEVICE_OBJECT),
-            GUEST_ACCESS_STRUCT);
-        PDEVICE_OBJECT host_device = translation.host_ptr
-            ? (PDEVICE_OBJECT)translation.host_ptr : (PDEVICE_OBJECT)DeviceObject;
         uint64_t guest_device = (uint64_t)(uintptr_t)DeviceObject;
-        if (runtime_guest_to_host(guest_device, sizeof(DEVICE_OBJECT),
-                                  GUEST_ACCESS_STRUCT).host_ptr)
-            device_destroy_guest(host_device, guest_device);
-        else
-            device_destroy(host_device);
+        guest_ptr_result_t translation = runtime_guest_to_host(
+            guest_device, sizeof(DEVICE_OBJECT), GUEST_ACCESS_STRUCT);
+        if (!translation.host_ptr &&
+            device_destroy((PDEVICE_OBJECT)DeviceObject) != STATUS_SUCCESS) {
+            LOG_WARN("IoDeleteDevice: unknown device %p", DeviceObject);
+        } else if (translation.host_ptr) {
+            /* Match the guest metadata by its guest VA; the host backing of
+             * the guest view is not the canonical host device pointer. */
+            if (device_destroy_guest(NULL, guest_device) != STATUS_SUCCESS &&
+                translation.host_ptr != (void*)DeviceObject)
+                (void)device_destroy((PDEVICE_OBJECT)translation.host_ptr);
+        }
     }
 
     return 0; // STATUS_SUCCESS
@@ -301,9 +335,18 @@ int IoDeleteDevice(void* DeviceObject) {
 // Returns STATUS_SUCCESS (0)
 __attribute__((ms_abi))
 int IoDeleteSymbolicLink(void* SymbolicLinkName) {
-    (void)SymbolicLinkName;
-    if (log_dev_enabled()) printf("[IoDeleteSymbolicLink] Deleting modeled symbolic link\n");
-    return 0; // STATUS_SUCCESS
+    char link_name[256];
+    if (SymbolicLinkName &&
+        device_read_guest_unicode_string((uint64_t)(uintptr_t)SymbolicLinkName,
+                                         link_name, sizeof(link_name)) == 0) {
+        NTSTATUS status = device_delete_symbolic_link(link_name);
+        if (log_dev_enabled())
+            printf("[IoDeleteSymbolicLink] %s status=0x%08X\n",
+                   link_name, (unsigned)status);
+        return status;
+    }
+    if (log_dev_enabled()) printf("[IoDeleteSymbolicLink] unreadable name\n");
+    return STATUS_SUCCESS;
 }
 
 // ProbeForRead validates the complete guest range. Exception delivery remains
@@ -339,10 +382,8 @@ void* IoAllocateMdl(
     (void)SecondaryBuffer;
     (void)ChargeQuota;
     (void)Irp;
-    void* mdl = malloc(RUNTIME_MDL_SIZE);
+    void* mdl = mdl_runtime_alloc(VirtualAddress, Length);
     if (!mdl) return NULL;
-
-    mdl_runtime_init(mdl, VirtualAddress, Length);
 
     if (log_dev_enabled()) printf("[IoAllocateMdl] VA=%p Length=%lu MDL=%p\n",
            VirtualAddress, Length, mdl);
@@ -353,8 +394,9 @@ void* IoAllocateMdl(
 // IoFreeMdl stub
 __attribute__((ms_abi))
 void IoFreeMdl(void* Mdl) {
+    runtime_trace_stub_call("IoFreeMdl");
     if (log_dev_enabled()) printf("[IoFreeMdl] Freeing MDL %p\n", Mdl);
-    if (Mdl) free(Mdl);
+    mdl_runtime_free(Mdl);
 }
 
 // MmProbeAndLockPages stub
@@ -386,17 +428,21 @@ void* MmMapLockedPagesSpecifyCache(
     ULONG BugCheckOnFailure, // IN: Bug check on failure
     ULONG Priority           // IN: Priority
 ) {
+    runtime_trace_stub_call("MmMapLockedPagesSpecifyCache");
     (void)AccessMode;
     (void)CacheType;
     (void)RequestedAddress;
     (void)BugCheckOnFailure;
     (void)Priority;
     if (Mdl) {
-        void* va = mdl_runtime_get_mapped_system_va(Mdl);
-        ULONG byte_count = mdl_runtime_get_byte_count(Mdl);
-        if (log_dev_enabled()) printf("[MmMapLockedPagesSpecifyCache] MDL=%p Returning VA=%p ByteCount=%lu\n",
-               Mdl, va, (unsigned long)byte_count);
-        return va;
+        void* va = NULL;
+        if (mdl_runtime_map_locked_pages(Mdl, &va)) {
+            ULONG byte_count = mdl_runtime_get_byte_count(Mdl);
+            if (log_dev_enabled())
+                printf("[MmMapLockedPagesSpecifyCache] MDL=%p Returning VA=%p ByteCount=%lu\n",
+                       Mdl, va, (unsigned long)byte_count);
+            return va;
+        }
     }
     return NULL;
 }
@@ -708,19 +754,32 @@ int strcpy_s(char* dst, uint64_t dst_size, const char* src) {
 
 __attribute__((ms_abi))
 void MmUnmapLockedPages(void* BaseAddress, void* Mdl) {
-    (void)BaseAddress; (void)Mdl;
+    runtime_trace_stub_call("MmUnmapLockedPages");
+    (void)BaseAddress;
+    mdl_runtime_unmap_locked_pages(Mdl);
+    if (log_dev_enabled())
+        printf("[MmUnmapLockedPages] BaseAddress=%p MDL=%p\n", BaseAddress, Mdl);
 }
 
 __attribute__((ms_abi))
 uint64_t MmAllocatePagesForMdl(int64_t LowAddress, int64_t HighAddress,
                                 int64_t SkipBytes, uint64_t TotalBytes) {
+    runtime_trace_stub_call("MmAllocatePagesForMdl");
     (void)LowAddress; (void)HighAddress; (void)SkipBytes;
-    return TotalBytes;
+    void* mdl = mdl_runtime_alloc_pages(TotalBytes);
+    if (log_dev_enabled())
+        printf("[MmAllocatePagesForMdl] TotalBytes=%llu MDL=%p\n",
+               (unsigned long long)TotalBytes, mdl);
+    return (uint64_t)(uintptr_t)mdl;
 }
 
 __attribute__((ms_abi))
 void MmFreePagesFromMdl(void* MemoryDescriptorList) {
-    (void)MemoryDescriptorList;
+    runtime_trace_stub_call("MmFreePagesFromMdl");
+    if (log_dev_enabled())
+        printf("[MmFreePagesFromMdl] MDL=%p owned=%d\n", MemoryDescriptorList,
+               mdl_runtime_owns_pages(MemoryDescriptorList));
+    mdl_runtime_free_pages(MemoryDescriptorList);
 }
 
 __attribute__((ms_abi))
@@ -729,22 +788,12 @@ void MmBuildMdlForNonPagedPool(void* MemoryDescriptorList) {
     /* Nonpaged pool pages are already resident; building the MDL locks them
      * and fills the PFN array from the modeled page tables. */
     mdl_runtime_set_pages_locked(MemoryDescriptorList);
+    mdl_runtime_build_pfns(MemoryDescriptorList);
     RUNTIME_MDL_VIEW* mdl = (RUNTIME_MDL_VIEW*)MemoryDescriptorList;
-    uint64_t start = (uint64_t)(uintptr_t)mdl->StartVa;
-    uint64_t span = (uint64_t)mdl->ByteOffset + mdl->ByteCount;
-    size_t pages = (size_t)((span + 0xFFFu) >> 12);
-    uint64_t* pfns = (uint64_t*)((uint8_t*)MemoryDescriptorList + 0x30u);
-    for (size_t i = 0; i < pages; ++i) {
-        uint64_t pa = 0;
-        (void)lwk_page_table_translate_current(start + (uint64_t)i * 0x1000u,
-                                               &pa);
-        /* Keep a deterministic non-zero PFN even for unmodeled backing. */
-        pfns[i] = pa ? (pa >> 12) : ((start >> 12) + i);
-    }
     if (log_dev_enabled())
-        printf("[MmBuildMdlForNonPagedPool] MDL=%p VA=%p Length=%lu pages=%zu\n",
+        printf("[MmBuildMdlForNonPagedPool] MDL=%p VA=%p Length=%lu\n",
                MemoryDescriptorList, mdl->StartVa,
-               (unsigned long)mdl->ByteCount, pages);
+               (unsigned long)mdl->ByteCount);
 }
 
 __attribute__((ms_abi))

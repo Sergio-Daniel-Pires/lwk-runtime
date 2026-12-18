@@ -14,6 +14,7 @@
 #include "nt/ci_stubs.h"
 #include "nt/cpu_environment.h"
 #include "nt/kernel_callbacks.h"
+#include "driver/mdl.h"
 #include <string.h>
 #include <wchar.h>
 
@@ -57,14 +58,6 @@ extern int IoDeleteSymbolicLink(void* SymbolicLinkName);
 extern void lwk_stub_ProbeForRead(const void* Address, unsigned long long Length, unsigned long Alignment);
 extern int lwk_stub_C_specific_handler(void* ExceptionRecord, void* EstablisherFrame,
                                        void* ContextRecord, void* DispatcherContext);
-extern void* IoAllocateMdl(void* VirtualAddress, unsigned long Length,
-                            int SecondaryBuffer, int ChargeQuota, void* Irp);
-extern void IoFreeMdl(void* Mdl);
-extern int MmProbeAndLockPages(void* Mdl, int AccessMode, int Operation);
-extern void MmUnlockPages(void* Mdl);
-extern void* MmMapLockedPagesSpecifyCache(void* Mdl, int AccessMode,
-                                           int CacheType, void* RequestedAddress,
-                                           ULONG BugCheckOnFailure, ULONG Priority);
 
 extern void* RtlPcToFileHeader(void* PcValue, void** BaseOfImage);
 extern void KeInitializeGuardedMutex(void* Mutex);
@@ -74,11 +67,6 @@ extern char ExGetPreviousMode(void);
 extern void ExInitializeRundownProtection(void* RunRef);
 extern void ExWaitForRundownProtectionRelease(void* RunRef);
 extern int strcpy_s(char* dst, unsigned long long dst_size, const char* src);
-extern void MmUnmapLockedPages(void* BaseAddress, void* Mdl);
-extern unsigned long long MmAllocatePagesForMdl(long long LowAddress, long long HighAddress,
-                                                  long long SkipBytes, unsigned long long TotalBytes);
-extern void MmFreePagesFromMdl(void* MemoryDescriptorList);
-extern void MmBuildMdlForNonPagedPool(void* MemoryDescriptorList);
 extern uint32_t RtlRandomEx(uint32_t* Seed);
 
 

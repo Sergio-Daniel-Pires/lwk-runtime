@@ -1572,3 +1572,99 @@ em `lwk-tools/wine_bridge/`):
   self-signed/fake Riot-DigiCert mantiveram 206. Evidências:
   `out/vanguard_bridge_evidence.txt`, `/mnt/lwk/bridge/README.md`. Prefixos
   temporários removidos; `S04`/`lwk-riot` intactos com PE originais.
+
+## 76. Ponte genérica builtin PE+Unixlib no winedevice (2026-12-18)
+
+`FATO` — implementada a forma genérica pedida: `lwkdev.sys` (PE builtin) roda no
+`winedevice.exe` **stock** do Wine 11.23 usando `WINEDLLPATH`, cria o device
+configurado e encaminha `IRP_MJ_CREATE/CLEANUP/CLOSE/DEVICE_CONTROL`
+(METHOD_BUFFERED e METHOD_NEITHER) via `lwkdev.so` (`__wine_unix_call`) e
+socket Unix para `build-opt/lwk_ipc_server`. O daemon LWK carrega o driver com
+`driver_runtime_load()` e atende `IOCTL` chamando
+`driver_runtime_device_io_control()`; não há código/IOCTL/payload do VGK no
+lado Wine. Fontes: `lwk-tools/lwkdev/`, protocolo `include/lwk_ipc_proto.h`,
+daemon `src/tools/lwk_ipc_server.c`.
+
+Validação ponta a ponta com `data/drivers/sioctl.sys`:
+- `WINEDLLPATH=/mnt/lwk/bridge/lwkdev/lib/wine`, prefixo descartável clone de
+  `S04` com cópia PE em `system32\drivers\lwkdev.sys` e serviço `lwkdev`
+  (Start=3, Type=1);
+- `wine sc start lwkdev` rc=0, log `Loaded ...lwkdev.sys ...: builtin`,
+  `lwkdev: loaded device=\Device\lwktest link=\DosDevices\lwktest`,
+  `wine sc query lwkdev` → `STATE 4 RUNNING`;
+- `lwkdev_client.exe` em `\\.\lwktest` chamou IOCTL `0x9C402408` →
+  `ok=1 err=0 bytes=38`, output `This String is from Device Driver !!!\x00`;
+- no mesmo request o `lwk_ipc_server` executou
+  `Invoking driver dispatch: MajorFunction=14 Handler=0x140005250` e
+  `dispatch: 0x00000000, io: 0x00000000, bytes: 38 (req=1 finalized=1)` —
+  a resposta veio do dispatch real do driver no LWK, não do Wine.
+- `src/pe/pe_loader.c` passou a inicializar o cookie `/GS` padrão
+  `0x2B992DDFA232` antes do `DriverEntry` (sem isso `sioctl.sys` truncava em
+  `__security_init_cookie`/`int 0x29`); `test_driver_runtime_api` volta a
+  passar (`rc=0`, `PASS` em IOCTL/bytes/unload).
+
+Evidência: `out/lwkdev_bridge_evidence.txt`; artefatos operacionais em
+`/mnt/lwk/bridge/lwkdev/`. Prefixo de teste removido; `S04`/`lwk-riot` intactos.
+Referências arquiteturais: `winebth.sys` (Wine, driver PE+Unixlib sobre BlueZ),
+PipeASIO/WineASIO (PE+Unixlib independentes da árvore Wine), `wineusb.sys` e o
+protótipo WDM `ul_drv.sys` de Pavel Pisa; o antigo `vgk_proxy.c` fica marcado
+como sonda descartada.
+
+## 77. Pós-DriverEntry: classificador natural, ring B36E8, IOCTL alvo e bridge Wine (2026-12-18/19)
+
+`FATO` — thread 0/evento 5 desobfuscado e validado: o helper 5
+(`0x14004C6F4` → `.grfn1 0x1402669CE`) retorna `0xC00000AF` standalone porque
+`[0x1400B4160] == 0`; o argumento `[evento+0x20]` não é lido. O evento 4
+instala o hook HAL PMC `0x14004D36C` em `HalPrivateDispatchTable+0x248`
+(`0xFFFFF80010E00A38`) e salva `0xFFFFF80010AD9F30` em `B4160`; o evento 5
+restaura o ponteiro e retorna `0`. `LWK_POST_DRIVER_SIGNAL_EVENT=4,5`
+(`rounds=3`) valida ambos `status=0`, `pending=4`, `driver_status=0`,
+`crashed=0` (`event45_verify.log`; `sa_event5_report.md`). Fontes naturais
+dos 6 KEVENTs ainda não observadas nos logs.
+
+`FATO` — classificador/CI/CNG: `PolicyInfo` agora 48 B; `CiValidateFileObject`
+popula cadeia modelada persistente (leaf Riot `cert1.der` + intermediário
+DigiCert `cert0.der`, 2 membros, SHA-256/0x800c); CNG aceita RSA, retém
+`RSAPUBLICBLOB` e faz `RSA_verify` PKCS#1 v1.5 real via OpenSSL. Prova:
+`0x14007FDC0` retorna `rax=1`, `type=7`, `code=0x122` para `synth_vgc`
+(`classifier_fix_probe.log`); testes `test_ci_stubs`, `test_cng_verify_modes`,
+`test_stub_override` PASS. Correção: `0x14007963C` não é chamado quando
+`0x1400781D8` falha; `0x140080028` é helper separado de dedup/thread-ring.
+
+`FATO` — inserção natural em `B36E8`: com o callback real de load-image
+(`kind=3`) e processo/imagem `vgc.exe` sintéticos, o classifier/insert do
+alvo grava slot type 7/reason `0x122`/EPROCESS `0x70001219FAA0`
+(`q0=0x0000000100000007`, `q1=0x0000002000000122`); `used=0 → 1` sem
+`LWK_POST_DRIVER_INJECT_RING`, mantido após rounds; `B3AF0` `used=4`,
+`pending=4`, `crashed=0` (`callbacks_natural.log`).
+
+`FATO` — device/IRP/IOCTL do alvo: device runtime `\Device\vgk_PLNOHACK`
+(`device_type=0x22`), link `\??\vgk`, `MajorFunction[0]=0x14005702C`,
+`[0x0E]=0x1400556F8`, `[0x10]=0x14005A484`. Biblioteca ganhou namespace de
+device/symlink, IRP guest METHOD_BUFFERED, FILE_OBJECT de device, dispatch
+guest e `IoCreateDevice` salvando `DeviceType`; MDL real/páginas e seções
+nomeadas com views aliases foram implementados (`test_device_namespace`,
+`test_irp_guest_dispatch`, `test_runtime_mdl_helpers`, `test_file_api` PASS).
+IOCTL `0x22C000`: input >=8 (conteúdo ignorado), output exatamente 493;
+com 493 retorna `STATUS_SUCCESS`, `info=493` e bytes
+`RDTSC^RC4 + payload 485 B` (estado RC4 runtime em RVA `0xB3530`); harness
+`LWK_POST_DRIVER_PROBE_OUTPUT_LEN=493` confirmou
+`dispatch=0 io=0 info=493` (`ioctl_493.log`).
+
+`FATO` — ponte Wine: harness alvo ganhou `LWK_POST_DRIVER_IPC_SOCKET`
+(protocolo `lwk_ipc_proto.h`, modelo vgc via callback/classificador real) e
+foi validado ponta a ponta com `lwkdev.sys`/`lwkdev.so` (submodule commit
+`fc8da8a`, commitado/pushado em `origin/main`): `wine lwkdev_client.exe
+\\.\vgk 0x22C000 AAAAAAAA 493` → `CreateFileA ok`, `DeviceIoControl ok=1
+err=0 bytes=493`, bytes `32FE24AA...` idênticos ao servidor; log do harness:
+`tag=ipc-open` ok, `tag=ipc-ioctl dispatch=0 io=0 info=493`,
+`POST_DRIVER_IPC_DONE served=3`, `driver_status=0`, `crashed=0`
+(`target_wine2_harness.log`, `wine_vgk_client2.log`). O `lwk_ipc_server`
+genérico via `driver_runtime_load` continua validado com `sioctl.sys`; o alvo
+empacotado é servido pelo modo IPC do harness. Prefixo descartável
+`lwkdev-vgk-test` e socket temporário removidos. Regressão canônica final
+(2026-12-19, `canon_final.summary.txt`): `driver_status=0x00000000`,
+`crashed=0`, `D449 reached=NO`, `STUB_CALL_COUNTS total=345 unique=32`,
+`HOST_LEAK_AUDIT leaks=0`, `exit=4`. `ctest` 39/40 PASS; única falha é
+`debug_flags` pré-existente (`test_debug_flags.c:21`), não tocada por este
+conjunto.
