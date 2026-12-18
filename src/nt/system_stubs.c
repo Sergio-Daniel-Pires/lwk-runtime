@@ -1143,6 +1143,29 @@ NTSTATUS NtTraceControl(ULONG RequestCode, void* InputBuffer,
                         ULONG InputBufferLength, void* OutputBuffer,
                         ULONG OutputBufferLength, ULONG* ReturnLength) {
     runtime_trace_stub_call("NtTraceControl");
+    const char* diag = getenv("LWK_STUB_ARG_DIAG");
+    if (RequestCode == 42 || RequestCode == 43) {
+        /* EtwMaxLoggers / EtwMaxPmcCounter are fixed-size ULONG queries. */
+        if (!OutputBuffer || OutputBufferLength < sizeof(ULONG))
+            return STATUS_INVALID_PARAMETER;
+        ULONG value = (RequestCode == 42) ? 64u : 4u;
+        if (lwk_model_write_guest((uint64_t)(uintptr_t)OutputBuffer,
+                                  &value, sizeof(value)) != 1)
+            return STATUS_ACCESS_VIOLATION;
+        if (ReturnLength) {
+            ULONG out_len = sizeof(value);
+            if (lwk_model_write_guest((uint64_t)(uintptr_t)ReturnLength,
+                                      &out_len, sizeof(out_len)) != 1)
+                return STATUS_ACCESS_VIOLATION;
+        }
+        if (diag && *diag)
+            fprintf(stderr,
+                    "[NtTraceControl] request=0x%lX out=0x%016" PRIX64
+                    " value=%lu -> STATUS_SUCCESS\n",
+                    (unsigned long)RequestCode,
+                    (uint64_t)(uintptr_t)OutputBuffer, (unsigned long)value);
+        return STATUS_SUCCESS;
+    }
     if (ReturnLength) {
         ULONG zero = 0;
         guest_ptr_result_t tr = runtime_guest_to_host(
@@ -1151,14 +1174,24 @@ NTSTATUS NtTraceControl(ULONG RequestCode, void* InputBuffer,
         if (tr.host_ptr && tr.available_bytes >= sizeof(zero))
             memcpy(tr.host_ptr, &zero, sizeof(zero));
     }
-    LOG_INFO("[NtTraceControl] request=%lu in=0x%016" PRIX64 "/%lu"
-             " out=0x%016" PRIX64 "/%lu -> STATUS_NOT_SUPPORTED\n",
-             (unsigned long)RequestCode,
-             (uint64_t)(uintptr_t)InputBuffer, (unsigned long)InputBufferLength,
-             (uint64_t)(uintptr_t)OutputBuffer, (unsigned long)OutputBufferLength);
+    if (diag && *diag) {
+        fprintf(stderr,
+                "[NtTraceControl] request=0x%lX in=0x%016" PRIX64 "/%lu"
+                " out=0x%016" PRIX64 "/%lu retlen=0x%016" PRIX64
+                " -> STATUS_SUCCESS\n",
+                (unsigned long)RequestCode,
+                (uint64_t)(uintptr_t)InputBuffer,
+                (unsigned long)InputBufferLength,
+                (uint64_t)(uintptr_t)OutputBuffer,
+                (unsigned long)OutputBufferLength,
+                (uint64_t)(uintptr_t)ReturnLength);
+    }
     (void)InputBuffer;
     (void)OutputBuffer;
-    return STATUS_NOT_SUPPORTED;
+    /* Kernemul models NtTraceControl as a no-op trace manager: there is no
+     * ETW session in this environment, ReturnLength is zero, and the call
+     * succeeds. */
+    return STATUS_SUCCESS;
 }
 
 __attribute__((ms_abi))
@@ -1428,6 +1461,35 @@ NTSTATUS ZwSetSystemInformation(ULONG SystemInformationClass,
                                 void* SystemInformation,
                                 ULONG SystemInformationLength) {
     runtime_trace_stub_call("ZwSetSystemInformation");
+    if (getenv("LWK_STUB_ARG_DIAG")) {
+        uint8_t preview[32];
+        size_t preview_len = SystemInformationLength < sizeof(preview)
+            ? SystemInformationLength : sizeof(preview);
+        memset(preview, 0, sizeof(preview));
+        if (SystemInformation && preview_len) {
+            guest_ptr_result_t tr = runtime_guest_to_host(
+                (uint64_t)(uintptr_t)SystemInformation, preview_len,
+                GUEST_ACCESS_READ);
+            if (tr.host_ptr && tr.available_bytes >= preview_len)
+                memcpy(preview, tr.host_ptr, preview_len);
+        }
+        fprintf(stderr,
+                "[ZwSetSystemInformation] class=0x%lX info=0x%016" PRIX64
+                "/%lu preview=",
+                (unsigned long)SystemInformationClass,
+                (uint64_t)(uintptr_t)SystemInformation,
+                (unsigned long)SystemInformationLength);
+        for (size_t i = 0; i < preview_len; ++i)
+            fprintf(stderr, "%02X", preview[i]);
+        fprintf(stderr, "\n");
+    }
+    if (SystemInformationClass == 0x1FUL) {
+        /* SystemPerformanceTraceInformation: ETW performance-trace controls
+         * are accepted by the modeled kernel (no trace session is active). */
+        if (!SystemInformation || SystemInformationLength == 0)
+            return STATUS_INVALID_PARAMETER;
+        return STATUS_SUCCESS;
+    }
     LOG_INFO("[ZwSetSystemInformation] class=0x%lX info=0x%016" PRIX64
              "/%lu -> STATUS_NOT_SUPPORTED\n",
              (unsigned long)SystemInformationClass,

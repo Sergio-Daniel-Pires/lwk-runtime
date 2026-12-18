@@ -273,22 +273,33 @@ sinalizados.
 
 `OBSERVAÇÃO` — dispatch de eventos do Monitor (injeção opt-in
 `LWK_POST_DRIVER_SIGNAL_EVENT=<índice|lista>`; harness sinaliza o KEVENT,
-roda rounds e loga `[POST_DRIVER_MONITOR_EVENT]`; `NtTraceControl` e
-`ZwSetSystemInformation` foram adicionados como stubs que retornam
-`STATUS_NOT_SUPPORTED=0xC00000BB`):
+roda rounds e loga `[POST_DRIVER_MONITOR_EVENT]`).  Inicialmente
+`NtTraceControl`/`ZwSetSystemInformation` eram stubs que retornavam
+`STATUS_NOT_SUPPORTED` (`post_monitor1/23/4b/5.log`); depois a semântica foi
+modelada (referência Kernemul + enum `ETWTRACECONTROLCODE` do phnt):
 
 | evento | endereço | handler observado | resultado |
 |---:|---|---|---|
-| 0 | `0x1400B4058` | grava status `0xC00002FE` no evento, limpa o evento, chama `PsTerminateSystemThread(0xC00002FE)` | thread 0 `state=2`, `pending=3`, sem crash (`/tmp/opencode/post_monitor0.log`) |
-| 1 | `0x1400B4080` | `NtTraceControl(request=1)` → `STATUS_NOT_SUPPORTED`; limpa evento | status `0xC00000BB` no evento, thread 0 volta ao wait, `pending=4` (`post_monitor1.log`) |
-| 2 | `0x1400B40A8` | `NtTraceControl(request=2)` → `STATUS_NOT_SUPPORTED`; limpa evento | idem (`post_monitor23.log`) |
-| 3 | `0x1400B40D0` | `NtTraceControl(request=4)` → `STATUS_NOT_SUPPORTED`; limpa evento | idem (`post_monitor23.log`) |
-| 4 | `0x1400B40F8` | helper chama `NtTraceControl(request=0x2B)` e `ZwSetSystemInformation(class=0x1F)`, ambos `STATUS_NOT_SUPPORTED` | monitor termina a thread com status do helper (`0xC00000BB`), `pending=3` (`post_monitor4b.log`) |
-| 5 | `0x1400B4120` | helper retorna `0xC00000AF` | limpa evento, termina a thread com `0xC00000AF`, `pending=3` (`post_monitor5.log`) |
+| 0 | `0x1400B4058` | grava status `0xC00002FE` no evento, limpa o evento, chama `PsTerminateSystemThread(0xC00002FE)` | thread 0 `state=2`, `pending=3`, sem crash (`post_monitor0.log`) |
+| 1 | `0x1400B4080` | `NtTraceControl(request=1)` → `STATUS_SUCCESS`; limpa evento | status `0` no evento, thread 0 volta ao wait, `pending=4` (`post_monitor123_success.log`) |
+| 2 | `0x1400B40A8` | `NtTraceControl(request=2)` → `STATUS_SUCCESS`; limpa evento | idem (`post_monitor123_success.log`) |
+| 3 | `0x1400B40D0` | `NtTraceControl(request=4)` → `STATUS_SUCCESS`; limpa evento | idem (`post_monitor123_success.log`) |
+| 4 | `0x1400B40F8` | `NtTraceControl(request=0x2B)` devolve `MaximumPmcCounter=4` com `ReturnLength=4`; helper chama `ZwSetSystemInformation(class=0x1F)` duas vezes (buffers de 0x14 B, previews `0F0000000B56...` e `0E0000000400...`), ambos `STATUS_SUCCESS` | status `0`, thread 0 continua no wait, `pending=4` (`post_monitor4d.log`) |
+| 5 | `0x1400B4120` | helper retorna `0xC00000AF` (`STATUS_ILLEGAL_FUNCTION`) | limpa evento, termina a thread com `0xC00000AF`, `pending=3` (`post_monitor5.log`) |
 
+`FATO` — referência do contrato: `NtTraceControl` é o controle de ETW; código
+1/2/4 = StartLogger/StopLogger/UpdateLogger (buffer `WMI_LOGGER_INFORMATION`);
+0x2B=43 = `EtwMaxPmcCounter` (out ULONG + `ReturnLength=4`), e Kernemul modela
+o controle como no-op retornando sucesso/`ReturnLength=0`.  No probe
+`post_monitor4c.log` um `NtTraceControl(0x2B)` só com `ReturnLength=0` fez o
+helper retornar `STATUS_INVALID_PARAMETER=0xC000000D`; com o ULONG e
+`ReturnLength=4` ele seguiu para as duas chamadas de `ZwSetSystemInformation`
+e terminou com sucesso.  `ZwSetSystemInformation` classe 0x1F =
+`SystemPerformanceTraceInformation` (estruturas de profile/PMC do ETW).
 Em todos os casos o KEVENT é limpo (`signal=0` no `final`) e não há
-`GUEST_API_UNMAPPED`/crash.  O término em 0/4/5 é consequência do status
-devolvido pelo handler/helper, não de falha do scheduler.
+`GUEST_API_UNMAPPED`/crash.  Eventos 1–4 agora preservam a thread 0; eventos
+0 e 5 ainda terminam a thread (0 é pedido de término; 5 depende de contexto
+sintético/estado ainda não modelado).
 
 `OBSERVAÇÃO` — callbacks registrados e anel de scan (diagnóstico opt-in
 `LWK_POST_DRIVER_INVOKE_CALLBACKS=1`; API `lwk_kernel_callbacks_invoke_kind`
@@ -598,14 +609,16 @@ shutdown, e só então validar o handshake com `vgc.exe`.
    `IN/OUT` privilegiados são emulados; `rdmsr msr=0`/`0x4B564D00`/`0x1DB`
    encontram `C_SPECIFIC`/handler e o thread 2 prossegue até o loop.
 5. **P4** — locks cooperativos em uso; Monitor e Scan compartilham mailbox
-   `0x1400B36B4/B36B8` com valores distintos.  `NtTraceControl` e
-   `ZwSetSystemInformation` já existem como stubs, mas retornam
-   `STATUS_NOT_SUPPORTED`; eventos 1–3 do Monitor (codes 1/2/4) limpam o
-   evento e voltam ao wait, enquanto 4/5 terminam a thread pelo status do
-   helper.  Falta modelar a semântica real de `NtTraceControl`/
-   `ZwSetSystemInformation` e obter os buffers/estruturas esperados; falta
-   também uma fonte real que sinalize os 6 KEVENTs de
-   `0x1400B4058..B4120`.
+   `0x1400B36B4/B36B8` com valores distintos.  `NtTraceControl` modelado:
+   sucesso, `ReturnLength=0` no caso geral (Kernemul), queries
+   42/43 (`EtwMaxLoggers`/`EtwMaxPmcCounter`) preenchem ULONG e
+   `ReturnLength=4`; `ZwSetSystemInformation(class=0x1F
+   SystemPerformanceTraceInformation)` aceita os buffers de 0x14 B.  Com isso
+   eventos 1–4 do Monitor retornam `STATUS_SUCCESS` e a thread 0 permanece no
+   wait (`pending=4`); evento 5 ainda retorna `0xC00000AF`
+   (`STATUS_ILLEGAL_FUNCTION`) e termina a thread — falta modelar o contexto
+   real de `[evento+0x20]`/estado que o helper espera.  Falta também uma fonte
+   real que sinalize os 6 KEVENTs de `0x1400B4058..B4120`.
 6. **P5** — parcial: `lwk_kernel_callbacks_invoke_kind` invoca kinds 6/1/2/3
    sem crash; kind 6 liga `B36D8 |= 0x800`, mas o anel `0x1400B36E8`
    continua vazio (`used=0`).  Falta identificar o produtor real do anel
@@ -639,7 +652,18 @@ shutdown, e só então validar o handshake com `vgc.exe`.
   mesmos ciclos, `pending=4`, `crashed=0`, sem unmapped.
 - `/tmp/opencode/post_monitor0.log`, `post_monitor1.log`,
   `post_monitor23.log`, `post_monitor4b.log`, `post_monitor5.log` — dispatch
-  dos eventos 0–5 do Monitor (ver tabela em §4.1).
+  inicial dos eventos 0–5 (stubs ainda `STATUS_NOT_SUPPORTED`; ver tabela em §4.1).
+- `post_monitor4c.log` — `NtTraceControl(0x2B)` com `ReturnLength=0` →
+  helper retorna `STATUS_INVALID_PARAMETER=0xC000000D`.
+- `post_monitor4d.log` — `NtTraceControl(0x2B)` com `MaximumPmcCounter=4`/
+  `ReturnLength=4` → duas chamadas `ZwSetSystemInformation(0x1F)` com buffers
+  de 20 B aceitas, status `0`, thread 0 viva.
+- `post_monitor123_success.log` — eventos 1/2/3 com `NtTraceControl(1/2/4)`
+  retornando sucesso: status `0`, `pending=4`, thread 0 `state=1`.
+- `canon_etw.summary.txt` — regressão canônica após mudanças de
+  `NtTraceControl`/`ZwSetSystemInformation`: `driver_status=STATUS_SUCCESS`,
+  `crashed=0`, `D449 reached=NO`, `STUB_CALL_COUNTS total=345 unique=32`.  A
+  cópia completa dos artefatos principais está em `out/postdriver_evidence/`.
 - `/tmp/opencode/post_callbacks14.log`, `post_callbacks15.log` — invocação dos
   callbacks registrados (kinds 6/1/2/3): kind 6 liga `B36D8 |= 0x800`, anel
   permanece `used=0`; `post_callbacks15` usa override de processo `vgc.exe`

@@ -1456,3 +1456,20 @@ devolve type/reason).  Caller/caminho de inserção ainda não foi localizado.
 Harness ganhou `LWK_POST_DRIVER_CALLBACK_PID`, `..._IMAGE` e
 `..._ALL_IMAGES`.  Evidências principais copiadas para
 `out/postdriver_evidence/` (ignorado pelo git).
+
+`FATO` — `NtTraceControl`/`ZwSetSystemInformation` atualizados (2026-12-18):
+`NtTraceControl` retorna `STATUS_SUCCESS` e `ReturnLength=0` no caso geral
+(como Kernemul), e para `0x2A`/`0x2B` (`EtwMaxLoggers`/`EtwMaxPmcCounter`)
+escreve o ULONG de saída e `ReturnLength=4`; `ZwSetSystemInformation`
+classe `0x1F` (`SystemPerformanceTraceInformation`) aceita buffers de 20 B.
+Evidência: `/tmp/opencode/post_monitor123_success.log` (eventos 1/2/3 →
+`status=0`, `pending=4`, thread 0 `state=1`) e
+`/tmp/opencode/post_monitor4d.log` (evento 4: `EtwMaxPmcCounter=4` → duas
+chamadas `ZwSetSystemInformation(0x1F)` com previews
+`0F0000000B56...`/`0E0000000400...` → `status=0`, `pending=4`, thread viva).
+`post_monitor4c.log` mostra que `ReturnLength=0` em `0x2B` leva o helper a
+`STATUS_INVALID_PARAMETER=0xC000000D`.  Evento 5 continua retornando
+`STATUS_ILLEGAL_FUNCTION=0xC00000AF` (contexto sintético ainda não modelado).
+Regressão canônica: `canon_etw.summary.txt` com `driver_status=STATUS_SUCCESS`,
+`crashed=0`, `D449 reached=NO`, `STUB_CALL_COUNTS total=345 unique=32`.
+Cópias gzipadas em `out/postdriver_evidence/`.
