@@ -393,6 +393,38 @@ thread=1 image=1 object=1 registry=1` (`post_callbacks14.log`).
   guest stack (thread cooperativa) ou aceitar ponteiros host-stack nos
   parsers de FS/objeto.
 
+`FATO` — guest stack + imagem sintética no FS + assinatura CI (2026-12-18):
+- `lwk_guest_call_msabi` agora executa a chamada na guest stack quando
+  `call->rsp != 0` (`lwk_msabi_call_on_stack` em `src/nt/amd64_unwind.c`);
+  `lwk_kernel_callbacks_invoke_kind` e `post_driver_probe_classify` alocam
+  guest stacks (`LWK_GUEST_STACK`) e passam o `rsp` de guest.  A partir de
+  `post_classify_probe8.log` o `IoCreateFileEx` lê o `OBJECT_ATTRIBUTES`
+  normalmente, sem `FS_PATH_ERROR object_attributes_unreadable`.
+- O diagnóstico registra uma imagem `vgc.exe` sintética de `0x2000` bytes com
+  header `MZ/PE` e marcador `"RIOT"` em `image_base+0xE` nos dois caminhos
+  usados pelo loader/classificador (`\SystemRoot\System32\vgc.exe` e
+  `\Device\HarddiskVolume1\Windows\System32\vgc.exe`).  O FS ganhou o estado
+  modelado de assinatura (`signature_valid` em `LWK_FS_NODE`;
+  `lwk_fs_set_signature_valid_utf8` / `lwk_fs_object_signature_valid`).
+- `CiValidateFileObject` consulta esse estado: para arquivo marcado válido
+  retorna `STATUS_SUCCESS` (respeitando override), calcula SHA-256 do conteúdo
+  do nó via OpenSSL e preenche `digest`/`digest_size=32`/
+  `digest_identifier=32`; arquivo não marcado continua
+  `STATUS_INVALID_IMAGE_HASH`.  `test_ci_stubs` foi estendido (hash válido,
+  tamanho/identificador do digest e caso negativo) e retorna `PASS`.
+- Em `post_classify_probe13.log` (`LWK_DEV_LOG=1`) o classificador percorre:
+  `0x140108C45` (`0x14007A4B4`) → `ZwQueryInformationProcess(37)` →
+  `SeLocateProcessImageName` → `IoCreateFileEx` → resolve `CiValidateFileObject`
+  em `ci.dll` (`ZwQuerySystemInformation(0x4D)` + `strcmp`) →
+  `ObReferenceObjectByHandle` → `CiValidateFileObject` (observado
+  `signature=valid -> STATUS_SUCCESS`) → `ObfDereferenceObject` → `ZwClose`.
+  Ainda assim `0x1400781D8` (chamado em `0x1401090D5`; corpo `.grfn1
+  0x14024FF2C`) retorna `AL=0`, o fallback `0x14007963C` (`.grfn1
+  0x14029A9D1`) também retorna falso, e `0x14007FDC0` continua `rax=0`; o anel
+  `B36E8` segue vazio.  Próximo bloqueio: contrato pós-CI de `0x1400781D8` e do
+  fallback `0x14007963C` (campos de `policy_info`/digest/`signing_time` ou
+  estado adicional).
+
 ## 5. Callers, contextos e contratos observados
 
 `OBSERVAÇÃO` — consolidado do trace de criação e do relatório transversal
@@ -660,15 +692,17 @@ shutdown, e só então validar o handshake com `vgc.exe`.
    callbacks; `B36E8` (processo, consumido pelo Scan) segue vazio.  O
    classificador exige `MZ/PE` + `"RIOT"` em `image_base+0xE` e usa
    `ZwQueryInformationProcess`/`SeLocateProcessImageName`/`IoCreateFileEx`;
-   os dois primeiros stubs foram adicionados.  Pendente: executar o callback
-   em guest stack (ou suportar ponteiros host-stack no parser de FS) para
-   concluir `IoCreateFileEx` e observar a inserção natural em `B36E8`.
-   Com injeção opt-in `LWK_POST_DRIVER_INJECT_RING=1`, o consumidor do anel foi
-   validado até o fim (`post_ringinject10.log`): slots 7/6 passam por
-   `IoCreateFileEx` → `ZwCreateSection` → `ZwMapViewOfSection` →
-   `ZwUnmapViewOfSection` → `ZwClose`, sem crash/unmapped, atualizando
-   `scan_tick`/flags e mantendo `pending=4`.  Ainda falta exercitar a branch de
-   slot obsoleto/idade (120 s) e o produtor natural.
+   os stubs e a guest stack foram adicionados, o arquivo sintético `vgc.exe`
+   é registrado no FS e marcado com assinatura válida, e `CiValidateFileObject`
+   retorna `STATUS_SUCCESS` (SHA-256/32/32) em `post_classify_probe13.log`.
+   Ainda assim `0x1400781D8` e o fallback `0x14007963C` retornam falso; falta
+   determinar o contrato pós-CI desses dois caminhos e observar a inserção
+   natural em `B36E8`.  Com injeção opt-in `LWK_POST_DRIVER_INJECT_RING=1`, o
+   consumidor do anel foi validado até o fim (`post_ringinject10.log`): slots
+   7/6 passam por `IoCreateFileEx` → `ZwCreateSection` →
+   `ZwMapViewOfSection` → `ZwUnmapViewOfSection` → `ZwClose`, sem
+   crash/unmapped, atualizando `scan_tick`/flags e mantendo `pending=4`.
+   Ainda falta exercitar a branch de slot obsoleto/idade (120 s).
 7. **P6** — namespace de device/symbolic-link + dispatch IRP do alvo + memória
    compartilhada/section nomeada (`MmAllocatePagesForMdl` real, MDL/mapa
    coerente, `ZwCreateSection`/`ZwOpenSection`) + APC.
@@ -697,8 +731,20 @@ shutdown, e só então validar o handshake com `vgc.exe`.
 - `post_monitor4d.log` — `NtTraceControl(0x2B)` com `MaximumPmcCounter=4`/
   `ReturnLength=4` → duas chamadas `ZwSetSystemInformation(0x1F)` com buffers
   de 20 B aceitas, status `0`, thread 0 viva.
-- `post_monitor123_success.log` — eventos 1/2/3 com `NtTraceControl(1/2/4)`
-  retornando sucesso: status `0`, `pending=4`, thread 0 `state=1`.
+- `/tmp/opencode/post_monitor123_success.log` — eventos 1/2/3 com
+  `NtTraceControl(1/2/4)` retornando sucesso: status `0`, `pending=4`, thread 0
+  `state=1`.
+- `/tmp/opencode/post_classify_probe8.log` — após guest stack no callback, o
+  `IoCreateFileEx` do classificador deixa de falhar em
+  `object_attributes_unreadable` e abre o `OBJECT_ATTRIBUTES` em memória guest.
+- `/tmp/opencode/post_classify_probe11.log` (`LWK_DEV_LOG=1`) e
+  `post_classify_probe13.log` — imagem `vgc.exe` sintética no FS com
+  `RIOT`/assinatura marcada; `CiValidateFileObject` retorna
+  `signature=valid -> STATUS_SUCCESS` com SHA-256/32/32; `0x1400781D8`,
+  fallback `0x14007963C` e `0x14007FDC0` ainda retornam falso, `B36E8` vazio.
+- `tests/test_ci_stubs.c` — testes adicionados para FS `signature_valid`,
+  SHA-256 digest, `digest_size/identifier=32`, caso unsigned
+  (`STATUS_INVALID_IMAGE_HASH`) e caminho inexistente; `test_ci_stubs` `PASS`.
 - `canon_etw.summary.txt` — regressão canônica após mudanças de
   `NtTraceControl`/`ZwSetSystemInformation`: `driver_status=STATUS_SUCCESS`,
   `crashed=0`, `D449 reached=NO`, `STUB_CALL_COUNTS total=345 unique=32`.  A

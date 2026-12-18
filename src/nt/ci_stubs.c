@@ -1,9 +1,13 @@
 #include "nt/ci_stubs.h"
+#include "nt/fs_core.h"
 #include "nt/guest_ptr.h"
 #include "nt/runtime_trace.h"
 #include "nt/runtime_event_trace.h"
 #include "nt/stub_override.h"
 #include "driver/log.h"
+#include <inttypes.h>
+#include <openssl/evp.h>
+#include <stdlib.h>
 #include <string.h>
 
 _Static_assert(sizeof(LWK_CI_POLICY_INFO) == 40,
@@ -129,19 +133,59 @@ NTSTATUS CiValidateFileObject(
 
     ci_write_policy_info(policy_info);
     ci_write_policy_info(timestamp_policy_info);
-    if (digest_size) {
+    if (getenv("LWK_STUB_ARG_DIAG") && *getenv("LWK_STUB_ARG_DIAG"))
+        fprintf(stderr,
+                "[CI_VALIDATE_ARGS] file_object=%p unknown1=0x%X unknown2=0x%X"
+                " policy=%p timestamp_policy=%p signing_time=0x%" PRIX64
+                " digest=%p digest_size=%p(%u) digest_identifier=%p(%u)\n",
+                file_object, unknown1, unknown2, policy_info,
+                timestamp_policy_info, signing_time, digest, (void*)digest_size,
+                digest_size ? *digest_size : 0, (void*)digest_identifier,
+                digest_identifier ? *digest_identifier : 0);
+    const int signature_valid =
+        lwk_fs_object_signature_valid(file_object);
+    if (signature_valid && digest && digest_size) {
+        LWK_FILE_OPEN* open = lwk_fs_open_from_object(file_object);
+        uint64_t size = open ? lwk_fs_node_size(open->node) : 0;
+        uint8_t* bytes = size ? (uint8_t*)malloc((size_t)size) : NULL;
+        size_t actual = 0;
+        uint8_t hash[32];
+        unsigned hash_size = 0;
+        int have_hash = 0;
+        if (bytes &&
+            NT_SUCCESS(lwk_fs_read(open, 0, bytes, (size_t)size, &actual)) &&
+            EVP_Digest(bytes, actual, hash, &hash_size, EVP_sha256(),
+                       NULL) == 1) {
+            if (*digest_size >= hash_size)
+                ci_write_optional(digest, hash, hash_size);
+            have_hash = 1;
+        }
+        free(bytes);
+        if (have_hash) {
+            ci_write_optional(digest_size, &hash_size, sizeof(hash_size));
+            if (digest_identifier)
+                ci_write_optional(digest_identifier, &hash_size,
+                                  sizeof(hash_size));
+        }
+    } else if (digest_size) {
         uint32_t zero = 0;
         ci_write_optional(digest_size, &zero, sizeof(zero));
     }
-    if (digest_identifier) {
+    if (digest_identifier && !signature_valid) {
         uint32_t zero = 0;
         ci_write_optional(digest_identifier, &zero, sizeof(zero));
     }
-    (void)file_object;
     (void)unknown1;
     (void)unknown2;
     (void)signing_time;
     (void)digest;
+
+    if (signature_valid) {
+        LOG_INFO("[CI] CiValidateFileObject file_object=%p signature=valid"
+                 " -> STATUS_SUCCESS\n", file_object);
+        return lwk_stub_override_status("CiValidateFileObject",
+                                        STATUS_SUCCESS);
+    }
 
     LOG_WARN("[CI] CiValidateFileObject file_object=%p -> "
              "STATUS_INVALID_IMAGE_HASH",

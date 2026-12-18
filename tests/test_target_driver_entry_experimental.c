@@ -21,6 +21,7 @@
 #include "nt/privileged_register.h"
 #include "nt/sync_stubs.h"
 #include "nt/file_stubs.h"
+#include "nt/fs_core.h"
 #include "nt/kuser_shared_data.h"
 #include "nt/trap_stubs.h"
 #include "nt/object_manager.h"
@@ -5072,7 +5073,45 @@ static void post_driver_find_pointer(const char* phase, uint64_t value) {
             " hits=%u\n", phase, value, hits);
 }
 
+static void post_driver_register_synthetic_vgc_image(void) {
+    static uint8_t image[0x2000];
+    memset(image, 0, sizeof(image));
+    static const uint8_t dos[0x20] = {
+        'M','Z',0x90,0x00,0x03,0x00,0x00,0x00,
+        0x04,0x00,0x00,0x00,0xff,0xff,'R','I',
+        'O','T',0x00,0x00,0x07,0x14,0x03,0xba,
+        0x40,0x00,0x00,0x00,0x00,0x00,0x00,0x00
+    };
+    memcpy(image, dos, sizeof(dos));
+    uint32_t pe_off = 0x80;
+    memcpy(image + 0x3c, &pe_off, sizeof(pe_off));
+    static const uint8_t pe_sig[4] = { 'P','E',0,0 };
+    memcpy(image + pe_off, pe_sig, sizeof(pe_sig));
+    (void)lwk_file_stub_register_image(
+        "\\SystemRoot\\System32\\vgc.exe", image, sizeof(image));
+    (void)lwk_file_stub_register_image(
+        "\\Device\\HarddiskVolume1\\Windows\\System32\\vgc.exe",
+        image, sizeof(image));
+    (void)lwk_fs_set_signature_valid_utf8(
+        "\\SystemRoot\\System32\\vgc.exe", 1);
+    (void)lwk_fs_set_signature_valid_utf8(
+        "\\Device\\HarddiskVolume1\\Windows\\System32\\vgc.exe", 1);
+    fprintf(stderr,
+            "[POST_DRIVER_CLASSIFY_IMAGE] paths=2 size=0x%zX marker=RIOT"
+            " signature=valid\n",
+            sizeof(image));
+}
+
 static void post_driver_probe_classify(void) {
+    LWK_GUEST_STACK probe_stack;
+    memset(&probe_stack, 0, sizeof(probe_stack));
+    const char* riot_env = getenv("LWK_SYNTH_PROCESS_RIOT_HEADER");
+    if (riot_env && *riot_env) post_driver_register_synthetic_vgc_image();
+    uint64_t probe_rsp = 0;
+    if (lwk_guest_stack_create_owned(&probe_stack, UINT64_C(0x50524F42),
+                                     0, 0x100000) == 0)
+        probe_rsp = (probe_stack.guest_base + probe_stack.size - 0x200) &
+                    ~UINT64_C(0xF);
     uint64_t vgc_process = post_driver_alloc_synthetic_process("vgc.exe", 12);
     uint64_t model_vgc = 0;
     {
@@ -5095,6 +5134,7 @@ static void post_driver_probe_classify(void) {
         call1.entry = UINT64_C(0x140080028);
         call1.rcx = candidates[i];
         call1.rdx = out_buf;
+        call1.rsp = probe_rsp;
         int rc1 = lwk_guest_call_msabi(&call1);
         fprintf(stderr,
                 "[POST_DRIVER_CLASSIFY] name=%s fn=0x140080028 rc=%d"
@@ -5111,6 +5151,7 @@ static void post_driver_probe_classify(void) {
         call2.rcx = candidates[i];
         call2.rdx = out_buf;
         call2.r8 = out_buf + 0x10;
+        call2.rsp = probe_rsp;
         int rc2 = lwk_guest_call_msabi(&call2);
         fprintf(stderr,
                 "[POST_DRIVER_CLASSIFY] name=%s fn=0x14007fdc0 rc=%d"
@@ -5121,6 +5162,7 @@ static void post_driver_probe_classify(void) {
                 post_driver_read_u64(out_buf + 8),
                 post_driver_read_u64(out_buf + 0x10));
     }
+    if (probe_stack.registered) lwk_guest_stack_destroy(&probe_stack);
 }
 
 static void post_driver_invoke_callbacks(void) {

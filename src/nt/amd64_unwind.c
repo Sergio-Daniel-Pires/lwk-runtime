@@ -131,6 +131,32 @@ typedef uint64_t (*LWK_MS_CALL)(uint64_t, uint64_t, uint64_t, uint64_t)
 #endif
     ;
 
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_WIN32)
+__attribute__((naked))
+static uint64_t lwk_msabi_call_on_stack(void* fn, uint64_t guest_rsp,
+                                        uint64_t a1, uint64_t a2,
+                                        uint64_t a3, uint64_t a4) {
+    /* System V entry: rdi=fn, rsi=guest_rsp, rdx=a1, rcx=a2, r8=a3, r9=a4.
+     * Convert the first four arguments to the Windows x64 ABI and run the
+     * guest call on the supplied guest stack, restoring the host stack
+     * through rbp afterwards. */
+    __asm__ volatile(
+        "pushq %%rbp\n\t"
+        "movq %%rsp, %%rbp\n\t"
+        "movq %%rdi, %%r10\n\t"
+        "movq %%rdx, %%rax\n\t"
+        "movq %%rcx, %%rdx\n\t"
+        "movq %%rax, %%rcx\n\t"
+        "movq %%rsi, %%rsp\n\t"
+        "call *%%r10\n\t"
+        "movq %%rbp, %%rsp\n\t"
+        "popq %%rbp\n\t"
+        "retq\n\t"
+        : : : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11",
+            "memory", "cc");
+}
+#endif
+
 int lwk_guest_call_msabi(LWK_GUEST_CALL* call) {
     if (!call) return -1;
     uint8_t opcode[3] = {0};
@@ -155,6 +181,14 @@ int lwk_guest_call_msabi(LWK_GUEST_CALL* call) {
     void* host_pc = NULL;
     if (lwk_exec_translate(call->entry, &host_pc, NULL) != 0 || !host_pc)
         return -1;
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_WIN32)
+    if (call->rsp) {
+        call->result_rax = lwk_msabi_call_on_stack(
+            host_pc, call->rsp, call->rcx, call->rdx, call->r8, call->r9);
+        call->return_gate = 0;
+        return 0;
+    }
+#endif
     LWK_MS_CALL fn;
     memcpy(&fn, &host_pc, sizeof(fn));
     /* The compiler creates the Microsoft shadow space on the host stack. */

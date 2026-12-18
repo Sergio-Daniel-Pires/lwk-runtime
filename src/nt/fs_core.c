@@ -296,6 +296,28 @@ uint64_t lwk_fs_image_size_utf8(const char* path) {
     return size;
 }
 
+NTSTATUS lwk_fs_set_signature_valid_utf8(const char* path, int valid) {
+    if (!path || !*path) return STATUS_INVALID_PARAMETER;
+    LWK_NT_PATH parsed;
+    NTSTATUS status = lwk_nt_path_from_utf8(path, &parsed);
+    if (!NT_SUCCESS(status)) return status;
+    LWK_RESOLVED_PATH resolved;
+    status = lwk_nt_path_resolve(&parsed, NULL, 0, &resolved);
+    lwk_nt_path_free(&parsed);
+    if (!NT_SUCCESS(status)) return status;
+    LWK_FS_NODE* node = (LWK_FS_NODE*)lwk_fs_find_path(
+        resolved.units, resolved.chars, 1);
+    lwk_nt_resolved_free(&resolved);
+    if (!node) return STATUS_OBJECT_NAME_NOT_FOUND;
+    node->signature_valid = valid != 0;
+    return STATUS_SUCCESS;
+}
+
+int lwk_fs_object_signature_valid(const void* object) {
+    LWK_FILE_OPEN* open = lwk_fs_open_from_object((void*)object);
+    return open && open->node && open->node->signature_valid;
+}
+
 static uint32_t expand_access(uint32_t desired) {
     uint32_t access = desired;
     if (desired & LWK_GENERIC_READ)

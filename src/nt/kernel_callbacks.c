@@ -1,5 +1,6 @@
 #include "nt/kernel_callbacks.h"
 #include "nt/amd64_unwind.h"
+#include "runtime/guest_resources.h"
 #include "nt/file_names.h"
 #include "nt/guest_ptr.h"
 #include "nt/pool_stubs.h"
@@ -337,8 +338,20 @@ int lwk_kernel_callbacks_invoke_kind(uint32_t kind, uint64_t a1, uint64_t a2,
                                      uint64_t a3, uint64_t a4,
                                      uint64_t* result_out) {
     int invoked = 0;
+    LWK_GUEST_STACK stack;
+    memset(&stack, 0, sizeof(stack));
+    int have_stack = 0;
+    uint64_t stack_rsp = 0;
     for (LWK_CALLBACK_ENTRY* entry = g_callbacks; entry; entry = entry->next) {
         if (entry->kind != kind) continue;
+        if (!have_stack) {
+            if (lwk_guest_stack_create_owned(&stack, UINT64_C(0x43414C42),
+                                             0, 0x100000) == 0) {
+                stack_rsp = (stack.guest_base + stack.size - 0x200) &
+                            ~UINT64_C(0xF);
+                have_stack = 1;
+            }
+        }
         LWK_GUEST_CALL call;
         memset(&call, 0, sizeof(call));
         call.entry = (uint64_t)(uintptr_t)entry->callback;
@@ -346,15 +359,20 @@ int lwk_kernel_callbacks_invoke_kind(uint32_t kind, uint64_t a1, uint64_t a2,
         call.rdx = a2;
         call.r8 = a3;
         call.r9 = a4;
+        call.rsp = stack_rsp;
         int rc = lwk_guest_call_msabi(&call);
         LOG_INFO("[KERNEL_CALLBACK_INVOKE] kind=%u callback=0x%016" PRIX64
                  " args=(0x%016" PRIX64 ",0x%016" PRIX64 ",0x%016" PRIX64
                  ",0x%016" PRIX64 ") rc=%d rax=0x%016" PRIX64 "\n",
                  (unsigned)kind, call.entry, a1, a2, a3, a4, rc,
                  call.result_rax);
-        if (rc != 0) return -1;
+        if (rc != 0) {
+            if (have_stack) lwk_guest_stack_destroy(&stack);
+            return -1;
+        }
         ++invoked;
         if (result_out) *result_out = call.result_rax;
     }
+    if (have_stack) lwk_guest_stack_destroy(&stack);
     return invoked;
 }

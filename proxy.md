@@ -1534,6 +1534,17 @@ opcional `LWK_POST_DRIVER_DUMP_RANGE`.  Evidências em
 `out/postdriver_evidence/` (`post_classify_probe7.log.gz`,
 `post_callbacks17/18.log.gz`).
 
+`FATO` — modelo de assinatura FS/CI + guest stack no classificador
+(2026-12-18): callbacks/classificador executam em guest stack
+(`lwk_msabi_call_on_stack`), o `IoCreateFileEx` do classificador abre o
+`OBJECT_ATTRIBUTES` guest sem `object_attributes_unreadable`; imagem sintética
+`vgc.exe` `RIOT` registrada no FS e marcada com `signature_valid`;
+`CiValidateFileObject` retorna `STATUS_SUCCESS` com SHA-256/32/32 em
+`post_classify_probe13.log` (`LWK_DEV_LOG=1`), mas `0x1400781D8` e o fallback
+`0x14007963C` ainda retornam falso e `B36E8` permanece vazio.  `test_ci_stubs`
+estendido (hash/negativo) retorna `PASS`.  Evidências em
+`out/postdriver_evidence/` e `/tmp/opencode/post_classify_probe{8,11,13}.log`.
+
 ## 75. Ponte Wine-side: device `\Device\vgk`, TBS e decoder Authenticode (2026-12-18)
 
 `FATO` — criados e validados artefatos Wine-side em `/mnt/lwk/bridge` (fontes
