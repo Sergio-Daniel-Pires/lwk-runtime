@@ -1533,3 +1533,31 @@ aceitar host pointers no parser de FS.  Harness ganhou
 opcional `LWK_POST_DRIVER_DUMP_RANGE`.  Evidências em
 `out/postdriver_evidence/` (`post_classify_probe7.log.gz`,
 `post_callbacks17/18.log.gz`).
+
+## 75. Ponte Wine-side: device `\Device\vgk`, TBS e decoder Authenticode (2026-12-18)
+
+`FATO` — criados e validados artefatos Wine-side em `/mnt/lwk/bridge` (fontes
+em `lwk-tools/wine_bridge/`):
+- `vgk_proxy.sys`: driver PE mínimo do Wine carregado como serviço `vgk`
+  (STATE=RUNNING; substitui o `ZwLoadDriver ... d4494e49` quando usado como
+  `vgk.sys` em prefixo de teste), cria `\Device\vgk` e `\DosDevices\vgk`,
+  despacha CREATE/CLOSE/CLEANUP/DEVICE_CONTROL; `vgk_client.exe` em Wine:
+  `CreateFile(\\.\vgk) ok` e `DeviceIoControl(0x0022E000) ok=1 ret=4
+  out=0x56474B21`.
+- `tbs.dll`: `Tbsi_GetDeviceInfo` retorna `TBS_SUCCESS` (TPM 2.0) e grava
+  `C:\tbs_proxy.log`; `vgc.exe --verbose` chamou duas vezes e o fixme TBS
+  sumiu.
+- `spc_decode.dll`: decoder do OID `1.3.6.1.4.1.311.2.1.4`
+  (`SPC_INDIRECT_DATA_OBJID`) registrado no crypt32 do Wine em
+  `EncodingType 1\CryptDllDecodeObjectEx`; `decode_test.exe` sobre o
+  `SpcIndirectDataContent` do `vgk.sys` original: `decode1 ok=1 outsz=1306888
+  Data.oid=1.3.6.1.4.1.311.2.1.15 val=1306729 alg=2.16.840.1.101.3.4.2.1
+  params=2 digest=32`.
+- `vgk_proxy.sys` com `VERSIONINFO` original + assinatura de teste faz o
+  `vgc.exe` chegar a `StartServiceCtrlDispatcherW` e abrir `vgk`
+  (`QueryServiceConfigW` vê `vgk.sys`), mas o serviço ainda sai com
+  `SetServiceStatus(STOPPED, win32Exit=1, serviceSpecificExit=206)`; `sc start
+  vgc` retorna 1053. Variações `Start=0/2/3`, `ErrorControl=1` e cadeia
+  self-signed/fake Riot-DigiCert mantiveram 206. Evidências:
+  `out/vanguard_bridge_evidence.txt`, `/mnt/lwk/bridge/README.md`. Prefixos
+  temporários removidos; `S04`/`lwk-riot` intactos com PE originais.
