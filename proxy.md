@@ -1423,7 +1423,23 @@ identificado.
 `PsGetProcessPeb`, `PsGetProcessExitProcessCalled`, `ObOpenObjectByPointer`
 (handle via object table) e `ZwQueryVirtualMemory` (`MEMORY_BASIC_INFORMATION`
 aproximado) e parou em `ZwQueryObject` (`0xFFFFF8001073A110`, RVA
-`0x73A110`), ainda sem stub.  Artefato/log em `/tmp/opencode/post_ringinject7.log`
+`0x73A110`).  Artefato/log em `/tmp/opencode/post_ringinject7.log`
 (9,8 MB, exit=139).  Também observado: imports/calls BCrypt (cng.sys) são
 17 chamadas de stub durante `DriverEntry` (nenhuma após o início do
 pós-driver nos probes atuais).
+
+`FATO` — após adicionar os stubs do caminho de scan, o consumidor do anel foi
+validado com slots injetados:
+- `ZwQueryObject` (handle `0x103C`, `class=0`/`ObjectBasicInformation`,
+  `len=56`) retorna `STATUS_SUCCESS`; classes 1/2/4 e buffer curto/
+  `ReturnLength` também modelados (`src/nt/system_stubs.c`).
+- `ZwCreateSection` cria seção de imagem via `MmCreateSection` (arquivo
+  `0x1040`, tamanho `0x1F8000`, handle `0x1044`); `ZwMapViewOfSection` mapeia
+  a view em `0xFFFF9000002DB000` com `0x1F8000` bytes;
+  `ZwUnmapViewOfSection` e `ZwClose` de `0x1044`/`0x1040` retornam sucesso.
+- `/tmp/opencode/post_ringinject10.log`: rounds injetados completam sem
+  `GUEST_API_UNMAPPED`/crash, `pending=4`, `scan_tick=2`, `scan_flags=0x1000540`,
+  `exit=4` (gate legado), `STUB_CALL_COUNTS total=566 unique=46`.
+- `post_ringinject8.log`/`9.log` registram os passos intermediários
+  (`ZwCreateSection`/`ZwMapViewOfSection` ainda ausentes).  A branch de slot
+  obsoleto/idade (120 s) e o produtor natural do anel seguem pendentes.
