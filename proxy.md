@@ -1473,3 +1473,43 @@ chamadas `ZwSetSystemInformation(0x1F)` com previews
 Regressão canônica: `canon_etw.summary.txt` com `driver_status=STATUS_SUCCESS`,
 `crashed=0`, `D449 reached=NO`, `STUB_CALL_COUNTS total=345 unique=32`.
 Cópias gzipadas em `out/postdriver_evidence/`.
+
+## 74. Vanguard usermode/Wine: kernel 5.15 SUD, setup rc=0 e status 0 (2026-12-18)
+
+`FATO` — o host está em `Linux 5.15.0-139-generic`; no container
+`lwk-wine-noble` (WineHQ Staging 11.23) `PR_SET_SYSCALL_USER_DISPATCH`
+funciona e o Wine intercepta os stubs `syscall` próprios do `vgc.exe` em
+`.riot1` (`handle_syscall_opcode` para `0x3f`, `0x3a`, `0x36`, `0x18`, `0x1e`,
+`0x08`, `0x4b`). Evidência: `/tmp/opencode/vgc-newkernel-seh.log`.
+
+`FATO` — `installer.exe` (prefixo isolado) e `setup.exe` (clone limpo de `S00`
+e prefixo principal `lwk-riot`) completam com rc=0; instalam `Program Files\Riot
+Vanguard` (`vgc.exe`, `vgk.sys`, `vgrl.dll`, `vgtray.exe`, `vgm.exe`,
+`uninstall.exe`, `log-uploader.exe`, `vgc.ico`, `Logs/`), serviços `vgc`/`vgk`,
+`Software\vgk`, Run `vgtray.exe` e Uninstall. Snapshot `S04` criado do prefixo
+principal (ato do ambiente `/mnt/lwk`, fora deste repo). Riot Client
+`144.0.4.5436` descobre `1.19.4.11`, carrega `vgrl.dll` pelo registry e passa a
+reportar `vanguard dependency status: 0`, `combinedPatchState: 3`,
+`launchable: 1` (log
+`.../Riot Client Logs/2026-12-18T19-54-36_248_Riot Client.log`); API local
+`/vanguard/v1/status` → `UpToDate 1.19.4.11`, per-product `league_of_legends`
+→ `restartRequired false/NEW_INSTALL`. Evidências:
+`out/vanguard_setup_evidence.txt`.
+
+`OBSERVAÇÃO` — `vgc.exe --verbose` reproduzível: prefixo sem Vanguard (clone de
+`S00`) → rc=114 (0x72) em ~82 s, sem stdout/log; prefixo com Vanguard (`S04`)
+→ rc=26 (0x1A) em ~41–45 s, gera logs `vgc_*.log`, inicia `vgtray.exe` e falha
+ao registrar o serviço `vgc` (`sc query vgc` → STOPPED, WIN32_EXIT_CODE 1077).
+Arquivos: `out/vanguard-rc114.result.txt`, `out/vgc-noinstall.result.txt`,
+`out/vgc-installed.result.txt`, `/tmp/opencode/vgc-rc-trace.log`.
+
+`OBSERVAÇÃO` — trace `+process,+seh` mostra o que ainda falta no Wine/LWK:
+(i) `services.exe` tenta auto-start de `vgk` e o ntoskrnl do Wine falha
+`ZwLoadDriver` com `d4494e49` (SCM 317) — o `vgk.sys` é responsabilidade do LWK;
+(ii) fixmes/stubs do Wine: `Tbsi_GetDeviceInfo`, `NtQuerySystemInformation
+SystemCodeIntegrityInformation`, `get_firmware_info` ACPI `41435049` (x2),
+`CryptDecodeObjectEx` sem decoder para OID Authenticode
+`1.3.6.1.4.1.311.2.1.4` (`CRYPT_E_ASN1_LARGE`) em `vgc.exe` (198551888 B) e
+`vgk.sys` (149955840 B); (iii) `vgc` não inicia como serviço e a ponte
+device/IOCTL `\Device\vgk` LWK↔Wine ainda não existe. Detalhes em
+`docs/lol_wine_env.md §6`; `vgc.exe` original intacto.
