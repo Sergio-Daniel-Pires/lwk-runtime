@@ -1668,3 +1668,33 @@ empacotado é servido pelo modo IPC do harness. Prefixo descartável
 `HOST_LEAK_AUDIT leaks=0`, `exit=4`. `ctest` 39/40 PASS; única falha é
 `debug_flags` pré-existente (`test_debug_flags.c:21`), não tocada por este
 conjunto.
+
+## 78. `lwkdev` conectado ao IOCTL/MDL do LWK — métodos diretos (2026-12-19)
+
+`FATO` — o `lwkdev.sys` passou a encaminhar também `METHOD_IN_DIRECT` e
+`METHOD_OUT_DIRECT`: entrada em `IRP->AssociatedIrp.SystemBuffer`, saída direta
+em `((MDL *)IRP->MdlAddress)->MappedSystemVa` (fallback `IRP->UserBuffer`). O
+protocolo IPC não mudou; o `driver_runtime_device_io_control()` do LWK monta o
+IRP/MDL real para o driver. `lwkdev.c`/README atualizados em
+`lwk-tools/lwkdev/`.
+
+Validado ponta a ponta com `data/drivers/sioctl.sys` no `winedevice.exe` stock
+(prefixo descartável clone `S04`, serviço `lwkdev`, `\Device\lwktest` via
+`LWK_DEVICE_NAME`): cliente Wine em `\\.\lwktest`:
+- `0x9C402408` (`METHOD_BUFFERED`) → `ok=1 bytes=38`, `This String is from Device Driver !!!`
+- `0x9C402401` (`METHOD_IN_DIRECT`) → `ok=1 bytes=128` (128 bytes zero, comportamento do handler)
+- `0x9C402406` (`METHOD_OUT_DIRECT`) → `ok=1 bytes=38`, mesma string
+- `0x9C40240F` (`METHOD_NEITHER`) → `ok=1 bytes=38`, mesma string
+
+No `lwk_ipc_server` (`LWK_DEV_LOG=1`): `IOCTL 0x9C402406
+(method=METHOD_OUT_DIRECT, input=11, output=128)` → `dispatch: 0x00000000,
+io: 0x00000000, bytes: 38 (req=3 finalized=1)`; idem `METHOD_IN_DIRECT` →
+`bytes: 128`. Hashes: `lwkdev.sys` `c1b55173…57bbd`, `lwkdev.so`
+`b62f79da…f6b8b`. Evidência em `out/lwkdev_bridge_evidence.txt §7` e logs
+`/tmp/opencode/lwkdev-mdl-*.log`.
+
+`OBSERVAÇÃO` — a conexão com o endpoint real do alvo
+(`\Device\vgk_PLZNOHACK` via `LWK_POST_DRIVER_IPC_SOCKET`, `\\.\vgk`,
+IOCTL `0x22C000`, 493 bytes) já está registrada em `proxy.md §77`/commit
+`85cedae`; este acréscimo habilita o caminho MDL/direto para os drivers que o
+usarem. `S04`/`lwk-riot` intactos; prefixo de teste removido após o teste.
