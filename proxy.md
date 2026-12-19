@@ -1869,8 +1869,29 @@ callbacks de `vgc.exe` e `VALORANT-Win64-Shipping.exe`, Ob pre/post (8), Cm
 `LWK_POST_DRIVER_CALLBACK_MATRIX`/`LWK_POST_DRIVER_INVOKE_EXT_CALLBACKS`/
 `LWK_POST_DRIVER_INVOKE_EX_CALLBACKS` (defaults inalterados). Limitações do
 fecho: `vgc.exe` real bloqueado no erro `206 (0xCE)`; handlers
-`0x22C0E8/0x22C0EC/0x22C16C/0x22C140/0x22C144` input-gated/unresolved;
-matriz de callbacks `pid=16` aborta no binding ausente `PsGetProcessExitStatus`
-(fora do KEVENT; load-image testado à parte); o trace cobre `KeSetEvent`
-modelado, não escritas diretas em `SignalState`. Evidência:
-`out/postdriver_evidence/kevent_closure/`.
+`0x22C0E8/0x22C0EC/0x22C16C/0x22C140/0x22C144` input-gated/unresolved.
+Avanço pós-fecho (2026-12-19): bindings `PsGetProcessExitStatus`/
+`PsGetThreadExitStatus` e matriz completa de callbacks de processo/thread/
+imagem sem crash (0 `EVENT_SIGNAL_TRACE`); `0x22C16C` out>=0x6a48 retorna
+`0xC0000287` (`STATUS_REINITIALIZATION_NEEDED`, descritor
+`0x1400bcf68`/`0x1400bcf70` com alvo nulo); `0x22C140` lê qwords em
+`input+0/+8` e retorna `0xC000000D` com zeros e `0xC0000141` com payload
+aleatório (RKTRACE via `LWK_EXEC_PROBE_DEFER=1`). O trace cobre `KeSetEvent`
+modelado, não escritas diretas em `SignalState`. Avanço seguinte
+(2026-12-19): contrato de `0x22C0EC` resolvido em parte (`word0=4/5` aceito;
+`byte2=0` → `info=4096` payload zero, `byte2=1` → `info=16` payload 8 B;
+`0x22C0E8` com `word0=4/5` → `0xC000003E` via log); RKTRACE de
+`0x140058b34` com `word0=4`, `byte2=0/1` (672k passos) confirma 0 escritas nos
+KEVENTs `0x1400B4058..0x1400B413F` e 0 `EVENT_SIGNAL_TRACE` — `0x22C0EC` não
+é signaler natural dos eventos 1..5. Evidência:
+`out/postdriver_evidence/kevent_closure/` (`trace_22c0ec_event_scan.txt`,
+`trace_22c0ec_sel4_flag0/1.log.gz`, `fuzz0e8_results.jsonl.gz`,
+`fuzz0ec_results.jsonl.gz`, `fuzz0ecb2_results.jsonl.gz`). Avanço final
+(2026-12-19): fuzz pareado de `0x22C140`/`0x22C144` (62 casos, 31 cada) retorna
+sempre `0xC0000141` com 0 `EVENT_SIGNAL_TRACE`; hardware write-watchpoint
+armado no `DriverUnload` `0x14004A7AC` (via exec probe diferido pós-
+`CPUID_HWBP_RELEASE`) mostra no evento 0 o controle positivo `hits=2` do
+caminho `KeSetEvent`/`KeResetEvent` e **hits=0** para cada um dos eventos 1..5
+(`driver_status=0x0`, `crashed=0`) — sem escritas diretas em `SignalState` no
+unload. Evidência: `fuzz140pairs_results.jsonl.gz`,
+`watch_event_unload_summary.txt`, `watch_ev0..5_unload.log.gz`.

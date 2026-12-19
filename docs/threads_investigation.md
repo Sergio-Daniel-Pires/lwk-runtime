@@ -1483,13 +1483,62 @@ permanece `04a449c0ff862b87d3f0c67201d2f9264d0965591b45feae30ba1eedc28dc188`.
   `KeSetEvent` modelado; escritas diretas em `SignalState` não seriam vistas.
 - **Limitações assumidas no fecho**: o `vgc.exe` real continua bloqueado no
   erro `206 (0xCE)` do serviço Vanguard sob Wine; `0x22C0E8`/`0x22C0EC`/
-  `0x22C16C`/`0x22C140`/`0x22C144` seguem input-gated/unresolved; a matriz de
-  callbacks de processo/thread para `pid=16` aborta no binding ausente
-  `PsGetProcessExitStatus` (lacuna de runtime fora do KEVENT; a matriz de
-  load-image foi exercitada separadamente). O fecho operacional é: evento 0
-  com signaler natural provado; eventos 1..5 validados pelo dispatch
-  sintético, sem signaler natural observado e sem sinal sintético adicionado
-  ao caminho natural.
+  `0x22C16C`/`0x22C140`/`0x22C144` seguem input-gated/unresolved. O fecho
+  operacional é: evento 0 com signaler natural provado; eventos 1..5
+  validados pelo dispatch sintético, sem signaler natural observado e sem
+  sinal sintético adicionado ao caminho natural.
+- **Avanço pós-fecho (2026-12-19)**: bindings `PsGetProcessExitStatus` e
+  `PsGetThreadExitStatus` adicionados em `src/pe/import_registry.c`/
+  `src/nt/system_stubs.c` (status `STATUS_PENDING`); a matriz completa de
+  callbacks de processo/thread/load-image (incluindo `pid=16`/VALORANT e os
+  8 nomes de imagem) terminou sem crash e com **0** `EVENT_SIGNAL_TRACE`
+  (`process_thread_image_callbacks_full.log.gz`). `0x22C16C` exige
+  `OutputBufferLength >= 8+0x6a40`; com `out=0x6a48` retorna
+  `0xC0000287` (`STATUS_REINITIALIZATION_NEEDED`) porque o descritor
+  `0x1400bcf68`/`0x1400bcf70` está com alvo resolvido nulo no dump runtime
+  (`0x1400bcf88 ^ 0x1400bcf78 == 0`), sem `EVENT_SIGNAL_TRACE`. Para
+  `0x22C140`, o probe diferido (`LWK_EXEC_PROBE_DEFER=1`, após
+  `CPUID_HWBP_RELEASE`) capturou RKTRACE de 118k passos em
+  `0x140059d0c`: o handler lê qwords em `input+0`/`input+8` (e depois
+  `input+0x10`); payload zerado retorna `0xC000000D`, payload aleatório
+  retorna `0xC0000141` (`STATUS_INVALID_ADDRESS`). Evidência nova em
+  `out/postdriver_evidence/kevent_closure/`.
+- **Novo avanço (2026-12-19) — contrato de `0x22C0E8`/`0x22C0EC` e negativo de
+  KEVENT**: em `0x22C0EC`, `word0=4` ou `5` é aceito (`byte2=0` devolve
+  `STATUS_SUCCESS`, `info=4096`, payload de saída zero; `byte2=1` devolve
+  `STATUS_SUCCESS`, `info=16`, payload de 8 B no `SystemBuffer` compartilhado).
+  Em `0x22C0E8`, `word0=4/5` com `byte2=0` chega ao caminho de log e devolve
+  `0xC000003E` (`STATUS_DATA_ERROR`), em vez de `0xC000000D`. Outros valores
+  testados de `word0`/`byte2`/tail retornam `0xC000000D`. Dois RKTRACEs
+  deferidos do handler `0x140058b34` (~672k passos cada, `word0=4`,
+  `byte2=0/1`) mostram leitura apenas de `input+0` (word) e `input+2`
+  (byte), **0 escritas** na faixa dos KEVENTs do Monitor
+  `0x1400B4058..0x1400B413F`, **0** `EVENT_SIGNAL_TRACE`; as únicas escritas de
+  imagem antes do wrapper são a mailbox de canário
+  `0x1400B36B4/B36B8`. Logo, `0x22C0EC` (heartbeat/consulta com seletor 4/5)
+  não é signaler natural dos eventos 1..5. Artefatos:
+  `fuzz0e8_results.jsonl.gz`, `fuzz0ec_results.jsonl.gz`,
+  `fuzz0ecb2_results.jsonl.gz`, `trace_22c0ec_sel4_flag0.log.gz`,
+  `trace_22c0ec_sel4_flag1.log.gz`, `trace_22c0ec_event_scan.txt`.
+- **Novo avanço (2026-12-19) — `0x22C140`/`0x22C144` e watchpoint de escrita
+  direta no unload**: 62 casos pareados de `0x22C140`/`0x22C144` (31 cada,
+  candidatos A/B ambos não nulos) retornam todos `0xC0000141` com **0**
+  `EVENT_SIGNAL_TRACE` (`fuzz140pairs_results.jsonl.gz`). Para cobrir escritas
+  diretas em `SignalState` (não vistas por `EVENT_SIGNAL_TRACE`), um hardware
+  write-watchpoint (`LWK_HWWRITE_EA`, 8 bytes em `event+0` cobrindo
+  `SignalState` em `+4`) foi armado na entrada do `DriverUnload` real
+  (`0x14004A7AC`) via exec probe diferido (`LWK_EXEC_PROBE_DEFER=1`,
+  `LWK_HWWRITE_ARM_AT_PROBE=1`) após a liberação do `CPUID_HWBP`; no controle
+  positivo do evento 0 o watch registrou `hits=2` (escritas do caminho
+  modelado `KeSetEvent`/`KeResetEvent`, valores `0x0000000100060000` e
+  `0x0000000000060000`) junto de `EVENT_SIGNAL_TRACE` para
+  `0x1400B4058`. Nos runs separados dos eventos 1..5 o watch ficou
+  `armed=1` com **hits=0**, `driver_status=0x00000000`, `crashed=0`, unload
+  completo — nenhuma escrita direta em `SignalState` e nenhum signaler
+  natural no caminho de unload. Limitação: o watch foi armado após o
+  `DriverEntry` (fase de unload/lifecycle); a fase de rounds pós-load continua
+  coberta por `EVENT_SIGNAL_TRACE` negativo e pelo scan estático de xrefs.
+  Artefatos: `watch_event_unload_summary.txt`, `watch_ev0..5_unload.log.gz`.
 - **Evidência**: `out/postdriver_evidence/kevent_closure/` (`README.txt`,
   `ioctl_enc_eventtrace.log`, `ex_callbacks_eventtrace.log.gz`,
   `ob_cm_callbacks.log.gz`, `process_thread_callbacks_eventtrace.log.gz`,
