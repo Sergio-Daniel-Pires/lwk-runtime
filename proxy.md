@@ -1796,11 +1796,28 @@ contrato, parada completa das threads do alvo fica registrada como limitação
   `test_file_api` cobre o padrão da seção alvo (open ausente → NOT_FOUND,
   create/open normalizado, header, temporary, map view coerente, close).
   Pendências: resolução de nomes relativos com `RootDirectory` não nulo/
-  aliases de sessão; confirmar se o mapeamento compartilhado pertence a outro
-  caminho não exercitado; `vgc.exe` real continua ausente do ambiente.
-  Evidência: `sa_natural_report.md`, `sa_natural_section_base.log.gz`,
-  `sa_natural_probe_b.log.gz`, `sa_natural_probe_d.log.gz`,
-  `sa_natural_section_precreate5.log.gz`.
+  aliases de sessão e confirmar em qual caminho não exercitado o mapeamento
+  compartilhado ocorre. O `vgc.exe` real está presente no ambiente
+  (`/mnt/lwk/shared/vgk-test/vgc.exe`, SHA-256 `7ea899e5…64a20`), mas não foi
+  exercitado nesse track. Evidência: `sa_natural_report.md`,
+  `sa_natural_section_base.log.gz`, `sa_natural_probe_b.log.gz`,
+  `sa_natural_probe_d.log.gz`, `sa_natural_section_precreate5.log.gz`.
+
+`OBSERVAÇÃO` — **vgc.exe real sob Wine + bridge lwkdev (2026-12-19):** em
+prefixo descartável clone de `S04` (removido depois), com harness alvo IPC
+(`LWK_SYNTH_PROCESS_RIOT_HEADER=1`, `device=\Device\vgk_PLZNOHACK`,
+`B36E8 used=1`) e serviço `lwkdev` RUNNING:
+`lwkdev_client \\.\vgk 0x22C000` → `CreateFileA ok`, `DeviceIoControl ok=1
+err=0 bytes=493`, bytes `722D90C1…` iguais aos do handler real `0x1400556F8`
+(`tag=ipc-ioctl dispatch=0 io=0 info=493`); OPEN `0x0`, CLOSE `0xC0000002`.
+`vgc.exe --verbose` real (S04) retorna `rc=26` e não gera IPC adicional; trace
+`WINEDEBUG=+file` lê/verifica `C:\Program Files\Riot Vanguard\vgk.sys` e cria
+log/serviço, sem `CreateFileW(\\.\vgk)`. Alias do serviço `vgk` carregando
+`lwkdev.sys` (`sc query vgk` RUNNING, cliente 493) também manteve
+`vgc.exe --verbose` `rc=26` sem IPC. O bridge Wine↔LWK device/IOCTL está
+provado pelo cliente; o handshake nativo do `vgc.exe` real não foi alcançado
+por `--verbose` (limitação). Evidência:
+`out/postdriver_evidence/vgc_real/`.
 
 `FATO` — regressão canônica final após a integração:
 `driver_status=0x00000000`, `crashed=0`, `D449 reached=NO`,

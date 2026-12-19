@@ -1363,8 +1363,35 @@ enviroments diagnósticos opt-in (default inalterado):
   ausente → NOT_FOUND; create/open normalizado; header; temporary; view
   coerente; close). Pendências: nomes relativos com `RootDirectory`/aliases
   de sessão e confirmar em qual caminho não exercitado o mapeamento
-  compartilhado ocorre (`vgc.exe` real ausente). Evidência:
-  `sa_natural_report.md` e logs `sa_natural_*.log.gz`.
+  compartilhado ocorre. O `vgc.exe` real está presente no ambiente
+  (`/mnt/lwk/shared/vgk-test/vgc.exe` e instalado em `S04`, SHA-256
+  `7ea899e59a4cc0ffc2678f6bcf09b75ed6d86506b691cc0201793fd7d3264a20`), mas
+  não foi exercitado nesse track. Evidência: `sa_natural_report.md` e logs
+  `sa_natural_*.log.gz`.
+
+`OBSERVAÇÃO` — **vgc.exe real sob Wine com o bridge lwkdev** (2026-12-19,
+prefixo descartável `lwkdev-vgc-test` clonado de `S04`, removido depois):
+- harness alvo com `LWK_POST_DRIVER_IPC_SOCKET` +
+  `LWK_SYNTH_PROCESS_RIOT_HEADER=1` (`device=\Device\vgk_PLZNOHACK`,
+  `B36E8 used=1`); serviço `lwkdev` RUNNING com
+  `LWK_DEVICE_NAME=\Device\vgk_PLZNOHACK`, `LWK_LINK_NAME=\DosDevices\vgk`.
+- `lwkdev_client.exe \\.\vgk 0x22C000 AAAAAAAA 493`: `CreateFileA ok`,
+  `DeviceIoControl ok=1 err=0 bytes=493`; bytes `722D90C1...` (e em outra
+  execução `C20B3EC9...`) batem com
+  `[POST_DRIVER_DEVICE_IOCTL_RESULT] tag=ipc-ioctl ... info=493` do handler
+  real `0x1400556F8`; OPEN/CREATE `0x0`, CLOSE major 0x02 `0xC0000002`
+  (não registrado no alvo).
+- `vgc.exe --verbose` real (S04) retornou `rc=26 (0x1A)` e não gerou nenhum
+  IPC adicional no harness. Trace `WINEDEBUG=+file` mostrou leitura/verificação
+  de `C:\Program Files\Riot Vanguard\vgk.sys` e criação de log/serviço, sem
+  `CreateFileW(\\.\vgk)`. Também foi testado alias do serviço `vgk` carregando
+  `lwkdev.sys` (`sc query vgk` → RUNNING; `lwkdev_client` continua OK 493):
+  `vgc.exe --verbose` permaneceu `rc=26` sem IPC. Portanto o handshake
+  device/IOCTL via Wine está provado com o cliente bridge; o caminho de
+  serviço/device do `vgc.exe` real não foi alcançado por `--verbose` e
+  permanece limitação (o `vgc.exe` real foi removido do prefixo temporário,
+  `S04`/`lwk-riot` intactos). Evidência:
+  `out/postdriver_evidence/vgc_real/`.
 
 `FATO` — regressão canônica final pós-integração (2026-12-19,
 `canon_polish.log`, `canon_polish.summary.txt`):
