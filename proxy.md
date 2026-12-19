@@ -1829,11 +1829,19 @@ log/serviço, sem `CreateFileW(\\.\vgk)`. Alias do serviço `vgk` carregando
 `vgc.exe --verbose` `rc=26` sem IPC; no prefixo descartável
 `lwkdev-vgc-svc-test`, `sc start vgc` retornou `rc=29` e `sc query vgc` ficou
 `STOPPED/1077` sem IPC (cliente bridge continuou `ok=1 bytes=493`, bytes
-`5ACF7BF8...` iguais ao harness). O bridge Wine↔LWK device/IOCTL está provado
-pelo cliente; o handshake nativo do `vgc.exe` real não foi alcançado por
-`--verbose` nem por `sc start vgc` (limitação; prefixos temporários removidos,
-`S04`/`lwk-riot` intactos). Evidência:
-`out/postdriver_evidence/vgc_real/`.
+`5ACF7BF8...` iguais ao harness). Instrumentação `+file,+crypt` mostrou que
+`CryptDecodeObjectEx` do OID `1.3.6.1.4.1.311.2.1.4` falhava com payload DER
+trailing; corrigido `wine_bridge/spc_decode.c` (`3eb0b15`), `vgc_rc` mudou de
+114 para 26. Com `vgk` service -> `lwkdev.sys` RUNNING + `spc_decode`
+corrigido: cliente bridge OK (`36E9CDCA...`, 493 B), `vgc --verbose` rc=26,
+`sc start vgc` rc=29 com `SERVICE_EXIT_CODE=206 (0xCE)`, ainda sem IPC do
+`vgc.exe` (lê/verifica `vgk.sys` e consulta serviço `vgk`, sem
+`CreateFileW(\\.\vgk)`). Matrix de 20 códigos IOCTL com
+`LWK_EVENT_SIGNAL_TRACE=1` teve 0 linhas de evento (eventos 1..5 sem signaler
+natural nesse caminho; evento 0 só no unload). O bridge Wine↔LWK device/IOCTL
+está provado pelo cliente; o handshake nativo do `vgc.exe` real permanece no
+erro 206 do Vanguard (limitação; prefixos temporários removidos,
+`S04`/`lwk-riot` intactos). Evidência: `out/postdriver_evidence/vgc_real/`.
 
 `FATO` — regressão canônica final após a integração e o fix do scheduler:
 `driver_status=0x00000000`, `crashed=0`, `D449 reached=NO`,

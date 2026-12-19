@@ -1411,12 +1411,31 @@ prefixo descartável `lwkdev-vgc-test` clonado de `S04`, removido depois):
   com o serviço `vgk` apontando para `lwkdev.sys` e RUNNING: `lwkdev_client`
   continuou `ok=1 bytes=493` (bytes `5ACF7BF8...` batendo com o harness), mas
   `sc start vgc` retornou `rc=29` e `sc query vgc` ficou `STOPPED/1077` sem
-  IPC do `vgc.exe`. Portanto o handshake device/IOCTL via Wine está provado
-  com o cliente bridge; o caminho de serviço/device do `vgc.exe` real não foi
-  alcançado por `--verbose` nem por `sc start vgc` e permanece limitação (os
-  prefixos temporários foram removidos; `S04`/`lwk-riot` intactos). Evidência:
-  `out/postdriver_evidence/vgc_real/` (inclui `vgc_service_run.log` e
-  `target_vgc_svc.log.gz`).
+  IPC do `vgc.exe`.
+- Instrumentação adicional: em clone descartável com `tbs.dll` (`tbs=n`) e
+  `spc_decode.dll`/registro OID, o trace `+file,+crypt` mostrou
+  `CryptDecodeObjectEx` para OID `1.3.6.1.4.1.311.2.1.4` carregando
+  `spc_decode.dll` e retornando 0 quando havia payload DER trailing; corrigido
+  em `lwk-tools/wine_bridge/spc_decode.c` (commit `3eb0b15`), o retorno mudou
+  de `vgc_rc=114` para `vgc_rc=26`. No clone com `vgk` service apontando para
+  `lwkdev.sys` RUNNING + `spc_decode` corrigido, `lwkdev_client` continuou
+  `ok=1 bytes=493` (`36E9CDCA...`), `vgc.exe --verbose` permaneceu `rc=26`, e
+  `sc start vgc` retornou `rc=29` com `WIN32_EXIT_CODE=1` e
+  `SERVICE_EXIT_CODE=206 (0xCE)` — o erro de serviço já conhecido do
+  `vgc.exe` — sem nenhum IPC do `vgc.exe`; o trace mostra leitura/verificação
+  de `vgk.sys` e `OpenServiceW/QueryServiceConfigW(vgk)`, mas nenhum
+  `CreateFileW(\\.\vgk)`. Evidência em `out/postdriver_evidence/vgc_real/`
+  (`vgc_full3_run.log`, `vgc_spcfix_run.log`, `vgc_full2_trace.log.gz`).
+- Busca de signalers naturais dos eventos 1..5 no caminho IOCTL: harness alvo
+  com `LWK_EVENT_SIGNAL_TRACE=1` + matrix de 20 códigos `0x22Cxxx` retornou os
+  status esperados (`ioctl_event_probe.log`) e **0** linhas
+  `[EVENT_SIGNAL_TRACE]` (`target_vgc_full3_eventtrace.log.gz`). Eventos 1..5
+  não têm signaler natural nesse caminho; o evento 0 só foi visto no unload.
+  Evidência completa em `out/postdriver_evidence/vgc_real/` (inclui
+  `target_vgc_svc.log.gz`, `vgc_service_run.log`, `vgc_full2_run.log`,
+  `vgc_full2_trace.log.gz`). O caminho de serviço/device do `vgc.exe` real
+  permanece bloqueado no erro 206 do próprio Vanguard; os prefixos temporários
+  foram removidos e `S04`/`lwk-riot` ficaram intactos.
 
 `FATO` — regressão canônica final pós-integração e pós-fix do scheduler
 (2026-12-19, `canon_polish2.log`, `canon_polish2.summary.txt`):
