@@ -1325,7 +1325,9 @@ enviroments diagnósticos opt-in (default inalterado):
   pós-driver sem scheduler), estourando `timeout 180` (`exit=124`). O caminho
   host/unitário e o cleanup do runtime são cobertos por
   `test_device_namespace`; a parada completa do alvo permanece uma limitação
-  do modelo de scheduler (não é forçada).
+  do modelo de scheduler (não é forçada; também testado com
+  `LWK_SCHEDULE_SYSTEM_THREAD=1 ROUNDS=1`, `unload_sched_timeout.log.gz`,
+  timeout 150 s).
 - `ctest --test-dir build-opt --output-on-failure -j2`: **40/40 PASS**
   (`/tmp/opencode/ctest_polish.log`), incluindo `debug_flags` e os novos
   testes de Auth/CI, DPC/APC/work, device/shutdown e dispatch guest-stack.
@@ -1336,10 +1338,24 @@ enviroments diagnósticos opt-in (default inalterado):
   `g_host_binding_top` fraco), host RA, increment/wait e estado anterior;
   semântica preservada e teste em `test_sync_stubs` PASS. Em 5 probes do alvo
   (DriverEntry, loops, callbacks/ring natural, scan de imagens, shutdown major
-  0x10, IOCTL `0x22C000`) houve **0** `[EVENT_SIGNAL_TRACE]`: nenhum signaler
-  natural dos 6 KEVENTs Monitor foi observado nos caminhos exercitados; nenhum
-  sinal sintético foi adicionado. O trace só vê chamadas via API modelada
-  `KeSetEvent` (não escritas diretas em `SignalState`).
+  0x10, IOCTL `0x22C000`) houve **0** `[EVENT_SIGNAL_TRACE]`. No caminho de
+  **unload** real (`DriverUnload=0x14004A7AC`, `unload_lifecycle.log`,
+  confirmado com `LWK_EVENT_SIGNAL_TRACE=1` em `unload_event_trace.log`),
+  porém, observou-se
+  `[EVENT_SIGNAL_TRACE] event=0x00000001400B4058 monitor_event=0
+  increment=0 wait=0 previous_state=0 host_caller_rip=0x14018F3C4`
+  (retorno/stack `0x14018F3C4`; `guest_caller_rip=0` nesse caminho direto) —
+  o KEVENT 0 do Monitor (`0x1400B4058`) — seguido de `KeReadStateEvent`,
+  `KeDelayExecutionThread`, `KeWaitForMultipleObjects(6, WaitAny)` do thread
+  Monitor, `KeResetEvent(0x1400B4058)` e `PsTerminateSystemThread(0xC00002FE)`.
+  Também foi sinalizado `KeSetEvent(0x1400B3368, increment=0)` (trace
+  `monitor_event=-1 host_caller_rip=0x14028925E`) antes de
+  `IoUnregisterShutdownNotification`/`IoDeleteDevice`. Logo, o evento 0 tem
+  signaler natural no unload; eventos 1..5 continuam sem signaler natural
+  observado nos caminhos exercitados, e nenhum sinal sintético foi adicionado.
+  O trace só via `KeSetEvent` cobre chamadas pela API modelada (não escritas
+  diretas em `SignalState`). O unload real prossegue até esse ponto e então
+  fica em espera/limite de timeout de 180 s (ver bullet de unload acima).
 - `LWK_OPEN_SECTION_TRACE=1` no DriverEntry real: única chamada é
   `ZwOpenSection` para o path runtime `\Device\vgk_CHEATINGBAD`
   (`access=0xF001F`, `OBJECT_ATTRIBUTES Length=0x30 Root=0 Flags=0x240`),

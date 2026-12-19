@@ -1761,7 +1761,8 @@ em guest stack, mas o handler alvo entrou em espera repetida
 (`KeWaitForMutexObject`/`KeDelayExecutionThread`) aguardando as worker threads
 e estourou `timeout 180` (`exit=124`); unload unitário/cleanup cobre o
 contrato, parada completa das threads do alvo fica registrada como limitação
-(`unload_lifecycle_timeout.log.gz`). `ctest` **40/40 PASS**.
+(`unload_lifecycle_timeout.log.gz`; idem com `LWK_SCHEDULE_SYSTEM_THREAD=1
+ROUNDS=1`, timeout 150 s, `unload_sched_timeout.log.gz`). `ctest` **40/40 PASS**.
 
 `FATO`/`LIMITAÇÃO` — **KEVENTs naturais e seção compartilhada do alvo**:
 - Instrumentação opt-in `LWK_EVENT_SIGNAL_TRACE=1` em `KeSetEvent`
@@ -1770,10 +1771,18 @@ contrato, parada completa das threads do alvo fica registrada como limitação
   máximo 4096 linhas, sem alterar a semântica; teste em `test_sync_stubs`
   PASS. Em 5 probes do alvo (DriverEntry, scheduler loops, callbacks/ring
   natural, varredura de imagens, shutdown major 0x10, IOCTL `0x22C000`) houve
-  **0** linhas `[EVENT_SIGNAL_TRACE]`: nenhum signaler natural dos 6 KEVENTs
-  Monitor foi observado nos caminhos exercitados; nenhum sinal sintético foi
-  adicionado. `KeSetEvent` cobre apenas chamadas pela API modelada (escritas
-  diretas em `SignalState` ou caminhos não exercitados não seriam vistas).
+  **0** linhas `[EVENT_SIGNAL_TRACE]`. No caminho de **unload** real
+  (`DriverUnload=0x14004A7AC`, `unload_lifecycle.log`, confirmado com
+  `LWK_EVENT_SIGNAL_TRACE=1` em `unload_event_trace.log`) foi observado
+  `[EVENT_SIGNAL_TRACE] event=0x1400B4058 monitor_event=0 increment=0 wait=0
+  previous_state=0 host_caller_rip=0x14018F3C4` (KEVENT 0 do Monitor),
+  seguido de `KeReadStateEvent`, `KeWaitForMultipleObjects(6)` do Monitor,
+  `KeResetEvent(0x1400B4058)` e `PsTerminateSystemThread(0xC00002FE)`, além de
+  `KeSetEvent(0x1400B3368, monitor_event=-1 host_caller_rip=0x14028925E)`
+  antes de `IoUnregisterShutdownNotification`/`IoDeleteDevice`. Eventos 1..5
+  continuam sem signaler natural observado nos caminhos exercitados; nenhum
+  sinal sintético foi adicionado. O trace só vê chamadas via API modelada
+  `KeSetEvent` (não escritas diretas em `SignalState`).
 - Fluxo de seção do alvo (`LWK_OPEN_SECTION_TRACE=1`): DriverEntry chama
   `ZwOpenSection` uma vez para o path runtime `\Device\vgk_CHEATINGBAD`
   (`DesiredAccess=0xF001F`, `OBJECT_ATTRIBUTES Length=0x30 Root=0 Flags=0x240`);
