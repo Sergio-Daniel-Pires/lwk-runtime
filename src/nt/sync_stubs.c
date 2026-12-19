@@ -1,16 +1,24 @@
 #include "nt/sync_stubs.h"
 #include "nt/thread_environment.h"
 #include "nt/guest_ptr.h"
+#include "nt/amd64_unwind.h"
 #include "nt/object_manager.h"
 #include "nt/process_registry.h"
+#include "runtime/guest_resources.h"
 #include "runtime/scheduler.h"
 #include "driver/log.h"
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
 static __thread KIRQL* runtime_guest_irql_field;
+
+static int loop_trace_enabled(void) {
+    const char* v = getenv("LWK_POST_DRIVER_TRACE_LOOPS");
+    return v && *v && strcmp(v, "0") != 0;
+}
 
 void runtime_update_irql(KIRQL Irql) {
     lwk_set_current_irql(Irql);
@@ -106,6 +114,11 @@ int KeAreAllApcsDisabled(void) {
 
 __attribute__((ms_abi))
 KIRQL ExAcquireSpinLockShared(PKSPIN_LOCK SpinLock) {
+    if (loop_trace_enabled() && lwk_scheduler_in_guest_thread())
+        fprintf(stderr,
+                "[LOOP_TRACE] api=ExAcquireSpinLockShared spinlock=0x%016"
+                PRIX64 " guest_thread=1\n",
+                (uint64_t)(uintptr_t)SpinLock);
     (void)SpinLock;
     lwk_scheduler_tick();
     KIRQL old = lwk_get_current_irql();
@@ -124,6 +137,11 @@ KIRQL ExAcquireSpinLockExclusive(PKSPIN_LOCK SpinLock) {
 
 __attribute__((ms_abi))
 void ExReleaseSpinLockShared(PKSPIN_LOCK SpinLock, KIRQL OldIrql) {
+    if (loop_trace_enabled() && lwk_scheduler_in_guest_thread())
+        fprintf(stderr,
+                "[LOOP_TRACE] api=ExReleaseSpinLockShared spinlock=0x%016"
+                PRIX64 " old_irql=%u guest_thread=1\n",
+                (uint64_t)(uintptr_t)SpinLock, (unsigned)OldIrql);
     (void)SpinLock;
     lwk_scheduler_tick();
     runtime_update_irql(OldIrql);
@@ -212,10 +230,61 @@ static int event_write_state(void* Event, int32_t state) {
 
 __attribute__((ms_abi))
 int32_t KeSetEvent(void* Event, int32_t Increment, uint8_t Wait) {
-    (void)Increment;
-    (void)Wait;
     int32_t previous = 0;
     if (!event_read_state(Event, &previous, NULL)) return 0;
+    uint64_t event_va = (uint64_t)(uintptr_t)Event;
+    int monitor_event = -1;
+    static const uint64_t monitor_events[6] = {
+        UINT64_C(0x1400B4058), UINT64_C(0x1400B4080),
+        UINT64_C(0x1400B40A8), UINT64_C(0x1400B40D0),
+        UINT64_C(0x1400B40F8), UINT64_C(0x1400B4120),
+    };
+    for (int i = 0; i < 6; ++i) {
+        if (event_va == monitor_events[i]) {
+            monitor_event = i;
+            break;
+        }
+    }
+    /* Opt-in diagnostic: record natural KeSetEvent traffic with the guest
+     * call site.  The guest return address lives on the guest stack; the
+     * host binding frame (harness/trampoline) preserves its post-call RSP.
+     * The weak symbol is absent in standalone unit-test binaries. */
+    const char* signal_trace = getenv("LWK_EVENT_SIGNAL_TRACE");
+    if (signal_trace && *signal_trace) {
+        static unsigned trace_logged;
+        if (trace_logged < 4096) {
+            ++trace_logged;
+            uint64_t guest_caller_rip = 0;
+            uint64_t guest_caller_rsp = 0;
+            extern void* g_host_binding_top __attribute__((weak));
+            if (&g_host_binding_top != NULL && g_host_binding_top) {
+                uint64_t guest_rsp_post = 0;
+                memcpy(&guest_rsp_post, g_host_binding_top,
+                       sizeof(guest_rsp_post));
+                if (guest_rsp_post >= sizeof(uint64_t)) {
+                    guest_caller_rsp = guest_rsp_post - sizeof(uint64_t);
+                    guest_ptr_result_t ret = runtime_guest_to_host(
+                        guest_caller_rsp, sizeof(uint64_t), GUEST_ACCESS_READ);
+                    if (ret.host_ptr && ret.available_bytes >= sizeof(uint64_t))
+                        memcpy(&guest_caller_rip, ret.host_ptr,
+                               sizeof(guest_caller_rip));
+                }
+            }
+            fprintf(stderr,
+                    "[EVENT_SIGNAL_TRACE] event=0x%016" PRIX64
+                    " monitor_event=%d increment=%d wait=%u"
+                    " previous_state=%d guest_caller_rip=0x%016" PRIX64
+                    " guest_caller_rsp=0x%016" PRIX64
+                    " host_caller_rip=0x%016" PRIX64 " api=KeSetEvent\n",
+                    event_va, monitor_event, Increment, (unsigned)Wait,
+                    previous, guest_caller_rip, guest_caller_rsp,
+                    (uint64_t)(uintptr_t)__builtin_return_address(0));
+        } else if (trace_logged == 4096) {
+            ++trace_logged;
+            fprintf(stderr,
+                    "[EVENT_SIGNAL_TRACE] limit reached (4096 KeSetEvent calls)\n");
+        }
+    }
     (void)event_write_state(Event, 1);
     return previous;
 }
@@ -532,6 +601,14 @@ NTSTATUS KeDelayExecutionThread(uint8_t WaitMode, uint8_t Alertable,
     (void)WaitMode;
     (void)Alertable;
     if (!Interval) return STATUS_INVALID_PARAMETER;
+    if (loop_trace_enabled() && lwk_scheduler_in_guest_thread()) {
+        int64_t ticks = 0;
+        int have_ticks = read_timeout_ticks(Interval, &ticks);
+        fprintf(stderr,
+                "[LOOP_TRACE] api=KeDelayExecutionThread interval=0x%016"
+                PRIX64 " ticks=%" PRId64 " have_ticks=%d guest_thread=1\n",
+                (uint64_t)(uintptr_t)Interval, ticks, have_ticks);
+    }
     uint64_t deadline_ns = 0;
     int expired = 0;
     int timed = timeout_deadline(Interval, &deadline_ns, &expired);
@@ -558,34 +635,174 @@ void KeInitializeMutant(void* Mutant, int InitialOwner) {
     (void)InitialOwner;
 }
 
+static int sync_queue_diag_enabled(void) {
+    const char* v = getenv("LWK_QUEUE_DIAG");
+    return v && *v && strcmp(v, "0") != 0;
+}
+
+static int sync_queue_invoke4(void* routine, uint64_t a1, uint64_t a2,
+                              uint64_t a3, uint64_t a4, uint64_t* rax_out) {
+    if (!routine) return -1;
+    if (rax_out) *rax_out = 0;
+    void* host_pc = NULL;
+    if (lwk_exec_translate((uint64_t)(uintptr_t)routine, &host_pc, NULL) == 0) {
+        LWK_GUEST_STACK stack;
+        memset(&stack, 0, sizeof(stack));
+        if (lwk_guest_stack_create_owned(&stack, UINT64_C(0x41504331), 0,
+                                         0x100000) != 0)
+            return -1;
+        LWK_GUEST_CALL call;
+        memset(&call, 0, sizeof(call));
+        call.entry = (uint64_t)(uintptr_t)routine;
+        call.rcx = a1;
+        call.rdx = a2;
+        call.r8 = a3;
+        call.r9 = a4;
+        call.rsp = (stack.guest_base + stack.size - 0x200) & ~UINT64_C(0xF);
+        int rc = lwk_guest_call_msabi(&call);
+        lwk_guest_stack_destroy(&stack);
+        if (rax_out) *rax_out = call.result_rax;
+        return rc;
+    }
+    typedef void (__attribute__((ms_abi)) *LWK_HOST_CB4)(
+        void*, void*, void*, void*);
+    LWK_HOST_CB4 fn;
+    memcpy(&fn, &routine, sizeof(fn));
+    fn((void*)(uintptr_t)a1, (void*)(uintptr_t)a2, (void*)(uintptr_t)a3,
+       (void*)(uintptr_t)a4);
+    return 0;
+}
+
+#define LWK_MAX_APCS 64
+typedef struct _LWK_APC_SLOT {
+    void* key;
+    void* thread;
+    void* kernel_routine;
+    void* normal_routine;
+    void* normal_context;
+    int initialized;
+    int queued;
+} LWK_APC_SLOT;
+static LWK_APC_SLOT g_apc_slots[LWK_MAX_APCS];
+
+static LWK_APC_SLOT* apc_slot(void* Apc, int create) {
+    LWK_APC_SLOT* free_slot = NULL;
+    for (size_t i = 0; i < LWK_MAX_APCS; ++i) {
+        if (g_apc_slots[i].initialized && g_apc_slots[i].key == Apc)
+            return &g_apc_slots[i];
+        if (!g_apc_slots[i].initialized && !free_slot)
+            free_slot = &g_apc_slots[i];
+    }
+    if (!create || !free_slot) return NULL;
+    memset(free_slot, 0, sizeof(*free_slot));
+    free_slot->key = Apc;
+    free_slot->initialized = 1;
+    return free_slot;
+}
+
+typedef struct _LWK_APC_QUEUED {
+    void* apc;
+    void* routine;
+    void* context;
+    uint64_t arg1;
+    uint64_t arg2;
+} LWK_APC_QUEUED;
+
+static void run_apc_item(void* opaque) {
+    LWK_APC_QUEUED* item = (LWK_APC_QUEUED*)opaque;
+    if (!item) return;
+    LWK_APC_SLOT* slot = apc_slot(item->apc, 0);
+    if (slot) slot->queued = 0;
+    if (sync_queue_diag_enabled())
+        fprintf(stderr,
+                "[APC_EXECUTE] apc=0x%016" PRIX64 " routine=0x%016" PRIX64
+                " context=0x%016" PRIX64 " arg1=0x%016" PRIX64
+                " arg2=0x%016" PRIX64 "\n",
+                (uint64_t)(uintptr_t)item->apc,
+                (uint64_t)(uintptr_t)item->routine,
+                (uint64_t)(uintptr_t)item->context, item->arg1, item->arg2);
+    uint64_t rax = 0;
+    int rc = sync_queue_invoke4(item->routine,
+                                (uint64_t)(uintptr_t)item->context,
+                                item->arg1, item->arg2, 0, &rax);
+    if (sync_queue_diag_enabled())
+        fprintf(stderr,
+                "[APC_RETURN] apc=0x%016" PRIX64 " rc=%d rax=0x%016" PRIX64
+                "\n", (uint64_t)(uintptr_t)item->apc, rc, rax);
+    free(item);
+}
+
 __attribute__((ms_abi))
 void KeInitializeApc(void* Apc, void* Thread,
                      unsigned char Environment, void* KernelRoutine,
                      void* RundownRoutine, void* NormalRoutine,
                      unsigned char ApcMode, void* NormalContext) {
-    (void)Apc;
-    (void)Thread;
     (void)Environment;
-    (void)KernelRoutine;
     (void)RundownRoutine;
-    (void)NormalRoutine;
     (void)ApcMode;
-    (void)NormalContext;
+    if (!Apc) return;
+    LWK_APC_SLOT* slot = apc_slot(Apc, 1);
+    if (!slot) return;
+    slot->thread = Thread;
+    slot->kernel_routine = KernelRoutine;
+    slot->normal_routine = NormalRoutine;
+    slot->normal_context = NormalContext;
+    slot->queued = 0;
+    if (sync_queue_diag_enabled())
+        fprintf(stderr,
+                "[APC_INITIALIZE] apc=0x%016" PRIX64 " normal_routine=0x%016"
+                PRIX64 " normal_context=0x%016" PRIX64 " kernel_routine=0x%016"
+                PRIX64 "\n",
+                (uint64_t)(uintptr_t)Apc,
+                (uint64_t)(uintptr_t)NormalRoutine,
+                (uint64_t)(uintptr_t)NormalContext,
+                (uint64_t)(uintptr_t)KernelRoutine);
 }
 
 __attribute__((ms_abi))
 int KeInsertQueueApc(void* Apc, void* SystemArgument1,
                      void* SystemArgument2, unsigned char PriorityBoost) {
-    uintptr_t caller_rip = (uintptr_t)__builtin_return_address(0);
-    (void)Apc;
-    (void)SystemArgument1;
-    (void)SystemArgument2;
     (void)PriorityBoost;
+    if (!Apc) return 0;
+    LWK_APC_SLOT* slot = apc_slot(Apc, 0);
+    if (!slot || !slot->normal_routine || slot->queued) {
+        if (sync_queue_diag_enabled())
+            fprintf(stderr,
+                    "[APC_QUEUE] apc=0x%016" PRIX64 " queued=NO"
+                    " reason=%s\n", (uint64_t)(uintptr_t)Apc,
+                    !slot ? "uninitialized" :
+                    (!slot->normal_routine ? "no_normal_routine" :
+                     "already_queued"));
+        return 0;
+    }
+    LWK_APC_QUEUED* item = (LWK_APC_QUEUED*)calloc(1, sizeof(*item));
+    if (!item) return 0;
+    item->apc = Apc;
+    item->routine = slot->normal_routine;
+    item->context = slot->normal_context;
+    item->arg1 = (uint64_t)(uintptr_t)SystemArgument1;
+    item->arg2 = (uint64_t)(uintptr_t)SystemArgument2;
+    slot->queued = 1;
+    if (lwk_scheduler_enqueue(run_apc_item, item) != STATUS_SUCCESS) {
+        slot->queued = 0;
+        free(item);
+        return 0;
+    }
+    uintptr_t caller_rip = (uintptr_t)__builtin_return_address(0);
     LOG_INFO("[APC_QUEUE] caller_rip=0x%016lx apc=0x%016lx arg1=0x%016lx "
-             "arg2=0x%016lx priority_boost=%u queued=NO",
+             "arg2=0x%016lx priority_boost=%u queued=YES",
              (unsigned long)caller_rip, (unsigned long)(uintptr_t)Apc,
              (unsigned long)(uintptr_t)SystemArgument1,
              (unsigned long)(uintptr_t)SystemArgument2,
              (unsigned)PriorityBoost);
-    return 0;
+    if (sync_queue_diag_enabled())
+        fprintf(stderr,
+                "[APC_QUEUE] apc=0x%016" PRIX64 " normal_routine=0x%016"
+                PRIX64 " normal_context=0x%016" PRIX64 " arg1=0x%016" PRIX64
+                " arg2=0x%016" PRIX64 " queued=YES\n",
+                (uint64_t)(uintptr_t)Apc,
+                (uint64_t)(uintptr_t)slot->normal_routine,
+                (uint64_t)(uintptr_t)slot->normal_context,
+                item->arg1, item->arg2);
+    return 1;
 }

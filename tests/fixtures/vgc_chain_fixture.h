@@ -15,10 +15,11 @@
  *     source /tmp/opencode/sa_classifier/cert0.der (DigiCert Trusted G4 Code
  *     Signing RSA4096 SHA384 2021 CA1, issuer DigiCert Trusted Root G4)
  *
- * These certificates are used only by the modeled CiValidateFileObject chain
- * pending real Authenticode parsing; they are real vgc.exe chain material so
- * the target's hard-coded root whitelist and RSA verification contracts can
- * be exercised without synthetic DER.
+ * These certificates are parsed with OpenSSL X509 as the modeled chain
+ * fallback for signature_valid images without a usable PE certificate table
+ * (tests also wrap them in a compact PKCS#7 SignedData).  Real PE Authenticode
+ * certificate tables take precedence; the target's hard-coded root whitelist
+ * and RSA verification contracts are exercised without synthetic DER.
  */
 
 #define LWK_VGC_CHAIN_LEAF_NAME "Riot Games, Inc."

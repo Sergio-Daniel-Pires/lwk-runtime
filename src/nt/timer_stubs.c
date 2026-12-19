@@ -1,7 +1,14 @@
 #include "nt/timer_stubs.h"
+#include "nt/ntdef.h"
 #include "nt/guest_ptr.h"
+#include "nt/amd64_unwind.h"
+#include "runtime/guest_resources.h"
+#include "runtime/scheduler.h"
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <inttypes.h>
 
 #define LWK_MAX_TIMERS 64
 #define LWK_NS_PER_100NS UINT64_C(100)
@@ -138,19 +145,157 @@ static void timer_init(void* Timer, uint32_t timer_type) {
         memcpy(host, body, sizeof(body));
 }
 
+static int queue_diag_enabled(void) {
+    const char* v = getenv("LWK_QUEUE_DIAG");
+    return v && *v && strcmp(v, "0") != 0;
+}
+
+/* Execute a queued routine from a scheduler host item.  Guest module code
+ * runs through lwk_guest_call_msabi on a dedicated guest stack; host test
+ * callbacks (not in any guest module) are invoked directly with ms_abi. */
+static int queue_invoke4(void* routine, uint64_t a1, uint64_t a2,
+                         uint64_t a3, uint64_t a4, uint64_t* rax_out) {
+    if (!routine) return -1;
+    if (rax_out) *rax_out = 0;
+    void* host_pc = NULL;
+    if (lwk_exec_translate((uint64_t)(uintptr_t)routine, &host_pc, NULL) == 0) {
+        LWK_GUEST_STACK stack;
+        memset(&stack, 0, sizeof(stack));
+        if (lwk_guest_stack_create_owned(&stack, UINT64_C(0x44504331), 0,
+                                         0x100000) != 0)
+            return -1;
+        LWK_GUEST_CALL call;
+        memset(&call, 0, sizeof(call));
+        call.entry = (uint64_t)(uintptr_t)routine;
+        call.rcx = a1;
+        call.rdx = a2;
+        call.r8 = a3;
+        call.r9 = a4;
+        call.rsp = (stack.guest_base + stack.size - 0x200) & ~UINT64_C(0xF);
+        int rc = lwk_guest_call_msabi(&call);
+        lwk_guest_stack_destroy(&stack);
+        if (rax_out) *rax_out = call.result_rax;
+        return rc;
+    }
+    typedef void (__attribute__((ms_abi)) *LWK_HOST_CB4)(
+        void*, void*, void*, void*);
+    LWK_HOST_CB4 fn;
+    memcpy(&fn, &routine, sizeof(fn));
+    fn((void*)(uintptr_t)a1, (void*)(uintptr_t)a2, (void*)(uintptr_t)a3,
+       (void*)(uintptr_t)a4);
+    return 0;
+}
+
+#define LWK_MAX_DPCS 64
+typedef struct _LWK_DPC_SLOT {
+    void* key;
+    void* routine;
+    void* context;
+    int initialized;
+    int queued;
+} LWK_DPC_SLOT;
+static LWK_DPC_SLOT g_dpc_slots[LWK_MAX_DPCS];
+
+static LWK_DPC_SLOT* dpc_slot(void* Dpc, int create) {
+    LWK_DPC_SLOT* free_slot = NULL;
+    for (size_t i = 0; i < LWK_MAX_DPCS; ++i) {
+        if (g_dpc_slots[i].initialized && g_dpc_slots[i].key == Dpc)
+            return &g_dpc_slots[i];
+        if (!g_dpc_slots[i].initialized && !free_slot)
+            free_slot = &g_dpc_slots[i];
+    }
+    if (!create || !free_slot) return NULL;
+    memset(free_slot, 0, sizeof(*free_slot));
+    free_slot->key = Dpc;
+    free_slot->initialized = 1;
+    return free_slot;
+}
+
+typedef struct _LWK_DPC_QUEUED {
+    void* dpc;
+    void* routine;
+    void* context;
+    uint64_t arg1;
+    uint64_t arg2;
+} LWK_DPC_QUEUED;
+
+static void run_dpc_item(void* opaque) {
+    LWK_DPC_QUEUED* item = (LWK_DPC_QUEUED*)opaque;
+    if (!item) return;
+    LWK_DPC_SLOT* slot = dpc_slot(item->dpc, 0);
+    if (slot) slot->queued = 0;
+    if (queue_diag_enabled())
+        fprintf(stderr,
+                "[DPC_EXECUTE] dpc=0x%016" PRIX64 " routine=0x%016" PRIX64
+                " context=0x%016" PRIX64 " arg1=0x%016" PRIX64
+                " arg2=0x%016" PRIX64 "\n",
+                (uint64_t)(uintptr_t)item->dpc,
+                (uint64_t)(uintptr_t)item->routine,
+                (uint64_t)(uintptr_t)item->context, item->arg1, item->arg2);
+    uint64_t rax = 0;
+    int rc = queue_invoke4(item->routine, (uint64_t)(uintptr_t)item->dpc,
+                           (uint64_t)(uintptr_t)item->context,
+                           item->arg1, item->arg2, &rax);
+    if (queue_diag_enabled())
+        fprintf(stderr,
+                "[DPC_RETURN] dpc=0x%016" PRIX64 " rc=%d rax=0x%016" PRIX64
+                "\n", (uint64_t)(uintptr_t)item->dpc, rc, rax);
+    free(item);
+}
+
 __attribute__((ms_abi))
 void KeInitializeDpc(void* Dpc, void* DeferredRoutine, void* DeferredContext) {
-    (void)Dpc;
-    (void)DeferredRoutine;
-    (void)DeferredContext;
+    if (!Dpc) return;
+    LWK_DPC_SLOT* slot = dpc_slot(Dpc, 1);
+    if (!slot) return;
+    slot->routine = DeferredRoutine;
+    slot->context = DeferredContext;
+    slot->queued = 0;
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)Dpc, 0x38, GUEST_ACCESS_WRITE);
+    if (tr.host_ptr && tr.available_bytes >= 0x38) {
+        uint8_t* body = (uint8_t*)tr.host_ptr;
+        memset(body, 0, 0x38);
+        uint64_t routine = (uint64_t)(uintptr_t)DeferredRoutine;
+        uint64_t context = (uint64_t)(uintptr_t)DeferredContext;
+        memcpy(body + 0x18, &routine, sizeof(routine));
+        memcpy(body + 0x20, &context, sizeof(context));
+    }
+    if (queue_diag_enabled())
+        fprintf(stderr,
+                "[DPC_INITIALIZE] dpc=0x%016" PRIX64 " routine=0x%016" PRIX64
+                " context=0x%016" PRIX64 "\n",
+                (uint64_t)(uintptr_t)Dpc,
+                (uint64_t)(uintptr_t)DeferredRoutine,
+                (uint64_t)(uintptr_t)DeferredContext);
 }
 
 __attribute__((ms_abi))
 int KeInsertQueueDpc(void* Dpc, void* SystemArgument1, void* SystemArgument2) {
-    (void)Dpc;
-    (void)SystemArgument1;
-    (void)SystemArgument2;
-    return 0;
+    if (!Dpc) return 0;
+    LWK_DPC_SLOT* slot = dpc_slot(Dpc, 0);
+    if (!slot || !slot->routine || slot->queued) return 0;
+    LWK_DPC_QUEUED* item = (LWK_DPC_QUEUED*)calloc(1, sizeof(*item));
+    if (!item) return 0;
+    item->dpc = Dpc;
+    item->routine = slot->routine;
+    item->context = slot->context;
+    item->arg1 = (uint64_t)(uintptr_t)SystemArgument1;
+    item->arg2 = (uint64_t)(uintptr_t)SystemArgument2;
+    slot->queued = 1;
+    if (lwk_scheduler_enqueue(run_dpc_item, item) != STATUS_SUCCESS) {
+        slot->queued = 0;
+        free(item);
+        return 0;
+    }
+    if (queue_diag_enabled())
+        fprintf(stderr,
+                "[DPC_QUEUE] dpc=0x%016" PRIX64 " routine=0x%016" PRIX64
+                " arg1=0x%016" PRIX64 " arg2=0x%016" PRIX64 " queued=YES\n",
+                (uint64_t)(uintptr_t)Dpc,
+                (uint64_t)(uintptr_t)slot->routine,
+                item->arg1, item->arg2);
+    return 1;
 }
 
 __attribute__((ms_abi))

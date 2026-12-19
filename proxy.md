@@ -1698,3 +1698,113 @@ io: 0x00000000, bytes: 38 (req=3 finalized=1)`; idem `METHOD_IN_DIRECT` →
 IOCTL `0x22C000`, 493 bytes) já está registrada em `proxy.md §77`/commit
 `85cedae`; este acréscimo habilita o caminho MDL/direto para os drivers que o
 usarem. `S04`/`lwk-riot` intactos; prefixo de teste removido após o teste.
+
+## 79. Polimento final pós-DriverEntry: Auth real, loops/filas, IOCTL matrix/RC4, guest stack, shut down/unload (2026-12-19)
+
+`FATO` — **Authenticode real:** `CiValidateFileObject` parseia tabela
+`WIN_CERTIFICATE`/PKCS#7 do PE via OpenSSL (cadeia de signer com CNs, DERs,
+validade, SHA-256 do DER e algoritmo do digest), calcula o digest Authenticode
+do PE (headers sem CheckSum/security dir + seções raw + overlay antes do
+cert), popula `PolicyInfo` 48 B/`CertChainInfo` dinâmico e mantém fallback
+modelado para imagens sem cert; API `lwk_ci_set_authenticode_pkcs7()` e hook
+`LWK_CI_AUTHENTICODE_PKCS7`. Testes `test_ci_stubs` (`real_vgc_pkcs7=checked`),
+`test_cng_verify_modes`, `test_stub_override` PASS. Probe alvo com PKCS#7 real
+do `vgc.exe`: `0x14007FDC0` retorna `rax=1/out0=7/out10=0x122`,
+`driver_status=0`, `crashed=0`, `D449 reached=NO`
+(`authenticode_real_probe.log.gz`).
+
+`FATO`/`OBSERVAÇÃO` — **loops, stale 120 s e DPC/APC/work:** enroscados
+diagnósticos opt-in `LWK_POST_DRIVER_TRACE_LOOPS=1`,
+`LWK_POST_DRIVER_INJECT_RING=1` (`AGE_MS`/`TIMESTAMP`/`FLAGS`) e
+`LWK_POST_DRIVER_PROBE_QUEUE=1`. LBR 500 ms validado em 12 rounds (12 delays
+de `-5000000` ticks, 105 pares de lock `B3AE8`, snapshots constantes, sem
+diff/crash; atribuição LBR ainda inferencial). Branch stale 120 s confirmado
+(`0x47868C00` = 120 s; flag `0x10000`): fresco 0 traps; stale gera 4 hits
+`ZwTerminateProcess(handle,0xC0000022)` via `ObOpenObjectByPointer`/`ZwClose`/
+`ObfDereferenceObject`, sem remover slots, `pending=4`, `crashed=0`. DPC/APC/
+work-items agora executam callbacks guest (guest stack) ou host no scheduler;
+`test_sync_stubs` PASS e probe executou os 3 callbacks com eventos 1/2/3
+sinalizados/consumidos, `pending=4`, `crashed=0`. Relatório:
+`out/postdriver_evidence/sa_loops_report.md`; logs `sa_loops_*.log.gz`.
+
+`FATO` — **guest stack + IOCTL matrix/RC4:** `dispatch_irp` aloca uma
+`LWK_GUEST_STACK` nova por dispatch guest (1 MiB, preflight, RSP 16-byte
+alinhado, destroy em todo retorno; teste de alinhamento/limpeza/regiões PASS
+em `test_irp_guest_dispatch`). Matrix dos 22 códigos `0x22Cxxx` no alvo via
+servidor IPC: input>=8/output>=8, input RC4-decryptado e output header RDTSC
+8 B + payload RC4-encryptado com estado runtime em `0x1400B3530`; contratos
+exatos: `0x22C000`=493, `0x22C02C`=72, `0x22C054`=9, `0x22C090`=12,
+`0x22C094`=in10/out9/payload `0xEE`, `0x22C138`=12, `0x22C164`=9,
+`0x22C178`=16; variáveis `0x22C0F0` e `0x22C168` (in>=12/out>=16);
+header-only `0x22C01C`/`0x22C058` (in>=13)/`0x22C114`; `0x22C018` =
+`NOT_IMPLEMENTED`; `0x22C030` out72 → `OBJECT_NAME_NOT_FOUND`;
+`0x22C0E8`/`0x22C0EC`/`0x22C16C`/`0x22C110`/`0x22C118`/`0x22C140`/
+`0x22C144` permanecem input-gated/unresolved (detalhes no relatório). Decode
+de `0x22C000`: header plaintext `0x00003194a5e24761` + 485 B payload todo
+zero (`count=0`), estado RC4 258 B válido (`i=j=0`). Caveat: sessões IPC
+longas (~200–260 requests) esgotam regiões do address-space antes do handler
+(`0xC000009A`); stack de dispatch não vaza no teste unitário. Evidência:
+`out/postdriver_evidence/sa_ioctl_matrix_report.md` e
+`out/postdriver_evidence/ioctl_matrix/`.
+
+`FATO` — **shutdown/unload + debug_flags:** `test_debug_flags` alinhado ao
+contrato de TF do tracer (PASS). `IoRegister/UnregisterShutdownNotification`
+agora mantêm registry de devices (flag `0x800`); `driver_runtime_shutdown`
+entrega `IRP_MJ_SHUTDOWN` ao device registrado e grava estágio;
+`driver_runtime_unload` executa `DriverUnload` guest em guest stack e limpa
+o estado; `test_device_namespace` PASS. No alvo real,
+`LWK_POST_DRIVER_PROBE_SHUTDOWN=1` executou o handler `0x14005A484` via
+device registrado `0xFFFF9000002AB000` (`notifications=1`,
+`shutdown=0x00000000 valid=1`, `driver_status=0`, `crashed=0`, `D449 NO`).
+`LWK_POST_DRIVER_PROBE_UNLOAD=1` executou o guest `DriverUnload=0x14004A7AC`
+em guest stack, mas o handler alvo entrou em espera repetida
+(`KeWaitForMutexObject`/`KeDelayExecutionThread`) aguardando as worker threads
+e estourou `timeout 180` (`exit=124`); unload unitário/cleanup cobre o
+contrato, parada completa das threads do alvo fica registrada como limitação
+(`unload_lifecycle_timeout.log.gz`). `ctest` **40/40 PASS**.
+
+`FATO`/`LIMITAÇÃO` — **KEVENTs naturais e seção compartilhada do alvo**:
+- Instrumentação opt-in `LWK_EVENT_SIGNAL_TRACE=1` em `KeSetEvent`
+  (`src/nt/sync_stubs.c`): loga índice do evento 0..5, caller guest RIP/RSP
+  (via `g_host_binding_top` fraco), host RA, increment/wait e estado anterior,
+  máximo 4096 linhas, sem alterar a semântica; teste em `test_sync_stubs`
+  PASS. Em 5 probes do alvo (DriverEntry, scheduler loops, callbacks/ring
+  natural, varredura de imagens, shutdown major 0x10, IOCTL `0x22C000`) houve
+  **0** linhas `[EVENT_SIGNAL_TRACE]`: nenhum signaler natural dos 6 KEVENTs
+  Monitor foi observado nos caminhos exercitados; nenhum sinal sintético foi
+  adicionado. `KeSetEvent` cobre apenas chamadas pela API modelada (escritas
+  diretas em `SignalState` ou caminhos não exercitados não seriam vistas).
+- Fluxo de seção do alvo (`LWK_OPEN_SECTION_TRACE=1`): DriverEntry chama
+  `ZwOpenSection` uma vez para o path runtime `\Device\vgk_CHEATINGBAD`
+  (`DesiredAccess=0xF001F`, `OBJECT_ATTRIBUTES Length=0x30 Root=0 Flags=0x240`);
+  sem a seção o retorno é `STATUS_OBJECT_NAME_NOT_FOUND` (`0xC0000034`) e não
+  há fallback `ZwCreateSection` nomeado. O nome é decodificado em runtime (não
+  está plaintext no PE; o PE só contém `\Device\gobbledygook` em RVA `0xA0480`).
+  Com a seção pré-criada (harness descartável em `/tmp`), o alvo abre
+  `handle=0x1010`, chama `ObReferenceObjectByHandle(..., MmSectionObjectType)`,
+  lê `OBJECT_HEADER.Flags` em `body-0x15`, chama `ZwMakeTemporaryObject` e
+  `ZwClose`; não mapeia essa seção nomeada em DriverEntry/loops/callbacks/
+  IOCTL `0x22C000` exercitados. Seções posteriores são imagens sem nome
+  (`ZwCreateSection`/`ZwMapViewOfSection`/`ZwUnmapViewOfSection`, tamanho
+  `0x1F8000`).
+- Modelo: `src/nt/system_stubs.c` ganhou prefixo `OBJECT_HEADER` de 0x30 B
+  para seções (body = base+0x30; TypeIndex/InfoMask/Flags em body-0x18/-0x16/
+  -0x15; `PointerCount=1`), `ZwMakeTemporaryObject` (marca temporary e
+  desvincula o nome para novos opens, mantendo handles/views), traces de OA/
+  create/open e binding em `src/pe/import_registry.c` + declaração em
+  `include/nt/system_stubs.h`; `test_import_registry` cobre o binding e
+  `test_file_api` cobre o padrão da seção alvo (open ausente → NOT_FOUND,
+  create/open normalizado, header, temporary, map view coerente, close).
+  Pendências: resolução de nomes relativos com `RootDirectory` não nulo/
+  aliases de sessão; confirmar se o mapeamento compartilhado pertence a outro
+  caminho não exercitado; `vgc.exe` real continua ausente do ambiente.
+  Evidência: `sa_natural_report.md`, `sa_natural_section_base.log.gz`,
+  `sa_natural_probe_b.log.gz`, `sa_natural_probe_d.log.gz`,
+  `sa_natural_section_precreate5.log.gz`.
+
+`FATO` — regressão canônica final após a integração:
+`driver_status=0x00000000`, `crashed=0`, `D449 reached=NO`,
+`STUB_CALL_COUNTS total=345 unique=32`, `HOST_LEAK_AUDIT leaks=0`, `exit=4`
+(`out/postdriver_evidence/canon_polish.log.gz`/`canon_polish.summary.txt`);
+`ctest` 40/40 PASS. `target_driver.sys` SHA-256 inalterado
+`04a449c0…8dc188`.

@@ -7,6 +7,7 @@
 #include "nt/guest_module_registry.h"
 #include "nt/guest_ptr.h"
 #include "nt/amd64_unwind.h"
+#include "runtime/guest_resources.h"
 #include "driver/log.h"
 #include <string.h>
 #include <stdlib.h>
@@ -154,12 +155,45 @@ NTSTATUS dispatch_irp(PDRIVER_OBJECT DriverObject,
     int guest_handler = dispatch_handler_is_guest(handler);
 
     if (guest_handler) {
+        /* Guest dispatch handlers expect their own kernel stack: they pass
+         * stack-local pointers to modeled APIs (FS/format/BCrypt helpers),
+         * which must translate guest VAs rather than host pointers.  Allocate
+         * a fresh registered guest stack for this dispatch and release it
+         * before returning on every path. */
+        LWK_GUEST_STACK guest_stack;
+        memset(&guest_stack, 0, sizeof(guest_stack));
+        if (lwk_guest_stack_create_owned(&guest_stack, UINT64_C(0x49525044),
+                                         0, 0x100000) != 0) {
+            LOG_ERROR("IRP %p guest dispatch stack allocation failed", Irp);
+            irp_dispatch_end(Irp);
+            if (!irp_is_completed(Irp)) {
+                Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
+                Irp->IoStatus.Information = 0;
+            }
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        uint64_t guest_rsp =
+            (guest_stack.guest_base + guest_stack.size - 0x200) &
+            ~UINT64_C(0xF);
+        if (lwk_guest_stack_preflight(&guest_stack, guest_rsp,
+                                      "DISPATCH_IRP") != 0) {
+            LOG_ERROR("IRP %p guest dispatch stack preflight failed", Irp);
+            (void)lwk_guest_stack_destroy(&guest_stack);
+            irp_dispatch_end(Irp);
+            if (!irp_is_completed(Irp)) {
+                Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
+                Irp->IoStatus.Information = 0;
+            }
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
         LWK_GUEST_CALL call = {
             .entry = (uint64_t)(uintptr_t)handler,
             .rcx = (uint64_t)(uintptr_t)DeviceObject,
             .rdx = handled_irp,
+            .rsp = guest_rsp,
         };
         int guest_rc = lwk_guest_call_msabi(&call);
+        (void)lwk_guest_stack_destroy(&guest_stack);
         irp_dispatch_end(Irp);
         if (guest_rc != 0) {
             if (!irp_is_completed(Irp)) {

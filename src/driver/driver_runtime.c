@@ -18,7 +18,9 @@
 #include "nt/utf16.h"
 #include "nt/guest_ptr.h"
 #include "nt/guest_module_registry.h"
+#include "nt/amd64_unwind.h"
 #include "runtime/execution_domain.h"
+#include <inttypes.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -761,24 +763,11 @@ NTSTATUS driver_runtime_device_io_control(
     return io_status;
 }
 
-static NTSTATUS driver_runtime_dispatch_simple_irp(DRIVER_RUNTIME* Runtime,
-                                                   int MajorFunction,
-                                                   const char* DevicePath) {
-    if (!Runtime || !Runtime->Loaded)
-        return STATUS_INVALID_PARAMETER;
-
-    PDRIVER_OBJECT driver_host = Runtime->DriverObjectHost
-        ? Runtime->DriverObjectHost : &Runtime->DriverObject;
-    PDEVICE_OBJECT device_host = Runtime->DeviceObject;
-    uint64_t device_guest = Runtime->DeviceObjectGuest;
-    if (DevicePath && *DevicePath) {
-        char resolved[256];
-        device_host = device_resolve_name(DevicePath, resolved, sizeof(resolved));
-        if (!device_host) return STATUS_OBJECT_NAME_NOT_FOUND;
-        device_guest = device_get_guest_address(device_host);
-    }
-    if (!device_host) return STATUS_OBJECT_NAME_NOT_FOUND;
-
+static NTSTATUS driver_runtime_dispatch_to_device(DRIVER_RUNTIME* Runtime,
+                                                  PDRIVER_OBJECT driver_host,
+                                                  PDEVICE_OBJECT device_host,
+                                                  uint64_t device_guest,
+                                                  int MajorFunction) {
     PDRIVER_DISPATCH handler = dispatch_lookup(driver_host, MajorFunction);
     int use_guest_irp = device_guest && handler &&
         dispatch_handler_is_guest(handler);
@@ -831,6 +820,60 @@ static NTSTATUS driver_runtime_dispatch_simple_irp(DRIVER_RUNTIME* Runtime,
     return io_status;
 }
 
+static NTSTATUS driver_runtime_dispatch_simple_irp(DRIVER_RUNTIME* Runtime,
+                                                   int MajorFunction,
+                                                   const char* DevicePath) {
+    if (!Runtime || !Runtime->Loaded)
+        return STATUS_INVALID_PARAMETER;
+
+    PDRIVER_OBJECT driver_host = Runtime->DriverObjectHost
+        ? Runtime->DriverObjectHost : &Runtime->DriverObject;
+    PDEVICE_OBJECT device_host = Runtime->DeviceObject;
+    uint64_t device_guest = Runtime->DeviceObjectGuest;
+    if (DevicePath && *DevicePath) {
+        char resolved[256];
+        device_host = device_resolve_name(DevicePath, resolved, sizeof(resolved));
+        if (!device_host) return STATUS_OBJECT_NAME_NOT_FOUND;
+        device_guest = device_get_guest_address(device_host);
+    }
+    if (!device_host) return STATUS_OBJECT_NAME_NOT_FOUND;
+    return driver_runtime_dispatch_to_device(Runtime, driver_host, device_host,
+                                              device_guest, MajorFunction);
+}
+
+NTSTATUS driver_runtime_shutdown(DRIVER_RUNTIME* Runtime) {
+    if (!Runtime || !Runtime->Loaded)
+        return STATUS_INVALID_PARAMETER;
+    PDRIVER_OBJECT driver_host = Runtime->DriverObjectHost
+        ? Runtime->DriverObjectHost : &Runtime->DriverObject;
+    NTSTATUS overall = STATUS_SUCCESS;
+    size_t count = device_shutdown_notification_count();
+    if (count == 0) {
+        PDEVICE_OBJECT fallback = Runtime->DeviceObject;
+        if (fallback && (fallback->Flags & 0x00000800u)) {
+            NTSTATUS st = driver_runtime_dispatch_to_device(
+                Runtime, driver_host, fallback, Runtime->DeviceObjectGuest,
+                IRP_MJ_SHUTDOWN);
+            if (!NT_SUCCESS(st)) overall = st;
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t guest = 0;
+        PDEVICE_OBJECT host = NULL;
+        if (device_shutdown_notification_at(i, &guest, &host) != 0) continue;
+        PDEVICE_OBJECT dispatch_host = host ? host : Runtime->DeviceObject;
+        NTSTATUS st = driver_runtime_dispatch_to_device(
+            Runtime, driver_host, dispatch_host, guest, IRP_MJ_SHUTDOWN);
+        LOG_INFO("[SHUTDOWN_IRP] device=0x%016" PRIX64
+                 " host=%p major=0x10 status=0x%08X\n",
+                 guest, (void*)dispatch_host, (unsigned)st);
+        if (!NT_SUCCESS(st)) overall = st;
+    }
+    Runtime->Stages.ShutdownStatus = overall;
+    Runtime->Stages.ShutdownStatusValid = 1;
+    return overall;
+}
+
 NTSTATUS driver_runtime_device_open(DRIVER_RUNTIME* Runtime,
                                     const char* DevicePath) {
     return driver_runtime_dispatch_simple_irp(Runtime, IRP_MJ_CREATE,
@@ -853,11 +896,40 @@ void driver_runtime_unload(DRIVER_RUNTIME* Runtime) {
     PDRIVER_OBJECT driver_host = Runtime->DriverObjectHost
         ? Runtime->DriverObjectHost : &Runtime->DriverObject;
     if (driver_host->DriverUnload) {
-        driver_host->DriverUnload(Runtime->DriverObjectGuest
-                                  ? (PDRIVER_OBJECT)(uintptr_t)Runtime->DriverObjectGuest
-                                  : driver_host);
+        uint64_t unload = (uint64_t)(uintptr_t)driver_host->DriverUnload;
+        uint64_t driver_guest = Runtime->DriverObjectGuest
+            ? Runtime->DriverObjectGuest
+            : (uint64_t)(uintptr_t)driver_host;
+        PDRIVER_DISPATCH dispatch_handler = NULL;
+        memcpy(&dispatch_handler, &driver_host->DriverUnload,
+               sizeof(dispatch_handler));
+        if (dispatch_handler_is_guest(dispatch_handler)) {
+            LWK_GUEST_STACK stack;
+            memset(&stack, 0, sizeof(stack));
+            LWK_GUEST_CALL call;
+            memset(&call, 0, sizeof(call));
+            call.entry = unload;
+            call.rcx = driver_guest;
+            if (lwk_guest_stack_create_owned(&stack, UINT64_C(0x554E4C44),
+                                             0, 0x100000) == 0) {
+                call.rsp = (stack.guest_base + stack.size - 0x200) &
+                           ~UINT64_C(0xF);
+                int rc = lwk_guest_call_msabi(&call);
+                LOG_INFO("[DRIVER_UNLOAD] guest=0x%016" PRIX64
+                         " driver=0x%016" PRIX64 " rc=%d\n",
+                         unload, driver_guest, rc);
+                lwk_guest_stack_destroy(&stack);
+            } else {
+                LOG_ERROR("[DRIVER_UNLOAD] guest stack allocation failed");
+            }
+        } else {
+            driver_host->DriverUnload((PDRIVER_OBJECT)(uintptr_t)driver_guest);
+            LOG_INFO("[DRIVER_UNLOAD] host=0x%016" PRIX64
+                     " driver=0x%016" PRIX64 "\n", unload, driver_guest);
+        }
     }
 
+    device_shutdown_notification_reset();
     Runtime->Loaded = 0;
     Runtime->DeviceObject = NULL;
     Runtime->Stages.ShutdownStatus = STATUS_SUCCESS;

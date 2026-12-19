@@ -22,6 +22,7 @@
 #include "nt/guest_memory_operand.h"
 #include "nt/privileged_register.h"
 #include "nt/sync_stubs.h"
+#include "nt/timer_stubs.h"
 #include "nt/file_stubs.h"
 #include "nt/fs_core.h"
 #include "nt/kuser_shared_data.h"
@@ -5325,39 +5326,92 @@ static void post_driver_invoke_callbacks(void) {
     post_driver_find_pointer("after-callbacks", UINT64_C(0xFFFF9000002AE000));
 }
 
+static int post_driver_parse_env_pair_u64(const char* name,
+                                          uint64_t* out0, uint64_t* out1,
+                                          int base) {
+    const char* v = getenv(name);
+    if (!v || !*v || !out0 || !out1) return 0;
+    char* end = NULL;
+    unsigned long long a = strtoull(v, &end, base);
+    if (end == v) return 0;
+    unsigned long long b = a;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end == ',') {
+        const char* second = end + 1;
+        char* end2 = NULL;
+        unsigned long long parsed = strtoull(second, &end2, base);
+        if (end2 != second) b = parsed;
+    }
+    *out0 = (uint64_t)a;
+    *out1 = (uint64_t)b;
+    return 1;
+}
+
 static void post_driver_inject_scan_ring(void) {
     uint64_t vgc_process = post_driver_alloc_synthetic_process("vgc.exe", 0x200);
     uint64_t val_process = post_driver_alloc_synthetic_process(
         "VALORANT-Win64-Shipping.exe", 0x204);
     uint64_t slot0 = UINT64_C(0x1400B36E8);
     uint64_t slot1 = slot0 + 0x20;
-    uint64_t stamp = 0;
+    uint64_t age_ms[2] = {0, 0};
+    uint64_t timestamps[2] = {0, 0};
+    uint64_t flags[2] = {0x18, 0x18};
+    int age_set = post_driver_parse_env_pair_u64(
+        "LWK_POST_DRIVER_INJECT_RING_AGE_MS", &age_ms[0], &age_ms[1], 10);
+    int ts_set = post_driver_parse_env_pair_u64(
+        "LWK_POST_DRIVER_INJECT_RING_TIMESTAMP", &timestamps[0],
+        &timestamps[1], 0);
+    int flags_set = post_driver_parse_env_pair_u64(
+        "LWK_POST_DRIVER_INJECT_RING_FLAGS", &flags[0], &flags[1], 0);
+    uint64_t now_100ns = post_driver_read_u64(UINT64_C(0xFFFFF78000000014));
+    if (now_100ns == UINT64_MAX) now_100ns = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (ts_set) continue;
+        if (!age_set) {
+            timestamps[i] = 0;
+            continue;
+        }
+        uint64_t delta = age_ms[i] > UINT64_MAX / 10000
+                             ? UINT64_MAX
+                             : age_ms[i] * UINT64_C(10000);
+        timestamps[i] = now_100ns > delta ? now_100ns - delta : 0;
+    }
+    if (!flags_set) {
+        flags[0] = 0x18;
+        flags[1] = 0x18;
+    }
     if (vgc_process) {
         uint16_t type = 7;
         uint32_t reason = 0x122;
-        uint32_t sub_record = 0x18;
+        uint32_t sub_record = (uint32_t)flags[0];
         (void)post_driver_zero_guest(slot0, 0x20);
         (void)post_driver_write_guest(slot0 + 0, &type, 2);
         (void)post_driver_write_guest(slot0 + 8, &reason, 4);
         (void)post_driver_write_guest(slot0 + 0x0c, &sub_record, 4);
         (void)post_driver_write_guest(slot0 + 0x10, &vgc_process, 8);
-        (void)post_driver_write_guest(slot0 + 0x18, &stamp, 8);
+        (void)post_driver_write_guest(slot0 + 0x18, &timestamps[0], 8);
     }
     if (val_process) {
         uint16_t type = 6;
         uint32_t reason = 0x1FDF;
-        uint32_t sub_record = 0x18;
+        uint32_t sub_record = (uint32_t)flags[1];
         (void)post_driver_zero_guest(slot1, 0x20);
         (void)post_driver_write_guest(slot1 + 0, &type, 2);
         (void)post_driver_write_guest(slot1 + 8, &reason, 4);
         (void)post_driver_write_guest(slot1 + 0x0c, &sub_record, 4);
         (void)post_driver_write_guest(slot1 + 0x10, &val_process, 8);
-        (void)post_driver_write_guest(slot1 + 0x18, &stamp, 8);
+        (void)post_driver_write_guest(slot1 + 0x18, &timestamps[1], 8);
     }
     fprintf(stderr,
             "[POST_DRIVER_RING_INJECT] vgc_process=0x%016" PRIX64
-            " val_process=0x%016" PRIX64 "\n",
-            vgc_process, val_process);
+            " val_process=0x%016" PRIX64
+            " flags0=0x%08X flags1=0x%08X"
+            " age_ms0=%" PRIu64 " age_ms1=%" PRIu64
+            " stamp0=0x%016" PRIX64 " stamp1=0x%016" PRIX64
+            " kuser_0x14=0x%016" PRIX64 " age_env=%d ts_env=%d flags_env=%d\n",
+            vgc_process, val_process, (unsigned)flags[0], (unsigned)flags[1],
+            age_ms[0], age_ms[1], timestamps[0], timestamps[1], now_100ns,
+            age_set, ts_set, flags_set);
     post_driver_log_scan_ring("after-ring-inject");
 }
 
@@ -5386,6 +5440,208 @@ static void post_driver_signal_monitor_event(int index) {
             " context=0x%016" PRIX64 " previous_state=%d\n",
             index, event, context, (int)previous);
     post_driver_log_monitor_event("after-signal", index);
+}
+
+#define POST_DRIVER_LBR_CTX_BASE UINT64_C(0x1400BF4D0)
+#define POST_DRIVER_LBR_CTX_LEN 0x80u
+#define POST_DRIVER_LBR_GLOBAL_BASE UINT64_C(0x1400C2FD0)
+#define POST_DRIVER_LBR_GLOBAL_LEN 0x660u
+#define POST_DRIVER_LBR_SNAPSHOT_QWORDS \
+    ((POST_DRIVER_LBR_CTX_LEN + POST_DRIVER_LBR_GLOBAL_LEN) / 8u)
+
+static void post_driver_lbr_snapshot(const char* phase) {
+    static uint64_t prev[POST_DRIVER_LBR_SNAPSHOT_QWORDS];
+    static int have_prev = 0;
+    uint64_t cur[POST_DRIVER_LBR_SNAPSHOT_QWORDS];
+    size_t index = 0;
+    for (uint64_t off = 0; off < POST_DRIVER_LBR_CTX_LEN; off += 8)
+        cur[index++] = post_driver_read_u64(POST_DRIVER_LBR_CTX_BASE + off);
+    for (uint64_t off = 0; off < POST_DRIVER_LBR_GLOBAL_LEN; off += 8)
+        cur[index++] = post_driver_read_u64(POST_DRIVER_LBR_GLOBAL_BASE + off);
+    fprintf(stderr,
+            "[POST_DRIVER_LBR_STATE] phase=%s"
+            " ctx00=0x%016" PRIX64 " ctx08=0x%016" PRIX64
+            " ctx10=0x%016" PRIX64 " ctx18=0x%016" PRIX64
+            " ctx20=0x%016" PRIX64 " ctx28=0x%016" PRIX64
+            " ctx30=0x%016" PRIX64 " ctx38=0x%016" PRIX64
+            " ring1=0x%016" PRIX64 " ring2=0x%016" PRIX64
+            " ring1_alias=0x%016" PRIX64 " ring2_alias=0x%016" PRIX64
+            " count1=0x%016" PRIX64 " entry1=0x%016" PRIX64
+            " count2=0x%016" PRIX64 " entry2=0x%016" PRIX64
+            " lockA=0x%016" PRIX64 " lockB=0x%016" PRIX64
+            " lockC=0x%016" PRIX64 " vendor=0x%016" PRIX64
+            " lockB3AE8=0x%016" PRIX64 "\n",
+            phase, cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6],
+            cur[7],
+            post_driver_read_u64(UINT64_C(0x1400C3530)),
+            post_driver_read_u64(UINT64_C(0x1400C3538)),
+            post_driver_read_u64(UINT64_C(0x1400C35B8)),
+            post_driver_read_u64(UINT64_C(0x1400C35E8)),
+            post_driver_read_u64(UINT64_C(0x1400C35D0)),
+            post_driver_read_u64(UINT64_C(0x1400C35D8)),
+            post_driver_read_u64(UINT64_C(0x1400C3600)),
+            post_driver_read_u64(UINT64_C(0x1400C3608)),
+            post_driver_read_u64(UINT64_C(0x1400C2FE8)),
+            post_driver_read_u64(UINT64_C(0x1400C35E0)),
+            post_driver_read_u64(UINT64_C(0x1400C3610)),
+            post_driver_read_u64(UINT64_C(0x1400C3558)),
+            post_driver_read_u64(UINT64_C(0x1400B3AE8)));
+    if (have_prev) {
+        unsigned shown = 0;
+        for (size_t i = 0; i < index; ++i) {
+            if (cur[i] == prev[i]) continue;
+            uint64_t addr = i < (POST_DRIVER_LBR_CTX_LEN / 8u)
+                                ? POST_DRIVER_LBR_CTX_BASE + i * 8u
+                                : POST_DRIVER_LBR_GLOBAL_BASE +
+                                      (i - POST_DRIVER_LBR_CTX_LEN / 8u) * 8u;
+            if (shown < 24)
+                fprintf(stderr,
+                        "[POST_DRIVER_LBR_DIFF] phase=%s addr=0x%016" PRIX64
+                        " old=0x%016" PRIX64 " new=0x%016" PRIX64 "\n",
+                        phase, addr, prev[i], cur[i]);
+            ++shown;
+        }
+        if (shown)
+            fprintf(stderr,
+                    "[POST_DRIVER_LBR_DIFF_SUMMARY] phase=%s changed=%u\n",
+                    phase, shown);
+    }
+    memcpy(prev, cur, sizeof(prev));
+    have_prev = 1;
+}
+
+#define POST_DRIVER_QUEUE_DPC_CONTEXT UINT64_C(0x1111111111111111)
+#define POST_DRIVER_QUEUE_DPC_ARG1 UINT64_C(0x2222222222222222)
+#define POST_DRIVER_QUEUE_DPC_ARG2 UINT64_C(0x3333333333333333)
+#define POST_DRIVER_QUEUE_APC_CONTEXT UINT64_C(0x4444444444444444)
+#define POST_DRIVER_QUEUE_APC_ARG1 UINT64_C(0x5555555555555555)
+#define POST_DRIVER_QUEUE_APC_ARG2 UINT64_C(0x6666666666666666)
+#define POST_DRIVER_QUEUE_WORK_DEVICE UINT64_C(0x7777777777777777)
+#define POST_DRIVER_QUEUE_WORK_CONTEXT UINT64_C(0x8888888888888888)
+
+static int g_post_driver_dpc_hits = 0;
+static int g_post_driver_dpc_args_ok = 0;
+static int g_post_driver_apc_hits = 0;
+static int g_post_driver_apc_args_ok = 0;
+static int g_post_driver_work_hits = 0;
+static int g_post_driver_work_args_ok = 0;
+
+static void __attribute__((ms_abi))
+post_driver_queue_dpc_callback(void* dpc, void* context, void* arg1,
+                               void* arg2) {
+    int args_ok = (uint64_t)(uintptr_t)context ==
+                      POST_DRIVER_QUEUE_DPC_CONTEXT &&
+                  (uint64_t)(uintptr_t)arg1 == POST_DRIVER_QUEUE_DPC_ARG1 &&
+                  (uint64_t)(uintptr_t)arg2 == POST_DRIVER_QUEUE_DPC_ARG2;
+    ++g_post_driver_dpc_hits;
+    if (args_ok) ++g_post_driver_dpc_args_ok;
+    fprintf(stderr,
+            "[POST_DRIVER_QUEUE_PROBE] phase=execute kind=dpc hit=%d"
+            " dpc=0x%016" PRIX64 " context=0x%016" PRIX64
+            " arg1=0x%016" PRIX64 " arg2=0x%016" PRIX64 " args_ok=%d\n",
+            g_post_driver_dpc_hits, (uint64_t)(uintptr_t)dpc,
+            (uint64_t)(uintptr_t)context, (uint64_t)(uintptr_t)arg1,
+            (uint64_t)(uintptr_t)arg2, args_ok);
+    post_driver_signal_monitor_event(1);
+}
+
+static void __attribute__((ms_abi))
+post_driver_queue_apc_callback(void* context, void* arg1, void* arg2) {
+    int args_ok = (uint64_t)(uintptr_t)context ==
+                      POST_DRIVER_QUEUE_APC_CONTEXT &&
+                  (uint64_t)(uintptr_t)arg1 == POST_DRIVER_QUEUE_APC_ARG1 &&
+                  (uint64_t)(uintptr_t)arg2 == POST_DRIVER_QUEUE_APC_ARG2;
+    ++g_post_driver_apc_hits;
+    if (args_ok) ++g_post_driver_apc_args_ok;
+    fprintf(stderr,
+            "[POST_DRIVER_QUEUE_PROBE] phase=execute kind=apc hit=%d"
+            " context=0x%016" PRIX64 " arg1=0x%016" PRIX64
+            " arg2=0x%016" PRIX64 " args_ok=%d\n",
+            g_post_driver_apc_hits, (uint64_t)(uintptr_t)context,
+            (uint64_t)(uintptr_t)arg1, (uint64_t)(uintptr_t)arg2, args_ok);
+    post_driver_signal_monitor_event(2);
+}
+
+static void __attribute__((ms_abi))
+post_driver_queue_work_callback(void* device, void* context) {
+    int args_ok = (uint64_t)(uintptr_t)device ==
+                      POST_DRIVER_QUEUE_WORK_DEVICE &&
+                  (uint64_t)(uintptr_t)context ==
+                      POST_DRIVER_QUEUE_WORK_CONTEXT;
+    ++g_post_driver_work_hits;
+    if (args_ok) ++g_post_driver_work_args_ok;
+    fprintf(stderr,
+            "[POST_DRIVER_QUEUE_PROBE] phase=execute kind=work_item hit=%d"
+            " device=0x%016" PRIX64 " context=0x%016" PRIX64
+            " args_ok=%d\n",
+            g_post_driver_work_hits, (uint64_t)(uintptr_t)device,
+            (uint64_t)(uintptr_t)context, args_ok);
+    post_driver_signal_monitor_event(3);
+}
+
+static void post_driver_probe_queue(void) {
+    if (!getenv("LWK_QUEUE_DIAG")) setenv("LWK_QUEUE_DIAG", "1", 1);
+    g_post_driver_dpc_hits = 0;
+    g_post_driver_dpc_args_ok = 0;
+    g_post_driver_apc_hits = 0;
+    g_post_driver_apc_args_ok = 0;
+    g_post_driver_work_hits = 0;
+    g_post_driver_work_args_ok = 0;
+    uint64_t dpc = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+        0, 0x40, 0x4350444Bu);
+    uint64_t apc = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+        0, 0x40, 0x4150434Bu);
+    if (dpc)
+        KeInitializeDpc((void*)(uintptr_t)dpc,
+                        (void*)post_driver_queue_dpc_callback,
+                        (void*)(uintptr_t)POST_DRIVER_QUEUE_DPC_CONTEXT);
+    int dpc_queued = dpc ? KeInsertQueueDpc(
+        (void*)(uintptr_t)dpc, (void*)(uintptr_t)POST_DRIVER_QUEUE_DPC_ARG1,
+        (void*)(uintptr_t)POST_DRIVER_QUEUE_DPC_ARG2) : 0;
+    int dpc_dup = dpc ? KeInsertQueueDpc(
+        (void*)(uintptr_t)dpc, NULL, NULL) : 0;
+    if (apc)
+        KeInitializeApc((void*)(uintptr_t)apc, NULL, 0, NULL, NULL,
+                        (void*)post_driver_queue_apc_callback, 0,
+                        (void*)(uintptr_t)POST_DRIVER_QUEUE_APC_CONTEXT);
+    int apc_queued = apc ? KeInsertQueueApc(
+        (void*)(uintptr_t)apc, (void*)(uintptr_t)POST_DRIVER_QUEUE_APC_ARG1,
+        (void*)(uintptr_t)POST_DRIVER_QUEUE_APC_ARG2, 0) : 0;
+    int apc_dup = apc ? KeInsertQueueApc(
+        (void*)(uintptr_t)apc, NULL, NULL, 0) : 0;
+    void* work = IoAllocateWorkItem(
+        (void*)(uintptr_t)POST_DRIVER_QUEUE_WORK_DEVICE);
+    if (work)
+        IoQueueWorkItem(work, (void*)post_driver_queue_work_callback, 0,
+                        (void*)(uintptr_t)POST_DRIVER_QUEUE_WORK_CONTEXT);
+    fprintf(stderr,
+            "[POST_DRIVER_QUEUE_PROBE] phase=enqueue dpc=0x%016" PRIX64
+            " apc=0x%016" PRIX64 " work=0x%016" PRIX64
+            " dpc_queued=%d dpc_dup=%d apc_queued=%d apc_dup=%d work_queued=%d\n",
+            dpc, apc, (uint64_t)(uintptr_t)work, dpc_queued, dpc_dup,
+            apc_queued, apc_dup, work != NULL);
+}
+
+static void post_driver_queue_probe_summary(void) {
+    uint32_t signal[4] = {0, 0, 0, 0};
+    uint32_t status[4] = {0, 0, 0, 0};
+    for (int index = 1; index <= 3; ++index) {
+        uint64_t event = g_post_monitor_events[index];
+        signal[index] = post_driver_read_u32(event + 4);
+        status[index] = post_driver_read_u32(event + 0x1c);
+    }
+    fprintf(stderr,
+            "[POST_DRIVER_QUEUE_PROBE] phase=summary"
+            " dpc_hits=%d dpc_args_ok=%d apc_hits=%d apc_args_ok=%d"
+            " work_hits=%d work_args_ok=%d"
+            " event1_signal=%u event1_status=0x%08X"
+            " event2_signal=%u event2_status=0x%08X"
+            " event3_signal=%u event3_status=0x%08X\n",
+            g_post_driver_dpc_hits, g_post_driver_dpc_args_ok,
+            g_post_driver_apc_hits, g_post_driver_apc_args_ok,
+            g_post_driver_work_hits, g_post_driver_work_args_ok,
+            signal[1], status[1], signal[2], status[2], signal[3],
+            status[3]);
 }
 
 static void post_driver_phase_log(const char* phase) {
@@ -5875,6 +6131,47 @@ static void post_driver_probe_device_ioctl(void) {
         device_file_object_destroy(&file_object);
 }
 
+static void post_driver_probe_lifecycle(void) {
+    const char* shutdown_env = getenv("LWK_POST_DRIVER_PROBE_SHUTDOWN");
+    const char* unload_env = getenv("LWK_POST_DRIVER_PROBE_UNLOAD");
+    int do_shutdown = shutdown_env && *shutdown_env;
+    int do_unload = unload_env && *unload_env;
+    if (!do_shutdown && !do_unload) return;
+    if (!g_driver_object_host) {
+        fprintf(stderr, "[POST_DRIVER_LIFECYCLE] no live DriverObject\n");
+        return;
+    }
+    DRIVER_RUNTIME runtime;
+    memset(&runtime, 0, sizeof(runtime));
+    runtime.Loaded = 1;
+    runtime.DriverObjectHost = (PDRIVER_OBJECT)(uintptr_t)g_driver_object_host;
+    runtime.DriverObjectGuest = g_driver_object_guest;
+    runtime.DeviceObject = device_count() ? device_at(0) : NULL;
+    runtime.DeviceObjectGuest = runtime.DeviceObject
+        ? device_get_guest_address(runtime.DeviceObject) : 0;
+
+    if (do_shutdown) {
+        NTSTATUS shutdown_status = driver_runtime_shutdown(&runtime);
+        fprintf(stderr,
+                "[POST_DRIVER_LIFECYCLE] shutdown=0x%08X"
+                " stage=0x%08X valid=%d notifications=%zu\n",
+                (unsigned)shutdown_status,
+                (unsigned)runtime.Stages.ShutdownStatus,
+                runtime.Stages.ShutdownStatusValid,
+                device_shutdown_notification_count());
+    }
+    if (do_unload) {
+        driver_runtime_unload(&runtime);
+        fprintf(stderr,
+                "[POST_DRIVER_LIFECYCLE] unload loaded=%d device=%p"
+                " stage=0x%08X valid=%d devices=%zu shutdown_notifications=%zu\n",
+                runtime.Loaded, (void*)runtime.DeviceObject,
+                (unsigned)runtime.Stages.ShutdownStatus,
+                runtime.Stages.ShutdownStatusValid,
+                device_count(), device_shutdown_notification_count());
+    }
+}
+
 #ifndef _WIN32
 static int post_driver_bind_explicit_process(uint64_t process,
                                              POST_DRIVER_PROBE_PROCESS* context) {
@@ -6172,7 +6469,19 @@ static void run_post_driver_phase(NTSTATUS status) {
             " threads=%zu rounds=%u\n",
             (unsigned)status, mode, lwk_scheduler_pending(),
             lwk_process_registry_thread_count(), rounds);
+    const char* trace_loops_env = getenv("LWK_POST_DRIVER_TRACE_LOOPS");
+    int trace_loops = trace_loops_env && *trace_loops_env &&
+                      strcmp(trace_loops_env, "0") != 0;
+    const char* queue_probe_env = getenv("LWK_POST_DRIVER_PROBE_QUEUE");
+    int queue_probe = queue_probe_env && *queue_probe_env &&
+                      strcmp(queue_probe_env, "0") != 0;
+    const char* ring_inject_env = getenv("LWK_POST_DRIVER_INJECT_RING");
+    int ring_inject = ring_inject_env && *ring_inject_env &&
+                      strcmp(ring_inject_env, "0") != 0;
+    const RUNTIME_TRAP_STATE* trap_before = runtime_trap_get_state();
+    uint64_t trap_hits_before = trap_before ? trap_before->HitCount : 0;
     post_driver_phase_log("before");
+    if (trace_loops) post_driver_lbr_snapshot("before");
     const char* dump_env = getenv("LWK_POST_DRIVER_DUMP_RANGE");
     if (dump_env && *dump_env) {
         char range_buf[256];
@@ -6217,8 +6526,9 @@ static void run_post_driver_phase(NTSTATUS status) {
         post_driver_invoke_callbacks();
         post_driver_phase_log("after-callbacks");
     }
-    const char* ring_inject_env = getenv("LWK_POST_DRIVER_INJECT_RING");
-    if (ring_inject_env && *ring_inject_env) post_driver_inject_scan_ring();
+    if (ring_inject) post_driver_inject_scan_ring();
+    if (trace_loops) post_driver_lbr_snapshot("after-ring-inject");
+    if (queue_probe) post_driver_probe_queue();
     int signal_events[16];
     unsigned signal_round = 0;
     int signal_event_count = 0;
@@ -6251,6 +6561,12 @@ static void run_post_driver_phase(NTSTATUS status) {
                 " ran_total=%u\n",
                 round, ran, lwk_scheduler_pending(), ran_total);
         post_driver_phase_log("round");
+        if (trace_loops) {
+            char phase_buf[32];
+            snprintf(phase_buf, sizeof(phase_buf), "round%u", round);
+            post_driver_lbr_snapshot(phase_buf);
+            post_driver_log_scan_ring(phase_buf);
+        }
         while (signaled_count < signal_event_count &&
                round >= signal_round + (unsigned)signaled_count) {
             post_driver_signal_monitor_event(
@@ -6258,6 +6574,20 @@ static void run_post_driver_phase(NTSTATUS status) {
         }
         if (ran == 0) break;
         if (lwk_scheduler_pending() == 0) break;
+    }
+    if (trace_loops) post_driver_lbr_snapshot("after");
+    if (queue_probe) post_driver_queue_probe_summary();
+    if (trace_loops || ring_inject || queue_probe) {
+        const RUNTIME_TRAP_STATE* trap = runtime_trap_get_state();
+        uint64_t hits = trap ? trap->HitCount : 0;
+        fprintf(stderr,
+                "[POST_DRIVER_TRAP_STATE] phase=after hit=%d name=%s"
+                " hit_count=%" PRIu64 " delta=%" PRIu64
+                " arg0=0x%016" PRIX64 " arg1=0x%016" PRIX64 "\n",
+                trap ? trap->Hit : 0,
+                trap && trap->Name ? trap->Name : "<none>",
+                hits, hits >= trap_hits_before ? hits - trap_hits_before : 0,
+                trap ? trap->Args[0] : 0, trap ? trap->Args[1] : 0);
     }
     if (invoke_env && *invoke_env) post_driver_find_pointer(
         "after-rounds", UINT64_C(0xFFFF9000002AE000));
@@ -17349,6 +17679,7 @@ int main(void) {
             if (dump_devices && *dump_devices)
                 post_driver_log_device_namespace("after-driver");
             post_driver_probe_device_ioctl();
+            post_driver_probe_lifecycle();
 #ifndef _WIN32
             post_driver_ipc_server();
 #endif

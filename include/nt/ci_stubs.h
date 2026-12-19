@@ -2,6 +2,7 @@
 #define CI_STUBS_H
 
 #include "nt/ntdef.h"
+#include <stddef.h>
 
 /* Windows 10 PolicyInfo layout (48 bytes).  The driver passes two
  * policy-info buffers to CiCheckSignedFile/CiValidateFileObject and frees
@@ -68,6 +69,14 @@ _Static_assert(sizeof(LWK_CI_CERT_CHAIN_MEMBER) == 0x78,
 
 #define LWK_CI_CERT_CHAIN_BUFFER_SIZE 0x2000u
 #define LWK_CI_CALG_SHA256 0x800Cu
+
+/* Install/clear an explicit Authenticode PKCS#7 SignedData DER blob for
+ * tests and diagnostics.  It is parsed immediately with OpenSSL and used as
+ * a modeled certificate chain only for signature_valid files whose image has
+ * no usable PE certificate table (a real PE certificate table takes
+ * precedence).  Pass NULL/0 to clear.  Returns 0 when parsed/stored and -1
+ * when the blob is not a usable SignedData with certificates. */
+int lwk_ci_set_authenticode_pkcs7(const void* pkcs7_der, size_t size);
 
 __attribute__((ms_abi))
 NTSTATUS CiCheckSignedFile(

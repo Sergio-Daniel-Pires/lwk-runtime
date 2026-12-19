@@ -132,4 +132,13 @@ int device_symbolic_link_at(size_t Index, const char** LinkName,
                             PDEVICE_OBJECT* TargetDevice);
 void device_namespace_reset(void);
 
+/* Shutdown notifications: devices registered with
+ * IoRegisterShutdownNotification must receive IRP_MJ_SHUTDOWN. */
+NTSTATUS device_register_shutdown_notification(uint64_t GuestDeviceObject);
+void device_unregister_shutdown_notification(uint64_t GuestDeviceObject);
+void device_shutdown_notification_reset(void);
+size_t device_shutdown_notification_count(void);
+int device_shutdown_notification_at(size_t Index, uint64_t* GuestDeviceObject,
+                                    PDEVICE_OBJECT* HostDeviceObject);
+
 #endif // DEVICE_H

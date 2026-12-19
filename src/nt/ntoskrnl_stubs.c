@@ -265,15 +265,20 @@ int IoRegisterShutdownNotification(void* DeviceObject) {
     if (!tr.host_ptr) return STATUS_INVALID_PARAMETER;
     PDEVICE_OBJECT dev = (PDEVICE_OBJECT)tr.host_ptr;
     dev->Flags |= 0x00000800u; /* DO_SHUTDOWN_REGISTERED */
+    NTSTATUS status = device_register_shutdown_notification(
+        (uint64_t)(uintptr_t)DeviceObject);
     if (log_dev_enabled())
-        printf("[IoRegisterShutdownNotification] device=%p flags=0x%x\n",
-               DeviceObject, dev->Flags);
-    return STATUS_SUCCESS;
+        printf("[IoRegisterShutdownNotification] device=%p flags=0x%x"
+               " status=0x%08X\n", DeviceObject, dev->Flags,
+               (unsigned)status);
+    return status;
 }
 
 __attribute__((ms_abi))
 void IoUnregisterShutdownNotification(void* DeviceObject) {
     if (!DeviceObject) return;
+    device_unregister_shutdown_notification(
+        (uint64_t)(uintptr_t)DeviceObject);
     guest_ptr_result_t tr = runtime_guest_to_host(
         (uint64_t)(uintptr_t)DeviceObject, sizeof(DEVICE_OBJECT),
         GUEST_ACCESS_WRITE);

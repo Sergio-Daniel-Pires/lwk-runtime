@@ -16,9 +16,10 @@ int main(void) {
     assert(state.tracer_step_enabled);
 
     /* Guest TF ownership and tracer single-step are independent: a guest
-     * POPFQ TF=1 must NOT disable the tracer. */
+     * POPFQ TF=1 must NOT disable the tracer.  While the tracer owns TF, a
+     * flags restore may not put TF into the guest image (commit 02f5a50). */
     lwk_debug_flags_guest_restore(&state, 0x346);
-    assert(lwk_debug_flags_guest_visible(&state) == 0x346);
+    assert(lwk_debug_flags_guest_visible(&state) == 0x246);
     assert(lwk_debug_flags_resume(&state) == 0x346);
     assert(state.tracer_step_enabled);
     assert((state.tracer_forced_mask & LWK_X86_EFLAGS_TF) != 0);
@@ -33,18 +34,19 @@ int main(void) {
         assert(lwk_debug_flags_guest_visible(&m) == 0x246);
         assert(lwk_debug_flags_resume(&m) == 0x346);
 
+        /* tracer owns TF: guest restore with TF is scrubbed from guest image */
         lwk_debug_flags_guest_restore(&m, 0x346);  /* guest TF=1 tracer=1 */
-        assert(lwk_debug_flags_guest_visible(&m) == 0x346);
+        assert(lwk_debug_flags_guest_visible(&m) == 0x246);
         assert(lwk_debug_flags_resume(&m) == 0x346);
 
-        lwk_debug_flags_set_tracer(&m, 0);         /* guest TF=1 tracer=0 */
-        assert(lwk_debug_flags_guest_visible(&m) == 0x346);
-        assert(lwk_debug_flags_resume(&m) == 0x346);
+        lwk_debug_flags_set_tracer(&m, 0);         /* guest TF=0 tracer=0 */
+        assert(lwk_debug_flags_guest_visible(&m) == 0x246);
+        assert(lwk_debug_flags_resume(&m) == 0x246);
     }
 
     /* Disabling tracing removes only the tracer-owned bit. */
     lwk_debug_flags_set_tracer(&state, 0);
-    assert(lwk_debug_flags_resume(&state) == 0x346);
+    assert(lwk_debug_flags_resume(&state) == 0x246);
 
     /* An already-running guest may own TF before tracing is attached. */
     lwk_debug_flags_init_with_guest(&state, 0x346, 0x346);
@@ -52,14 +54,15 @@ int main(void) {
     assert(lwk_debug_flags_guest_visible(&state) == 0x346);
     assert(lwk_debug_flags_resume(&state) == 0x346);
     lwk_debug_flags_guest_restore(&state, 0x246);
+    assert(lwk_debug_flags_guest_visible(&state) == 0x246);
     assert(lwk_debug_flags_resume(&state) == 0x346);
 
     lwk_debug_flags_iret_restore(&state, 0x346);
-    assert(lwk_debug_flags_guest_visible(&state) == 0x346);
+    assert(lwk_debug_flags_guest_visible(&state) == 0x246);
     int tracer_owned = 0;
     int guest_owned = 0;
-    assert((lwk_debug_flags_note_trap(&state, 0x346, &tracer_owned, &guest_owned) & LWK_X86_DR6_BS) != 0);
-    assert(tracer_owned && guest_owned);
+    assert((lwk_debug_flags_note_trap(&state, 0x346, &tracer_owned, &guest_owned) & LWK_X86_DR6_BS) == 0);
+    assert(tracer_owned && !guest_owned);
 
     /* A physical TF the guest does not own is instrumentation and must never
      * be promoted into guest_rflags, and must not clear an owned guest TF. */
@@ -69,9 +72,10 @@ int main(void) {
         lwk_debug_flags_set_tracer(&obs, 1);
         lwk_debug_flags_observe(&obs, 0x346);      /* tracer bit only */
         assert(lwk_debug_flags_guest_visible(&obs) == 0x246);
-        lwk_debug_flags_guest_restore(&obs, 0x346);/* guest owns TF */
+        lwk_debug_flags_guest_restore(&obs, 0x346);/* tracer owns TF: scrub */
+        assert(lwk_debug_flags_guest_visible(&obs) == 0x246);
         lwk_debug_flags_observe(&obs, 0x346);      /* tracer+guest */
-        assert(lwk_debug_flags_guest_visible(&obs) == 0x346);
+        assert(lwk_debug_flags_guest_visible(&obs) == 0x246);
         assert(lwk_debug_flags_resume(&obs) == 0x346);
     }
 
@@ -86,12 +90,14 @@ int main(void) {
     assert((policy.tracer_forced_mask & LWK_X86_EFLAGS_TF) != 0);
     assert(lwk_debug_flags_resume(&policy) == 0x346);
 
-    /* A guest that already owns TF keeps it across a flags restore. */
+    /* A guest that already owns TF keeps it until a restore scrubs it while
+     * the tracer is forcing TF. */
     LWK_DEBUG_FLAGS_STATE owned;
     lwk_debug_flags_init_with_guest(&owned, 0x346, 0x346);
     lwk_debug_flags_set_tracer(&owned, 1);
     assert(lwk_debug_flags_apply_guest_flags(&owned, 0x346) == 0x346);
-    assert(lwk_debug_flags_guest_visible(&owned) == 0x346);
+    assert(lwk_debug_flags_guest_visible(&owned) == 0x246);
+    assert(lwk_debug_flags_resume(&owned) == 0x346);
 
     /* A guest value without TF is applied verbatim. */
     LWK_DEBUG_FLAGS_STATE plain;

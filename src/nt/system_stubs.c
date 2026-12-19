@@ -5,6 +5,7 @@
 #include "nt/determinism.h"
 #include "runtime/scheduler.h"
 #include "runtime/address_space.h"
+#include "runtime/guest_resources.h"
 #include "nt/runtime_trace.h"
 #include "nt/runtime_event_trace.h"
 #include "nt/object_manager.h"
@@ -284,18 +285,103 @@ typedef struct _LWK_SYSTEM_THREAD_OBJECT {
     uint64_t guest_ethread_va;
 } LWK_SYSTEM_THREAD_OBJECT;
 
+#define LWK_MAX_WORK_ITEMS 64
 typedef struct _LWK_WORK_ITEM {
+    void* key;
     void* DeviceObject;
     void* WorkerRoutine;
     void* Context;
     ULONG QueueType;
+    int initialized;
+    int queued;
 } LWK_WORK_ITEM;
+static LWK_WORK_ITEM g_work_items[LWK_MAX_WORK_ITEMS];
+
+static int work_item_diag_enabled(void) {
+    const char* v = getenv("LWK_QUEUE_DIAG");
+    return v && *v && strcmp(v, "0") != 0;
+}
+
+static LWK_WORK_ITEM* work_item_slot(void* key, int create) {
+    LWK_WORK_ITEM* free_slot = NULL;
+    for (size_t i = 0; i < LWK_MAX_WORK_ITEMS; ++i) {
+        if (g_work_items[i].initialized && g_work_items[i].key == key)
+            return &g_work_items[i];
+        if (!g_work_items[i].initialized && !free_slot)
+            free_slot = &g_work_items[i];
+    }
+    if (!create || !free_slot) return NULL;
+    memset(free_slot, 0, sizeof(*free_slot));
+    free_slot->key = key;
+    free_slot->initialized = 1;
+    return free_slot;
+}
+
+static int work_item_invoke4(void* routine, uint64_t a1, uint64_t a2,
+                             uint64_t a3, uint64_t a4, uint64_t* rax_out) {
+    if (!routine) return -1;
+    if (rax_out) *rax_out = 0;
+    void* host_pc = NULL;
+    if (lwk_exec_translate((uint64_t)(uintptr_t)routine, &host_pc, NULL) == 0) {
+        LWK_GUEST_STACK stack;
+        memset(&stack, 0, sizeof(stack));
+        if (lwk_guest_stack_create_owned(&stack, UINT64_C(0x57494B31), 0,
+                                         0x100000) != 0)
+            return -1;
+        LWK_GUEST_CALL call;
+        memset(&call, 0, sizeof(call));
+        call.entry = (uint64_t)(uintptr_t)routine;
+        call.rcx = a1;
+        call.rdx = a2;
+        call.r8 = a3;
+        call.r9 = a4;
+        call.rsp = (stack.guest_base + stack.size - 0x200) & ~UINT64_C(0xF);
+        int rc = lwk_guest_call_msabi(&call);
+        lwk_guest_stack_destroy(&stack);
+        if (rax_out) *rax_out = call.result_rax;
+        return rc;
+    }
+    typedef void (__attribute__((ms_abi)) *LWK_HOST_CB4)(
+        void*, void*, void*, void*);
+    LWK_HOST_CB4 fn;
+    memcpy(&fn, &routine, sizeof(fn));
+    fn((void*)(uintptr_t)a1, (void*)(uintptr_t)a2, (void*)(uintptr_t)a3,
+       (void*)(uintptr_t)a4);
+    return 0;
+}
+
+typedef struct _LWK_WORK_ITEM_QUEUED {
+    void* key;
+    void* routine;
+    void* device;
+    void* context;
+} LWK_WORK_ITEM_QUEUED;
 
 static void run_work_item(void* opaque) {
-    LWK_WORK_ITEM* work = (LWK_WORK_ITEM*)opaque;
-    if (!work || !work->WorkerRoutine) return;
-    typedef void (*WORKER)(void*, void*);
-    ((WORKER)work->WorkerRoutine)(work->DeviceObject, work->Context);
+    LWK_WORK_ITEM_QUEUED* item = (LWK_WORK_ITEM_QUEUED*)opaque;
+    if (!item) return;
+    LWK_WORK_ITEM* slot = work_item_slot(item->key, 0);
+    if (slot) slot->queued = 0;
+    if (work_item_diag_enabled())
+        fprintf(stderr,
+                "[WORK_ITEM_EXECUTE] work_item=0x%016" PRIX64
+                " routine=0x%016" PRIX64 " device=0x%016" PRIX64
+                " context=0x%016" PRIX64 "\n",
+                (uint64_t)(uintptr_t)item->key,
+                (uint64_t)(uintptr_t)item->routine,
+                (uint64_t)(uintptr_t)item->device,
+                (uint64_t)(uintptr_t)item->context);
+    uint64_t rax = 0;
+    int rc = work_item_invoke4(item->routine,
+                               (uint64_t)(uintptr_t)item->device,
+                               (uint64_t)(uintptr_t)item->context,
+                               0, 0, &rax);
+    if (work_item_diag_enabled())
+        fprintf(stderr,
+                "[WORK_ITEM_RETURN] work_item=0x%016" PRIX64
+                " rc=%d rax=0x%016" PRIX64 "\n",
+                (uint64_t)(uintptr_t)item->key, rc, rax);
+    free(item);
 }
 
 #define LWK_SYSTEM_THREAD_MAGIC 0x54485244u
@@ -2035,6 +2121,13 @@ NTSTATUS IoQueryFileInformation(void* FileObject, ULONG FileInformationClass,
 #define LWK_SECTION_SEC_IMAGE 0x01000000u
 #define LWK_SECTION_BODY_SIZE 0x40u
 #define LWK_SECTION_BODY_SIZE_OFFSET 0x30u
+/* Win10/11 x64 _OBJECT_HEADER: the object body follows the 0x30-byte
+ * ObjectHeader (sizeof 0x38 overlaps Body).  TypeIndex is header+0x18,
+ * InfoMask +0x1A and Flags +0x1B, i.e. body-0x18/body-0x16/body-0x15. */
+#define LWK_SECTION_OBJECT_HEADER_SIZE 0x30u
+#define LWK_OBJECT_HEADER_TYPE_INDEX_OFFSET 0x18u
+#define LWK_OBJECT_HEADER_INFO_MASK_OFFSET 0x1au
+#define LWK_OBJECT_HEADER_FLAGS_OFFSET 0x1bu
 #define LWK_SECTION_WRITE_PROTECTIONS \
     (0x04u | 0x08u | 0x40u | 0x80u) /* PAGE_READWRITE / WRITECOPY / EXEC variants */
 #define LWK_SECTION_EXEC_PROTECTIONS \
@@ -2055,6 +2148,7 @@ typedef struct _LWK_SECTION_RECORD {
     unsigned view_count;
     unsigned ref_count;
     int writable;
+    int temporary;
 } LWK_SECTION_RECORD;
 
 typedef struct _LWK_SECTION_VIEW_RECORD {
@@ -2130,7 +2224,16 @@ static NTSTATUS lwk_section_object_name(void* ObjectAttributes,
     }
     const uint8_t* header = (const uint8_t*)oa.host_ptr;
     uint32_t length = *(const uint32_t*)(header + 0x00);
+    uint64_t root_directory = *(const uint64_t*)(header + 0x08);
     uint64_t object_name = *(const uint64_t*)(header + 0x10);
+    uint32_t attributes = *(const uint32_t*)(header + 0x18);
+    if (getenv("LWK_OPEN_SECTION_TRACE"))
+        fprintf(stderr,
+                "[SECTION_OA_TRACE] attrs=0x%llx length=0x%X root=0x%llx"
+                " name=0x%llx flags=0x%X\n",
+                (unsigned long long)(uintptr_t)ObjectAttributes, length,
+                (unsigned long long)root_directory,
+                (unsigned long long)object_name, attributes);
     if (length != 0 && length < 0x18u) return STATUS_OBJECT_NAME_INVALID;
     if (!object_name) return STATUS_SUCCESS;
 
@@ -2158,7 +2261,9 @@ static LWK_SECTION_RECORD* lwk_section_find_by_name(const uint16_t* name,
     if (!name || !chars) return NULL;
     for (size_t i = 0; i < LWK_SECTION_MAX; ++i) {
         LWK_SECTION_RECORD* rec = &g_sections[i];
-        if (!rec->in_use || !rec->name || rec->name_chars != chars) continue;
+        if (!rec->in_use || rec->temporary || !rec->name ||
+            rec->name_chars != chars)
+            continue;
         if (lwk_nt_path_equals_ci(rec->name, rec->name_chars, name, chars))
             return rec;
     }
@@ -2263,7 +2368,29 @@ static NTSTATUS lwk_section_create_internal(
     size_t name_chars = 0;
     NTSTATUS name_status = lwk_section_object_name(ObjectAttributes, &name,
                                                     &name_chars);
-    if (!NT_SUCCESS(name_status)) return name_status;
+    if (!NT_SUCCESS(name_status)) {
+        if (getenv("LWK_OPEN_SECTION_TRACE"))
+            fprintf(stderr,
+                    "[SECTION_CREATE_TRACE] attrs=0x%llx name_status=0x%08X\n",
+                    (unsigned long long)(uintptr_t)ObjectAttributes,
+                    (unsigned)name_status);
+        return name_status;
+    }
+    if (getenv("LWK_OPEN_SECTION_TRACE")) {
+        char utf8[256] = "-";
+        if (name && name_chars)
+            lwk_nt_path_to_utf8(name, name_chars, utf8, sizeof(utf8));
+        fprintf(stderr,
+                "[SECTION_CREATE_TRACE] attrs=0x%llx name='%s' access=0x%X"
+                " file=0x%llx object=0x%llx max_ptr=0x%llx prot=0x%X"
+                " alloc=0x%X\n",
+                (unsigned long long)(uintptr_t)ObjectAttributes, utf8,
+                DesiredAccess,
+                (unsigned long long)(uintptr_t)FileHandle,
+                (unsigned long long)(uintptr_t)FileObject,
+                (unsigned long long)(uintptr_t)MaximumSize,
+                SectionPageProtection, AllocationAttributes);
+    }
     if (name_chars && lwk_section_find_by_name(name, name_chars)) {
         free(name);
         return STATUS_OBJECT_NAME_COLLISION;
@@ -2358,20 +2485,27 @@ static NTSTATUS lwk_section_create_internal(
 
     LWK_GUEST_OBJECT body;
     memset(&body, 0, sizeof(body));
-    if (lwk_guest_kernel_alloc(LWK_SECTION_BODY_SIZE, 0x10, "SectionObject",
-                               &body) != 0) {
+    if (lwk_guest_kernel_alloc(LWK_SECTION_OBJECT_HEADER_SIZE +
+                                   LWK_SECTION_BODY_SIZE,
+                               0x10, "SectionObject", &body) != 0) {
         free(data);
         free(name);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    uint8_t* body_host = (uint8_t*)body.host_ptr;
-    memset(body_host, 0, LWK_SECTION_BODY_SIZE);
+    uint8_t* object_host = (uint8_t*)body.host_ptr;
+    memset(object_host, 0, LWK_SECTION_OBJECT_HEADER_SIZE +
+                                LWK_SECTION_BODY_SIZE);
+    /* OBJECT_HEADER before the body pointer returned to the guest. */
+    int64_t pointer_count = 1;
+    memcpy(object_host + 0x00, &pointer_count, sizeof(pointer_count));
+    uint8_t* body_host = object_host + LWK_SECTION_OBJECT_HEADER_SIZE;
+    uint64_t section_va = body.guest_va + LWK_SECTION_OBJECT_HEADER_SIZE;
     int64_t size64 = (int64_t)section_size;
     memcpy(body_host + LWK_SECTION_BODY_SIZE_OFFSET, &size64, sizeof(size64));
 
     memset(rec, 0, sizeof(*rec));
     rec->in_use = 1;
-    rec->section_va = body.guest_va;
+    rec->section_va = section_va;
     rec->object = body;
     rec->data = data;
     rec->size = section_size;
@@ -2389,7 +2523,7 @@ static NTSTATUS lwk_section_create_internal(
     fprintf(stderr, "[MM_CREATE_SECTION] section=0x%016" PRIX64
                     " file=0x%016llx object=0x%016llx size=0x%zX image=%d"
                     " protection=0x%X attrs=0x%X name='%s'\n",
-            body.guest_va, (unsigned long long)(uintptr_t)FileHandle,
+            section_va, (unsigned long long)(uintptr_t)FileHandle,
             (unsigned long long)(uintptr_t)FileObject, section_size,
             is_image, SectionPageProtection, AllocationAttributes, utf8);
     *out_rec = rec;
@@ -2482,9 +2616,23 @@ NTSTATUS lwk_section_open_guest(void** SectionHandle, ULONG DesiredAccess,
     size_t name_chars = 0;
     NTSTATUS status = lwk_section_object_name(ObjectAttributes, &name,
                                               &name_chars);
-    if (!NT_SUCCESS(status)) return status;
+    if (!NT_SUCCESS(status)) {
+        if (getenv("LWK_OPEN_SECTION_TRACE"))
+            fprintf(stderr,
+                    "[OPEN_SECTION_TRACE] attrs=0x%llx access=0x%lx"
+                    " -> name_status=0x%08X\n",
+                    (unsigned long long)(uintptr_t)ObjectAttributes,
+                    (unsigned long)DesiredAccess, (unsigned)status);
+        return status;
+    }
     if (!name_chars || !name) {
         free(name);
+        if (getenv("LWK_OPEN_SECTION_TRACE"))
+            fprintf(stderr,
+                    "[OPEN_SECTION_TRACE] attrs=0x%llx access=0x%lx"
+                    " -> empty_name\n",
+                    (unsigned long long)(uintptr_t)ObjectAttributes,
+                    (unsigned long)DesiredAccess);
         return STATUS_OBJECT_NAME_INVALID;
     }
     LWK_SECTION_RECORD* rec = lwk_section_find_by_name(name, name_chars);
@@ -2531,6 +2679,28 @@ NTSTATUS lwk_section_open_guest(void** SectionHandle, ULONG DesiredAccess,
                         STATUS_SUCCESS, utf8);
     LOG_INFO("[ZwOpenSection] path='%s' access=0x%lx -> handle=0x%" PRIX64,
              utf8, (unsigned long)DesiredAccess, handle_value);
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS ZwMakeTemporaryObject(void* Handle) {
+    runtime_trace_stub_call("ZwMakeTemporaryObject");
+    if (!Handle) return STATUS_INVALID_HANDLE;
+    void* obj = NULL;
+    uint32_t type = 0;
+    NTSTATUS status = lwk_object_table_reference_by_handle_any(
+        (uint64_t)(uintptr_t)Handle, &obj, &type);
+    if (!NT_SUCCESS(status)) return status;
+    if (type == LWK_OBJECT_TYPE_SECTION) {
+        LWK_SECTION_RECORD* rec = lwk_section_find((uint64_t)(uintptr_t)obj);
+        if (!rec) return STATUS_INVALID_HANDLE;
+        /* Unlink the name immediately; handles and views keep the backing. */
+        rec->temporary = 1;
+    }
+    runtime_trace_event("ZwMakeTemporaryObject", (uintptr_t)Handle,
+                        (uintptr_t)obj, type, 0, 0, STATUS_SUCCESS, NULL);
+    LOG_INFO("[ZwMakeTemporaryObject] handle=0x%llx type=%u -> 0",
+             (unsigned long long)(uintptr_t)Handle, type);
     return STATUS_SUCCESS;
 }
 
@@ -2784,21 +2954,32 @@ NTSTATUS MmUnmapViewInSystemSpace(void* MappedBase) {
 __attribute__((ms_abi))
 void* IoAllocateWorkItem(void* DeviceObject) {
     uintptr_t caller_rip = (uintptr_t)__builtin_return_address(0);
-    (void)DeviceObject;
-    LWK_WORK_ITEM* work_item = calloc(1, sizeof(*work_item));
-    if (!work_item) return NULL;
-    work_item->DeviceObject = DeviceObject;
+    void* token = calloc(1, sizeof(LWK_WORK_ITEM));
+    if (!token) return NULL;
+    LWK_WORK_ITEM* slot = work_item_slot(token, 1);
+    if (!slot) {
+        free(token);
+        return NULL;
+    }
+    slot->DeviceObject = DeviceObject;
+    slot->queued = 0;
     LOG_INFO("[WORK_ITEM_ALLOCATE] caller_rip=0x%016lx device=0x%016lx "
              "work_item=0x%016lx",
              (unsigned long)caller_rip, (unsigned long)(uintptr_t)DeviceObject,
-             (unsigned long)(uintptr_t)work_item);
-    return work_item;
+             (unsigned long)(uintptr_t)token);
+    return token;
 }
 
 __attribute__((ms_abi))
 void IoInitializeWorkItem(void* DeviceObject, void* IoWorkItem) {
     uintptr_t caller_rip = (uintptr_t)__builtin_return_address(0);
-    if (IoWorkItem) ((LWK_WORK_ITEM*)IoWorkItem)->DeviceObject = DeviceObject;
+    if (IoWorkItem) {
+        LWK_WORK_ITEM* slot = work_item_slot(IoWorkItem, 1);
+        if (slot) {
+            slot->DeviceObject = DeviceObject;
+            slot->queued = 0;
+        }
+    }
     LOG_INFO("[WORK_ITEM_INITIALIZE] caller_rip=0x%016lx device=0x%016lx "
              "work_item=0x%016lx",
              (unsigned long)caller_rip, (unsigned long)(uintptr_t)DeviceObject,
@@ -2809,16 +2990,49 @@ __attribute__((ms_abi))
 void IoQueueWorkItem(void* IoWorkItem, void* WorkerRoutine, ULONG QueueType, void* Context) {
     uintptr_t caller_rip = (uintptr_t)__builtin_return_address(0);
     if (!IoWorkItem || !WorkerRoutine) return;
-    LWK_WORK_ITEM* work = (LWK_WORK_ITEM*)IoWorkItem;
-    work->WorkerRoutine = WorkerRoutine;
-    work->Context = Context;
-    work->QueueType = QueueType;
-    (void)lwk_scheduler_enqueue(run_work_item, work);
+    LWK_WORK_ITEM* slot = work_item_slot(IoWorkItem, 1);
+    if (!slot || slot->queued) {
+        LOG_INFO("[WORK_ITEM_QUEUE] caller_rip=0x%016lx worker_routine=0x%016lx "
+                 "context=0x%016lx work_item=0x%016lx queue_type=%lu queued=NO",
+                 (unsigned long)caller_rip, (unsigned long)(uintptr_t)WorkerRoutine,
+                 (unsigned long)(uintptr_t)Context, (unsigned long)(uintptr_t)IoWorkItem,
+                  QueueType);
+        return;
+    }
+    slot->WorkerRoutine = WorkerRoutine;
+    slot->Context = Context;
+    slot->QueueType = QueueType;
+    LWK_WORK_ITEM_QUEUED* item = (LWK_WORK_ITEM_QUEUED*)calloc(1, sizeof(*item));
+    if (!item) return;
+    item->key = IoWorkItem;
+    item->routine = WorkerRoutine;
+    item->device = slot->DeviceObject;
+    item->context = Context;
+    slot->queued = 1;
+    if (lwk_scheduler_enqueue(run_work_item, item) != STATUS_SUCCESS) {
+        slot->queued = 0;
+        free(item);
+        LOG_INFO("[WORK_ITEM_QUEUE] caller_rip=0x%016lx worker_routine=0x%016lx "
+                 "context=0x%016lx work_item=0x%016lx queue_type=%lu queued=NO",
+                 (unsigned long)caller_rip, (unsigned long)(uintptr_t)WorkerRoutine,
+                 (unsigned long)(uintptr_t)Context, (unsigned long)(uintptr_t)IoWorkItem,
+                  QueueType);
+        return;
+    }
     LOG_INFO("[WORK_ITEM_QUEUE] caller_rip=0x%016lx worker_routine=0x%016lx "
-             "context=0x%016lx work_item=0x%016lx queue_type=%lu queued=NO",
+             "context=0x%016lx work_item=0x%016lx queue_type=%lu queued=YES",
              (unsigned long)caller_rip, (unsigned long)(uintptr_t)WorkerRoutine,
              (unsigned long)(uintptr_t)Context, (unsigned long)(uintptr_t)IoWorkItem,
               QueueType);
+    if (work_item_diag_enabled())
+        fprintf(stderr,
+                "[WORK_ITEM_QUEUE] work_item=0x%016" PRIX64
+                " routine=0x%016" PRIX64 " device=0x%016" PRIX64
+                " context=0x%016" PRIX64 " queue_type=%lu queued=YES\n",
+                (uint64_t)(uintptr_t)IoWorkItem,
+                (uint64_t)(uintptr_t)WorkerRoutine,
+                (uint64_t)(uintptr_t)slot->DeviceObject,
+                (uint64_t)(uintptr_t)Context, (unsigned long)QueueType);
 }
 
 __attribute__((ms_abi))

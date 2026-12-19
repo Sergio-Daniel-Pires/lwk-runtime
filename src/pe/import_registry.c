@@ -276,6 +276,7 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "ZwQueryDirectoryObject", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ZwOpenSection", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "NtOpenSection", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ZwMakeTemporaryObject", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "KeIpiGenericCall", NULL, IMPORT_STUB_FUNCTION},
 
     {"ntoskrnl.exe", "RtlPcToFileHeader", NULL, IMPORT_STUB_FUNCTION},
@@ -651,6 +652,8 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
         else if (strcmp(e->SymbolName, "ZwOpenSection") == 0 ||
                  strcmp(e->SymbolName, "NtOpenSection") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwOpenSection);
+        else if (strcmp(e->SymbolName, "ZwMakeTemporaryObject") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwMakeTemporaryObject);
         else if (strcmp(e->SymbolName, "KeIpiGenericCall") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeIpiGenericCall);
         else if (strcmp(e->SymbolName, "RtlPcToFileHeader") == 0)

@@ -79,6 +79,7 @@ NTSTATUS driver_runtime_device_open(DRIVER_RUNTIME* Runtime,
                                     const char* DevicePath);
 NTSTATUS driver_runtime_device_close(DRIVER_RUNTIME* Runtime,
                                      const char* DevicePath);
+NTSTATUS driver_runtime_shutdown(DRIVER_RUNTIME* Runtime);
 
 void driver_runtime_unload(DRIVER_RUNTIME* Runtime);
 

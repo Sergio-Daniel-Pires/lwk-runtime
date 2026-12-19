@@ -76,6 +76,12 @@ int main(void) {
     if (!e) { printf("FAIL: ZwQueryValueKey not found\n"); return 1; }
     if (!e->Address) { printf("FAIL: ZwQueryValueKey has NULL address\n"); return 1; }
 
+    e = import_registry_lookup("ntoskrnl.exe", "ZwMakeTemporaryObject");
+    if (!e) { printf("FAIL: ZwMakeTemporaryObject not found\n"); return 1; }
+    if (!e->Address || e->Kind != IMPORT_STUB_IMPLEMENTED) {
+        printf("FAIL: ZwMakeTemporaryObject binding missing\n"); return 1;
+    }
+
     e = import_registry_lookup("ntoskrnl.exe", "DefinitelyMissing999");
     if (e) { printf("FAIL: missing symbol should return NULL\n"); return 1; }
 

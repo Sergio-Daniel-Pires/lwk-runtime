@@ -39,7 +39,16 @@ typedef struct _GUEST_DEVICE_META {
     struct _GUEST_DEVICE_META* next;
 } GUEST_DEVICE_META;
 static GUEST_DEVICE_META* guest_devices;
+
+#define LWK_MAX_SHUTDOWN_DEVICES 16
+typedef struct _SHUTDOWN_DEVICE_ENTRY {
+    uint64_t guest_va;
+    PDEVICE_OBJECT host_device;
+} SHUTDOWN_DEVICE_ENTRY;
+static SHUTDOWN_DEVICE_ENTRY g_shutdown_devices[LWK_MAX_SHUTDOWN_DEVICES];
+static size_t g_shutdown_device_count;
 NTSTATUS device_destroy(PDEVICE_OBJECT DeviceObject);
+static void device_drop_shutdown_for_host(PDEVICE_OBJECT host_device);
 
 static char* dup_string(const char* text) {
     if (!text) return NULL;
@@ -283,6 +292,7 @@ NTSTATUS device_destroy_guest(PDEVICE_OBJECT HostDevice, uint64_t GuestDevice) {
         GUEST_DEVICE_META* meta = *link;
         if (meta->guest_device.guest_va == GuestDevice &&
             (!HostDevice || meta->host_device == HostDevice)) {
+            device_unregister_shutdown_notification(GuestDevice);
             *link = meta->next;
             PDEVICE_OBJECT host_device = meta->host_device;
             uint64_t guest_device = meta->guest_device.guest_va;
@@ -395,7 +405,8 @@ NTSTATUS device_destroy(PDEVICE_OBJECT DeviceObject) {
         }
     }
     
-    // Free the device object
+    /* Free the device object */
+    device_drop_shutdown_for_host(DeviceObject);
     free(DeviceObject);
     
     return STATUS_SUCCESS;
@@ -591,6 +602,9 @@ int device_symbolic_link_at(size_t Index, const char** LinkName,
 }
 
 void device_namespace_reset(void) {
+    /* Clear shutdown registrations before destroying host devices so no
+     * entry holds a pointer into freed memory. */
+    device_shutdown_notification_reset();
     while (device_registry) {
         PDEVICE_OBJECT device = device_registry->device;
         /* Do not recurse through symbolic links during teardown. */
@@ -603,6 +617,79 @@ void device_namespace_reset(void) {
         free(link->target_name);
         free(link);
     }
+}
+
+NTSTATUS device_register_shutdown_notification(uint64_t GuestDeviceObject) {
+    if (!GuestDeviceObject) return STATUS_INVALID_PARAMETER;
+    for (size_t i = 0; i < g_shutdown_device_count; ++i) {
+        if (g_shutdown_devices[i].guest_va == GuestDeviceObject) {
+            if (g_shutdown_devices[i].host_device)
+                g_shutdown_devices[i].host_device->Flags |= 0x00000800u;
+            return STATUS_SUCCESS;
+        }
+    }
+    if (g_shutdown_device_count >= LWK_MAX_SHUTDOWN_DEVICES)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    PDEVICE_OBJECT host = NULL;
+    for (GUEST_DEVICE_META* meta = guest_devices; meta; meta = meta->next) {
+        if (meta->guest_device.guest_va == GuestDeviceObject) {
+            host = meta->host_device;
+            break;
+        }
+    }
+    if (host) host->Flags |= 0x00000800u; /* DO_SHUTDOWN_REGISTERED */
+    SHUTDOWN_DEVICE_ENTRY* entry =
+        &g_shutdown_devices[g_shutdown_device_count++];
+    entry->guest_va = GuestDeviceObject;
+    entry->host_device = host;
+    return STATUS_SUCCESS;
+}
+
+void device_unregister_shutdown_notification(uint64_t GuestDeviceObject) {
+    for (size_t i = 0; i < g_shutdown_device_count; ++i) {
+        if (g_shutdown_devices[i].guest_va != GuestDeviceObject) continue;
+        if (g_shutdown_devices[i].host_device)
+            g_shutdown_devices[i].host_device->Flags &= ~0x00000800u;
+        g_shutdown_devices[i] = g_shutdown_devices[g_shutdown_device_count - 1];
+        --g_shutdown_device_count;
+        return;
+    }
+}
+
+void device_shutdown_notification_reset(void) {
+    for (size_t i = 0; i < g_shutdown_device_count; ++i) {
+        if (g_shutdown_devices[i].host_device)
+            g_shutdown_devices[i].host_device->Flags &= ~0x00000800u;
+    }
+    g_shutdown_device_count = 0;
+    memset(g_shutdown_devices, 0, sizeof(g_shutdown_devices));
+}
+
+static void device_drop_shutdown_for_host(PDEVICE_OBJECT host_device) {
+    size_t i = 0;
+    while (i < g_shutdown_device_count) {
+        if (g_shutdown_devices[i].host_device != host_device) {
+            ++i;
+            continue;
+        }
+        g_shutdown_devices[i] =
+            g_shutdown_devices[g_shutdown_device_count - 1];
+        --g_shutdown_device_count;
+    }
+}
+
+size_t device_shutdown_notification_count(void) {
+    return g_shutdown_device_count;
+}
+
+int device_shutdown_notification_at(size_t Index, uint64_t* GuestDeviceObject,
+                                    PDEVICE_OBJECT* HostDeviceObject) {
+    if (Index >= g_shutdown_device_count) return -1;
+    if (GuestDeviceObject)
+        *GuestDeviceObject = g_shutdown_devices[Index].guest_va;
+    if (HostDeviceObject)
+        *HostDeviceObject = g_shutdown_devices[Index].host_device;
+    return 0;
 }
 
 NTSTATUS device_file_object_create(PDEVICE_OBJECT DeviceObject,

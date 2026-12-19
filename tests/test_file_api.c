@@ -391,6 +391,116 @@ static void test_section_names_and_views(void) {
     lwk_section_reset();
 }
 
+/* Target DriverEntry requests \Device\vgk_CHEATINGBAD with SECTION_ALL_ACCESS
+ * (0xF001F) and no create fallback is observed in the target.  Model the
+ * consumer flow: missing open fails, an existing named section opens through
+ * the normalized device path, and the handle maps a coherent view. */
+static void test_section_target_shared_channel_pattern(void) {
+    lwk_section_reset();
+    const char* name = "\\Device\\vgk_CHEATINGBAD";
+    const char* normalized = "\\Device\\\\.\\vgk_cheatingbad";
+    LWK_GUEST_OBJECT oa_name, oa_norm, max_size, open_slot, open_norm_slot;
+    LWK_GUEST_OBJECT base_slot, view_size, object_out, temp_open_slot;
+    CHECK(section_make_attributes(name, &oa_name) == 0 &&
+          section_make_attributes(normalized, &oa_norm) == 0,
+          "target section oa");
+    CHECK(lwk_guest_kernel_alloc(8, 8, "targetsec.max", &max_size) == 0 &&
+          lwk_guest_kernel_alloc(8, 8, "targetsec.open", &open_slot) == 0 &&
+          lwk_guest_kernel_alloc(8, 8, "targetsec.open2",
+                                 &open_norm_slot) == 0 &&
+          lwk_guest_kernel_alloc(8, 8, "targetsec.base", &base_slot) == 0 &&
+          lwk_guest_kernel_alloc(8, 8, "targetsec.vsize", &view_size) == 0 &&
+          lwk_guest_kernel_alloc(8, 8, "targetsec.object", &object_out) == 0 &&
+          lwk_guest_kernel_alloc(8, 8, "targetsec.temp_open",
+                                 &temp_open_slot) == 0,
+          "target section slots");
+    *(uint64_t*)max_size.host_ptr = 0x2000;
+    *(uint64_t*)view_size.host_ptr = 0;
+
+    /* Open-before-create: target's observed first call returns NOT_FOUND. */
+    *(uint64_t*)open_slot.host_ptr = 0xDEAD;
+    NTSTATUS status = ZwOpenSection(
+        (void**)(uintptr_t)open_slot.guest_va, 0x000F001F,
+        (void*)(uintptr_t)oa_name.guest_va);
+    CHECK(status == STATUS_OBJECT_NAME_NOT_FOUND &&
+          *(uint64_t*)open_slot.host_ptr == 0,
+          "target section missing open is NOT_FOUND/NULL");
+
+    /* An existing producer creates the section; consumer opens it. */
+    status = ZwCreateSection(
+        (void**)(uintptr_t)open_slot.guest_va, 0x000F001F,
+        (void*)(uintptr_t)oa_name.guest_va,
+        (void*)(uintptr_t)max_size.guest_va, 0x04u, 0x08000000u, NULL);
+    CHECK(status == STATUS_SUCCESS, "target section create");
+    uint64_t create_handle = *(uint64_t*)open_slot.host_ptr;
+    CHECK(create_handle != 0, "target section create handle");
+
+    status = ZwOpenSection(
+        (void**)(uintptr_t)open_norm_slot.guest_va, 0x000F001F,
+        (void*)(uintptr_t)oa_norm.guest_va);
+    CHECK(status == STATUS_SUCCESS,
+          "target section reopen normalizes case/separators");
+    uint64_t open_handle = *(uint64_t*)open_norm_slot.host_ptr;
+    CHECK(open_handle != 0 && open_handle != create_handle,
+          "target section open handle distinct");
+
+    /* The body pointer returned by ObReferenceObjectByHandle must have a
+     * readable Win10/11 OBJECT_HEADER prefix (body-0x18 TypeIndex, -0x16
+     * InfoMask, -0x15 Flags). */
+    status = ObReferenceObjectByHandle(
+        (void*)(uintptr_t)open_handle, 0, NULL, 0,
+        (void**)(uintptr_t)object_out.guest_va, NULL);
+    CHECK(status == STATUS_SUCCESS && *(uint64_t*)object_out.host_ptr != 0,
+          "target section ObReferenceObjectByHandle");
+    uint64_t object_va = *(uint64_t*)object_out.host_ptr;
+    guest_ptr_result_t header_flags = runtime_guest_to_host(
+        object_va - 0x15, 1, GUEST_ACCESS_READ);
+    guest_ptr_result_t header_type = runtime_guest_to_host(
+        object_va - 0x18, 1, GUEST_ACCESS_READ);
+    guest_ptr_result_t header_info = runtime_guest_to_host(
+        object_va - 0x16, 1, GUEST_ACCESS_READ);
+    CHECK(header_flags.host_ptr && header_type.host_ptr && header_info.host_ptr,
+          "section body has readable OBJECT_HEADER prefix");
+    ObfDereferenceObject((void*)(uintptr_t)object_va);
+
+    /* The target calls ZwMakeTemporaryObject on the opened section handle;
+     * the name unlinks immediately while the handle still maps views. */
+    CHECK(ZwMakeTemporaryObject((void*)(uintptr_t)open_handle) ==
+              STATUS_SUCCESS,
+          "target section ZwMakeTemporaryObject");
+    *(uint64_t*)temp_open_slot.host_ptr = 0xDEAD;
+    status = ZwOpenSection((void**)(uintptr_t)temp_open_slot.guest_va,
+                           0x000F001F, (void*)(uintptr_t)oa_name.guest_va);
+    CHECK(status == STATUS_OBJECT_NAME_NOT_FOUND &&
+          *(uint64_t*)temp_open_slot.host_ptr == 0,
+          "temporary section name unlinked for new opens");
+
+    status = ZwMapViewOfSection(
+        (void*)(uintptr_t)open_handle, NULL,
+        (void**)(uintptr_t)base_slot.guest_va, 0, 0, NULL,
+        (SIZE_T*)(uintptr_t)view_size.guest_va, 0, 0, 0x04u);
+    CHECK(status == STATUS_SUCCESS && *(uint64_t*)view_size.host_ptr == 0x2000 &&
+          *(uint64_t*)base_slot.host_ptr != 0,
+          "target section view maps full 0x2000 size");
+    section_test_write(&base_slot, 0, "target-shared!", 14);
+    CHECK(section_test_matches(&base_slot, 0, "target-shared!", 14),
+          "target section view coherent");
+    CHECK(ZwUnmapViewOfSection(
+              NULL, (void*)(uintptr_t)*(uint64_t*)base_slot.host_ptr) ==
+              STATUS_SUCCESS,
+          "target section unmap");
+    CHECK(ZwClose((void*)(uintptr_t)open_handle) == STATUS_SUCCESS &&
+          ZwClose((void*)(uintptr_t)create_handle) == STATUS_SUCCESS,
+          "target section closes");
+    *(uint64_t*)open_slot.host_ptr = 0xDEAD;
+    status = ZwOpenSection((void**)(uintptr_t)open_slot.guest_va, 0x000F001F,
+                           (void*)(uintptr_t)oa_name.guest_va);
+    CHECK(status == STATUS_OBJECT_NAME_NOT_FOUND &&
+          *(uint64_t*)open_slot.host_ptr == 0,
+          "target section removed after last close");
+    lwk_section_reset();
+}
+
 int main(void) {
     setenv("LWK_ADDRESS_MODE", "hybrid", 1);
     lwk_address_space_reset();
@@ -664,6 +774,7 @@ int main(void) {
     CHECK(ZwClose((void*)(uintptr_t)api_handle(&queried)) == 0, "close queried");
 
     test_section_names_and_views();
+    test_section_target_shared_channel_pattern();
 
     if (failures) {
         fprintf(stderr, "file-api: %d failure(s)\n", failures);

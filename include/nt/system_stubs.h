@@ -240,6 +240,7 @@ __attribute__((ms_abi)) NTSTATUS MmMapViewInSystemSpace(void* Section, void** Ma
 __attribute__((ms_abi)) NTSTATUS MmUnmapViewInSystemSpace(void* MappedBase);
 __attribute__((ms_abi)) NTSTATUS lwk_section_open_guest(
     void** SectionHandle, ULONG DesiredAccess, void* ObjectAttributes);
+__attribute__((ms_abi)) NTSTATUS ZwMakeTemporaryObject(void* Handle);
 void lwk_section_close_handle(void* Handle, void* Object);
 int lwk_section_reference_object(void* Object, uint64_t* out_object);
 int lwk_section_dereference_object(void* Object);

@@ -83,9 +83,11 @@ guest_irp_host_probe(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 
 static int build_executable_guest_module(void** mapping_out,
                                          uint64_t* guest_base_out,
-                                         uint64_t* handler_out) {
+                                         uint64_t* handler_out,
+                                         uint64_t* stack_probe_out) {
 #ifdef _WIN32
     (void)mapping_out; (void)guest_base_out; (void)handler_out;
+    (void)stack_probe_out;
     return -1;
 #else
     uint8_t* page = (uint8_t*)mmap(NULL, 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC,
@@ -114,8 +116,16 @@ static int build_executable_guest_module(void** mapping_out,
     /* mov eax, 0x11223344 ; ret */
     const uint8_t code[] = {0xB8, 0x44, 0x33, 0x22, 0x11, 0xC3};
     memcpy(page + 0x400, code, sizeof(code));
+    /* Record the handler RSP into the host context passed as DeviceObject
+     * (rcx), then return 0x11223344: mov [rcx], rsp; mov eax, 0x11223344; ret */
+    const uint8_t stack_probe[] = {
+        0x48, 0x89, 0x21,
+        0xB8, 0x44, 0x33, 0x22, 0x11, 0xC3
+    };
+    memcpy(page + 0x500, stack_probe, sizeof(stack_probe));
 
-    PE_IMAGE image = {0};
+    static PE_IMAGE image;
+    memset(&image, 0, sizeof(image));
     image.base_address = page;
     image.guest_base = (uint64_t)(uintptr_t)page;
     image.host_backing = page;
@@ -130,6 +140,7 @@ static int build_executable_guest_module(void** mapping_out,
     *mapping_out = page;
     *guest_base_out = image.guest_base;
     *handler_out = image.guest_base + 0x400;
+    if (stack_probe_out) *stack_probe_out = image.guest_base + 0x500;
     return 0;
 #endif
 }
@@ -206,8 +217,10 @@ int main(void) {
     void* exec_mapping = NULL;
     uint64_t guest_base = 0;
     uint64_t handler_guest = 0;
+    uint64_t stack_probe_guest = 0;
     if (build_executable_guest_module(&exec_mapping, &guest_base,
-                                      &handler_guest) == 0) {
+                                      &handler_guest,
+                                      &stack_probe_guest) == 0) {
         DRIVER_OBJECT guest_driver = {0};
         dispatch_initialize(&guest_driver);
         DEVICE_OBJECT guest_device = {0};
@@ -224,6 +237,35 @@ int main(void) {
         CHECK(create_irp->IoStatus.Status == (NTSTATUS)0x11223344,
               "guest module handler status stored on IRP");
         irp_free(create_irp);
+
+        /* Guest handlers run on a registered guest stack, not the host
+         * stack, and the stack is released after each dispatch. */
+        dispatch_register(&guest_driver, IRP_MJ_DEVICE_CONTROL,
+                          (PDRIVER_DISPATCH)(uintptr_t)stack_probe_guest);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            PIRP stack_irp = irp_create_guest();
+            CHECK(stack_irp != NULL, "stack-probe guest IRP created");
+            uint64_t handler_rsp = 0;
+            size_t regions_before = lwk_address_space_region_count();
+            NTSTATUS stack_status = dispatch_irp(
+                &guest_driver, (PDEVICE_OBJECT)(uintptr_t)&handler_rsp,
+                IRP_MJ_DEVICE_CONTROL, stack_irp);
+            CHECK(stack_status == (NTSTATUS)0x11223344,
+                  "guest stack-probe handler returned status");
+            CHECK(handler_rsp != 0,
+                  "guest handler recorded its RSP");
+            CHECK((handler_rsp & 0xFu) == 8,
+                  "guest handler RSP has ms_abi entry alignment");
+            uintptr_t host_here = (uintptr_t)&stack_irp;
+            CHECK(handler_rsp + 0x100000 < host_here ||
+                      host_here + 0x100000 < handler_rsp,
+                  "guest handler RSP is off the host stack");
+            CHECK(lwk_address_space_lookup_guest(handler_rsp) == NULL,
+                  "guest dispatch stack released after handler return");
+            CHECK(lwk_address_space_region_count() == regions_before,
+                  "guest dispatch stack does not leak address-space regions");
+            irp_free(stack_irp);
+        }
 #ifndef _WIN32
         munmap(exec_mapping, 0x2000);
 #endif

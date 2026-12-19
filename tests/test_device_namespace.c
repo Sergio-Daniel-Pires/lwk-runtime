@@ -21,10 +21,27 @@ extern int __attribute__((ms_abi)) IoCreateSymbolicLink(
     void* SymbolicLinkName, void* DeviceName);
 extern int __attribute__((ms_abi)) IoDeleteSymbolicLink(void* SymbolicLinkName);
 extern int __attribute__((ms_abi)) IoDeleteDevice(void* DeviceObject);
+extern int __attribute__((ms_abi)) IoRegisterShutdownNotification(void* DeviceObject);
+extern void __attribute__((ms_abi)) IoUnregisterShutdownNotification(void* DeviceObject);
 
 static int failures;
 static int g_open_calls;
 static int g_close_calls;
+static int g_shutdown_calls;
+static int g_unload_calls;
+
+static NTSTATUS __attribute__((ms_abi))
+test_shutdown_handler(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    if (!DeviceObject || !Irp) return STATUS_INVALID_PARAMETER;
+    ++g_shutdown_calls;
+    irp_complete(Irp, STATUS_SUCCESS, 0);
+    return STATUS_SUCCESS;
+}
+
+static void __attribute__((ms_abi))
+test_unload_handler(PDRIVER_OBJECT DriverObject) {
+    if (DriverObject) ++g_unload_calls;
+}
 
 static NTSTATUS __attribute__((ms_abi))
 test_open_handler(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
@@ -266,6 +283,58 @@ int main(void) {
               STATUS_OBJECT_NAME_NOT_FOUND,
           "runtime open rejects unknown device path");
     CHECK(g_open_calls == 1, "unknown device did not call handler");
+
+    /* Shutdown notification registration and IRP_MJ_SHUTDOWN delivery. */
+    dispatch_register(&runtime_driver, IRP_MJ_SHUTDOWN, test_shutdown_handler);
+    PDEVICE_OBJECT shutdown_host = NULL;
+    uint64_t shutdown_guest = 0;
+    CHECK(device_create_guest(&runtime_driver, 0, 0, &shutdown_host,
+                              &shutdown_guest) == STATUS_SUCCESS,
+          "shutdown guest device created");
+    CHECK(shutdown_host != NULL && shutdown_guest != 0,
+          "shutdown host/guest device present");
+    CHECK(device_set_name(shutdown_host, "\\Device\\shutdown_test") ==
+              STATUS_SUCCESS, "shutdown device named");
+    CHECK(IoRegisterShutdownNotification(
+              (void*)(uintptr_t)shutdown_guest) == (int)STATUS_SUCCESS,
+          "IoRegisterShutdownNotification success");
+    CHECK(device_shutdown_notification_count() == 1,
+          "shutdown notification registered");
+    CHECK((shutdown_host->Flags & 0x800u) != 0,
+          "DO_SHUTDOWN_REGISTERED set on host device");
+    DRIVER_RUNTIME shutdown_runtime = {0};
+    shutdown_runtime.Loaded = 1;
+    shutdown_runtime.DriverObjectHost = &runtime_driver;
+    shutdown_runtime.DeviceObject = shutdown_host;
+    shutdown_runtime.DeviceObjectGuest = shutdown_guest;
+    CHECK(driver_runtime_shutdown(&shutdown_runtime) == STATUS_SUCCESS,
+          "driver_runtime_shutdown dispatches IRP_MJ_SHUTDOWN");
+    CHECK(g_shutdown_calls == 1, "shutdown handler invoked once");
+    CHECK(shutdown_runtime.Stages.ShutdownStatusValid == 1 &&
+              shutdown_runtime.Stages.ShutdownStatus == STATUS_SUCCESS,
+          "shutdown stage recorded");
+    IoUnregisterShutdownNotification((void*)(uintptr_t)shutdown_guest);
+    CHECK(device_shutdown_notification_count() == 0,
+          "shutdown notification unregistered");
+    CHECK((shutdown_host->Flags & 0x800u) == 0,
+          "DO_SHUTDOWN_REGISTERED cleared");
+    CHECK(device_destroy_guest(shutdown_host, shutdown_guest) == STATUS_SUCCESS,
+          "shutdown guest device destroyed");
+
+    /* Unload invokes DriverUnload and leaves runtime state clean. */
+    runtime_driver.DriverUnload = test_unload_handler;
+    DRIVER_RUNTIME unload_runtime = {0};
+    unload_runtime.Loaded = 1;
+    unload_runtime.DriverObjectHost = &runtime_driver;
+    unload_runtime.DeviceObject = runtime_device;
+    driver_runtime_unload(&unload_runtime);
+    CHECK(g_unload_calls == 1, "DriverUnload invoked on unload");
+    CHECK(unload_runtime.Loaded == 0 && unload_runtime.DeviceObject == NULL,
+          "runtime state clean after unload");
+    CHECK(unload_runtime.Stages.ShutdownStatusValid == 1 &&
+              unload_runtime.Stages.ShutdownStatus == STATUS_SUCCESS,
+          "unload records shutdown stage");
+
     device_destroy(runtime_device);
 
     free_guest_ustring(&device_name);
