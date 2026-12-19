@@ -263,12 +263,14 @@ size_t lwk_scheduler_run(void) {
         for (;;) {
             lwk_timer_poll_due();
             int any_ready = 0;
+            int have_live_thread = 0;
             int have_deadline = 0;
             uint64_t earliest = 0;
             uint64_t now = scheduler_now_ns();
             for (size_t i = 0; i < g_thread_count; ++i) {
                 LWK_COOP_THREAD* t = &g_threads[i];
                 if (t->state == LWK_COOP_TERMINATED) continue;
+                have_live_thread = 1;
                 if (t->state == LWK_COOP_WAITING) {
                     if (t->ready && t->ready(t->ready_context)) {
                         t->state = LWK_COOP_READY;
@@ -287,6 +289,10 @@ size_t lwk_scheduler_run(void) {
                     have_deadline = 1;
                 }
             }
+            /* A pending timer must not hold the scheduler asleep once every
+             * guest thread has terminated and no host work remains (for
+             * example DriverUnload's final delay after stopping its threads). */
+            if (!have_live_thread && !g_head) break;
             uint64_t timer_deadline = lwk_timer_next_deadline_ns();
             if (timer_deadline &&
                 (!have_deadline || timer_deadline < earliest)) {

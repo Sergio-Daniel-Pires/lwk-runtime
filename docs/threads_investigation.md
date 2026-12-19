@@ -1317,20 +1317,24 @@ enviroments diagnósticos opt-in (default inalterado):
   `crashed=0`, `D449 reached=NO`, `exit=4`. O probe anterior
   `LWK_POST_DRIVER_PROBE_MAJOR=0x10` já confirmou `dispatch=0 io=0 info=0`
   (`shutdown_probe.log.gz`).
-- Probe de unload no alvo (`LWK_POST_DRIVER_PROBE_UNLOAD=1`,
-  `unload_lifecycle_timeout.log.gz`): `driver_runtime_unload` chamou o guest
-  `DriverUnload=0x14004A7AC` em guest stack; o handler real entrou no seu
-  caminho de parada e chamou `KeWaitForMutexObject` / `KeDelayExecutionThread`
-  repetidamente (worker threads do driver sem terminarem no contexto
-  pós-driver sem scheduler), estourando `timeout 180` (`exit=124`). O caminho
-  host/unitário e o cleanup do runtime são cobertos por
-  `test_device_namespace`; a parada completa do alvo permanece uma limitação
-  do modelo de scheduler (não é forçada; também testado com
-  `LWK_SCHEDULE_SYSTEM_THREAD=1 ROUNDS=1`, `unload_sched_timeout.log.gz`,
-  timeout 150 s).
+- Probe de unload no alvo (`LWK_POST_DRIVER_PROBE_UNLOAD=1`): na primeira
+  execução (`unload_lifecycle_timeout.log.gz`) o guest
+  `DriverUnload=0x14004A7AC` sinalizou os eventos de parada e terminou as 4
+  threads (`COOP_THREAD_START`: index 0 Monitor `0x2a8000`, 1 LBR `0x2aa000`,
+  2/3 Scan `0x2d7000/0x2d9000`), mas `KeDelayExecutionThread` chamava
+  `lwk_scheduler_run()`, que dormia em `scheduler_sleep_until_ns()` até o
+  deadline de um timer ativo (~130 s) mesmo sem threads vivas, estourando
+  `timeout 180`. `CORREÇÃO` em `src/runtime/scheduler.c`: o scheduler não
+  dorme em deadline de timer quando não há threads vivas nem host work; novo
+  teste em `test_sync_stubs` (timer 500 ms + `lwk_scheduler_run()` retorna em
+  <100 ms) PASS. Prova no alvo (`unload_fix.log`):
+  `[POST_DRIVER_LIFECYCLE] unload loaded=0 device=(nil) stage=0x00000000
+  valid=1 devices=0 shutdown_notifications=0`, `driver_status=0x00000000`,
+  `crashed=0`, `D449 reached=NO`, `STUB_CALL_COUNTS total=371 unique=36`,
+  `exit=4`; o unload real completa e o runtime fica limpo.
 - `ctest --test-dir build-opt --output-on-failure -j2`: **40/40 PASS**
-  (`/tmp/opencode/ctest_polish.log`), incluindo `debug_flags` e os novos
-  testes de Auth/CI, DPC/APC/work, device/shutdown e dispatch guest-stack.
+  (`ctest_final2.log`), incluindo `debug_flags`, Auth/CI, DPC/APC/work,
+  device/shutdown, guest-stack e o novo regressivo do timer ocioso.
 
 `FATO`/`LIMITAÇÃO` — **KEVENTs naturais e seção compartilhada do alvo**:
 - `LWK_EVENT_SIGNAL_TRACE=1` foi adicionado a `KeSetEvent` (`sync_stubs.c`)
@@ -1354,8 +1358,8 @@ enviroments diagnósticos opt-in (default inalterado):
   signaler natural no unload; eventos 1..5 continuam sem signaler natural
   observado nos caminhos exercitados, e nenhum sinal sintético foi adicionado.
   O trace só via `KeSetEvent` cobre chamadas pela API modelada (não escritas
-  diretas em `SignalState`). O unload real prossegue até esse ponto e então
-  fica em espera/limite de timeout de 180 s (ver bullet de unload acima).
+  diretas em `SignalState`). Após a correção do scheduler (timer ocioso), o
+  unload real prossegue e completa (`unload_fix.log`).
 - `LWK_OPEN_SECTION_TRACE=1` no DriverEntry real: única chamada é
   `ZwOpenSection` para o path runtime `\Device\vgk_CHEATINGBAD`
   (`access=0xF001F`, `OBJECT_ATTRIBUTES Length=0x30 Root=0 Flags=0x240`),
@@ -1402,15 +1406,20 @@ prefixo descartável `lwkdev-vgc-test` clonado de `S04`, removido depois):
   de `C:\Program Files\Riot Vanguard\vgk.sys` e criação de log/serviço, sem
   `CreateFileW(\\.\vgk)`. Também foi testado alias do serviço `vgk` carregando
   `lwkdev.sys` (`sc query vgk` → RUNNING; `lwkdev_client` continua OK 493):
-  `vgc.exe --verbose` permaneceu `rc=26` sem IPC. Portanto o handshake
-  device/IOCTL via Wine está provado com o cliente bridge; o caminho de
-  serviço/device do `vgc.exe` real não foi alcançado por `--verbose` e
-  permanece limitação (o `vgc.exe` real foi removido do prefixo temporário,
-  `S04`/`lwk-riot` intactos). Evidência:
-  `out/postdriver_evidence/vgc_real/`.
+  `vgc.exe --verbose` permaneceu `rc=26` sem IPC. Também foi testado
+  `sc start vgc` em prefixo descartável `lwkdev-vgc-svc-test` (clone de `S04`)
+  com o serviço `vgk` apontando para `lwkdev.sys` e RUNNING: `lwkdev_client`
+  continuou `ok=1 bytes=493` (bytes `5ACF7BF8...` batendo com o harness), mas
+  `sc start vgc` retornou `rc=29` e `sc query vgc` ficou `STOPPED/1077` sem
+  IPC do `vgc.exe`. Portanto o handshake device/IOCTL via Wine está provado
+  com o cliente bridge; o caminho de serviço/device do `vgc.exe` real não foi
+  alcançado por `--verbose` nem por `sc start vgc` e permanece limitação (os
+  prefixos temporários foram removidos; `S04`/`lwk-riot` intactos). Evidência:
+  `out/postdriver_evidence/vgc_real/` (inclui `vgc_service_run.log` e
+  `target_vgc_svc.log.gz`).
 
-`FATO` — regressão canônica final pós-integração (2026-12-19,
-`canon_polish.log`, `canon_polish.summary.txt`):
+`FATO` — regressão canônica final pós-integração e pós-fix do scheduler
+(2026-12-19, `canon_polish2.log`, `canon_polish2.summary.txt`):
 `driver_status=0x00000000 (STATUS_SUCCESS)`, `crashed=0`, `D449 reached=NO`,
 `STUB_CALL_COUNTS total=345 unique=32`, `HOST_LEAK_AUDIT leaks=0`, `exit=4`;
 `ctest` **40/40 PASS** incluindo `debug_flags`. `target_driver.sys` SHA-256

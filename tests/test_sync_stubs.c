@@ -553,6 +553,42 @@ int main(void) {
         lwk_address_space_reset();
     }
 
+    {
+        /* With no live guest threads and no host work, an unrelated pending
+         * timer must not make lwk_scheduler_run sleep until its deadline. */
+        uint8_t timer[0x40];
+        memset(timer, 0xAA, sizeof(timer));
+        lwk_scheduler_reset();
+        lwk_address_space_reset();
+        if (lwk_address_space_register((uint64_t)(uintptr_t)timer, timer,
+                                       sizeof(timer),
+                                       LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
+                                       LWK_REGION_STACK, 1, NULL) != 0) {
+            printf("FAIL: idle-timer region registration failed\n");
+            return 1;
+        }
+        KeInitializeTimer(timer);
+        if (KeSetTimer(timer, -5000000, NULL) != 0) { /* 500 ms */
+            printf("FAIL: idle-timer KeSetTimer result mismatch\n");
+            return 1;
+        }
+        struct timespec start, end;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        (void)lwk_scheduler_run();
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        long long elapsed_ms =
+            (long long)(end.tv_sec - start.tv_sec) * 1000LL +
+            (long long)(end.tv_nsec - start.tv_nsec) / 1000000LL;
+        if (elapsed_ms >= 100) {
+            printf("FAIL: idle scheduler_run slept %lld ms on timer\n",
+                   elapsed_ms);
+            return 1;
+        }
+        (void)KeCancelTimer(timer);
+        lwk_scheduler_reset();
+        lwk_address_space_reset();
+    }
+
     printf("PASS\n");
     return 0;
 }
