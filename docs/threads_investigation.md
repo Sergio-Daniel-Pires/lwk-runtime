@@ -1443,3 +1443,55 @@ prefixo descartável `lwkdev-vgc-test` clonado de `S04`, removido depois):
 `STUB_CALL_COUNTS total=345 unique=32`, `HOST_LEAK_AUDIT leaks=0`, `exit=4`;
 `ctest` **40/40 PASS** incluindo `debug_flags`. `target_driver.sys` SHA-256
 permanece `04a449c0ff862b87d3f0c67201d2f9264d0965591b45feae30ba1eedc28dc188`.
+
+## 13. Fecho do track KEVENTs (2026-12-19)
+
+`FATO` — o track dos KEVENTs do Monitor fica fechado com este balanço:
+
+- **Evento 0 (`0x1400B4058`)**: signaler natural observado no unload real
+  (`DriverUnload=0x14004A7AC`):
+  `[EVENT_SIGNAL_TRACE] event=0x1400B4058 monitor_event=0 increment=0 wait=0
+  previous_state=0 host_caller_rip=0x14018F3C4`; em seguida o Monitor chama
+  `KeReadStateEvent`, `KeWaitForMultipleObjects(6, WaitAny)`,
+  `KeResetEvent(0x1400B4058)` e `PsTerminateSystemThread(0xC00002FE)`.
+  O `KeSetEvent(0x1400B3368, monitor_event=-1)` antes do teardown também é
+  natural. Evidência: `out/postdriver_evidence/unload_event_trace.log.gz`.
+- **Eventos 1..5**: handlers/validação sintética já registrados nas seções
+  anteriores (`events 1..3` → `NtTraceControl` RequestCode 1/2/4 com contexto
+  `[event+0x20]`; `event 4` instala o hook HAL PMC em
+  `HalPrivateDispatchTable+0x248` e salva o original em `[0x1400B4160]`;
+  `event 5` restaura o ponteiro; `4,5` em sequência fecham com status `0` e
+  thread viva). Nenhum signaler natural de 1..5 foi observado nos caminhos
+  exercitados:
+  - DriverEntry + scheduler (64 rounds), scan/ring e shutdown/unload;
+  - matrix IOCTL dos 22 códigos `0x22Cxxx`, incluindo agora
+    **`0x22C094`** (in=10/out=9, payload encriptado `0xEE`) e **`0x22C168`**
+    (in=16/out=16, input encriptado), ambos com status `0` e **0**
+    linhas `[EVENT_SIGNAL_TRACE]` (`ioctl_enc_eventtrace.log`);
+  - callbacks de processo/thread/load-image (incluindo load-image de
+    `vgc.exe` e `VALORANT-Win64-Shipping.exe`), Ob pre/post (8 invocações),
+    Cm (12 classes) e Ex (`\Callback\PowerState`, 37 invocações): todos com
+    **0** `[EVENT_SIGNAL_TRACE]`.
+- **Diagnóstico opt-in adicionado**: `lwk_kernel_callbacks_invoke_ob`,
+  `lwk_kernel_callbacks_invoke_cm` e `lwk_kernel_callbacks_invoke_ex` em
+  `src/nt/kernel_callbacks.c`/`include/nt/kernel_callbacks.h`, snapshot de
+  `OB_CALLBACK_REGISTRATION` no `ObRegisterCallbacks` e `[KERNEL_CALLBACK_DIAG]`
+  com `LWK_CALLBACK_DIAG=1`; no harness,
+  `LWK_POST_DRIVER_CALLBACK_MATRIX`, `LWK_POST_DRIVER_INVOKE_EXT_CALLBACKS` e
+  `LWK_POST_DRIVER_INVOKE_EX_CALLBACKS` (nenhum default alterado). O
+  `LWK_EVENT_SIGNAL_TRACE=1` continua opt-in e só observa chamadas via
+  `KeSetEvent` modelado; escritas diretas em `SignalState` não seriam vistas.
+- **Limitações assumidas no fecho**: o `vgc.exe` real continua bloqueado no
+  erro `206 (0xCE)` do serviço Vanguard sob Wine; `0x22C0E8`/`0x22C0EC`/
+  `0x22C16C`/`0x22C140`/`0x22C144` seguem input-gated/unresolved; a matriz de
+  callbacks de processo/thread para `pid=16` aborta no binding ausente
+  `PsGetProcessExitStatus` (lacuna de runtime fora do KEVENT; a matriz de
+  load-image foi exercitada separadamente). O fecho operacional é: evento 0
+  com signaler natural provado; eventos 1..5 validados pelo dispatch
+  sintético, sem signaler natural observado e sem sinal sintético adicionado
+  ao caminho natural.
+- **Evidência**: `out/postdriver_evidence/kevent_closure/` (`README.txt`,
+  `ioctl_enc_eventtrace.log`, `ex_callbacks_eventtrace.log.gz`,
+  `ob_cm_callbacks.log.gz`, `process_thread_callbacks_eventtrace.log.gz`,
+  `img_vgc_eventtrace.log.gz`, `img_val_eventtrace.log.gz`) e
+  `out/postdriver_evidence/unload_event_trace.log.gz`.

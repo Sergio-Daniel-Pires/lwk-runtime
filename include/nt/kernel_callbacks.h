@@ -34,5 +34,12 @@ size_t lwk_kernel_callbacks_count(uint32_t kind);
 int lwk_kernel_callbacks_invoke_kind(uint32_t kind, uint64_t a1, uint64_t a2,
                                      uint64_t a3, uint64_t a4,
                                      uint64_t* result_out);
+int lwk_kernel_callbacks_invoke_ob(uint64_t operation, uint64_t object,
+                                   uint64_t object_type, uint32_t access_mask,
+                                   int post, uint64_t* result_out);
+int lwk_kernel_callbacks_invoke_cm(uint64_t notify_class, uint64_t info_va,
+                                   uint64_t* result_out);
+int lwk_kernel_callbacks_invoke_ex(uint64_t arg1, uint64_t arg2,
+                                   uint64_t* result_out);
 
 #endif

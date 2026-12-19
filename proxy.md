@@ -1849,3 +1849,28 @@ erro 206 do Vanguard (limitação; prefixos temporários removidos,
 (`out/postdriver_evidence/canon_polish2.log.gz`/`canon_polish2.summary.txt`);
 `ctest` 40/40 PASS. `target_driver.sys` SHA-256 inalterado
 `04a449c0…8dc188`.
+
+## 80. Fecho do track KEVENTs (2026-12-19)
+
+`FATO` — track KEVENT fechado: evento 0 (`0x1400B4058`) tem signaler natural
+no unload real (`host_caller_rip=0x14018F3C4`, seguido de
+`KeResetEvent`/`PsTerminateSystemThread(0xC00002FE)`, evidência
+`out/postdriver_evidence/unload_event_trace.log.gz`). Eventos 1..5 foram
+validados apenas pelo dispatch sintético (`LWK_POST_DRIVER_SIGNAL_EVENT`:
+1..3 `NtTraceControl` 1/2/4; 4/5 par HAL PMC `0x1400B4160` +
+`HalPrivateDispatchTable+0x248`, sequência `4,5` status `0`, thread viva).
+Nenhum signaler natural de 1..5 foi observado; a busca negativa agora cobre
+os 22 códigos IOCTL `0x22Cxxx` (incluindo os encriptados/input-gated testáveis
+`0x22C094` e `0x22C168`, ambos status `0`, 0 `EVENT_SIGNAL_TRACE`), load-image
+callbacks de `vgc.exe` e `VALORANT-Win64-Shipping.exe`, Ob pre/post (8), Cm
+(12 classes) e Ex (`\Callback\PowerState`, 37), todos com 0
+`[EVENT_SIGNAL_TRACE]`. Foram adicionados diagnósticos opt-in
+`lwk_kernel_callbacks_invoke_ob/cm/ex` +
+`LWK_POST_DRIVER_CALLBACK_MATRIX`/`LWK_POST_DRIVER_INVOKE_EXT_CALLBACKS`/
+`LWK_POST_DRIVER_INVOKE_EX_CALLBACKS` (defaults inalterados). Limitações do
+fecho: `vgc.exe` real bloqueado no erro `206 (0xCE)`; handlers
+`0x22C0E8/0x22C0EC/0x22C16C/0x22C140/0x22C144` input-gated/unresolved;
+matriz de callbacks `pid=16` aborta no binding ausente `PsGetProcessExitStatus`
+(fora do KEVENT; load-image testado à parte); o trace cobre `KeSetEvent`
+modelado, não escritas diretas em `SignalState`. Evidência:
+`out/postdriver_evidence/kevent_closure/`.

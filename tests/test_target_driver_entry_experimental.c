@@ -5320,6 +5320,266 @@ static void post_driver_invoke_callbacks(void) {
         }
     }
 
+    const char* cb_matrix_env = getenv("LWK_POST_DRIVER_CALLBACK_MATRIX");
+    if (cb_matrix_env && *cb_matrix_env) {
+        static const char* image_names[] = {
+            "\\SystemRoot\\System32\\vgc.exe",
+            "\\SystemRoot\\System32\\drivers\\vgk.sys",
+            "\\SystemRoot\\System32\\VALORANT-Win64-Shipping.exe",
+            "\\SystemRoot\\System32\\League of Legends.exe",
+            "\\SystemRoot\\System32\\gamingservices.exe",
+            "\\SystemRoot\\System32\\WmiPrvSE.exe",
+            "\\SystemRoot\\System32\\RiotClientServices.exe",
+            "\\SystemRoot\\System32\\vgtray.exe",
+        };
+        if (vgc_process) {
+            rc = lwk_kernel_callbacks_invoke_kind(1, vgc_process, 12, 0, 0,
+                                                  &result);
+            fprintf(stderr,
+                    "[POST_DRIVER_CALLBACK_RESULT] matrix=kind1_vgc_exit"
+                    " invoked=%d result=0x%016" PRIX64 " flags=0x%08X\n",
+                    rc, result,
+                    post_driver_read_u32(UINT64_C(0x1400B36D8)));
+        }
+        if (val_process) {
+            uint64_t minfo = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+                0, 0x100, 0x4E435450u);
+            if (minfo) {
+                (void)post_driver_zero_guest(minfo, 0x100);
+                uint64_t size = 0x48;
+                uint32_t flags = 1;
+                uint64_t parent = 4;
+                uint64_t creating_process = 4;
+                uint64_t creating_thread = 0x800;
+                uint64_t image_name = minfo + 0x60;
+                uint64_t image_buffer = minfo + 0x80;
+                const char* vn = "VALORANT-Win64-Shipping.exe";
+                uint32_t image_length = (uint32_t)(strlen(vn) * 2);
+                uint32_t image_maximum = image_length + 2;
+                uint16_t image_text[64];
+                memset(image_text, 0, sizeof(image_text));
+                for (size_t ci = 0; vn[ci] && ci < 63; ++ci)
+                    image_text[ci] = (uint16_t)(unsigned char)vn[ci];
+                (void)post_driver_write_guest(minfo + 0x00, &size, 8);
+                (void)post_driver_write_guest(minfo + 0x08, &flags, 4);
+                (void)post_driver_write_guest(minfo + 0x10, &parent, 8);
+                (void)post_driver_write_guest(minfo + 0x18, &creating_process,
+                                              8);
+                (void)post_driver_write_guest(minfo + 0x20, &creating_thread,
+                                              8);
+                (void)post_driver_write_guest(minfo + 0x30, &image_name, 8);
+                (void)post_driver_write_guest(image_name + 0, &image_length,
+                                              2);
+                (void)post_driver_write_guest(image_name + 2, &image_maximum,
+                                              2);
+                (void)post_driver_write_guest(image_name + 8, &image_buffer,
+                                              8);
+                (void)post_driver_write_guest(image_buffer, image_text,
+                                              sizeof(image_text));
+                rc = lwk_kernel_callbacks_invoke_kind(1, val_process, 16,
+                                                      minfo, 0, &result);
+                fprintf(stderr,
+                        "[POST_DRIVER_CALLBACK_RESULT] matrix=kind1_val_create"
+                        " invoked=%d result=0x%016" PRIX64 " flags=0x%08X\n",
+                        rc, result,
+                        post_driver_read_u32(UINT64_C(0x1400B36D8)));
+            }
+        }
+        for (int pi = 0; pi < 2; ++pi) {
+            uint64_t p = pi ? val_process : vgc_process;
+            uint64_t pid = pi ? 16 : 12;
+            if (!p) continue;
+            for (int create = 1; create >= 0; --create) {
+                rc = lwk_kernel_callbacks_invoke_kind(
+                    6, 4, pid, (uint64_t)create, 0, &result);
+                fprintf(stderr,
+                        "[POST_DRIVER_CALLBACK_RESULT] matrix=kind6 pid=%" PRIu64
+                        " create=%d invoked=%d result=0x%016" PRIX64
+                        " flags=0x%08X\n",
+                        pid, create, rc, result,
+                        post_driver_read_u32(UINT64_C(0x1400B36D8)));
+                rc = lwk_kernel_callbacks_invoke_kind(
+                    2, pid, 0x800 + (uint64_t)pi, (uint64_t)create, 0,
+                    &result);
+                fprintf(stderr,
+                        "[POST_DRIVER_CALLBACK_RESULT] matrix=kind2 pid=%" PRIu64
+                        " create=%d invoked=%d result=0x%016" PRIX64
+                        " flags=0x%08X\n",
+                        pid, create, rc, result,
+                        post_driver_read_u32(UINT64_C(0x1400B36D8)));
+            }
+        }
+        uint64_t mname = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+            0, 0x100, 0x4D47494Cu);
+        uint64_t mimage = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+            0, 0x40, 0x494D4749u);
+        if (mname && mimage &&
+            lwk_kernel_callbacks_count(3) > 0) {
+            for (size_t ii = 0;
+                 ii < sizeof(image_names) / sizeof(image_names[0]); ++ii) {
+                (void)post_driver_zero_guest(mname, 0x100);
+                (void)post_driver_zero_guest(mimage, 0x40);
+                uint64_t image_base = UINT64_C(0x140000000);
+                uint64_t image_size = UINT64_C(0x100000);
+                uint32_t properties = 0;
+                (void)post_driver_write_guest(mimage + 0x00, &properties, 4);
+                (void)post_driver_write_guest(mimage + 0x08, &image_base, 8);
+                (void)post_driver_write_guest(mimage + 0x18, &image_size, 8);
+                const char* full_path = image_names[ii];
+                uint16_t length = (uint16_t)(strlen(full_path) * 2);
+                uint16_t maximum = (uint16_t)(length + 2);
+                uint64_t buffer_va = mname + 0x40;
+                (void)post_driver_write_guest(mname + 0, &length, 2);
+                (void)post_driver_write_guest(mname + 2, &maximum, 2);
+                (void)post_driver_write_guest(mname + 8, &buffer_va, 8);
+                post_driver_write_utf16(buffer_va, 64, full_path);
+                rc = lwk_kernel_callbacks_invoke_kind(3, mname, callback_pid,
+                                                      mimage, 0, &result);
+                fprintf(stderr,
+                        "[POST_DRIVER_CALLBACK_RESULT] matrix=kind3 image=%s"
+                        " invoked=%d result=0x%016" PRIX64
+                        " flags=0x%08X\n",
+                        full_path, rc, result,
+                        post_driver_read_u32(UINT64_C(0x1400B36D8)));
+            }
+        }
+    }
+
+    const char* ext_cb_env = getenv("LWK_POST_DRIVER_INVOKE_EXT_CALLBACKS");
+    if (ext_cb_env && *ext_cb_env) {
+        uint64_t ext_result = 0;
+        fprintf(stderr, "[POST_DRIVER_EXT_CALLBACKS] begin vgc=0x%016" PRIX64
+                        " ethread=0x%016" PRIX64 "\n",
+                vgc_process, ethread);
+        for (uint64_t operation = 1; operation <= 2; ++operation) {
+            int inv = lwk_kernel_callbacks_invoke_ob(
+                operation, vgc_process, 0, 0x1FFFFF, 0, &ext_result);
+            fprintf(stderr,
+                    "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=ob_pre"
+                    " operation=%" PRIu64 " object=0x%016" PRIX64
+                    " invoked=%d result=0x%016" PRIX64 "\n",
+                    operation, vgc_process, inv, ext_result);
+            inv = lwk_kernel_callbacks_invoke_ob(
+                operation, vgc_process, 0, 0x1FFFFF, 1, &ext_result);
+            fprintf(stderr,
+                    "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=ob_post"
+                    " operation=%" PRIu64 " object=0x%016" PRIX64
+                    " invoked=%d result=0x%016" PRIX64 "\n",
+                    operation, vgc_process, inv, ext_result);
+            if (ethread) {
+                inv = lwk_kernel_callbacks_invoke_ob(
+                    operation, ethread, 0, 0x1FFFFF, 0, &ext_result);
+                fprintf(stderr,
+                        "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=ob_pre"
+                        " operation=%" PRIu64 " object=0x%016" PRIX64
+                        " invoked=%d result=0x%016" PRIX64 "\n",
+                        operation, ethread, inv, ext_result);
+                inv = lwk_kernel_callbacks_invoke_ob(
+                    operation, ethread, 0, 0x1FFFFF, 1, &ext_result);
+                fprintf(stderr,
+                        "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=ob_post"
+                        " operation=%" PRIu64 " object=0x%016" PRIX64
+                        " invoked=%d result=0x%016" PRIX64 "\n",
+                        operation, ethread, inv, ext_result);
+            }
+        }
+        uint64_t cm_info = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+            0, 0x200, 0x434D496Eu);
+        if (cm_info) {
+            uint8_t zero[0x200];
+            memset(zero, 0, sizeof(zero));
+            (void)guest_ptr_write(cm_info, zero, sizeof(zero));
+            static const uint32_t default_classes[] = {
+                0, 1, 2, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+                20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+            };
+            const char* classes_env =
+                getenv("LWK_POST_DRIVER_EXT_CALLBACK_CLASSES");
+            if (classes_env && *classes_env) {
+                const char* cursor = classes_env;
+                while (*cursor) {
+                    char* end = NULL;
+                    unsigned long cls = strtoul(cursor, &end, 0);
+                    if (end == cursor) break;
+                    fprintf(stderr,
+                            "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=cm"
+                            " class=0x%lX\n", cls);
+                    int inv = lwk_kernel_callbacks_invoke_cm(
+                        cls, cm_info, &ext_result);
+                    fprintf(stderr,
+                            "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=cm_done"
+                            " class=0x%lX invoked=%d result=0x%016" PRIX64 "\n",
+                            cls, inv, ext_result);
+                    cursor = end;
+                    while (*cursor == ',' || *cursor == ' ')
+                        ++cursor;
+                }
+            } else {
+                for (size_t ci = 0;
+                     ci < sizeof(default_classes) / sizeof(default_classes[0]);
+                     ++ci) {
+                    uint32_t cls = default_classes[ci];
+                    fprintf(stderr,
+                            "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=cm"
+                            " class=0x%X\n", cls);
+                    int inv = lwk_kernel_callbacks_invoke_cm(
+                        cls, cm_info, &ext_result);
+                    fprintf(stderr,
+                            "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=cm_done"
+                            " class=0x%X invoked=%d result=0x%016" PRIX64 "\n",
+                            cls, inv, ext_result);
+                }
+            }
+        }
+        fprintf(stderr, "[POST_DRIVER_EXT_CALLBACKS] end\n");
+    }
+
+    const char* ex_cb_env = getenv("LWK_POST_DRIVER_INVOKE_EX_CALLBACKS");
+    if (ex_cb_env && *ex_cb_env) {
+        uint64_t ex_result = 0;
+        static const uint64_t ex_values[] = {
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0xFFFFFFFFFFFFFFFFULL
+        };
+        uint64_t ex_info = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+            0, 0x100, 0x4558494Eu);
+        if (ex_info) {
+            uint8_t zero[0x100];
+            memset(zero, 0, sizeof(zero));
+            (void)guest_ptr_write(ex_info, zero, sizeof(zero));
+        }
+        int inv = lwk_kernel_callbacks_invoke_ex(0, 0, &ex_result);
+        fprintf(stderr,
+                "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=ex arg1=0 arg2=0"
+                " invoked=%d result=0x%016" PRIX64 "\n",
+                inv, ex_result);
+        for (size_t vi = 0;
+             vi < sizeof(ex_values) / sizeof(ex_values[0]); ++vi) {
+            inv = lwk_kernel_callbacks_invoke_ex(ex_values[vi], 0,
+                                                 &ex_result);
+            fprintf(stderr,
+                    "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=ex"
+                    " arg1=0x%" PRIX64 " arg2=0 invoked=%d result=0x%016"
+                    PRIX64 "\n",
+                    ex_values[vi], inv, ex_result);
+            inv = lwk_kernel_callbacks_invoke_ex(0, ex_values[vi],
+                                                 &ex_result);
+            fprintf(stderr,
+                    "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=ex"
+                    " arg1=0 arg2=0x%" PRIX64 " invoked=%d result=0x%016"
+                    PRIX64 "\n",
+                    ex_values[vi], inv, ex_result);
+            if (ex_info) {
+                inv = lwk_kernel_callbacks_invoke_ex(ex_values[vi], ex_info,
+                                                     &ex_result);
+                fprintf(stderr,
+                        "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=ex"
+                        " arg1=0x%" PRIX64 " arg2=info invoked=%d"
+                        " result=0x%016" PRIX64 "\n",
+                        ex_values[vi], inv, ex_result);
+            }
+        }
+    }
+
     post_driver_log_scan_ring("after-callbacks");
     post_driver_find_pointer("after-callbacks", vgc_process);
     post_driver_find_pointer("after-callbacks", val_process);

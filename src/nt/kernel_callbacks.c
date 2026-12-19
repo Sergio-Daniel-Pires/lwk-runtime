@@ -20,6 +20,95 @@ typedef struct _LWK_CALLBACK_ENTRY {
 
 static LWK_CALLBACK_ENTRY* g_callbacks;
 
+#define LWK_OB_MAX_REGISTRATIONS 16
+#define LWK_OB_MAX_OPERATIONS 8
+typedef struct {
+    uint64_t type;
+    uint32_t operations;
+    uint64_t pre;
+    uint64_t post;
+} LWK_OB_OPERATION;
+typedef struct {
+    int in_use;
+    uint64_t handle;
+    uint64_t context;
+    size_t operation_count;
+    LWK_OB_OPERATION operations[LWK_OB_MAX_OPERATIONS];
+} LWK_OB_REGISTRATION;
+static LWK_OB_REGISTRATION g_ob_registrations[LWK_OB_MAX_REGISTRATIONS];
+
+static LWK_OB_REGISTRATION* ob_registration_slot(uint64_t handle, int create) {
+    if (create) {
+        for (size_t i = 0; i < LWK_OB_MAX_REGISTRATIONS; ++i)
+            if (g_ob_registrations[i].in_use &&
+                g_ob_registrations[i].handle == handle)
+                return &g_ob_registrations[i];
+        for (size_t i = 0; i < LWK_OB_MAX_REGISTRATIONS; ++i)
+            if (!g_ob_registrations[i].in_use) {
+                memset(&g_ob_registrations[i], 0,
+                       sizeof(g_ob_registrations[i]));
+                g_ob_registrations[i].in_use = 1;
+                g_ob_registrations[i].handle = handle;
+                return &g_ob_registrations[i];
+            }
+        return NULL;
+    }
+    for (size_t i = 0; i < LWK_OB_MAX_REGISTRATIONS; ++i)
+        if (g_ob_registrations[i].in_use &&
+            g_ob_registrations[i].handle == handle)
+            return &g_ob_registrations[i];
+    return NULL;
+}
+
+static int callback_diag_enabled(void) {
+    const char* v = getenv("LWK_CALLBACK_DIAG");
+    return v && *v && strcmp(v, "0") != 0;
+}
+
+static void callback_diag_ob_registration(void* Registration) {
+    if (!callback_diag_enabled()) return;
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)Registration, 0x28, GUEST_ACCESS_READ);
+    fprintf(stderr,
+            "[KERNEL_CALLBACK_DIAG] kind=4 registration=0x%016" PRIX64
+            " readable=%d avail=%zu\n",
+            (uint64_t)(uintptr_t)Registration, tr.host_ptr != NULL,
+            tr.available_bytes);
+    if (!tr.host_ptr || tr.available_bytes < 0x28) return;
+    const uint8_t* p = (const uint8_t*)tr.host_ptr;
+    uint16_t version = 0, count = 0;
+    uint32_t raw0 = 0, raw1 = 0;
+    uint64_t ctx = 0, ops = 0;
+    memcpy(&version, p + 0, 2);
+    memcpy(&count, p + 2, 2);
+    memcpy(&raw0, p + 0, 4);
+    memcpy(&raw1, p + 4, 4);
+    memcpy(&ctx, p + 0x18, 8);
+    memcpy(&ops, p + 0x20, 8);
+    fprintf(stderr,
+            "[KERNEL_CALLBACK_DIAG] kind=4 raw0=0x%08X raw1=0x%08X"
+            " version=0x%04X count=%u context=0x%016" PRIX64
+            " ops=0x%016" PRIX64 "\n",
+            raw0, raw1, version, count, ctx, ops);
+    for (uint16_t i = 0; i < count && i < 8; ++i) {
+        guest_ptr_result_t op = runtime_guest_to_host(
+            ops + (uint64_t)i * 0x20, 0x20, GUEST_ACCESS_READ);
+        if (!op.host_ptr || op.available_bytes < 0x20) break;
+        const uint8_t* q = (const uint8_t*)op.host_ptr;
+        uint64_t object_type = 0, pre = 0, post = 0;
+        uint32_t operation = 0;
+        memcpy(&object_type, q + 0x00, 8);
+        memcpy(&operation, q + 0x08, 4);
+        memcpy(&pre, q + 0x10, 8);
+        memcpy(&post, q + 0x18, 8);
+        fprintf(stderr,
+                "[KERNEL_CALLBACK_DIAG] kind=4 op[%u] type=0x%016" PRIX64
+                " operation=0x%X pre=0x%016" PRIX64
+                " post=0x%016" PRIX64 "\n",
+                (unsigned)i, object_type, operation, pre, post);
+    }
+}
+
 static NTSTATUS callback_add(void* callback, void* context, uint32_t kind) {
     if (!callback) return STATUS_INVALID_PARAMETER;
     LWK_CALLBACK_ENTRY* entry = calloc(1, sizeof(*entry));
@@ -89,6 +178,44 @@ NTSTATUS PsRemoveLoadImageNotifyRoutine(void* NotifyRoutine) {
 __attribute__((ms_abi))
 NTSTATUS ObRegisterCallbacks(void* Registration, void** RegistrationHandle) {
     if (!RegistrationHandle) return STATUS_INVALID_PARAMETER;
+    callback_diag_ob_registration(Registration);
+    /* The registration and operation arrays are normally stack locals in
+     * DriverEntry; copy their contents now before the caller unwinds. */
+    uint64_t reg_va = (uint64_t)(uintptr_t)Registration;
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        reg_va, 0x28, GUEST_ACCESS_READ);
+    LWK_OB_REGISTRATION* stored =
+        ob_registration_slot(reg_va, 1);
+    if (stored) {
+        stored->operation_count = 0;
+        if (tr.host_ptr && tr.available_bytes >= 0x28) {
+            const uint8_t* rp = (const uint8_t*)tr.host_ptr;
+            uint16_t count = 0;
+            uint64_t context = 0, ops = 0;
+            memcpy(&count, rp + 2, 2);
+            memcpy(&context, rp + 0x18, 8);
+            memcpy(&ops, rp + 0x20, 8);
+            stored->context = context;
+            if (ops) {
+                for (uint16_t i = 0; i < count &&
+                                     stored->operation_count <
+                                         LWK_OB_MAX_OPERATIONS;
+                     ++i) {
+                    guest_ptr_result_t op = runtime_guest_to_host(
+                        ops + (uint64_t)i * 0x20, 0x20, GUEST_ACCESS_READ);
+                    if (!op.host_ptr || op.available_bytes < 0x20) break;
+                    const uint8_t* q = (const uint8_t*)op.host_ptr;
+                    LWK_OB_OPERATION* dst =
+                        &stored->operations[stored->operation_count++];
+                    memset(dst, 0, sizeof(*dst));
+                    memcpy(&dst->type, q + 0x00, 8);
+                    memcpy(&dst->operations, q + 0x08, 4);
+                    memcpy(&dst->pre, q + 0x10, 8);
+                    memcpy(&dst->post, q + 0x18, 8);
+                }
+            }
+        }
+    }
     NTSTATUS status = callback_add(Registration, Registration, 4);
     if (NT_SUCCESS(status)) *RegistrationHandle = Registration;
     return status;
@@ -96,6 +223,9 @@ NTSTATUS ObRegisterCallbacks(void* Registration, void** RegistrationHandle) {
 
 __attribute__((ms_abi))
 void ObUnRegisterCallbacks(void* RegistrationHandle) {
+    LWK_OB_REGISTRATION* stored = ob_registration_slot(
+        (uint64_t)(uintptr_t)RegistrationHandle, 0);
+    if (stored) stored->in_use = 0;
     (void)callback_remove(RegistrationHandle, 4);
 }
 
@@ -104,6 +234,13 @@ NTSTATUS CmRegisterCallbackEx(void* Function, void* Altitude, void* Driver,
                               void* Context, void** Cookie, void* Reserved) {
     (void)Altitude; (void)Driver; (void)Reserved;
     if (!Cookie) return STATUS_INVALID_PARAMETER;
+    if (callback_diag_enabled())
+        fprintf(stderr,
+                "[KERNEL_CALLBACK_DIAG] kind=5 function=0x%016" PRIX64
+                " context=0x%016" PRIX64 " driver=0x%016" PRIX64 "\n",
+                (uint64_t)(uintptr_t)Function,
+                (uint64_t)(uintptr_t)Context,
+                (uint64_t)(uintptr_t)Driver);
     NTSTATUS status = callback_add(Function, Context, 5);
     if (NT_SUCCESS(status)) *Cookie = Function;
     return status;
@@ -262,6 +399,12 @@ NTSTATUS ExCreateCallback(void** CallbackObject, void* ObjectAttributes,
     if (!guest_ptr_write((uint64_t)(uintptr_t)CallbackObject,
                          &addr, sizeof(addr)))
         return STATUS_INVALID_PARAMETER;
+    if (callback_diag_enabled())
+        fprintf(stderr,
+                "[KERNEL_CALLBACK_DIAG] ex_create name='%s' create=%d"
+                " allow_multiple=%d object=0x%016" PRIX64 "\n",
+                name, (int)CreateIfDoesNotExist,
+                (int)AllowMultipleCallbacks, addr);
     LOG_INFO("[EX_CALLBACK] create name='%s' create=%d allow_multiple=%d -> 0x%016" PRIX64 "\n",
              name, (int)CreateIfDoesNotExist,
              (int)AllowMultipleCallbacks, addr);
@@ -296,6 +439,12 @@ void* ExRegisterCallback(void* CallbackObject, void* CallbackFunction,
     slot->function = (uint64_t)(uintptr_t)CallbackFunction;
     slot->context = (uint64_t)(uintptr_t)CallbackContext;
     ++object->registration_count;
+    if (callback_diag_enabled())
+        fprintf(stderr,
+                "[KERNEL_CALLBACK_DIAG] ex_register object=0x%016" PRIX64
+                " function=0x%016" PRIX64 " context=0x%016" PRIX64
+                " -> 0x%016" PRIX64 "\n",
+                object_addr, slot->function, slot->context, registration_addr);
     LOG_INFO("[EX_CALLBACK] register object=0x%016" PRIX64
              " function=0x%016" PRIX64 " context=0x%016" PRIX64
              " -> 0x%016" PRIX64 "\n",
@@ -374,5 +523,156 @@ int lwk_kernel_callbacks_invoke_kind(uint32_t kind, uint64_t a1, uint64_t a2,
         if (result_out) *result_out = call.result_rax;
     }
     if (have_stack) lwk_guest_stack_destroy(&stack);
+    return invoked;
+}
+
+/* Invoke Object Manager Pre/PostOperation callbacks parsed from the
+ * OB_CALLBACK_REGISTRATION supplied to ObRegisterCallbacks. */
+int lwk_kernel_callbacks_invoke_ob(uint64_t operation, uint64_t object,
+                                   uint64_t object_type, uint32_t access_mask,
+                                   int post, uint64_t* result_out) {
+    int invoked = 0;
+    uint64_t last_result = 0;
+    for (size_t ri = 0; ri < LWK_OB_MAX_REGISTRATIONS; ++ri) {
+        LWK_OB_REGISTRATION* stored = &g_ob_registrations[ri];
+        if (!stored->in_use) continue;
+        uint64_t reg_context = stored->context;
+        for (size_t i = 0; i < stored->operation_count; ++i) {
+            LWK_OB_OPERATION* op = &stored->operations[i];
+            uint64_t type = op->type;
+            uint32_t operations = op->operations;
+            uint64_t pre = op->pre;
+            uint64_t post_cb = op->post;
+            if (!(operations & (uint32_t)operation)) continue;
+            if (object_type && type && type != object_type) continue;
+            uint64_t callback = post ? post_cb : pre;
+            if (!callback) continue;
+
+            uint64_t params_guest = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+                0, 0x40, post ? 0x4F425050u : 0x52425050u);
+            uint64_t info_guest = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+                0, 0x40, post ? 0x4F425049u : 0x52425049u);
+            if (!params_guest || !info_guest) continue;
+            uint8_t params[0x40];
+            uint8_t info[0x40];
+            memset(params, 0, sizeof(params));
+            memset(info, 0, sizeof(info));
+            uint32_t desired = access_mask ? access_mask : 0x1FFFFFu;
+            uint32_t original = desired;
+            memcpy(params + 0x00, &desired, 4);
+            memcpy(params + 0x04, &original, 4);
+            if (operation == 2) {
+                memcpy(params + 0x08, &object, 8);
+                memcpy(params + 0x10, &object, 8);
+            }
+            uint32_t op32 = (uint32_t)operation;
+            uint32_t flags = 0;
+            memcpy(info + 0x00, &op32, 4);
+            memcpy(info + 0x04, &flags, 4);
+            memcpy(info + 0x08, &object, 8);
+            memcpy(info + 0x10, &type, 8);
+            uint64_t call_context = 0;
+            memcpy(info + 0x18, &call_context, 8);
+            if (post) {
+                int32_t return_status = 0;
+                memcpy(info + 0x20, &return_status, 4);
+                memcpy(info + 0x28, &params_guest, 8);
+            } else {
+                memcpy(info + 0x20, &params_guest, 8);
+            }
+            (void)guest_ptr_write(params_guest, params, sizeof(params));
+            (void)guest_ptr_write(info_guest, info, sizeof(info));
+
+            LWK_GUEST_STACK stack;
+            memset(&stack, 0, sizeof(stack));
+            if (lwk_guest_stack_create_owned(&stack, UINT64_C(0x4F424A43),
+                                             0, 0x100000) != 0) continue;
+            LWK_GUEST_CALL call;
+            memset(&call, 0, sizeof(call));
+            call.entry = callback;
+            call.rcx = reg_context;
+            call.rdx = info_guest;
+            call.rsp = (stack.guest_base + stack.size - 0x200) &
+                       ~UINT64_C(0xF);
+            int rc = lwk_guest_call_msabi(&call);
+            lwk_guest_stack_destroy(&stack);
+            last_result = call.result_rax;
+            ++invoked;
+            if (callback_diag_enabled())
+                fprintf(stderr,
+                        "[KERNEL_CALLBACK_DIAG] ob phase=%s operation=%" PRIu64
+                        " type=0x%016" PRIX64 " object=0x%016" PRIX64
+                        " callback=0x%016" PRIX64 " rc=%d rax=0x%016" PRIX64 "\n",
+                        post ? "post" : "pre", operation, type, object,
+                        callback, rc, call.result_rax);
+            if (!callback) break;
+        }
+    }
+    if (result_out) *result_out = last_result;
+    return invoked;
+}
+
+int lwk_kernel_callbacks_invoke_ex(uint64_t arg1, uint64_t arg2,
+                                   uint64_t* result_out) {
+    int invoked = 0;
+    uint64_t last_result = 0;
+    for (size_t i = 0; i < LWK_EX_CALLBACK_MAX_REGISTRATIONS; ++i) {
+        LWK_EX_CALLBACK_REGISTRATION* slot = &g_ex_callback_registrations[i];
+        if (!slot->in_use || !slot->function) continue;
+        LWK_GUEST_STACK stack;
+        memset(&stack, 0, sizeof(stack));
+        if (lwk_guest_stack_create_owned(&stack, UINT64_C(0x45584342),
+                                         0, 0x100000) != 0) continue;
+        LWK_GUEST_CALL call;
+        memset(&call, 0, sizeof(call));
+        call.entry = slot->function;
+        call.rcx = slot->context;
+        call.rdx = arg1;
+        call.r8 = arg2;
+        call.rsp = (stack.guest_base + stack.size - 0x200) & ~UINT64_C(0xF);
+        int rc = lwk_guest_call_msabi(&call);
+        lwk_guest_stack_destroy(&stack);
+        last_result = call.result_rax;
+        ++invoked;
+        if (callback_diag_enabled())
+            fprintf(stderr,
+                    "[KERNEL_CALLBACK_DIAG] ex_notify arg1=0x%016" PRIX64
+                    " arg2=0x%016" PRIX64 " callback=0x%016" PRIX64
+                    " rc=%d rax=0x%016" PRIX64 "\n",
+                    arg1, arg2, call.entry, rc, call.result_rax);
+    }
+    if (result_out) *result_out = last_result;
+    return invoked;
+}
+
+int lwk_kernel_callbacks_invoke_cm(uint64_t notify_class, uint64_t info_va,
+                                   uint64_t* result_out) {
+    int invoked = 0;
+    uint64_t last_result = 0;
+    for (LWK_CALLBACK_ENTRY* entry = g_callbacks; entry; entry = entry->next) {
+        if (entry->kind != 5) continue;
+        LWK_GUEST_STACK stack;
+        memset(&stack, 0, sizeof(stack));
+        if (lwk_guest_stack_create_owned(&stack, UINT64_C(0x434D4342),
+                                         0, 0x100000) != 0) continue;
+        LWK_GUEST_CALL call;
+        memset(&call, 0, sizeof(call));
+        call.entry = (uint64_t)(uintptr_t)entry->callback;
+        call.rcx = (uint64_t)(uintptr_t)entry->context;
+        call.rdx = notify_class;
+        call.r8 = info_va;
+        call.rsp = (stack.guest_base + stack.size - 0x200) & ~UINT64_C(0xF);
+        int rc = lwk_guest_call_msabi(&call);
+        lwk_guest_stack_destroy(&stack);
+        last_result = call.result_rax;
+        ++invoked;
+        if (callback_diag_enabled())
+            fprintf(stderr,
+                    "[KERNEL_CALLBACK_DIAG] cm notify_class=0x%" PRIX64
+                    " info=0x%016" PRIX64 " callback=0x%016" PRIX64
+                    " rc=%d rax=0x%016" PRIX64 "\n",
+                    notify_class, info_va, call.entry, rc, call.result_rax);
+    }
+    if (result_out) *result_out = last_result;
     return invoked;
 }
