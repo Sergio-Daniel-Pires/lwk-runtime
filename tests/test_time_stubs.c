@@ -25,7 +25,7 @@ int main(void) {
         LARGE_INTEGER freq;
         LARGE_INTEGER c1 = KeQueryPerformanceCounter(&freq);
         check(c1.QuadPart > 0, "KeQueryPerformanceCounter positive");
-        check(freq.QuadPart == 1000000000LL, "KeQueryPerformanceCounter freq");
+        check(freq.QuadPart == 10000000LL, "KeQueryPerformanceCounter freq");
 
         LARGE_INTEGER c2 = KeQueryPerformanceCounter(NULL);
         check(c2.QuadPart >= c1.QuadPart, "KeQueryPerformanceCounter monotonic");

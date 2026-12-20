@@ -15,6 +15,7 @@
 #include "nt/trace_ring.h"
 #include "nt/process_registry.h"
 #include "nt/thread_environment.h"
+#include "nt/sync_stubs.h"
 #include "nt/guest_ptr.h"
 #include "nt/kernel_execution_context.h"
 #include "nt/kernel_profile.h"
@@ -227,11 +228,26 @@ _Static_assert(sizeof(LWK_SYSTEM_THREAD_INFORMATION) == 0x50,
 _Static_assert(sizeof(LWK_SYSTEM_PROCESS_INFORMATION) == 0x100,
                "system process information layout mismatch");
 
-static ULONG profile_build_number(void) {
+ULONG lwk_profile_build_number(void) {
     if (lwk_determinism_enabled())
         return (ULONG)lwk_det_build_number();
     const char* value = getenv("LWK_BUILD_NUMBER");
-    return value && *value ? (ULONG)strtoul(value, NULL, 0) : LWK_NT_BUILD_NUMBER;
+    if (value && *value) return (ULONG)strtoul(value, NULL, 0);
+    /* In image mode the loaded ntoskrnl is the authority on its own build;
+     * KUSER_SHARED_DATA must agree with it. */
+    uint64_t build_va = 0;
+    if (lwk_guest_module_find_export("ntoskrnl.exe", "NtBuildNumber",
+                                     &build_va) == 0 && build_va) {
+        void* slot = lwk_address_space_translate_read(build_va,
+                                                       sizeof(uint32_t));
+        if (slot) {
+            uint32_t raw = 0;
+            memcpy(&raw, slot, sizeof(raw));
+            uint32_t build = raw & 0xFFFFu;
+            if (build) return build;
+        }
+    }
+    return LWK_NT_BUILD_NUMBER;
 }
 
 unsigned char KdDebuggerEnabled = 0;
@@ -406,7 +422,7 @@ void lwk_system_environment_reset(void) {
 void lwk_system_environment_get(LWK_SYSTEM_ENVIRONMENT* out) {
     system_environment_init_from_env();
     LOG_DEBUG("[OS_PROFILE] build=%u processors=%u page_size=%u",
-              profile_build_number(), LWK_PROCESSOR_COUNT, LWK_PAGE_SIZE);
+              lwk_profile_build_number(), LWK_PROCESSOR_COUNT, LWK_PAGE_SIZE);
     if (out) *out = g_system_environment;
 }
 
@@ -431,6 +447,11 @@ NTSTATUS KdChangeOption(ULONG Option, ULONG InBufferLength, void* InBuffer,
     /* No kernel debugger is attached to hold a debugger option.  Kernemul's
      * redirect answers the same for option=0 (the target's probe). */
     (void)Option;
+    {
+        const char* override = getenv("LWK_KDCHANGE_STATUS");
+        if (override && *override)
+            return (NTSTATUS)strtoul(override, NULL, 0);
+    }
     return (NTSTATUS)0xC0000354u; /* STATUS_DEBUGGER_INACTIVE */
 }
 
@@ -512,6 +533,18 @@ static void fill_code_integrity_information(SYSTEM_CODEINTEGRITY_INFORMATION_LWK
     info->CodeIntegrityOptions = g_system_environment.CodeIntegrityOptions;
 }
 
+static void fill_kernel_va_shadow_information(
+    SYSTEM_KERNEL_VA_SHADOW_INFORMATION_LWK* info) {
+    memset(info, 0, sizeof(*info));
+    /* Modeled Raptor Lake is not Meltdown-vulnerable: KVA shadow is neither
+     * required nor enabled, and KvaShadowRequiredAvailable (bit 5) is set.
+     * Allow an explicit override for A/B diagnostics. */
+    uint32_t flags = 1u << 5;
+    const char* override = getenv("LWK_KVA_SHADOW_FLAGS");
+    if (override && *override) flags = (uint32_t)strtoul(override, NULL, 0);
+    info->KvaShadowFlags = flags;
+}
+
 static void fill_vsm_protection_information(SYSTEM_VSM_PROTECTION_INFORMATION_LWK* info) {
     memset(info, 0, sizeof(*info));
     info->Length = sizeof(*info);
@@ -550,6 +583,7 @@ NTSTATUS ZwQuerySystemInformation(
         case SystemSecureBootPolicyInformation: class_name = "SystemSecureBootPolicyInformation(0x8F)"; break;
         case SystemVsmProtectionInformation: class_name = "SystemVsmProtectionInformation(0xA9)"; break;
         case SystemShadowStackInformation: class_name = "SystemShadowStackInformation(0xB7)"; break;
+        case SystemKernelVaShadowInformation: class_name = "SystemKernelVaShadowInformation(0xC4)"; break;
         default:                           class_name = "UNKNOWN"; break;
     }
 
@@ -574,8 +608,12 @@ NTSTATUS ZwQuerySystemInformation(
             break;
         case SystemModuleInformation: {
             size_t num_modules = lwk_guest_module_count();
-            if (num_modules > UINT32_MAX) return STATUS_INSUFFICIENT_RESOURCES;
-            RequiredLength = sizeof(uint32_t) + (ULONG)num_modules * sizeof(RTL_PROCESS_MODULE_INFORMATION_LWK);
+            if (num_modules > (UINT32_MAX - 8u) /
+                                  sizeof(RTL_PROCESS_MODULE_INFORMATION_LWK))
+                return STATUS_INSUFFICIENT_RESOURCES;
+            /* RTL_PROCESS_MODULES: NumberOfModules (4) + padding (4), entries at +8. */
+            RequiredLength = 8u + (ULONG)(num_modules *
+                sizeof(RTL_PROCESS_MODULE_INFORMATION_LWK));
             break;
         }
         case SystemModuleInformationEx: {
@@ -611,6 +649,9 @@ NTSTATUS ZwQuerySystemInformation(
             /* The modeled CPU advertises no CET; report a single ULONG 0. */
             RequiredLength = sizeof(ULONG);
             break;
+        case SystemKernelVaShadowInformation:
+            RequiredLength = sizeof(SYSTEM_KERNEL_VA_SHADOW_INFORMATION_LWK);
+            break;
         default:
             LOG_WARN("[ZwQuerySystemInformation] unknown class: %lu", (unsigned long)SystemInformationClass);
             if (ReturnLength) *ReturnLength = 0;
@@ -645,7 +686,8 @@ NTSTATUS ZwQuerySystemInformation(
             memset(SystemInformation, 0, RequiredLength);
             uint32_t* num_ptr = (uint32_t*)SystemInformation;
             *num_ptr = (uint32_t)lwk_guest_module_count();
-            RTL_PROCESS_MODULE_INFORMATION_LWK* mod = (RTL_PROCESS_MODULE_INFORMATION_LWK*)(num_ptr + 1);
+            RTL_PROCESS_MODULE_INFORMATION_LWK* mod =
+                (RTL_PROCESS_MODULE_INFORMATION_LWK*)((uint8_t*)SystemInformation + 8);
             for (uint32_t i = 0; i < *num_ptr; ++i) {
                 LWK_MODULE module;
                 if (lwk_guest_module_get(i, &module) != 0) continue;
@@ -688,6 +730,15 @@ NTSTATUS ZwQuerySystemInformation(
                     mod->OffsetToFileName = slash ? (uint16_t)(slash + 1 - (char*)mod->FullPathName) : 0;
                     mod->LoadOrderIndex = (uint16_t)i;
                     mod->LoadCount = 1;
+                    if (getenv("LWK_MODULE_INFO_DIAG")) {
+                        fprintf(stderr,
+                                "[SYSINFO_MODULE] index=%zu name=%s base=0x%llX"
+                                " size=0x%llX load_order=%u path=\"%s\"\n",
+                                i, module.name,
+                                (unsigned long long)module.guest_base,
+                                (unsigned long long)module.guest_size,
+                                (unsigned)i, (char*)mod->FullPathName);
+                    }
                 }
                 cursor += sizeof(*entry);
             }
@@ -756,6 +807,10 @@ NTSTATUS ZwQuerySystemInformation(
                    sizeof(no_shadow_stack_support));
             break;
         }
+        case SystemKernelVaShadowInformation:
+            fill_kernel_va_shadow_information(
+                (SYSTEM_KERNEL_VA_SHADOW_INFORMATION_LWK*)SystemInformation);
+            break;
     }
 
     LOG_ERROR("  status=STATUS_SUCCESS");
@@ -995,6 +1050,16 @@ NTSTATUS ObReferenceObjectByHandle(
     return STATUS_SUCCESS;
 }
 
+/* KBUGCHECK_REASON_CALLBACK_RECORD layout used by the Kernemul oracle. */
+#define LWK_BUGCHECK_RECORD_CALLBACK_ROUTINE 0x10u
+#define LWK_BUGCHECK_RECORD_COMPONENT        0x18u
+#define LWK_BUGCHECK_RECORD_CHECKSUM         0x20u
+#define LWK_BUGCHECK_RECORD_REASON           0x28u
+#define LWK_BUGCHECK_RECORD_STATE            0x2Cu
+
+static uint64_t lwk_stub_read_u64(uint64_t guest_va, uint64_t fallback);
+static int lwk_stub_write_bytes(uint64_t guest_va, const void* bytes, size_t size);
+
 __attribute__((ms_abi))
 unsigned KeRegisterBugCheckReasonCallback(
     void* CallbackRecord,
@@ -1008,13 +1073,43 @@ unsigned KeRegisterBugCheckReasonCallback(
         (uintptr_t)Reason, (uintptr_t)Component,
         1, 0, NULL);
     TRACE_STUB_ENTER(STUB_KEREGCB, (uint64_t)(uintptr_t)CallbackRecord, (uint64_t)(uintptr_t)CallbackRoutine);
-    (void)CallbackRecord;
-    (void)CallbackRoutine;
-    (void)Reason;
-    (void)Component;
+    if (getenv("LWK_BCREG_LEGACY"))
+        return 1;
 
-    TRACE_STUB_EXIT(STUB_KEREGCB, 1);
-    return 1;
+    uint64_t base = (uint64_t)(uintptr_t)CallbackRecord;
+    unsigned result = 0;
+    if (base) {
+        uint8_t state = (uint8_t)(lwk_stub_read_u64(
+            base + LWK_BUGCHECK_RECORD_STATE, 0) & 0xFFu);
+        if (state != 0) {
+            result = 0;
+        } else {
+            uint64_t routine = (uint64_t)(uintptr_t)CallbackRoutine;
+            uint64_t component = (uint64_t)(uintptr_t)Component;
+            uint64_t checksum = routine + (uint64_t)Reason + component;
+            uint32_t reason = (uint32_t)Reason;
+            uint8_t registered = 1;
+            if (lwk_stub_write_bytes(
+                    base + LWK_BUGCHECK_RECORD_CALLBACK_ROUTINE,
+                    &routine, sizeof(routine)) == 0 &&
+                lwk_stub_write_bytes(
+                    base + LWK_BUGCHECK_RECORD_COMPONENT,
+                    &component, sizeof(component)) == 0 &&
+                lwk_stub_write_bytes(
+                    base + LWK_BUGCHECK_RECORD_CHECKSUM,
+                    &checksum, sizeof(checksum)) == 0 &&
+                lwk_stub_write_bytes(
+                    base + LWK_BUGCHECK_RECORD_REASON,
+                    &reason, sizeof(reason)) == 0 &&
+                lwk_stub_write_bytes(
+                    base + LWK_BUGCHECK_RECORD_STATE,
+                    &registered, sizeof(registered)) == 0) {
+                result = 1;
+            }
+        }
+    }
+    TRACE_STUB_EXIT(STUB_KEREGCB, result);
+    return result;
 }
 
 __attribute__((ms_abi))
@@ -1023,8 +1118,20 @@ unsigned KeDeregisterBugCheckReasonCallback(
 ) {
     runtime_trace_stub_call("KeDeregisterBugCheckReasonCallback");
     TRACE_STUB_ENTER(STUB_KEDEREGCB, (uint64_t)(uintptr_t)CallbackRecord, 0);
-    (void)CallbackRecord;
-    TRACE_STUB_EXIT(STUB_KEDEREGCB, 1);
+    uint64_t base = (uint64_t)(uintptr_t)CallbackRecord;
+    unsigned registered = 0;
+    if (base) {
+        uint8_t state = (uint8_t)(lwk_stub_read_u64(
+            base + LWK_BUGCHECK_RECORD_STATE, 0) & 0xFFu);
+        if (state == 1) {
+            uint8_t cleared = 0;
+            (void)lwk_stub_write_bytes(
+                base + LWK_BUGCHECK_RECORD_STATE,
+                &cleared, sizeof(cleared));
+            registered = 1;
+        }
+    }
+    TRACE_STUB_EXIT(STUB_KEDEREGCB, registered);
 
     {
         const char* ret_off = getenv("LWK_KEDEREG_RET");
@@ -1033,7 +1140,7 @@ unsigned KeDeregisterBugCheckReasonCallback(
             runtime_bp_install_at_image_offset(off);
         }
     }
-    return 1;
+    return registered;
 }
 
 __attribute__((ms_abi))
@@ -1100,6 +1207,28 @@ uint64_t PsGetCurrentThreadProcessId(void) {
 }
 
 __attribute__((ms_abi))
+uint64_t PsGetCurrentThreadId(void) {
+    uint64_t pid = PsGetCurrentProcessId();
+    if (pid) return pid + 4;
+    return 8;
+}
+
+__attribute__((ms_abi))
+NTSTATUS ObReferenceObjectByPointer(void* Object, ULONG DesiredAccess,
+                                    void* ObjectType, uint8_t AccessMode) {
+    runtime_trace_stub_call("ObReferenceObjectByPointer");
+    (void)DesiredAccess;
+    (void)ObjectType;
+    (void)AccessMode;
+    if (!Object) {
+        runtime_trace_stub_failure("ObReferenceObjectByPointer",
+                                   STATUS_INVALID_PARAMETER);
+        return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
 uint64_t PsGetProcessId(void* Process) {
     if (!Process) return 0;
     return lwk_stub_read_u64(
@@ -1134,6 +1263,20 @@ uint32_t PsGetProcessSessionId(void* Process) {
     uint32_t id = 0;
     memcpy(&id, tr.host_ptr, sizeof(id));
     return id;
+}
+
+__attribute__((ms_abi))
+NTSTATUS PsGetProcessExitStatus(void* Process) {
+    if (!Process) return STATUS_INVALID_PARAMETER;
+    runtime_trace_stub_call("PsGetProcessExitStatus");
+    return STATUS_PENDING;
+}
+
+__attribute__((ms_abi))
+NTSTATUS PsGetThreadExitStatus(void* Thread) {
+    if (!Thread) return STATUS_INVALID_PARAMETER;
+    runtime_trace_stub_call("PsGetThreadExitStatus");
+    return STATUS_PENDING;
 }
 
 __attribute__((ms_abi))
@@ -1909,7 +2052,7 @@ uint32_t KeCapturePersistentThreadState(
     const uint32_t valid = 0x34365544u;      /* 'DU64' */
     const uint32_t free_build = 0xFu;
     const uint32_t end_sign = 0x444D5054u;
-    const uint32_t build = profile_build_number();
+    const uint32_t build = lwk_profile_build_number();
     memcpy(dump + 0, &sign, 4);
     memcpy(dump + 4, &valid, 4);
     memcpy(dump + 8, &free_build, 4);
@@ -3036,7 +3179,7 @@ void IoQueueWorkItem(void* IoWorkItem, void* WorkerRoutine, ULONG QueueType, voi
 }
 
 __attribute__((ms_abi))
-ULONG KeIpiGenericCall(void* BroadcastFunction, ULONG Context) {
+uint64_t KeIpiGenericCall(void* BroadcastFunction, uint64_t Context) {
     uintptr_t caller_rip = (uintptr_t)__builtin_return_address(0);
     runtime_trace_stub_call("KeIpiGenericCall");
     if (!BroadcastFunction) {
@@ -3044,17 +3187,53 @@ ULONG KeIpiGenericCall(void* BroadcastFunction, ULONG Context) {
                  (unsigned long)caller_rip);
         return 0;
     }
-    LWK_GUEST_CALL call = {
-        .entry = (uint64_t)(uintptr_t)BroadcastFunction,
-        .rcx = (uint64_t)Context,
-    };
-    ULONG result = 0;
-    if (lwk_guest_call_msabi(&call) == 0) {
-        result = (ULONG)call.result_rax;
+    if (getenv("LWK_IPI_LEGACY")) {
+        LWK_GUEST_CALL call = {
+            .entry = (uint64_t)(uintptr_t)BroadcastFunction,
+            .rcx = Context,
+        };
+        uint64_t legacy_result = 0;
+        if (lwk_guest_call_msabi(&call) == 0)
+            legacy_result = call.result_rax;
+        return legacy_result;
     }
-    LOG_INFO("[IPI_GENERIC_CALL] caller_rip=0x%016lx broadcast=0x%016lx " 
-             "context=0x%lx result=0x%lx\n",
+    unsigned long processors = KeNumberProcessors ? KeNumberProcessors : 1;
+    uint64_t result = 0;
+    uint32_t previous_processor = LwkCurrentProcessorNumber;
+    uint32_t calling_processor = previous_processor < processors
+        ? previous_processor : 0;
+    /* KeIpiGenericCall executes the broadcast routine with interrupts at
+     * IPI_LEVEL on each processor and returns the calling processor's value. */
+    KIRQL previous_irql = runtime_get_current_irql();
+    runtime_update_irql(IPI_LEVEL);
+    int diag = getenv("LWK_DIAG_RT") != NULL;
+    if (diag)
+        fprintf(stderr, "[DIAG_RT] IPI caller=0x%016lx broadcast=0x%016lx"
+                        " context=0x%016" PRIx64 " processors=%lu irql=%u\n",
+                (unsigned long)caller_rip,
+                (unsigned long)(uintptr_t)BroadcastFunction,
+                Context, processors, (unsigned)previous_irql);
+    for (unsigned long processor = 0; processor < processors; ++processor) {
+        runtime_set_current_processor_number((uint32_t)processor);
+        LWK_GUEST_CALL call = {
+            .entry = (uint64_t)(uintptr_t)BroadcastFunction,
+            .rcx = Context,
+        };
+        int rc = lwk_guest_call_msabi(&call);
+        if (diag)
+            fprintf(stderr, "[DIAG_RT] IPI cpu=%lu rc=%d rax=0x%016" PRIx64 "\n",
+                    processor, rc, (uint64_t)call.result_rax);
+        if (rc == 0 && (uint32_t)processor == calling_processor) {
+            result = call.result_rax;
+        }
+    }
+    runtime_update_irql(previous_irql);
+    runtime_set_current_processor_number(previous_processor);
+    if (diag)
+        fprintf(stderr, "[DIAG_RT] IPI result=0x%016" PRIx64 "\n", result);
+    LOG_INFO("[IPI_GENERIC_CALL] caller_rip=0x%016lx broadcast=0x%016lx "
+             "context=0x%016" PRIx64 " processors=%lu result=0x%016" PRIx64 "\n",
              (unsigned long)caller_rip, (unsigned long)(uintptr_t)BroadcastFunction,
-             (unsigned long)Context, (unsigned long)result);
+             Context, processors, result);
     return result;
 }

@@ -5,6 +5,7 @@
 #include "pe/pe_loader.h"
 #include "driver/log.h"
 #include "runtime/address_space.h"
+#include "runtime/tsc_control.h"
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -183,8 +184,12 @@ int lwk_guest_call_msabi(LWK_GUEST_CALL* call) {
         return -1;
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(_WIN32)
     if (call->rsp) {
+        LWK_TSC_SCOPE tsc_scope;
+        if (lwk_tsc_scope_enter(LWK_TSC_DOMAIN_GUEST, &tsc_scope) < 0)
+            return -1;
         call->result_rax = lwk_msabi_call_on_stack(
             host_pc, call->rsp, call->rcx, call->rdx, call->r8, call->r9);
+        if (lwk_tsc_scope_leave(&tsc_scope) != 0) return -1;
         call->return_gate = 0;
         return 0;
     }
@@ -195,6 +200,9 @@ int lwk_guest_call_msabi(LWK_GUEST_CALL* call) {
     if (getenv("LWK_STEP_HOST_CALLOUTS") &&
         strcmp(getenv("LWK_STEP_HOST_CALLOUTS"), "0") == 0) {
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(_WIN32)
+        LWK_TSC_SCOPE tsc_scope;
+        if (lwk_tsc_scope_enter(LWK_TSC_DOMAIN_GUEST, &tsc_scope) < 0)
+            return -1;
         uint64_t saved_flags;
         uint64_t atomic_flags;
         __asm__ volatile("pushfq\n\tpopq %0" : "=r"(saved_flags)
@@ -205,14 +213,62 @@ int lwk_guest_call_msabi(LWK_GUEST_CALL* call) {
         call->result_rax = fn(call->rcx, call->rdx, call->r8, call->r9);
         __asm__ volatile("pushq %0\n\tpopfq" : : "r"(saved_flags)
                          : "cc", "memory");
+        if (lwk_tsc_scope_leave(&tsc_scope) != 0) return -1;
 #else
         call->result_rax = fn(call->rcx, call->rdx, call->r8, call->r9);
 #endif
     } else {
+        LWK_TSC_SCOPE tsc_scope;
+        if (lwk_tsc_scope_enter(LWK_TSC_DOMAIN_GUEST, &tsc_scope) < 0)
+            return -1;
         call->result_rax = fn(call->rcx, call->rdx, call->r8, call->r9);
+        if (lwk_tsc_scope_leave(&tsc_scope) != 0) return -1;
     }
     call->return_gate = 0;
     return 0;
+}
+
+/* Resolve the effective handler metadata for an UNWIND_INFO.  A fragment
+ * with UNW_FLAG_CHAININFO (bit 2) is a secondary descriptor: its own codes
+ * apply to the fragment, while the exception/unwind handler flags and the
+ * HandlerData pointer live in the chained (primary) descriptor, exactly as
+ * RtlVirtualUnwind resolves them.  The current fragment lookup only saw the
+ * secondary flags (0x4), so handlers on chained primary entries were lost. */
+static LWK_UNWIND_RESULT resolve_unwind_handler(uint64_t module_base,
+                                                uint32_t unwind_rva,
+                                                LWK_RUNTIME_FUNCTION* out,
+                                                unsigned depth) {
+    if (depth > 32) return LWK_UNWIND_LOOP;
+    uint8_t header[4];
+    if (!NT_SUCCESS(lwk_guest_read(module_base + unwind_rva, header, sizeof(header))))
+        return LWK_UNWIND_BAD_INFO;
+    unsigned flags = header[0] >> 3;
+    unsigned count = header[2];
+    uint64_t info = module_base + unwind_rva;
+    uint64_t field = info + 4 + (((uint64_t)count + 1) & ~1u) * 2;
+    if (flags & 4u) {
+        uint8_t raw[12];
+        if (!NT_SUCCESS(lwk_guest_read(field, raw, sizeof(raw))))
+            return LWK_UNWIND_BAD_INFO;
+        uint32_t chain_unwind = 0;
+        memcpy(&chain_unwind, raw + 8, 4);
+        return resolve_unwind_handler(module_base, chain_unwind, out, depth + 1);
+    }
+    out->unwind_flags = (uint8_t)flags;
+    out->handler_guest_va = 0;
+    out->handler_data_guest_va = 0;
+    out->handler_field_guest_va = 0;
+    out->handler_rva = 0;
+    out->handler_slots = 0;
+    if (!(flags & 3u)) return LWK_UNWIND_OK;
+    uint32_t handler_rva = 0;
+    if (!lwk_guest_read_u32(field, &handler_rva)) return LWK_UNWIND_BAD_INFO;
+    out->handler_guest_va = module_base + handler_rva;
+    out->handler_data_guest_va = field + 4;
+    out->handler_field_guest_va = field;
+    out->handler_rva = handler_rva;
+    out->handler_slots = (uint8_t)count;
+    return LWK_UNWIND_OK;
 }
 
 LWK_UNWIND_RESULT lwk_amd64_lookup_function_entry(uint64_t pc, LWK_RUNTIME_FUNCTION* out) {
@@ -247,26 +303,9 @@ LWK_UNWIND_RESULT lwk_amd64_lookup_function_entry(uint64_t pc, LWK_RUNTIME_FUNCT
                 out->unwind_info_address = unwind; out->module_base = m.guest_base;
                 out->runtime_function_guest_va = at;
                 {
-                    uint8_t version_flags = 0;
-                    if (!NT_SUCCESS(lwk_guest_read(m.guest_base + unwind, &version_flags, 1)))
-                        return LWK_UNWIND_BAD_INFO;
-                    out->unwind_flags = (uint8_t)(version_flags >> 3);
-                }
-                if (out->unwind_flags & 3u) {
-                    uint8_t header[4];
-                    uint32_t handler_rva;
-                    uint64_t info = m.guest_base + unwind;
-                    uint64_t aligned;
-                    if (!NT_SUCCESS(lwk_guest_read(info, header, sizeof(header))))
-                        return LWK_UNWIND_BAD_INFO;
-                    aligned = info + 4 + (((uint64_t)header[2] + 1) & ~1u) * 2;
-                    if (!lwk_guest_read_u32(aligned, &handler_rva))
-                        return LWK_UNWIND_BAD_INFO;
-                    out->handler_guest_va = m.guest_base + handler_rva;
-                    out->handler_data_guest_va = aligned + 4;
-                    out->handler_field_guest_va = aligned;
-                    out->handler_rva = handler_rva;
-                    out->handler_slots = header[2];
+                    LWK_UNWIND_RESULT hr = resolve_unwind_handler(
+                        m.guest_base, unwind, out, 0);
+                    if (hr != LWK_UNWIND_OK) return hr;
                 }
                 return LWK_UNWIND_OK;
             }
@@ -477,7 +516,11 @@ static LWK_UNWIND_RESULT unwind_one(const LWK_RUNTIME_FUNCTION* f, uint64_t pc,
         LWK_RUNTIME_FUNCTION chain; uint64_t at = info + 4 + ((count + 1) & ~1u) * 2;
         if (!NT_SUCCESS(lwk_guest_read(at, &chain, 12))) return LWK_UNWIND_BAD_INFO;
         chain.module_base = f->module_base;
-        return unwind_one(&chain, pc, c, frame, depth + 1);
+        /* Preserve EstablisherFrame from the original fragment context: the
+         * chained primary descriptor only supplies shared codes/handler
+         * metadata; it must not overwrite the frame pointer reported to the
+         * exception handler. */
+        return unwind_one(&chain, pc, c, NULL, depth + 1);
     }
     return pop64(c, &c->rip);
 }

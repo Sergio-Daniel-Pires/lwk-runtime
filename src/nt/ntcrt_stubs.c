@@ -3,6 +3,7 @@
 #include "nt/kuser_shared_data.h"
 #include "nt/pointer_provenance.h"
 #include "nt/runtime_event_trace.h"
+#include "nt/runtime_trace.h"
 #include "nt/guest_ptr.h"
 #include "runtime/address_space.h"
 #include "nt/trace_ring.h"
@@ -900,6 +901,49 @@ int runtime_strcmp(const char* a, const char* b) {
                 ha, hb, ret);
     TRACE_STUB_EXIT(STUB_STRCMP, (uint64_t)ret);
     return ret;
+}
+
+__attribute__((ms_abi))
+int runtime_stricmp(const char* a, const char* b) {
+    TRACE_STUB_ENTER(STUB_STRCMP, (uint64_t)(uintptr_t)a, (uint64_t)(uintptr_t)b);
+    const char* ha = (const char*)safe_str_ptr(a);
+    const char* hb = (const char*)safe_str_ptr(b);
+    if (!ha || !hb) {
+        TRACE_STUB_EXIT(STUB_STRCMP, 1);
+        return 1;
+    }
+    unsigned char ca, cb;
+    do {
+        ca = (unsigned char)*ha++;
+        cb = (unsigned char)*hb++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+    } while (ca && ca == cb);
+    int ret = (int)ca - (int)cb;
+    TRACE_STUB_EXIT(STUB_STRCMP, (uint64_t)ret);
+    return ret;
+}
+
+__attribute__((ms_abi))
+SIZE_T runtime_RtlCompareMemory(const void* a, const void* b, SIZE_T length) {
+    runtime_trace_stub_call("RtlCompareMemory");
+    if (!length || !a || !b) return 0;
+    guest_ptr_result_t ta = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)a, (size_t)length, GUEST_ACCESS_READ);
+    guest_ptr_result_t tb = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)b, (size_t)length, GUEST_ACCESS_READ);
+    if (!ta.host_ptr || !tb.host_ptr || ta.available_bytes < length ||
+        tb.available_bytes < length)
+        return 0;
+    const unsigned char* pa = (const unsigned char*)ta.host_ptr;
+    const unsigned char* pb = (const unsigned char*)tb.host_ptr;
+    SIZE_T i = 0;
+    while (i < length && pa[i] == pb[i]) ++i;
+    return i;
+}
+
+__attribute__((ms_abi))
+void lwk_stub_chkstk(void) {
 }
 
 __attribute__((ms_abi))

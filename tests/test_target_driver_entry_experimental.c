@@ -18,6 +18,7 @@
 #include "runtime/native_stack.h"
 #include "runtime/execution_domain.h"
 #include "runtime/native_frames.h"
+#include "runtime/tsc_control.h"
 #include "nt/guest_ptr.h"
 #include "nt/guest_memory_operand.h"
 #include "nt/privileged_register.h"
@@ -229,8 +230,17 @@ static int fault_entry_log_enabled(void) {
 #endif
 
 #ifndef TARGET_DRIVER_PATH
-#define TARGET_DRIVER_PATH "data/drivers/target_driver.sys"
+#define TARGET_DRIVER_PATH "data/drivers/target_driver_newest.sys"
 #endif
+
+static const char* harness_target_driver_path(void) {
+    static const char* cached = NULL;
+    if (!cached) {
+        const char* env = getenv("LWK_TARGET_DRIVER_PATH");
+        cached = (env && *env) ? env : TARGET_DRIVER_PATH;
+    }
+    return cached;
+}
 
 #ifdef _WIN32
 
@@ -354,7 +364,7 @@ int main(void) {
     AddVectoredExceptionHandler(1, win32_veh_handler);
 
     DRIVER_RUNTIME runtime = {0};
-    NTSTATUS status = driver_runtime_load(&runtime, TARGET_DRIVER_PATH);
+    NTSTATUS status = driver_runtime_load(&runtime, harness_target_driver_path());
     if (!NT_SUCCESS(status)) {
         fprintf(stderr, "driver_runtime_load failed: 0x%08X\n", status);
         return 1;
@@ -1150,6 +1160,7 @@ static int g_state_watch_fd = -1;
 static uintptr_t g_state_watch_ea = 0;
 static WATCHPOINT_HIT g_state_watch_hits[16];
 static unsigned g_state_watch_hit_count = 0;
+static uint64_t g_state_watch_host_hits = 0;
 
 /* One-shot write watchpoint used to catch the first writer that puts a
  * TF-bearing value into a specific guest stack slot (absolute EA). */
@@ -1158,6 +1169,7 @@ static uintptr_t g_tf_slot_watch_ea = 0;
 static uint64_t g_tf_slot_watch_arm_step = 0;
 static int g_tf_slot_watch_armed = 0;
 static int g_tf_slot_watch_done = 0;
+static uint64_t g_tf_slot_watch_host_hits = 0;
 
 /* Generic hardware WRITE watchpoint (perf_event HW_BREAKPOINT_W) that fires
  * even while the target executes natively, i.e. outside tracer single-step.
@@ -1186,6 +1198,7 @@ static int g_hwwrite_armed = 0;   /* 0 no, 1 armed, -1 pending arm */
 static int g_hwwrite_done = 0;
 static int g_hwwrite_dump_all = 0;
 static uint64_t g_hwwrite_hits = 0;
+static uint64_t g_hwwrite_host_hits = 0;
 /* How many hits the store decoder could attribute (vs. the memory-read
  * fallback).  Tells "value never stored" apart from "decoder missed the
  * store form" when the value filter logs nothing. */
@@ -2370,7 +2383,8 @@ static void trace_ignore_abort_fast_path(uintptr_t rip) {
 static int rktrace_fill_sha256(uint8_t digest[32]) {
     char command[512];
     char hex[65] = {0};
-    snprintf(command, sizeof(command), "sha256sum -- %s", TARGET_DRIVER_PATH);
+    snprintf(command, sizeof(command), "sha256sum -- %s",
+             harness_target_driver_path());
     FILE* pipe = popen(command, "r");
     if (!pipe || fscanf(pipe, "%64[0-9A-Fa-f]", hex) != 1) {
         if (pipe) pclose(pipe);
@@ -4809,30 +4823,75 @@ static const uint32_t g_cpuid_trap_rvas[] = {
 };
 static int g_cpuid_traps_installed;
 static unsigned g_cpuid_emu_count;
+static uint32_t g_cpuid_extra_rvas[256];
+static size_t g_cpuid_extra_count;
+static uint32_t g_cpuid_extra_seen[128];
+static size_t g_cpuid_extra_seen_count;
 
-static void install_cpuid_traps(void) {
-    /* Kept only as an explicit diagnostic knob: patching target image bytes
-     * invalidates the packer's code identity. Native interception uses the
-     * hardware execution breakpoints below instead. */
-    if (!getenv("LWK_CPUID_UD2_TRAP") || g_cpuid_traps_installed || !g_image_base)
+static void patch_cpuid_rva(uint32_t rva, size_t* installed) {
+    uintptr_t address = g_image_base + (uintptr_t)rva;
+    if (address + 2 > g_image_end) return;
+    volatile uint8_t* p = (volatile uint8_t*)address;
+    if (p[0] != 0x0F || p[1] != 0xA2) return;
+    uintptr_t page = address & ~(uintptr_t)0xFFF;
+    (void)mprotect((void*)page, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC);
+    p[0] = 0x0F;
+    p[1] = 0x0B; /* UD2: trap to the CPUID model below */
+    __builtin___clear_cache((char*)address, (char*)address + 2);
+    ++*installed;
+}
+
+static int g_cpuid_deferred_after_stub;
+static unsigned long g_guest_api_dispatch_count;
+
+static void install_cpuid_ud2_patches(void) {
+    const char* extra = getenv("LWK_CPUID_UD2_EXTRA");
+    int use_base = getenv("LWK_CPUID_UD2_TRAP") != NULL;
+    if ((!use_base && (!extra || !*extra)) ||
+        g_cpuid_traps_installed || !g_image_base)
         return;
+    g_cpuid_extra_count = 0;
+    if (extra && *extra) {
+        const char* cursor = extra;
+        while (*cursor && g_cpuid_extra_count <
+                                sizeof(g_cpuid_extra_rvas) /
+                                sizeof(g_cpuid_extra_rvas[0])) {
+            while (*cursor == ',' || *cursor == ' ' || *cursor == '\t')
+                ++cursor;
+            if (!*cursor) break;
+            char* end = NULL;
+            unsigned long long v = strtoull(cursor, &end, 0);
+            if (end == cursor) break;
+            g_cpuid_extra_rvas[g_cpuid_extra_count++] = (uint32_t)v;
+            cursor = end;
+        }
+    }
     size_t installed = 0;
     size_t total = sizeof(g_cpuid_trap_rvas) / sizeof(g_cpuid_trap_rvas[0]);
-    for (size_t i = 0; i < total; ++i) {
-        uintptr_t address = g_image_base + (uintptr_t)g_cpuid_trap_rvas[i];
-        if (address + 2 > g_image_end) continue;
-        volatile uint8_t* p = (volatile uint8_t*)address;
-        if (p[0] != 0x0F || p[1] != 0xA2) continue;
-        uintptr_t page = address & ~(uintptr_t)0xFFF;
-        (void)mprotect((void*)page, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC);
-        p[0] = 0x0F;
-        p[1] = 0x0B; /* UD2: trap to the CPUID model below */
-        __builtin___clear_cache((char*)address, (char*)address + 2);
-        ++installed;
+    if (use_base) {
+        for (size_t i = 0; i < total; ++i)
+            patch_cpuid_rva(g_cpuid_trap_rvas[i], &installed);
     }
+    for (size_t i = 0; i < g_cpuid_extra_count; ++i)
+        patch_cpuid_rva(g_cpuid_extra_rvas[i], &installed);
     g_cpuid_traps_installed = 1;
-    fprintf(stderr, "[CPUID_TRAP_SETUP] installed=%zu total=%zu mode=native\n",
-            installed, total);
+    fprintf(stderr, "[CPUID_TRAP_SETUP] installed=%zu base_total=%zu"
+                    " extra_total=%zu mode=native\n",
+            installed, total, g_cpuid_extra_count);
+}
+
+static void install_cpuid_traps(void) {
+    const char* deferred = getenv("LWK_CPUID_UD2_AFTER_STUB");
+    if (deferred && *deferred) {
+        long n = strtol(deferred, NULL, 0);
+        if (n > 0) {
+            g_cpuid_deferred_after_stub = (int)n;
+            fprintf(stderr, "[CPUID_TRAP_SETUP] deferred_after_stub=%ld\n",
+                    n);
+            return;
+        }
+    }
+    install_cpuid_ud2_patches();
 }
 
 static int emulate_cpuid_trap(ucontext_t* context) {
@@ -4842,9 +4901,18 @@ static int emulate_cpuid_trap(ucontext_t* context) {
     if (rip < g_image_base || rip >= g_image_end) return 0;
     uint32_t rva = (uint32_t)(rip - g_image_base);
     int match = 0;
+    int is_extra = 0;
     for (size_t i = 0;
          i < sizeof(g_cpuid_trap_rvas) / sizeof(g_cpuid_trap_rvas[0]); ++i)
         if (g_cpuid_trap_rvas[i] == rva) { match = 1; break; }
+    if (!match) {
+        for (size_t i = 0; i < g_cpuid_extra_count; ++i)
+            if (g_cpuid_extra_rvas[i] == rva) {
+                match = 1;
+                is_extra = 1;
+                break;
+            }
+    }
     if (!match) return 0;
     ULONG leaf = (ULONG)raw[REG_RAX];
     ULONG subleaf = (ULONG)raw[REG_RCX];
@@ -4856,6 +4924,20 @@ static int emulate_cpuid_trap(ucontext_t* context) {
     raw[REG_RDX] = (greg_t)regs[3];
     raw[REG_RIP] = (greg_t)(rip + 2);
     ++g_cpuid_emu_count;
+    if (is_extra) {
+        int seen = 0;
+        for (size_t i = 0; i < g_cpuid_extra_seen_count; ++i)
+            if (g_cpuid_extra_seen[i] == rva) { seen = 1; break; }
+        if (!seen && g_cpuid_extra_seen_count <
+                         sizeof(g_cpuid_extra_seen) /
+                         sizeof(g_cpuid_extra_seen[0])) {
+            g_cpuid_extra_seen[g_cpuid_extra_seen_count++] = rva;
+            fprintf(stderr, "[CPUID_EMU_EXTRA] rip=0x%016" PRIXPTR
+                            " leaf=0x%08X sub=0x%08X -> eax=0x%08X"
+                            " ebx=0x%08X ecx=0x%08X edx=0x%08X\n",
+                    rip, leaf, subleaf, regs[0], regs[1], regs[2], regs[3]);
+        }
+    }
     if (g_cpuid_emu_count <= 16)
         fprintf(stderr, "[CPUID_EMU] rip=0x%016" PRIXPTR
                         " leaf=0x%08X sub=0x%08X -> eax=0x%08X ebx=0x%08X"
@@ -4881,6 +4963,13 @@ static void native_return_gate_handler(int signal_number, siginfo_t* info,
         g_native_context.expected_return_gate != g_native_gate.guest_base) {
         g_native_gate_error = 1;
         return;
+    }
+    if (lwk_tsc_pin_disarm() != 0) {
+        static const char message[] =
+            "[RDTSC_PIN_NATIVE] failed to disarm at guest return gate\n";
+        ssize_t ignored = write(STDERR_FILENO, message, sizeof(message) - 1);
+        (void)ignored;
+        _exit(127);
     }
     if (lwk_native_frame_mark_gate(&g_native_frames,
                                    g_native_gate.guest_base,
@@ -6283,9 +6372,24 @@ static void post_driver_probe_device_ioctl(void) {
     if (major < 0 || major >= IRP_MJ_FUNCTION_COUNT) major = IRP_MJ_DEVICE_CONTROL;
 
     const char* input_env = getenv("LWK_POST_DRIVER_PROBE_INPUT");
+    const char* input_hex_env = getenv("LWK_POST_DRIVER_PROBE_INPUT_HEX");
+    static uint8_t probe_input_hex[4096];
     const char* input = (input_env && *input_env) ? input_env
                                                    : "device-ioctl-probe";
     ULONG input_length = (ULONG)(strlen(input) + 1);
+    if (input_hex_env && *input_hex_env) {
+        size_t hex_len = strlen(input_hex_env);
+        size_t bytes = 0;
+        for (size_t i = 0; i + 1 < hex_len && bytes < sizeof(probe_input_hex);
+             i += 2) {
+            unsigned int byte = 0;
+            if (sscanf(input_hex_env + i, "%2x", &byte) != 1) break;
+            probe_input_hex[bytes++] = (uint8_t)byte;
+        }
+        input = (const char*)probe_input_hex;
+        input_length = (ULONG)bytes;
+        fprintf(stderr, "[POST_DRIVER_DEVICE_INPUT_HEX] bytes=%zu\n", bytes);
+    }
     uint8_t output[4096];
     memset(output, 0xCC, sizeof(output));
     ULONG output_length = 256;
@@ -7131,11 +7235,13 @@ static int install_state_watchpoint(uintptr_t ea) {
     attr.sample_type = PERF_SAMPLE_IP;
     attr.wakeup_events = 1;
     attr.disabled = 1;
-    g_state_watch_fd = (int)syscall(__NR_perf_event_open, &attr, 0, -1, -1, 0);
+    g_state_watch_fd = (int)syscall(__NR_perf_event_open, &attr, gettid(),
+                                    -1, -1, 0);
     if (g_state_watch_fd < 0) return -1;
     g_state_watch_ea = ea;
+    struct f_owner_ex owner = { .type = F_OWNER_TID, .pid = gettid() };
     if (fcntl(g_state_watch_fd, F_SETFL, O_ASYNC | O_NONBLOCK) != 0 ||
-        fcntl(g_state_watch_fd, F_SETOWN, getpid()) != 0 ||
+        fcntl(g_state_watch_fd, F_SETOWN_EX, &owner) != 0 ||
         fcntl(g_state_watch_fd, F_SETSIG, SIGTRAP) != 0) {
         close(g_state_watch_fd);
         g_state_watch_fd = -1;
@@ -7808,14 +7914,20 @@ static void disable_exec_probe(void) {
     g_exec_probe_count = 0;
 }
 
+#define CPUID_HWBP_MAX 16
+#define CPUID_HWBP_HW_SLOTS 4
 typedef struct _CPUID_HWBP_ENTRY {
     uintptr_t address;
     int fd;
 } CPUID_HWBP_ENTRY;
 
-static CPUID_HWBP_ENTRY g_cpuid_hwbp[4];
+static CPUID_HWBP_ENTRY g_cpuid_hwbp[CPUID_HWBP_MAX];
 static unsigned g_cpuid_hwbp_count;
+static unsigned g_cpuid_hwbp_armed;
+static uintptr_t g_cpuid_hwbp_pending[CPUID_HWBP_MAX];
+static unsigned g_cpuid_hwbp_pending_count;
 static struct sigaction g_cpuid_hwbp_old_action;
+static int g_cpuid_hwbp_sigaction_installed;
 
 static int cpuid_hwbp_open(uintptr_t address) {
     struct perf_event_attr attr;
@@ -7844,6 +7956,34 @@ static int cpuid_hwbp_open(uintptr_t address) {
         return -1;
     }
     return fd;
+}
+
+static int cpuid_hwbp_arm_one(uintptr_t address, const char* phase,
+                               uintptr_t released) {
+    int fd = cpuid_hwbp_open(address);
+    if (fd < 0) return -1;
+    if (ioctl(fd, PERF_EVENT_IOC_ENABLE, 0) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (g_cpuid_hwbp_count >= CPUID_HWBP_MAX) {
+        (void)ioctl(fd, PERF_EVENT_IOC_DISABLE, 0);
+        close(fd);
+        return -1;
+    }
+    unsigned index = g_cpuid_hwbp_count++;
+    g_cpuid_hwbp[index].address = address;
+    g_cpuid_hwbp[index].fd = fd;
+    ++g_cpuid_hwbp_armed;
+    if (released)
+        fprintf(stderr, "[CPUID_HWBP_SWAP] phase=%s released=0x%016" PRIXPTR
+                        " armed=0x%016" PRIXPTR " index=%u fd=%d armed=%u"
+                        " pending=%u\n", phase, released, address, index, fd,
+                g_cpuid_hwbp_armed, g_cpuid_hwbp_pending_count);
+    else
+        fprintf(stderr, "[CPUID_HWBP_SETUP] index=%u rip=0x%016" PRIXPTR
+                        " fd=%d armed\n", index, address, fd);
+    return (int)index;
 }
 
 static void cpuid_hwbp_handler(int sig, siginfo_t* info, void* context_ptr) {
@@ -7881,17 +8021,59 @@ static void cpuid_hwbp_handler(int sig, siginfo_t* info, void* context_ptr) {
                         " leaf=0x%08X sub=0x%08X -> eax=0x%08X ebx=0x%08X"
                         " ecx=0x%08X edx=0x%08X\n",
                 rip, leaf, subleaf, out[0], out[1], out[2], out[3]);
+    /* Only four hardware breakpoint slots exist.  Once this site fired, hand
+     * its slot to the next queued CPUID site (late .grfn1 sites execute after
+     * the startup helper sites).  Remaining armed sites stay armed. */
+    if (g_cpuid_hwbp_pending_count > 0) {
+        int old_fd = g_cpuid_hwbp[slot].fd;
+        uintptr_t released = g_cpuid_hwbp[slot].address;
+        g_cpuid_hwbp[slot].fd = -1;
+        if (old_fd >= 0) {
+            (void)ioctl(old_fd, PERF_EVENT_IOC_DISABLE, 0);
+            close(old_fd);
+            --g_cpuid_hwbp_armed;
+        }
+        uintptr_t next = g_cpuid_hwbp_pending[0];
+        for (unsigned i = 1; i < g_cpuid_hwbp_pending_count; ++i)
+            g_cpuid_hwbp_pending[i - 1] = g_cpuid_hwbp_pending[i];
+        --g_cpuid_hwbp_pending_count;
+        if (cpuid_hwbp_arm_one(next, "after_hit", released) < 0) {
+            fprintf(stderr, "[CPUID_HWBP_SWAP_FAIL] released=0x%016" PRIXPTR
+                            " next=0x%016" PRIXPTR " errno=%d\n",
+                    released, next, errno);
+        }
+    }
+}
+
+static void release_cpuid_hwbp(void) {
+    for (unsigned i = 0; i < g_cpuid_hwbp_count; ++i) {
+        if (g_cpuid_hwbp[i].fd >= 0) {
+            (void)ioctl(g_cpuid_hwbp[i].fd, PERF_EVENT_IOC_DISABLE, 0);
+            close(g_cpuid_hwbp[i].fd);
+            g_cpuid_hwbp[i].fd = -1;
+        }
+    }
+    if (g_cpuid_hwbp_count) {
+        if (g_cpuid_hwbp_sigaction_installed)
+            (void)sigaction(SIGRTMIN + 9, &g_cpuid_hwbp_old_action, NULL);
+        g_cpuid_hwbp_sigaction_installed = 0;
+        fprintf(stderr, "[CPUID_HWBP_RELEASE] count=%u\n",
+                g_cpuid_hwbp_count);
+    }
+    g_cpuid_hwbp_count = 0;
+    g_cpuid_hwbp_armed = 0;
+    g_cpuid_hwbp_pending_count = 0;
 }
 
 static int install_cpuid_hwbp(void) {
     const char* env = getenv("LWK_CPUID_HWBP");
     if (env && strcmp(env, "0") == 0) return 0;
     if (!g_image_base) return 0;
-    uintptr_t addresses[4] = {0, 0, 0, 0};
+    uintptr_t addresses[CPUID_HWBP_MAX] = {0};
     unsigned count = 0;
     if (env && *env) {
         const char* cursor = env;
-        while (*cursor && count < 4) {
+        while (*cursor && count < CPUID_HWBP_MAX) {
             while (*cursor == ',' || *cursor == ' ' || *cursor == '\t')
                 ++cursor;
             if (!*cursor) break;
@@ -7917,30 +8099,24 @@ static int install_cpuid_hwbp(void) {
         fprintf(stderr, "[CPUID_HWBP_SETUP] sigaction failed errno=%d\n", errno);
         return -1;
     }
+    g_cpuid_hwbp_sigaction_installed = 1;
     g_cpuid_hwbp_count = 0;
+    g_cpuid_hwbp_armed = 0;
+    g_cpuid_hwbp_pending_count = 0;
     for (unsigned i = 0; i < count; ++i) {
-        int fd = cpuid_hwbp_open(addresses[i]);
-        if (fd < 0) {
-            fprintf(stderr, "[CPUID_HWBP_SETUP] open failed i=%u"
-                            " rip=0x%016" PRIXPTR " errno=%d\n",
-                    i, addresses[i], errno);
+        if (g_cpuid_hwbp_armed < CPUID_HWBP_HW_SLOTS &&
+            cpuid_hwbp_arm_one(addresses[i], NULL, 0) >= 0)
             continue;
+        if (g_cpuid_hwbp_pending_count < CPUID_HWBP_MAX) {
+            g_cpuid_hwbp_pending[g_cpuid_hwbp_pending_count++] = addresses[i];
+            fprintf(stderr, "[CPUID_HWBP_QUEUED] rip=0x%016" PRIXPTR
+                            " pending=%u\n", addresses[i],
+                    g_cpuid_hwbp_pending_count);
         }
-        g_cpuid_hwbp[g_cpuid_hwbp_count++] = (CPUID_HWBP_ENTRY){
-            addresses[i], fd};
-        if (ioctl(fd, PERF_EVENT_IOC_ENABLE, 0) != 0) {
-            fprintf(stderr, "[CPUID_HWBP_SETUP] enable failed i=%u errno=%d\n",
-                    i, errno);
-            close(fd);
-            --g_cpuid_hwbp_count;
-            continue;
-        }
-        fprintf(stderr, "[CPUID_HWBP_SETUP] index=%u rip=0x%016" PRIXPTR
-                        " fd=%d armed\n",
-                g_cpuid_hwbp_count - 1, addresses[i], fd);
     }
-    if (!g_cpuid_hwbp_count) {
+    if (!g_cpuid_hwbp_armed) {
         (void)sigaction(SIGRTMIN + 9, &g_cpuid_hwbp_old_action, NULL);
+        g_cpuid_hwbp_sigaction_installed = 0;
         return -1;
     }
     return 0;
@@ -8219,6 +8395,15 @@ static void tf_slot_hwbp_handler(int signal_number, siginfo_t* info,
     if (!context_ptr || !info || info->si_fd != g_tf_slot_watch_fd) return;
     ucontext_t* ctx = (ucontext_t*)context_ptr;
     greg_t* raw = ctx->uc_mcontext.gregs;
+    uintptr_t writer_rip = (uintptr_t)raw[REG_RIP];
+    if (!lwk_address_space_is_guest_exec(writer_rip)) {
+        ++g_tf_slot_watch_host_hits;
+        if (g_tf_slot_watch_host_hits <= 4)
+            fprintf(stderr, "[TF_SLOT_HWBP_HOST_IGNORED] rip=0x%016" PRIXPTR
+                            " ea=0x%016" PRIXPTR " count=%" PRIu64 "\n",
+                    writer_rip, g_tf_slot_watch_ea, g_tf_slot_watch_host_hits);
+        return;
+    }
     uint64_t slot_value = load_memory_value(g_tf_slot_watch_ea, 8);
     if ((slot_value & LWK_X86_EFLAGS_TF) == 0) return;
     g_tf_slot_watch_done = 1;
@@ -8386,10 +8571,19 @@ static void hwwrite_hwbp_handler(int signal_number, siginfo_t* info,
         return;
     drain_hwwrite_ring();
     /* A throttled sampling event is re-armed through REFRESH; combined with
-     * draining this keeps notifications flowing during dense store bursts. */
+     * draining this keeps notifications flowing for both guest and host hits. */
     (void)ioctl(g_hwwrite_fd, PERF_EVENT_IOC_REFRESH, 1);
     ucontext_t* ctx = (ucontext_t*)context_ptr;
     greg_t* raw = ctx->uc_mcontext.gregs;
+    uintptr_t writer_rip = (uintptr_t)raw[REG_RIP];
+    if (!lwk_address_space_is_guest_exec(writer_rip)) {
+        ++g_hwwrite_host_hits;
+        if (g_hwwrite_host_hits <= 4)
+            fprintf(stderr, "[HWWRITE_HOST_IGNORED] rip=0x%016" PRIXPTR
+                            " ea=0x%016" PRIXPTR " count=%" PRIu64 "\n",
+                    writer_rip, g_hwwrite_ea, g_hwwrite_host_hits);
+        return;
+    }
     uint64_t value = load_memory_value(g_hwwrite_ea, 8);
     int store_width = 8;
     {
@@ -8642,6 +8836,8 @@ typedef struct _HOST_BINDING_FRAME {
     uint64_t r10;            /* 0x30 */
     uint64_t r11;            /* 0x38 */
     uint64_t prev;           /* 0x40 previous frame (nested bindings) */
+    LWK_TSC_SCOPE tsc_scope;  /* 0x48 token survives guest ucontext suspension */
+    uint64_t host_return_rax; /* 0x50 result preserved around scope restore */
 } HOST_BINDING_FRAME;
 _Static_assert(offsetof(HOST_BINDING_FRAME, guest_rsp_post) == 0x00, "frame.guest_rsp_post");
 _Static_assert(offsetof(HOST_BINDING_FRAME, rflags) == 0x08, "frame.rflags");
@@ -8652,6 +8848,10 @@ _Static_assert(offsetof(HOST_BINDING_FRAME, r9) == 0x28, "frame.r9");
 _Static_assert(offsetof(HOST_BINDING_FRAME, r10) == 0x30, "frame.r10");
 _Static_assert(offsetof(HOST_BINDING_FRAME, r11) == 0x38, "frame.r11");
 _Static_assert(offsetof(HOST_BINDING_FRAME, prev) == 0x40, "frame.prev");
+_Static_assert(offsetof(HOST_BINDING_FRAME, tsc_scope) == 0x48,
+               "frame.tsc_scope");
+_Static_assert(offsetof(HOST_BINDING_FRAME, host_return_rax) == 0x50,
+               "frame.host_return_rax");
 
 #define HOST_BINDING_MAX_DEPTH 16
 #define HOST_BINDING_STACK_SIZE 0x20000u
@@ -8663,6 +8863,7 @@ uint8_t g_host_binding_stacks[HOST_BINDING_MAX_DEPTH][HOST_BINDING_STACK_SIZE]
     __attribute__((aligned(16)));
 static uint64_t g_host_binding_trampoline_uses;
 uint64_t g_last_binding_rax;
+
 static void check_last_binding_host_leak(const char* where) {
     if (!g_last_binding_guest_va || g_last_binding_rax_reported) return;
     g_last_binding_rax_reported = 1;
@@ -8693,6 +8894,19 @@ static void check_last_binding_host_leak(const char* where) {
 }
 
 extern void lwk_host_binding_return_trampoline(void);
+__attribute__((used, noinline))
+void lwk_host_binding_tsc_scope_leave_or_abort(void) {
+    HOST_BINDING_FRAME* frame = g_host_binding_top;
+    if (!frame ||
+        lwk_tsc_scope_leave(&frame->tsc_scope) != 0) {
+        static const char message[] =
+            "[RDTSC_HOST_SCOPE] failed to restore guest TSC trap\n";
+        ssize_t ignored = write(STDERR_FILENO, message, sizeof(message) - 1);
+        (void)ignored;
+        _exit(127);
+    }
+}
+
 __asm__(
 ".text\n"
 ".globl lwk_host_binding_return_trampoline\n"
@@ -8700,6 +8914,13 @@ __asm__(
 "lwk_host_binding_return_trampoline:\n"
 "    movq %rax, g_last_binding_rax(%rip)\n"
 "    movq g_host_binding_top(%rip), %r11\n"
+"    movq %rax, 0x50(%r11)\n"
+"    cmpq $0, 0x48(%r11)\n"
+"    je 1f\n"
+"    call lwk_host_binding_tsc_scope_leave_or_abort\n"
+"1:\n"
+"    movq g_host_binding_top(%rip), %r11\n"
+"    movq 0x50(%r11), %rax\n"
 "    movq 0x40(%r11), %r10\n"
 "    movq %r10, g_host_binding_top(%rip)\n"
 "    subl $1, g_host_binding_depth(%rip)\n"
@@ -9785,6 +10006,12 @@ static int emulate_privileged_register(ucontext_t* ctx) {
                     table[3], lwk_page_table_last_error());
         }
     }
+    if (getenv("LWK_PRIV_DIAG"))
+        fprintf(stderr, "[PRIV_REG_DIAG] kind=%s index=%u gpr=%u read=%d"
+                " value=0x%016" PRIX64 " rip=0x%016" PRIXPTR "\n",
+                lwk_priv_reg_kind_name(access.kind), access.index,
+                access.gpr, is_read, table[access.index],
+                (uintptr_t)regs[REG_RIP]);
     regs[REG_RIP] += (greg_t)access.length;
     ++g_priv_reg_emulations;
     if (diagnostic_trace_enabled() && g_priv_reg_emulations <= 8)
@@ -10433,6 +10660,7 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
 
     if (translation.region == GUEST_REGION_KUSER) {
         static unsigned kuser_fault_count;
+        if (!is_store) runtime_refresh_kuser_shared_data();
         fprintf(stderr,
                 "[KUSER_FAULT #%u] rip=0x%016" PRIX64
                 " access=%s width=%u guest_ea=0x%016" PRIX64
@@ -11080,8 +11308,8 @@ static void db_loop_log(const GPR_SNAPSHOT* current) {
     fprintf(stderr,
             " rsp=0x%016" PRIX64 " stack0=0x%016" PRIX64
             " logical_tf=%d physical_tf=%d\n",
-            (uint64_t)current->gpr[REG_RSP],
-            load_memory_value((uintptr_t)current->gpr[REG_RSP], 8),
+            (uint64_t)current->gpr[4],
+            load_memory_value((uintptr_t)current->gpr[4], 8),
             (lwk_debug_flags_guest_visible(&g_debug_flags) & LWK_X86_EFLAGS_TF) != 0,
             ((uint64_t)current->rflags & LWK_X86_EFLAGS_TF) != 0);
 }
@@ -11433,6 +11661,7 @@ static uint32_t g_df_max_depth_seen = 0;
 static uint64_t g_df_loops_counted = 0;
 static uint64_t g_df_loop_iterations_total = 0;
 static uint64_t g_df_nodes_created = 0;
+static uint32_t g_df_reg_snapshot_count = 0;
 
 static int g_df_expand_valid = 0;
 static uint32_t g_df_expand_depth = 0;
@@ -11470,7 +11699,12 @@ static const char* df_status_name(uint32_t status) {
 
 static uint64_t df_now_ms(void) {
     struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    LWK_TSC_SCOPE host_scope = {0};
+    if (lwk_tsc_scope_enter(LWK_TSC_DOMAIN_HOST, &host_scope) < 0)
+        return 0;
+    int clock_result = clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (lwk_tsc_scope_leave(&host_scope) != 0 || clock_result != 0)
+        return 0;
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
 }
 
@@ -11723,13 +11957,11 @@ static void df_close_frame(int index, const char* reason) {
     if (frame->mode == DF_MODE_RUN_RETURN &&
         stat->confidence < DF_CONF_RUN_RETURN_CONFIRMED)
         stat->confidence = DF_CONF_RUN_RETURN_CONFIRMED;
-    if (stat->status == DF_STATUS_OPEN) {
+    if (stat->status == DF_STATUS_OPEN || stat->status == DF_STATUS_ELIDED) {
         stat->status = DF_STATUS_RETURNED;
         fprintf(stderr, "[DEEP_CLOSE] sid=%u status=RETURNED returns=%" PRIu64
                         " stepped=%" PRIu64 " reason=%s\n",
                 frame->sid, stat->returns, stat->stepped, reason);
-    } else if (stat->status == DF_STATUS_ELIDED) {
-        stat->status = DF_STATUS_RETURNED;
     }
     df_release_sid_probes(frame->sid);
     g_df_sp = (uint32_t)index;
@@ -11856,6 +12088,42 @@ static void df_note_backedge(DF_OPEN_FRAME* frame, uintptr_t from,
     g_df_pending_mode = DF_MODE_RUN_LOOP;
 }
 
+static int df_reg_snapshot_requested(uintptr_t entry) {
+    const char* list = getenv("LWK_DEEPSEARCH_REG_SNAPSHOT");
+    if (!list || !*list) return 0;
+    while (*list) {
+        while (*list == ',' || *list == ';' || *list == ' ' || *list == '\t')
+            ++list;
+        if (!*list) break;
+        char* end = NULL;
+        unsigned long long value = strtoull(list, &end, 0);
+        if (end == list) {
+            while (*list && *list != ',' && *list != ';') ++list;
+            continue;
+        }
+        if ((uintptr_t)value == entry) return 1;
+        list = end;
+        while (*list && *list != ',' && *list != ';') ++list;
+    }
+    return 0;
+}
+
+static void df_log_entry_registers(uintptr_t from, uintptr_t to,
+                                  uint32_t depth,
+                                  const GPR_SNAPSHOT* entry_regs) {
+    if (!df_reg_snapshot_requested(to) || g_df_reg_snapshot_count >= 128)
+        return;
+    unsigned sample = ++g_df_reg_snapshot_count;
+    fprintf(stderr, "[DEEP_REG_SNAPSHOT] sample=%u depth=%u callsite=0x%016"
+                    PRIXPTR " entry=0x%016" PRIXPTR " rsp=0x%016" PRIX64
+                    " rflags=0x%016" PRIX64,
+            sample, depth, from, to, entry_regs->gpr[4], entry_regs->rflags);
+    for (unsigned i = 0; i < 16; ++i)
+        fprintf(stderr, " %s=0x%016" PRIX64, g_reg_names[i],
+                entry_regs->gpr[i]);
+    fputc('\n', stderr);
+}
+
 static void df_open_child(DF_OPEN_FRAME* parent, uintptr_t from, uintptr_t to,
                           const GPR_SNAPSHOT* pre) {
     uintptr_t pre_rsp = (uintptr_t)pre->gpr[4];
@@ -11938,6 +12206,31 @@ static void df_handle_return_event(const DF_ASYNC_EVENT* event) {
                             " counted, not logged)\n",
                     event->sid, frame->expected_return_rsp, event->rsp);
         }
+        /*
+         * The return address can be reached by a nested invocation of the
+         * same callsite.  A matching RIP alone is not enough to close this
+         * frame: keep RUN until the exact caller RSP is observed.
+         */
+        if (df_probe_alloc(DF_ROLE_RETURN, frame->return_rip, frame->sid, -1,
+                           frame->generation, 0) >= 0) {
+            frame->mode = DF_MODE_RUN_RETURN;
+            g_df_pending_mode = DF_MODE_RUN_RETURN;
+            if (stat->rsp_mismatches == 1) {
+                fprintf(stderr, "[DEEP_RETURN_REARM] sid=%u"
+                                " target=0x%016" PRIXPTR
+                                " expected_rsp=0x%016" PRIX64
+                                " observed_rsp=0x%016" PRIX64 "\n",
+                        event->sid, frame->return_rip,
+                        frame->expected_return_rsp, event->rsp);
+            }
+        } else {
+            /* Probe exhaustion: safely fall back to STEP instead of claiming
+             * a return we did not verify. */
+            frame->mode = DF_MODE_STEP;
+            stat->status = DF_STATUS_OPEN;
+            g_df_pending_mode = DF_MODE_STEP;
+        }
+        return;
     }
     df_close_frame(index, "return");
 }
@@ -12064,6 +12357,7 @@ static void deep_search_on_retired(uintptr_t from, const GPR_SNAPSHOT* pre,
     stat->stepped++;
 
     if (top->mode != DF_MODE_STEP) return;
+    df_log_entry_registers(from, to, g_df_sp - 1, post);
 
     if (top->return_rip && to == top->return_rip &&
         (top->expected_return_rsp == 0 ||
@@ -12658,8 +12952,8 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                             " source_class=%s\n",
                     ((const uint8_t*)event.rip)[0], ((const uint8_t*)event.rip)[1],
                     ((const uint8_t*)event.rip)[2], ((const uint8_t*)event.rip)[3],
-                    event.pre.gpr[REG_RDI], event.pre.gpr[REG_R11],
-                    event.pre.gpr[REG_RDX], event.pre.gpr[REG_RDI] + event.pre.gpr[REG_R11],
+                    event.pre.gpr[7], event.pre.gpr[11],
+                    event.pre.gpr[2], event.pre.gpr[7] + event.pre.gpr[11],
                     event.rip >= g_image_base && event.rip < g_image_end
                         ? "TARGET_IMAGE" : "HOST_OR_RUNTIME");
         }
@@ -12699,6 +12993,15 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                          (trap_code == SI_KERNEL && !is_watchpoint));
     if (host_swap_bp_dispatch(raw, is_breakpoint, trap_code)) return;
     if (is_watchpoint) {
+        if (!lwk_address_space_is_guest_exec(rip)) {
+            ++g_state_watch_host_hits;
+            if (g_state_watch_host_hits <= 4)
+                fprintf(stderr,
+                        "[STATE_WATCH_HOST_IGNORED] rip=0x%016" PRIXPTR
+                        " ea=0x%016" PRIXPTR " count=%" PRIu64 "\n",
+                        rip, g_state_watch_ea, g_state_watch_host_hits);
+            return;
+        }
         GPR_SNAPSHOT current;
         snapshot_regs(raw, &current);
         record_state_watchpoint_hit(&current);
@@ -12918,8 +13221,8 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
             const uint64_t pin = g_rdtsc_pin_value;
             raw[REG_RAX] = (greg_t)(uint32_t)pin;
             raw[REG_RDX] = (greg_t)(uint32_t)(pin >> 32);
-            current.gpr[REG_RAX] = (uint64_t)(uint32_t)pin;
-            current.gpr[REG_RDX] = (uint64_t)(uint32_t)(pin >> 32);
+            current.gpr[0] = (uint64_t)(uint32_t)pin;   /* RAX */
+            current.gpr[2] = (uint64_t)(uint32_t)(pin >> 32); /* RDX */
             ++g_rdtsc_pin_hits;
             if (g_rdtsc_pin_hits <= 8)
                 fprintf(stderr, "[RDTSC_PIN] at_rip=0x%016" PRIXPTR
@@ -12932,18 +13235,19 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         g_prev_rip + 2 <= g_image_end) {
         const uint8_t* retired = (const uint8_t*)g_prev_rip;
         if (retired[0] == 0x0F && retired[1] == 0xA2) {
-            ULONG leaf = (ULONG)g_prev_regs.gpr[REG_RAX];
-            ULONG subleaf = (ULONG)g_prev_regs.gpr[REG_RCX];
+            /* gpr[] uses x86 encoding order: 0=RAX, 1=RCX, 2=RDX, 3=RBX. */
+            ULONG leaf = (ULONG)g_prev_regs.gpr[0];
+            ULONG subleaf = (ULONG)g_prev_regs.gpr[1];
             ULONG out[4] = {0, 0, 0, 0};
             lwk_cpuid_raptorlake(leaf, subleaf, out);
             raw[REG_RAX] = (greg_t)out[0];
             raw[REG_RBX] = (greg_t)out[1];
             raw[REG_RCX] = (greg_t)out[2];
             raw[REG_RDX] = (greg_t)out[3];
-            current.gpr[REG_RAX] = out[0];
-            current.gpr[REG_RBX] = out[1];
-            current.gpr[REG_RCX] = out[2];
-            current.gpr[REG_RDX] = out[3];
+            current.gpr[0] = out[0]; /* RAX */
+            current.gpr[3] = out[1]; /* RBX */
+            current.gpr[1] = out[2]; /* RCX */
+            current.gpr[2] = out[3]; /* RDX */
             ++g_cpuid_emu_count;
             if (g_cpuid_emu_count <= 16)
                 fprintf(stderr, "[CPUID_EMU] trace rip=0x%016" PRIXPTR
@@ -13141,14 +13445,14 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                     " stack10=0x%016" PRIX64 " step=%" PRIu64 "\n",
                     current.rip, (uint64_t)current.rflags,
                     lwk_debug_flags_guest_visible(&g_debug_flags),
-                    (uint64_t)current.gpr[REG_RCX],
-                    (uint64_t)current.gpr[REG_RDX],
-                    (uint64_t)current.gpr[REG_R9],
-                    (uint64_t)current.gpr[REG_R15],
-                    (uint64_t)current.gpr[REG_RSP],
-                    load_memory_value((uintptr_t)current.gpr[REG_RSP], 8),
-                    load_memory_value((uintptr_t)current.gpr[REG_RSP] + 8, 8),
-                    load_memory_value((uintptr_t)current.gpr[REG_RSP] + 0x10, 8),
+                    (uint64_t)current.gpr[1],  /* RCX */
+                    (uint64_t)current.gpr[2],  /* RDX */
+                    (uint64_t)current.gpr[9],  /* R9 */
+                    (uint64_t)current.gpr[15], /* R15 */
+                    (uint64_t)current.gpr[4],  /* RSP */
+                    load_memory_value((uintptr_t)current.gpr[4], 8),
+                    load_memory_value((uintptr_t)current.gpr[4] + 8, 8),
+                    load_memory_value((uintptr_t)current.gpr[4] + 0x10, 8),
                     g_p33_step);
         }
     }
@@ -14024,13 +14328,20 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         memcpy(&stack_word, (const void*)(uintptr_t)rsp, sizeof(stack_word));
         fprintf(stderr, "[GUEST_API_FAULT] guest_va=0x%lX\n",
                 (unsigned long)(uintptr_t)info->si_addr);
+        if (getenv("LWK_API_RET_LOG") && g_last_binding_guest_va)
+            fprintf(stderr, "[API_RET] guest_va=0x%016" PRIX64
+                    " rax=0x%016" PRIX64 "\n",
+                    g_last_binding_guest_va, g_last_binding_rax);
         void* host_target = lwk_import_host_target((uintptr_t)info->si_addr);
         int host_binding = host_target != NULL;
         {
             const char* loop_trace = getenv("LWK_LOOP_TRACE");
             if (loop_trace && *loop_trace &&
-                (uintptr_t)info->si_addr ==
-                    g_nt_kernel_guest_base + UINT64_C(0x219460)) {
+                ((uintptr_t)info->si_addr ==
+                     g_nt_kernel_guest_base + UINT64_C(0x219460) ||
+                 (host_target &&
+                  (uintptr_t)host_target ==
+                      (uintptr_t)&MmGetPhysicalAddress))) {
                 if (!g_loop_trace_path) {
                     const char* path = strchr(loop_trace, ':');
                     g_loop_trace_path = path ? path + 1 : "/tmp/opencode/lwk-loop.rvas";
@@ -14049,7 +14360,10 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                 } else if (g_loop_trace_enabled && !g_loop_trace_done &&
                            !g_loop_trace_active &&
                            ((regs[REG_RCX] >> 39) & 0x1FF) == 493) {
-                    g_single_step_after_bp.address = g_image_base + UINT64_C(0x2E8618);
+                    uintptr_t ret_addr = (uintptr_t)stack_word;
+                    if (ret_addr < g_image_base || ret_addr >= g_image_end)
+                        ret_addr = g_image_base + UINT64_C(0x2E8618);
+                    g_single_step_after_bp.address = ret_addr;
                     install_breakpoint(&g_single_step_after_bp,
                                        g_single_step_after_bp.address);
                     fprintf(stderr, "[LOOP_TRACE_ARM] ret=0x%016" PRIXPTR
@@ -14154,6 +14468,16 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                 }
             }
 #endif
+            ++g_guest_api_dispatch_count;
+            if (g_cpuid_deferred_after_stub > 0 &&
+                g_guest_api_dispatch_count >=
+                    (unsigned long)g_cpuid_deferred_after_stub &&
+                !g_cpuid_traps_installed) {
+                fprintf(stderr,
+                        "[CPUID_TRAP_DEFERRED] dispatch=%lu\n",
+                        g_guest_api_dispatch_count);
+                install_cpuid_ud2_patches();
+            }
             if ((uintptr_t)host_target == (uintptr_t)RtlPcToFileHeader)
                 fprintf(stderr,
                         "[GUEST_API_ABI] guest_rip=0x%016" PRIXPTR
@@ -14207,6 +14531,15 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                 frame->r10 = (uint64_t)regs[REG_R10];
                 frame->r11 = (uint64_t)regs[REG_R11];
                 frame->prev = (uint64_t)(uintptr_t)g_host_binding_top;
+                if (lwk_tsc_scope_enter(LWK_TSC_DOMAIN_HOST,
+                                        &frame->tsc_scope) < 0) {
+                    static const char message[] =
+                        "[RDTSC_HOST_SCOPE] failed to suspend guest TSC trap\n";
+                    ssize_t ignored = write(STDERR_FILENO, message,
+                                            sizeof(message) - 1);
+                    (void)ignored;
+                    _exit(127);
+                }
                 g_host_binding_top = frame;
                 g_host_binding_depth = depth + 1;
                 ctx->uc_mcontext.gregs[REG_RSP] = (greg_t)host_rsp;
@@ -14231,6 +14564,15 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                 g_import_redirect.r11 = regs[REG_R11];
             }
             (void)host_binding_uses_stack;
+            if (host_binding && !host_binding_uses_stack &&
+                g_rdtsc_pin_enabled && g_single_step_disabled) {
+                static const char message[] =
+                    "[RDTSC_HOST_SCOPE] pinned host binding has no return trampoline\n";
+                ssize_t ignored = write(STDERR_FILENO, message,
+                                        sizeof(message) - 1);
+                (void)ignored;
+                _exit(127);
+            }
             if (host_binding) {
                 g_last_binding_guest_va =
                     (uint64_t)(uintptr_t)info->si_addr;
@@ -15465,13 +15807,6 @@ static int call_driver_entry_on_clean_stack(PDRIVER_INITIALIZE entry,
     const char* legacy_env = getenv("LWK_LEGACY_ENTRY");
     if (!legacy_env || atoi(legacy_env) == 0) {
 #ifndef _WIN32
-        if (g_rdtsc_pin_enabled && g_single_step_disabled) {
-            if (prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0) == 0)
-                fprintf(stderr, "[RDTSC_PIN_NATIVE] armed source=PR_SET_TSC\n");
-            else
-                fprintf(stderr, "[RDTSC_PIN_NATIVE] prctl failed errno=%d\n",
-                        errno);
-        }
         if (g_single_step_disabled) {
             install_cpuid_traps();
             (void)install_cpuid_hwbp();
@@ -15534,9 +15869,22 @@ static int call_driver_entry_on_clean_stack(PDRIVER_INITIALIZE entry,
             LWK_DOMAIN_GUEST_NATIVE, (uint64_t)(uintptr_t)entry, 0,
             initial_rsp, g_native_context.owner_id,
             g_native_context.generation, "DriverEntry");
+        int arm_tsc_pin = g_rdtsc_pin_enabled && g_single_step_disabled;
+        if (arm_tsc_pin)
+            fprintf(stderr, "[RDTSC_PIN_NATIVE] arming source=PR_SET_TSC\n");
+        if (arm_tsc_pin && lwk_tsc_pin_arm() != 0) {
+            fprintf(stderr, "[RDTSC_PIN_NATIVE] prctl failed errno=%d\n",
+                    errno);
+            return -1;
+        }
         lwk_enter_guest_native(&g_native_context,
                                (LWK_NATIVE_ENTRY)(uintptr_t)entry,
                                initial_rsp, 0, 0);
+        if (lwk_tsc_pin_disarm() != 0) {
+            fprintf(stderr, "[RDTSC_PIN_NATIVE] failed to disarm after guest return"
+                            " errno=%d\n", errno);
+            return -1;
+        }
         g_native_frame->saved_host_rsp = g_native_context.host_rsp;
         if (lwk_native_frame_begin_resume(
                 &g_native_frames, g_native_context.owner_id,
@@ -16006,8 +16354,9 @@ static void print_gate_report(void) {
 
 static void print_state_watch_report(void) {
     fprintf(stderr, "\n=== DR0 STATE[0x140] WATCHPOINT ===\n");
-    fprintf(stderr, "ea=0x%016lX hits=%u\n",
-            (unsigned long)g_state_watch_ea, g_state_watch_hit_count);
+    fprintf(stderr, "ea=0x%016lX hits=%u host_ignored=%" PRIu64 "\n",
+            (unsigned long)g_state_watch_ea, g_state_watch_hit_count,
+            g_state_watch_host_hits);
     for (unsigned i = 0; i < g_state_watch_hit_count; ++i) {
         const WATCHPOINT_HIT* hit = &g_state_watch_hits[i];
         fprintf(stderr, "hit=%u step=%" PRIu64 " rip=image+0x%lX value=0x%016" PRIX64 "\n",
@@ -16733,7 +17082,7 @@ int main(void) {
     }
     log_set_level(LOG_LEVEL_INFO);
     fprintf(stderr, "=== Clean D449 last-writer harness ===\n");
-    fprintf(stderr, "target=%s\n", TARGET_DRIVER_PATH);
+    fprintf(stderr, "target=%s\n", harness_target_driver_path());
     fprintf(stderr, "manual semantic patches=0\n");
     fprintf(stderr, "absolute-reference scanners=0\n");
     fprintf(stderr, "KUSER byte rewriting=0\n");
@@ -16983,7 +17332,7 @@ int main(void) {
                 import_base, import_data_base);
     }
 
-    image = pe_load(TARGET_DRIVER_PATH);
+    image = pe_load(harness_target_driver_path());
     if (!image.base_address) {
         fprintf(stderr, "pe_load failed\n");
         goto cleanup;
@@ -17561,7 +17910,10 @@ int main(void) {
         install_breakpoint(&g_start_bp, g_trace_start_address);
     {
         const char* exec_probe = getenv("LWK_EXEC_PROBE_RIP");
-        if (exec_probe && *exec_probe)
+        const char* exec_probe_defer = getenv("LWK_EXEC_PROBE_DEFER");
+        int defer_probe = exec_probe_defer && *exec_probe_defer &&
+                          strcmp(exec_probe_defer, "0") != 0;
+        if (exec_probe && *exec_probe && !defer_probe)
             (void)install_exec_probe_list(exec_probe);
     }
     deep_search_setup();
@@ -17795,8 +18147,15 @@ int main(void) {
         fprintf(stderr, "[GS_CONFIG] base=0x%016" PRIXPTR
                         " backing=%p size=0x%zX variant=%s\n",
                 kpcr, g_gs_page, g_gs_map_size, gs_variant);
-        /* Keep the guest-visible KPCR IRQL byte synchronized with TLS. */
-        runtime_register_irql_guest_field((KIRQL*)((uint8_t*)kpcr + 0x24));
+        /* Keep the guest-visible KPCR IRQL byte synchronized with TLS.
+         * In _KPCR the Irql field is at +0x50; +0x24 is inside the
+         * CurrentPrcb pointer and must not be overwritten. */
+        runtime_register_irql_guest_field((KIRQL*)((uint8_t*)kpcr + 0x50));
+        if (g_gs_prcb) {
+            uint8_t* prcb = (uint8_t*)g_gs_prcb;
+            runtime_register_kprcb_number_guest_fields(
+                prcb + 0x4, (uint32_t*)(prcb + 0x24));
+        }
         log_gs_backing_snapshot("INIT");
         if (syscall(SYS_arch_prctl, ARCH_SET_GS, kpcr) != 0) {
             fprintf(stderr, "warning: ARCH_SET_GS failed (%s)\n",
@@ -17897,14 +18256,19 @@ int main(void) {
 
     if (sigsetjmp(g_crash_jump, 1) == 0) {
         log_mute(1);
-        exercise_target_guest_code_cpu();
-        exercise_target_guest_image_cpu(&image);
-        exercise_divergent_rip_relative_identity();
-        exercise_shared_image_alias_identity();
-        if (exercise_guest_pool_memory() != 0) {
-            log_mute(0);
-            fprintf(stderr, "guest pool read/write probe failed\n");
-            goto cleanup;
+        const char* skip_probes_env = getenv("LWK_SKIP_TARGET_FIDELITY_PROBES");
+        int skip_target_probes = skip_probes_env && *skip_probes_env &&
+                                 strcmp(skip_probes_env, "0") != 0;
+        if (!skip_target_probes) {
+            exercise_target_guest_code_cpu();
+            exercise_target_guest_image_cpu(&image);
+            exercise_divergent_rip_relative_identity();
+            exercise_shared_image_alias_identity();
+            if (exercise_guest_pool_memory() != 0) {
+                log_mute(0);
+                fprintf(stderr, "guest pool read/write probe failed\n");
+                goto cleanup;
+            }
         }
         if (lwk_address_mode_is_strict()) {
             LwkAddressSpaceMetrics probe_metrics;
@@ -17933,6 +18297,21 @@ int main(void) {
         }
         status = g_driver_status;
         run_post_driver_phase(g_driver_status);
+        {
+            const char* exec_probe = getenv("LWK_EXEC_PROBE_RIP");
+            const char* exec_probe_defer = getenv("LWK_EXEC_PROBE_DEFER");
+            int defer_probe = exec_probe_defer && *exec_probe_defer &&
+                              strcmp(exec_probe_defer, "0") != 0;
+            if (exec_probe && *exec_probe && defer_probe) {
+                release_cpuid_hwbp();
+                if (install_exec_probe_list(exec_probe) == 0)
+                    fprintf(stderr,
+                            "[EXEC_PROBE_DEFER] installed after DriverEntry\n");
+                else
+                    fprintf(stderr,
+                            "[EXEC_PROBE_DEFER] install failed\n");
+            }
+        }
         {
             const char* dump_devices =
                 getenv("LWK_POST_DRIVER_DUMP_DEVICE");
@@ -17984,6 +18363,15 @@ int main(void) {
         crashed = 1;
         status = STATUS_ACCESS_VIOLATION;
     }
+    /* A fault can siglongjmp out of native guest execution without passing
+     * through the return gate.  Drop the thread-scoped trap before any report,
+     * logging, or cleanup code re-enters host libc/VDSO. */
+    if (lwk_tsc_pin_disarm() != 0) {
+        fprintf(stderr, "[RDTSC_PIN_NATIVE] failed to disarm after guest exit"
+                        " errno=%d\n", errno);
+        crashed = 1;
+        status = STATUS_ACCESS_VIOLATION;
+    }
 
     if (getenv("LWK_DUMP_STUB_TRACE"))
         runtime_trace_dump_recent(512);
@@ -18013,9 +18401,10 @@ int main(void) {
     }
     if (g_hwwrite_ea)
         fprintf(stderr, "[HWWRITE_SUMMARY] ea=0x%016" PRIXPTR " armed=%d hits=%" PRIu64
-                        " logged=%" PRIu64 " decoded=%" PRIu64 " done=%d\n",
+                        " logged=%" PRIu64 " decoded=%" PRIu64
+                        " host_ignored=%" PRIu64 " done=%d\n",
                 g_hwwrite_ea, g_hwwrite_armed, g_hwwrite_hits, g_hwwrite_logged,
-                g_hwwrite_decoded,
+                g_hwwrite_decoded, g_hwwrite_host_hits,
                 g_hwwrite_done);
     {
         uint64_t unique = runtime_trace_stub_unique_count();

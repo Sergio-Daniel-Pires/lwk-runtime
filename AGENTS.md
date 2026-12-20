@@ -322,6 +322,9 @@ to `710206` events; these are different counts.
 - `docs/named_blocks.md`: editable manual labels for the target trace.
 - `docs/c365_investigation.md §11.1`: SOP for REA/Ghidra mapping of frames into
   `docs/frame_full_analysis.md` (static frame findings, Evidence IDs).
+- `docs/deep_frame_search.md`: Deep Frame Search contract (`LWK_DEEPSEARCH=1`),
+  native RUN + HWBP wake / STEP at frame boundaries, and the
+  `lwk-tools/deep_search_report.py` frame-tree report.
 - `proxy.md`: short current-state index (status, canonical-doc map, reference
   runs/artifacts). The full chronological log lives in git and
   `/tmp/opencode/proxy-full-backup-*.md`.
@@ -329,6 +332,10 @@ to `710206` events; these are different counts.
 ## Tools
 
 - `lwk-tools/collapse_jumps_callstack.py`: `.trace64`, `.htrace`, `.rktrace` callstack reduction.
+- `lwk-tools/deep_search_report.py`: reconstruct the Deep Frame Search tree
+  (static frames, visits/returns/stepped counts, loops) from the `[DEEP_*]`
+  log emitted by the harness with `LWK_DEEPSEARCH=1`; online frame topology
+  without RKTRACE/collapse (see `docs/deep_frame_search.md`).
 - `lwk-tools/semantic_block_reducer.py`: semantic block reduction and MemorySSA.
 - `lwk-tools/trace_provenance.py`: register/memory provenance and
   reaching-writer explanations for `semantic_events.jsonl`; use

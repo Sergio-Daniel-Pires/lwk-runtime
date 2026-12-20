@@ -3,7 +3,7 @@
 
 /* The cached ntoskrnl image alone can exceed 4,096 pages. Image-backed module
  * runtime pages must coexist with kernel objects and the target image. */
-#define LWK_MAX_PAGES 32768
+#define LWK_MAX_PAGES 131072
 static LWK_PAGE_INFO g_pages[LWK_MAX_PAGES];
 static size_t g_page_count;
 

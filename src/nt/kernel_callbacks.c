@@ -348,9 +348,15 @@ NTSTATUS ExCreateCallback(void** CallbackObject, void* ObjectAttributes,
                 return STATUS_INVALID_PARAMETER;
             return STATUS_SUCCESS;
         }
-        /* Match the Kernemul/Windows callback namespace contract used by the
-         * target: a named open creates the callback object when it does not
-         * exist yet and returns it to the caller. */
+        /* Real ntoskrnl ExCreateCallback (RVA 0xAF6DA0) opens a named
+         * callback object with ObOpenObjectByNameEx; when the open fails and
+         * Create is FALSE it returns that error without creating or writing
+         * the out pointer.  Only Create=TRUE creates a new named object. */
+        if (!CreateIfDoesNotExist) {
+            const char* legacy = getenv("LWK_EXCREATE_NAMED_OPEN_CREATES");
+            if (!(legacy && *legacy && strcmp(legacy, "0") != 0))
+                return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
     }
 
     LWK_EX_CALLBACK_OBJECT* slot = NULL;

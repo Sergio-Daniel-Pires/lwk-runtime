@@ -58,6 +58,49 @@ static LWK_TIME_SNAPSHOT capture_time_snapshot(void) {
     return snapshot;
 }
 
+static int kuser_fidelity_enabled(void) {
+    const char* v = getenv("LWK_KUSER_FIDELITY");
+    return v && *v && strcmp(v, "0") != 0;
+}
+
+static uint64_t current_qpc_100ns(void) {
+    uint64_t freq = 0, counter = 0;
+    if (lwk_det_try_perf_counter(&freq, &counter))
+        return counter;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 10000000ULL + (uint64_t)ts.tv_nsec / 100ULL;
+}
+
+static void write_kuser_qpc_baseline(uint8_t* page) {
+    uint64_t freq = 0;
+    memcpy(&freq, page + 0x300, sizeof(freq));
+    if (!freq) freq = 10000000ULL;
+    uint64_t qpc = current_qpc_100ns();
+    /* KeQuerySystemTimePrecise computes:
+     * base + high64(((qpc - baseline) << shift) * increment).
+     * With shift=1 and increment = (10MHz/frequency) * 2^63 this advances
+     * 100 ns per QPC tick when frequency is 10 MHz. */
+    uint64_t inc = (uint64_t)(((__uint128_t)10000000ULL << 63) / freq);
+    if (!inc) inc = UINT64_C(0x8000000000000000);
+    memcpy(page + 0x348, &qpc, sizeof(qpc)); /* BaselineSystemTimeQpc */
+    memcpy(page + 0x350, &qpc, sizeof(qpc)); /* BaselineInterruptTimeQpc */
+    memcpy(page + 0x358, &inc, sizeof(inc)); /* QpcSystemTimeIncrement */
+    memcpy(page + 0x360, &inc, sizeof(inc)); /* QpcInterruptTimeIncrement */
+    page[0x368] = 1; /* QpcSystemTimeIncrementShift */
+    page[0x369] = 1; /* QpcInterruptTimeIncrementShift */
+}
+
+/* KSYSTEM_TIME is three ULONGs (LowPart, High1Time, High2Time) with
+ * High1Time == High2Time so readers can retry torn updates. */
+static void write_ksystem_time(uint8_t* page, size_t off, uint64_t value) {
+    uint32_t lo = (uint32_t)(value & 0xFFFFFFFFULL);
+    uint32_t hi = (uint32_t)(value >> 32);
+    memcpy(page + off + 0, &lo, sizeof(lo));
+    memcpy(page + off + 4, &hi, sizeof(hi));
+    memcpy(page + off + 8, &hi, sizeof(hi));
+}
+
 static void register_kuser_region(void) {
     (void)lwk_address_space_register(
         KUSER_SHARED_DATA_ADDRESS, g_kuser_page, KUSER_SHARED_DATA_SIZE,
@@ -137,40 +180,34 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
                 (unsigned long long)(uint64_t)interrupt_time,
                 fixed_time, g_kuser_env.tick_fast);
 
-    /* Escreve um KSYSTEM_TIME como 3x ULONG (LowPart, High1Time, High2Time)
-       com High1Time == High2Time (invariante anti-tearing do Windows). */
-    #define WRITE_KSYSTEM_TIME(p, off, val) do { \
-        uint64_t v_ = (uint64_t)(val); \
-        *(uint32_t*)((p) + (off) + 0) = (uint32_t)(v_ & 0xFFFFFFFFULL); \
-        uint32_t hi_ = (uint32_t)(v_ >> 32); \
-        *(uint32_t*)((p) + (off) + 4) = hi_; \
-        *(uint32_t*)((p) + (off) + 8) = hi_; \
-    } while (0)
-
     /* TickCountQuad is the raw counter consumed with TickCountMultiplier.
        InterruptTime is in 100ns units, while TickCount is in milliseconds. */
     uint64_t tick_count_quad =
         (uint64_t)(((__uint128_t)uptime_ms << 24) / tick_count_multiplier);
 
-    // 0x000: TickCountLowDeprecated (ULONG), low half of TickCountQuad
-    *(uint32_t*)(page + 0x000) = (uint32_t)tick_count_quad;
+    // 0x000: TickCountLowDeprecated — zero on modern Windows.
+    *(uint32_t*)(page + 0x000) = 0;
     // 0x004: TickCountMultiplier (ULONG) — realistic Win10 value
     // InterruptTime = TickCount * Multiplier >> 24
     // Real Windows: ~0x0FA00000. We use a close power-of-2 for consistency.
     *(uint32_t*)(page + 0x004) = tick_count_multiplier;
 
     // 0x008: InterruptTime (KSYSTEM_TIME)
-    WRITE_KSYSTEM_TIME(page, 0x008, (uint64_t)interrupt_time);
+    write_ksystem_time(page, 0x008, (uint64_t)interrupt_time);
 
     // 0x014: SystemTime (KSYSTEM_TIME)
-    WRITE_KSYSTEM_TIME(page, 0x014, (uint64_t)system_time);
+    write_ksystem_time(page, 0x014, (uint64_t)system_time);
 
     // 0x020: TimeZoneBias (KSYSTEM_TIME)
     {
         int64_t bias = 0;
         if (determinism) lwk_det_try_timezone_bias_100ns(&bias);
-        WRITE_KSYSTEM_TIME(page, 0x020, (uint64_t)bias);
+        write_ksystem_time(page, 0x020, (uint64_t)bias);
     }
+
+    // 0x02C/0x02E: ImageNumberLow/High (IMAGE_FILE_MACHINE_AMD64)
+    *(uint16_t*)(page + 0x02C) = 0x8664u;
+    *(uint16_t*)(page + 0x02E) = 0x8664u;
 
     // 0x030: NtSystemRoot[260] (guest UTF-16)
     {
@@ -180,9 +217,15 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
         ((uint16_t*)(page + 0x030))[strlen(sysroot)] = 0;
     }
 
-    // 0x260: NtBuildNumber (Win10 22H2 = 19045)
-    *(uint32_t*)(page + 0x260) = determinism
-        ? lwk_det_build_number() : 19045;
+    // 0x244: LargePageMinimum
+    *(uint32_t*)(page + 0x244) = 0x200000u;
+
+    // 0x2B4/0x2B8: deprecated address limits kept for layout identity.
+    *(uint32_t*)(page + 0x2B4) = 0x7FFEFFFFu;
+    *(uint32_t*)(page + 0x2B8) = 0x80000000u;
+
+    // 0x260: NtBuildNumber — must agree with the mapped ntoskrnl image.
+    *(uint32_t*)(page + 0x260) = lwk_profile_build_number();
     // 0x264: NtProductType (WinNt = 1)
     *(uint32_t*)(page + 0x264) = 1;
     // 0x268: ProductTypeIsValid = 1
@@ -194,20 +237,54 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
     // 0x270: NtMinorVersion = 0
     *(uint32_t*)(page + 0x0270) = 0;
 
+    // 0x274: ProcessorFeatures[] (BOOLEAN per PF_* index), consistent
+    // with the CPU model returned by lwk_cpuid_raptorlake().
+    {
+        uint8_t* pf = page + 0x0274;
+        pf[2]  = 1; /* PF_COMPARE_EXCHANGE_DOUBLE */
+        pf[3]  = 1; /* PF_MMX_INSTRUCTIONS_AVAILABLE */
+        pf[6]  = 1; /* PF_XMMI_INSTRUCTIONS_AVAILABLE (SSE) */
+        pf[8]  = 1; /* PF_RDTSC_INSTRUCTION_AVAILABLE */
+        pf[9]  = 1; /* PF_PAE_ENABLED */
+        pf[10] = 1; /* PF_XMMI64_INSTRUCTIONS_AVAILABLE (SSE2) */
+        pf[11] = 1; /* PF_SSE_DAZ_MODE_AVAILABLE */
+        pf[12] = 1; /* PF_NX_ENABLED */
+        pf[13] = 1; /* PF_SSE3_INSTRUCTIONS_AVAILABLE */
+        pf[14] = 1; /* PF_COMPARE_EXCHANGE128 (CMPXCHG16B) */
+        pf[15] = 1; /* PF_COMPARE64_EXCHANGE128 */
+        pf[17] = 1; /* PF_XSAVE_ENABLED */
+        pf[22] = 1; /* PF_RDWRFSGSBASE_AVAILABLE */
+        pf[23] = 1; /* PF_FASTFAIL_AVAILABLE */
+        pf[32] = 1; /* PF_RDTSCP_INSTRUCTION_AVAILABLE */
+        pf[36] = 1; /* PF_SSSE3_INSTRUCTIONS_AVAILABLE */
+        pf[37] = 1; /* PF_SSE4_1_INSTRUCTIONS_AVAILABLE */
+        pf[38] = 1; /* PF_SSE4_2_INSTRUCTIONS_AVAILABLE */
+        pf[41] = 1; /* PF_SMEP_INSTRUCTIONS_AVAILABLE */
+        pf[42] = 1; /* PF_SMEP_ENABLED */
+        pf[28] = 1; /* PF_RDRAND_INSTRUCTION_AVAILABLE */
+        pf[43] = 1; /* PF_BMI1_INSTRUCTIONS_AVAILABLE */
+        pf[44] = 1; /* PF_BMI2_INSTRUCTIONS_AVAILABLE */
+    }
+
     // 0x2D4: KdDebuggerEnabled (shared with the kernel debug environment)
     page[0x2D4] = KdDebuggerEnabled;
     // 0x2D6: CyclesPerYield — typical value
     *(uint16_t*)(page + 0x2D6) = 0x0064;
 
-    // 0x2F8: TestRetInstruction — must be 0xC3 (RET) or specific pattern
-    *(uint64_t*)(page + 0x2F8) = 0xC300000000000000ULL;
+    // 0x2E8: NumberOfPhysicalPages (1024 MiB / 4 KiB? model uses 4 GiB)
+    *(uint32_t*)(page + 0x2E8) = 0x100000u;
+
+    // 0x2F8: TestRetInstruction — x64 uses 0xC3 (RET) in the low byte.
+    *(uint64_t*)(page + 0x2F8) = 0xC3ULL;
 
     // 0x300: QpcFrequency — typically 10000000 (10 MHz)
     *(uint64_t*)(page + 0x300) = determinism
         ? lwk_det_perf_frequency() : 10000000;
+    // 0x310: FullNumberOfPhysicalPages (same physical model)
+    *(uint64_t*)(page + 0x310) = 0x100000ULL;
 
     // 0x320: TickCount (KSYSTEM_TIME) / TickCountQuad
-    WRITE_KSYSTEM_TIME(page, 0x320, tick_count_quad);
+    write_ksystem_time(page, 0x320, tick_count_quad);
 
     // 0x330: Cookie (security cookie)
     if (determinism) {
@@ -224,6 +301,30 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
     // 0x3C4: ActiveGroupCount
     page[0x3C4] = 1;
 
+    if (kuser_fidelity_enabled()) {
+        /* Boot-time fields the kernel normally publishes.  Keep them
+         * coherent with the CPUID model and the QPC clock. */
+        uint32_t procs = *(uint32_t*)(page + 0x3C0);
+        if (!procs) procs = 1;
+        uint32_t boot_id = 0x6F3A1C5Du;
+        uint32_t suite_mask = 0x00000110u; /* single-user TS + terminal */
+        uint32_t console_id = 1;
+        uint16_t unparked = (uint16_t)(procs > 0xFFFFu ? 0xFFFFu : procs);
+        memcpy(page + 0x2C4, &boot_id, sizeof(boot_id));
+        memcpy(page + 0x2D0, &suite_mask, sizeof(suite_mask));
+        memcpy(page + 0x2D8, &console_id, sizeof(console_id));
+        memcpy(page + 0x36A, &unparked, sizeof(unparked));
+        write_kuser_qpc_baseline(page);
+        /* Minimal XSTATE_CONFIGURATION consistent with CPUID.0xD: x87,
+         * SSE and AVX state are enabled; Size=0x340. */
+        uint64_t enabled_features = 0x7ULL;
+        uint32_t xstate_size = 0x340u;
+        memcpy(page + 0x3D8, &enabled_features, sizeof(enabled_features));
+        memcpy(page + 0x3E8, &xstate_size, sizeof(xstate_size));
+        uint32_t rng_seed_version = 1;
+        memcpy(page + 0x250, &rng_seed_version, sizeof(rng_seed_version));
+    }
+
     LOG_INFO("KUSER fill: SysTime=%016lx Interrupt=%016lx TickCount=%016lx Mult=%08lx Build=%u det=%d",
              (unsigned long)(system_time),
              (unsigned long)interrupt_time,
@@ -231,6 +332,29 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
              (unsigned long)*(uint32_t*)(page + 0x004),
              *(uint32_t*)(page + 0x260),
              determinism);
+}
+
+/* Functional (non-deterministic) Windows keeps the shared time/tick fields
+ * moving on every clock interrupt.  Deterministic/pinned runs keep their
+ * profile values untouched. */
+void runtime_refresh_kuser_shared_data(void) {
+    if (!g_kuser_page) return;
+    runtime_init_kuser_env_config();
+    if (lwk_determinism_enabled() || g_kuser_env.fixed_time ||
+        g_kuser_env.tick_fast)
+        return;
+    uint8_t* page = (uint8_t*)g_kuser_page;
+    uint32_t multiplier = 0;
+    memcpy(&multiplier, page + 0x004, sizeof(multiplier));
+    if (!multiplier) multiplier = 0x0FA00000u;
+    LWK_TIME_SNAPSHOT snapshot = capture_time_snapshot();
+    uint64_t tick_count_quad =
+        (uint64_t)(((__uint128_t)snapshot.uptime_ms << 24) / multiplier);
+    write_ksystem_time(page, 0x008, (uint64_t)snapshot.interrupt_time);
+    write_ksystem_time(page, 0x014, (uint64_t)snapshot.system_time);
+    write_ksystem_time(page, 0x320, tick_count_quad);
+    if (kuser_fidelity_enabled())
+        write_kuser_qpc_baseline(page);
 }
 
 int runtime_map_kuser_shared_data(void) {
@@ -288,12 +412,29 @@ int runtime_map_kuser_shared_data_low(void) {
         return KUSER_SHARED_DATA_MAP_ALREADY_MAPPED;
     }
 
+    /* The low user-mode alias lives at 0x7FFE0000 on Windows.  Map it at the
+     * same host VA so direct native-mode accesses from guest code work; fall
+     * back to a host-chosen address if that slot is unavailable. */
     void* mapped = lwk_vm_map(
-        NULL,
+        (void*)(uintptr_t)0x7FFE0000ULL,
         KUSER_SHARED_DATA_SIZE,
         LWK_VM_PROT_RW,
-        LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON
+        LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_FIXED_NOREPLACE
     );
+
+    if (!mapped) {
+        int saved_errno = errno;
+
+        LOG_WARN("Failed to map low modeled KUSER_SHARED_DATA at 0x7FFE0000: %s;"
+                 " falling back to host-chosen address", strerror(saved_errno));
+
+        mapped = lwk_vm_map(
+            NULL,
+            KUSER_SHARED_DATA_SIZE,
+            LWK_VM_PROT_RW,
+            LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON
+        );
+    }
 
     if (!mapped) {
         int saved_errno = errno;
@@ -347,6 +488,9 @@ void* runtime_kuser_shared_data_address(void) {
 }
 
 void* runtime_kuser_translate(uint64_t guest_address, size_t size) {
+    if (guest_address >= KUSER_SHARED_DATA_ADDRESS &&
+        guest_address < KUSER_SHARED_DATA_ADDRESS + KUSER_SHARED_DATA_SIZE)
+        runtime_refresh_kuser_shared_data();
     return lwk_address_space_translate_read(guest_address, size);
 }
 

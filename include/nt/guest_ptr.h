@@ -95,6 +95,13 @@ lwk_probe_result_t runtime_probe_guest_read(
     int previous_mode
 );
 
+lwk_probe_result_t runtime_probe_guest_write(
+    uint64_t guest_address,
+    uint64_t length,
+    uint64_t alignment,
+    int previous_mode
+);
+
 // === Helpers de conveniência ===
 
 // Traduz para leitura simples. Retorna host_ptr ou NULL.

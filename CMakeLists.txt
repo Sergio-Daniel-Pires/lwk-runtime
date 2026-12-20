@@ -124,6 +124,10 @@ add_executable(test_debug_flags tests/test_debug_flags.c)
 target_link_libraries(test_debug_flags runtime m)
 add_test(NAME debug_flags COMMAND test_debug_flags)
 
+add_executable(test_tsc_control tests/test_tsc_control.c)
+target_link_libraries(test_tsc_control runtime m)
+add_test(NAME tsc_control COMMAND test_tsc_control)
+
 add_executable(test_driver_runtime tests/test_driver_runtime.c)
 target_link_libraries(test_driver_runtime runtime m)
 
@@ -402,7 +406,7 @@ target_link_libraries(test_pe_delay_imports_fallback_scan runtime m)
 add_executable(test_delay_import_diag tests/test_delay_import_diag.c)
 target_link_libraries(test_delay_import_diag runtime m)
 
-set(TARGET_DRIVER_PATH "${CMAKE_SOURCE_DIR}/data/drivers/target_driver.sys"
+set(TARGET_DRIVER_PATH "${CMAKE_SOURCE_DIR}/data/drivers/target_driver_newest.sys"
     CACHE FILEPATH "PE image used by target-driver integration tests")
 if(EXISTS "${TARGET_DRIVER_PATH}")
     add_executable(test_import_audit_target_driver tests/test_import_audit_target_driver.c)

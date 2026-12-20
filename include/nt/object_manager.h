@@ -8,6 +8,7 @@
 #define LWK_OBJECT_TYPE_THREAD  2
 #define LWK_OBJECT_TYPE_DEVICE  3
 #define LWK_OBJECT_TYPE_SECTION 4
+#define LWK_OBJECT_TYPE_EVENT   5
 #define LWK_MAX_HANDLES         256
 
 // === Object ownership ===

@@ -378,6 +378,40 @@ lwk_probe_result_t runtime_probe_guest_read(
     return LWK_PROBE_OK;
 }
 
+lwk_probe_result_t runtime_probe_guest_write(
+    uint64_t guest_address,
+    uint64_t length,
+    uint64_t alignment,
+    int previous_mode
+) {
+    if (length == 0) return LWK_PROBE_OK;
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0 ||
+        (guest_address & (alignment - 1)) != 0)
+        return LWK_PROBE_MISALIGNED;
+    if (guest_address > UINT64_MAX - (length - 1))
+        return LWK_PROBE_OVERFLOW;
+
+    uint64_t last = guest_address + length - 1;
+    if (previous_mode == 1) {
+        LWK_KERNEL_PROFILE profile;
+        lwk_kernel_profile_get(&profile);
+        uint64_t highest_user = profile.highest_user_address_valid
+            ? profile.highest_user_address
+            : LWK_AMD64_DEFAULT_HIGHEST_USER_ADDRESS;
+        const LwkGuestRegion* region = lwk_address_space_lookup_guest(guest_address);
+        if ((region && region->region_class != LWK_REGION_BUFFER) ||
+            guest_address > highest_user || last > highest_user)
+            return LWK_PROBE_WRONG_ADDRESS_CLASS;
+    }
+
+    guest_ptr_result_t translated = runtime_guest_to_host(
+        guest_address, (size_t)length, GUEST_ACCESS_WRITE);
+    if (!translated.host_ptr || !translated.exact ||
+        translated.available_bytes < length)
+        return LWK_PROBE_UNMAPPED;
+    return LWK_PROBE_OK;
+}
+
 // === Region registration ===
 
 int runtime_guest_wstring_span(uint64_t guest, const uint16_t** units,

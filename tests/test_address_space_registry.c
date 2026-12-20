@@ -86,6 +86,22 @@ int main(void) {
         fprintf(stderr, "unexpected metrics\n");
         return 1;
     }
+    if (lwk_address_space_register(UINT64_C(0x140000000), backing,
+                                   sizeof(backing),
+                                   LWK_REGION_PERM_READ |
+                                       LWK_REGION_PERM_EXEC,
+                                   LWK_REGION_IMAGE_CODE, 11, NULL) != 0 ||
+        lwk_address_space_register(UINT64_C(0x600000000000), backing,
+                                   sizeof(backing),
+                                   LWK_REGION_PERM_READ |
+                                       LWK_REGION_PERM_WRITE,
+                                   LWK_REGION_STACK, 12, NULL) != 0 ||
+        !lwk_address_space_is_guest_exec(UINT64_C(0x140000004)) ||
+        lwk_address_space_is_guest_exec(UINT64_C(0x600000000008)) ||
+        lwk_address_space_is_guest_exec(UINT64_C(0x700000000000))) {
+        fprintf(stderr, "guest executable RIP classification failed\n");
+        return 1;
+    }
 
     /* Guest pointer classification follows the registered region class rather
      * than a hardcoded VA range. */

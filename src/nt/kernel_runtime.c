@@ -158,26 +158,61 @@ NTSTATUS lwk_kernel_runtime_bootstrap(LWK_KERNEL_RUNTIME* runtime,
         }
     }
     /* Non-exported ntoskrnl data globals used by KeCapturePersistentThreadState
-     * and by drivers that walk active processes/PTE self-map.  RVAs are for
-     * the pinned Windows 10 19045 kernel image (sha256 71be168d...). */
+     * and by drivers that walk active processes/PTE self-map.  Several 28000
+     * revisions share SizeOfImage=0x1459000 but have different private RVAs,
+     * so select the layout by a revision-specific exported RVA. */
     if (runtime->image.image_size == 0x1459000u) {
         const uint64_t base = runtime->image.guest_base;
+        uint64_t ntbuild_va = 0;
+        PE_EXPORT_KIND ntbuild_kind = PE_EXPORT_NAMED;
+        int rev_f231 = 0;
+        if (pe_find_export(&runtime->image, "NtBuildNumber", &ntbuild_va,
+                           &ntbuild_kind) == 0 &&
+            ntbuild_va >= base && ntbuild_va - base == UINT64_C(0xE0A840))
+            rev_f231 = 1;
+        /* Layouts from the matching public PDBs:
+         *   71be168d... : Kernemul pinned image (original layout)
+         *   f231c783... : Windows 10.0.28000.3779 cache image (used by harness) */
         const uint64_t kdbg = base + UINT64_C(0xE01070);
-        const uint64_t kdbg_head = base + UINT64_C(0xF5A850);
-        const uint64_t active_head = base + UINT64_C(0xF0B2D0);
+        const uint64_t kdbg_head = base +
+            (rev_f231 ? UINT64_C(0xF5A940) : UINT64_C(0xF5A850));
+        const uint64_t active_head = base +
+            (rev_f231 ? UINT64_C(0xF0B520) : UINT64_C(0xF0B2D0));
+        const uint64_t psntos_base = base + UINT64_C(0xFC1C40);
+        const uint64_t time_increment = base +
+            (rev_f231 ? UINT64_C(0xFC1C8C) : UINT64_C(0xFC1C88));
+        const uint64_t exp_tick_multiplier = base +
+            (rev_f231 ? UINT64_C(0xF03A20) : UINT64_C(0xF03824));
+        const uint64_t pi_ddb_cache = base +
+            (rev_f231 ? UINT64_C(0xFD90B8) : UINT64_C(0xFD9088));
+        const uint64_t pi_ddb_lock = base +
+            (rev_f231 ? UINT64_C(0xF85480) : UINT64_C(0xF85380));
+        const uint64_t callback_head = base +
+            (rev_f231 ? UINT64_C(0xEFC730) : UINT64_C(0xEFC610));
+        const uint64_t exp_callback_head = base +
+            (rev_f231 ? UINT64_C(0xEFF870) : UINT64_C(0xEFF730));
+        const uint64_t pfn_db = base + UINT64_C(0xFC1D88);
+        const uint64_t pte_base = base + UINT64_C(0xFC04B0);
+        const uint64_t kdbg_size = rev_f231 ? UINT64_C(0x3A8) : UINT64_C(0x3A0);
         uint64_t qword = 0;
         void* slot;
-        /* Non-exported boot-time globals Kernemul also initialises. */
-        (void)lwk_runtime_image_write_u64(base + UINT64_C(0xFC1C40), base); /* PsNtosImageBase */
-        (void)lwk_runtime_image_write_u32(base + UINT64_C(0xFC1C88), 156250u); /* KeTimeIncrement */
-        (void)lwk_runtime_image_write_u32(base + UINT64_C(0xF03824), 0x0FA00000u); /* ExpTickCountMultiplier */
-        (void)lwk_runtime_init_list_head(base + UINT64_C(0xFD9088)); /* PiDDBCacheList */
-        (void)lwk_runtime_init_list_head(base + UINT64_C(0xEFC610)); /* CallbackListHead */
-        (void)lwk_runtime_init_list_head(base + UINT64_C(0xEFF730)); /* ExpCallbackListHead */
+        /* Non-exported boot-time globals. */
+        (void)lwk_runtime_image_write_u64(psntos_base, base); /* PsNtosImageBase */
+        (void)lwk_runtime_image_write_u32(time_increment, 156250u); /* KeTimeIncrement */
+        (void)lwk_runtime_image_write_u32(exp_tick_multiplier, 0x0FA00000u); /* ExpTickCountMultiplier */
+        if (rev_f231) {
+            /* KeQueryTimeIncrement/KeInitializeClock consume these too. */
+            (void)lwk_runtime_image_write_u32(base + UINT64_C(0xFC1BA0), 156250u); /* KeMaximumIncrement */
+            (void)lwk_runtime_image_write_u32(base + UINT64_C(0xFC1D0C), 156250u); /* KeNonHrTimeIncrement */
+            (void)lwk_runtime_image_write_u32(base + UINT64_C(0xFC1CB0), 156250u); /* KePseudoHrTimeIncrement */
+        }
+        (void)lwk_runtime_init_list_head(pi_ddb_cache); /* PiDDBCacheList */
+        (void)lwk_runtime_init_list_head(callback_head); /* CallbackListHead */
+        (void)lwk_runtime_init_list_head(exp_callback_head); /* ExpCallbackListHead */
         /* PiDDBLock: zeroed ERESOURCE with a self-linked SystemResourcesList. */
-        if ((slot = lwk_address_space_translate_write(base + UINT64_C(0xF85380), 0x68)) != NULL) {
+        if ((slot = lwk_address_space_translate_write(pi_ddb_lock, 0x68)) != NULL) {
             memset(slot, 0, 0x68);
-            qword = base + UINT64_C(0xF85380);
+            qword = pi_ddb_lock;
             memcpy(slot, &qword, 8);
             memcpy((uint8_t*)slot + 8, &qword, 8);
         }
@@ -200,12 +235,22 @@ NTSTATUS lwk_kernel_runtime_bootstrap(LWK_KERNEL_RUNTIME* runtime,
         uint32_t u32 = 0x4742444Bu;
         if ((slot = lwk_address_space_translate_write(kdbg + 0x10, 4)) != NULL)
             memcpy(slot, &u32, 4);
-        u32 = 0x3A0u;
+        u32 = (uint32_t)kdbg_size;
         if ((slot = lwk_address_space_translate_write(kdbg + 0x14, 4)) != NULL)
             memcpy(slot, &u32, 4);
         qword = base;
         if ((slot = lwk_address_space_translate_write(kdbg + 0x18, 8)) != NULL)
             memcpy(slot, &qword, 8);
+        if (rev_f231) {
+            /* KdInitSystem stores the result of MmGetPagedPoolCommitPointer(). */
+            qword = base + UINT64_C(0xE36950);
+            if ((slot = lwk_address_space_translate_write(kdbg + 0x170, 8)) != NULL)
+                memcpy(slot, &qword, 8);
+            /* KDBG.KdpLoaderDebuggerBlock points at the loader-debugger block. */
+            qword = base + UINT64_C(0xF5A950);
+            if ((slot = lwk_address_space_translate_write(kdbg + 0x2D8, 8)) != NULL)
+                memcpy(slot, &qword, 8);
+        }
         qword = UINT64_C(0xFFFFF68000000000);
         if ((slot = lwk_address_space_translate_write(kdbg + 0x360, 8)) != NULL)
             memcpy(slot, &qword, 8);
@@ -218,15 +263,14 @@ NTSTATUS lwk_kernel_runtime_bootstrap(LWK_KERNEL_RUNTIME* runtime,
             memcpy(slot, &qword, 8);
         }
         qword = UINT64_C(0xFFFFFA8000000000);
-        if ((slot = lwk_address_space_translate_write(
-                 base + UINT64_C(0xFC1D88), 8)) != NULL)
+        if ((slot = lwk_address_space_translate_write(pfn_db, 8)) != NULL)
             memcpy(slot, &qword, 8);
         qword = UINT64_C(0xFFFFF68000000000);
-        if ((slot = lwk_address_space_translate_write(
-                 base + UINT64_C(0xFC04B0), 8)) != NULL)
+        if ((slot = lwk_address_space_translate_write(pte_base, 8)) != NULL)
             memcpy(slot, &qword, 8);
-        LOG_INFO("[NT_DATA_GLOBAL] KdDebuggerDataBlock=0x%016llx"
+        LOG_INFO("[NT_DATA_GLOBAL] layout=%s KdDebuggerDataBlock=0x%016llx"
                  " PsActiveProcessHead=0x%016llx MmPfnDatabase=0x%016llx",
+                 rev_f231 ? "f231-28000.3779" : "71be-28000",
                  (unsigned long long)kdbg,
                  (unsigned long long)active_head,
                  (unsigned long long)UINT64_C(0xFE0000000000));

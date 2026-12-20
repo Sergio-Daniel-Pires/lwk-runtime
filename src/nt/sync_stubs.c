@@ -1,9 +1,11 @@
 #include "nt/sync_stubs.h"
+#include "nt/data_exports.h"
 #include "nt/thread_environment.h"
 #include "nt/guest_ptr.h"
 #include "nt/amd64_unwind.h"
 #include "nt/object_manager.h"
 #include "nt/process_registry.h"
+#include "nt/runtime_trace.h"
 #include "runtime/guest_resources.h"
 #include "runtime/scheduler.h"
 #include "driver/log.h"
@@ -14,6 +16,8 @@
 #include <time.h>
 
 static __thread KIRQL* runtime_guest_irql_field;
+static __thread uint8_t* runtime_guest_kprcb_legacy_number_field;
+static __thread uint32_t* runtime_guest_kprcb_number_field;
 
 static int loop_trace_enabled(void) {
     const char* v = getenv("LWK_POST_DRIVER_TRACE_LOOPS");
@@ -33,6 +37,22 @@ void runtime_register_irql_guest_field(KIRQL* field) {
 
 void runtime_unregister_irql_guest_field(void) {
     runtime_guest_irql_field = NULL;
+}
+
+void runtime_register_kprcb_number_guest_fields(uint8_t* legacy_number,
+                                                uint32_t* number) {
+    runtime_guest_kprcb_legacy_number_field = legacy_number;
+    runtime_guest_kprcb_number_field = number;
+    if (legacy_number) *legacy_number = (uint8_t)LwkCurrentProcessorNumber;
+    if (number) *number = LwkCurrentProcessorNumber;
+}
+
+void runtime_set_current_processor_number(uint32_t number) {
+    LwkCurrentProcessorNumber = number;
+    if (runtime_guest_kprcb_legacy_number_field)
+        *runtime_guest_kprcb_legacy_number_field = (uint8_t)number;
+    if (runtime_guest_kprcb_number_field)
+        *runtime_guest_kprcb_number_field = number;
 }
 
 __attribute__((ms_abi))
@@ -163,6 +183,44 @@ void ExInitializePushLock(void* PushLock) {
         uint64_t zero = 0;
         memcpy(tr.host_ptr, &zero, sizeof(zero));
     }
+}
+
+__attribute__((ms_abi))
+void ExAcquirePushLockExclusiveEx(void* PushLock, ULONG Flags) {
+    runtime_trace_stub_call("ExAcquirePushLockExclusiveEx");
+    (void)PushLock;
+    (void)Flags;
+}
+
+__attribute__((ms_abi))
+void ExReleasePushLockExclusiveEx(void* PushLock, ULONG Flags) {
+    (void)PushLock;
+    (void)Flags;
+}
+
+__attribute__((ms_abi))
+void ExAcquirePushLockSharedEx(void* PushLock, ULONG Flags) {
+    runtime_trace_stub_call("ExAcquirePushLockSharedEx");
+    (void)PushLock;
+    (void)Flags;
+}
+
+__attribute__((ms_abi))
+void ExReleasePushLockSharedEx(void* PushLock, ULONG Flags) {
+    (void)PushLock;
+    (void)Flags;
+}
+
+__attribute__((ms_abi))
+void KeEnterCriticalRegion(void) {
+    LWK_THREAD_CONTEXT* thread = lwk_current_thread_context();
+    if (thread) thread->apcs_disabled++;
+}
+
+__attribute__((ms_abi))
+void KeLeaveCriticalRegion(void) {
+    LWK_THREAD_CONTEXT* thread = lwk_current_thread_context();
+    if (thread && thread->apcs_disabled > 0) thread->apcs_disabled--;
 }
 
 KIRQL runtime_get_current_irql(void) {

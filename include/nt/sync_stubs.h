@@ -17,6 +17,11 @@
 #define DISPATCH_LEVEL 2
 #endif
 
+/* IPI broadcast callbacks (KeIpiGenericCall) execute at IPI_LEVEL. */
+#ifndef IPI_LEVEL
+#define IPI_LEVEL      14
+#endif
+
 typedef unsigned char KIRQL;
 typedef uintptr_t KSPIN_LOCK;
 typedef KSPIN_LOCK* PKSPIN_LOCK;
@@ -35,11 +40,20 @@ __attribute__((ms_abi)) KIRQL ExAcquireSpinLockExclusive(PKSPIN_LOCK SpinLock);
 __attribute__((ms_abi)) void ExReleaseSpinLockShared(PKSPIN_LOCK SpinLock, KIRQL OldIrql);
 __attribute__((ms_abi)) void ExReleaseSpinLockExclusive(PKSPIN_LOCK SpinLock, KIRQL OldIrql);
 __attribute__((ms_abi)) void ExInitializePushLock(void* PushLock);
+__attribute__((ms_abi)) void ExAcquirePushLockExclusiveEx(void* PushLock, ULONG Flags);
+__attribute__((ms_abi)) void ExReleasePushLockExclusiveEx(void* PushLock, ULONG Flags);
+__attribute__((ms_abi)) void ExAcquirePushLockSharedEx(void* PushLock, ULONG Flags);
+__attribute__((ms_abi)) void ExReleasePushLockSharedEx(void* PushLock, ULONG Flags);
+__attribute__((ms_abi)) void KeEnterCriticalRegion(void);
+__attribute__((ms_abi)) void KeLeaveCriticalRegion(void);
 
 KIRQL runtime_get_current_irql(void);
 void runtime_update_irql(KIRQL Irql);
 void runtime_register_irql_guest_field(KIRQL* field);
 void runtime_unregister_irql_guest_field(void);
+void runtime_register_kprcb_number_guest_fields(uint8_t* legacy_number,
+                                                uint32_t* number);
+void runtime_set_current_processor_number(uint32_t number);
 void runtime_set_current_irql(KIRQL Irql);
 void runtime_reset_irql(void);
 

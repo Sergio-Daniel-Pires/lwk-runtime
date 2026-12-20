@@ -21,6 +21,10 @@
 #include "nt/thread_environment.h"
 #include "nt/trap_stubs.h"
 #include "driver/driver_entry_env.h"
+#include "nt/data_exports.h"
+#include "nt/system_stubs.h"
+#include "nt/page_table.h"
+#include "nt/kuser_shared_data.h"
 
 extern void lwk_test_rtlpc_milestone(uint64_t pc, uint64_t result)
     __attribute__((weak));
@@ -799,6 +803,352 @@ void MmBuildMdlForNonPagedPool(void* MemoryDescriptorList) {
         printf("[MmBuildMdlForNonPagedPool] MDL=%p VA=%p Length=%lu\n",
                MemoryDescriptorList, mdl->StartVa,
                (unsigned long)mdl->ByteCount);
+}
+
+__attribute__((ms_abi))
+void lwk_stub_ProbeForWrite(
+    const void* Address,
+    unsigned long long Length,
+    unsigned long Alignment
+) {
+    if (log_dev_enabled())
+        printf("[ProbeForWrite] Probing address %p (length: %llu, alignment: %lu)\n",
+               Address, (unsigned long long)Length, Alignment);
+    lwk_probe_result_t result = runtime_probe_guest_write(
+        (uint64_t)(uintptr_t)Address, Length, Alignment,
+        (int)runtime_get_previous_mode());
+    if (result != LWK_PROBE_OK) {
+        runtime_probe_fault((uint64_t)(uintptr_t)Address, Length,
+                            Alignment, (uint64_t)result);
+    }
+}
+
+__attribute__((ms_abi))
+uint8_t ExAcquireRundownProtection(void* RunRef) {
+    runtime_trace_stub_call("ExAcquireRundownProtection");
+    (void)RunRef;
+    return 1;
+}
+
+__attribute__((ms_abi))
+void ExReleaseRundownProtection(void* RunRef) {
+    (void)RunRef;
+}
+
+__attribute__((ms_abi))
+void* ExAllocateCacheAwareRundownProtection(unsigned short Flags) {
+    runtime_trace_stub_call("ExAllocateCacheAwareRundownProtection");
+    (void)Flags;
+    return ExAllocatePoolWithTag(0, 0x100, UINT32_C(0x444E5552));
+}
+
+__attribute__((ms_abi))
+void ExFreeCacheAwareRundownProtection(void* RunRef) {
+    if (!RunRef) return;
+    ExFreePoolWithTag(RunRef, UINT32_C(0x444E5552));
+}
+
+__attribute__((ms_abi))
+uint8_t ExAcquireRundownProtectionCacheAwareEx(void* RunRef, unsigned long Flags) {
+    runtime_trace_stub_call("ExAcquireRundownProtectionCacheAwareEx");
+    (void)RunRef;
+    (void)Flags;
+    return 1;
+}
+
+__attribute__((ms_abi))
+void ExReleaseRundownProtectionCacheAwareEx(void* RunRef, unsigned long Flags) {
+    (void)RunRef;
+    (void)Flags;
+}
+
+__attribute__((ms_abi))
+void ExWaitForRundownProtectionReleaseCacheAware(void* RunRef) {
+    (void)RunRef;
+}
+
+__attribute__((ms_abi))
+int DbgPrintEx(unsigned long ComponentId, unsigned long Level, const char* fmt, ...) {
+    (void)ComponentId;
+    (void)Level;
+    return DbgPrint(fmt);
+}
+
+__attribute__((ms_abi))
+long KeSetActualBasePriorityThread(void* Thread, long Priority) {
+    runtime_trace_stub_call("KeSetActualBasePriorityThread");
+    (void)Thread;
+    (void)Priority;
+    return 8;
+}
+
+__attribute__((ms_abi))
+unsigned long KeQueryActiveProcessorCountEx(unsigned short GroupNumber) {
+    runtime_trace_stub_call("KeQueryActiveProcessorCountEx");
+    unsigned long result = (GroupNumber == 0xffffu || GroupNumber == 0)
+        ? (unsigned long)KeNumberProcessors : 0;
+    if (getenv("LWK_DIAG_RT"))
+        fprintf(stderr, "[DIAG_RT] KeQueryActiveProcessorCountEx group=0x%x -> %lu"
+                        " KeNumberProcessors=%u LwkCurrentProcessorNumber=%u\n",
+                (unsigned)GroupNumber, result, (unsigned)KeNumberProcessors,
+                (unsigned)LwkCurrentProcessorNumber);
+    return result;
+}
+
+__attribute__((ms_abi))
+unsigned long KeGetCurrentProcessorNumberEx(void* ProcessorNumber) {
+    uint32_t current = LwkCurrentProcessorNumber;
+    if (current >= KeNumberProcessors && KeNumberProcessors)
+        current = 0;
+    if (ProcessorNumber) {
+        guest_ptr_result_t tr = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)ProcessorNumber, 4, GUEST_ACCESS_WRITE);
+        if (tr.host_ptr && tr.available_bytes >= 4) {
+            uint8_t number[4] = { 0, 0, (uint8_t)current, 0 }; /* Group(16), Number, Reserved */
+            memcpy(tr.host_ptr, number, sizeof(number));
+        }
+    }
+    return (unsigned long)current;
+}
+
+__attribute__((ms_abi))
+void* MmGetSystemRoutineAddress(UNICODE_STRING* SystemRoutineName) {
+    runtime_trace_stub_call("MmGetSystemRoutineAddress");
+    if (!SystemRoutineName) return NULL;
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)SystemRoutineName, sizeof(UNICODE_STRING),
+        GUEST_ACCESS_READ);
+    if (!tr.host_ptr || tr.available_bytes < sizeof(UNICODE_STRING)) return NULL;
+    UNICODE_STRING name;
+    memcpy(&name, tr.host_ptr, sizeof(name));
+    if (!name.Buffer || !name.Length) return NULL;
+    size_t chars = name.Length / sizeof(uint16_t);
+    if (chars >= 256) chars = 255;
+    guest_ptr_result_t ntr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)name.Buffer, chars * sizeof(uint16_t),
+        GUEST_ACCESS_READ);
+    if (!ntr.host_ptr || ntr.available_bytes < chars * sizeof(uint16_t)) return NULL;
+    const uint16_t* wide = (const uint16_t*)ntr.host_ptr;
+    char ascii[256];
+    for (size_t i = 0; i < chars; ++i) {
+        uint16_t c = wide[i];
+        if (c >= 0x80) return NULL;
+        ascii[i] = (char)c;
+    }
+    ascii[chars] = '\0';
+    uint64_t va = 0;
+    if (lwk_guest_module_find_export("ntoskrnl.exe", ascii, &va) == 0 && va) {
+        if (getenv("LWK_DIAG_RT"))
+            fprintf(stderr, "[DIAG_RT] MmGetSystemRoutineAddress name=%s -> 0x%016"
+                            PRIx64 "\n", ascii, va);
+        return (void*)(uintptr_t)va;
+    }
+    if (getenv("LWK_DIAG_RT"))
+        fprintf(stderr, "[DIAG_RT] MmGetSystemRoutineAddress name=%s -> NULL\n",
+                ascii);
+    return NULL;
+}
+
+__attribute__((ms_abi))
+void lwk_stub_KdCopyDataBlock(void* Buffer) {
+    runtime_trace_stub_call("KdCopyDataBlock");
+    if (getenv("LWK_DIAG_RT"))
+        fprintf(stderr, "[DIAG_RT] KdCopyDataBlock buffer=%p\n", Buffer);
+    if (!Buffer) return;
+    LWK_MODULE module;
+    if (lwk_guest_module_find("ntoskrnl.exe", &module) != 0) return;
+    /* ntoskrnl 28000's KdCopyDataBlock copies 0x3A8 bytes from the
+     * KdDebuggerDataBlock body (7*0x80 + 0x28).  The driver sizes its
+     * buffer from KDBG->Size, which is 0x3A8 on 28000.  Keep a fallback
+     * for callers that only registered the historical 0x3A0 core. */
+    const size_t core_len = 0x3a0;
+    const size_t tail_len = 8;
+    const size_t copy_len = core_len + tail_len;
+    uint64_t src_guest = module.guest_base + UINT64_C(0xE01070);
+    uint64_t dst_guest = (uint64_t)(uintptr_t)Buffer;
+    guest_ptr_result_t src = runtime_guest_to_host(
+        src_guest, copy_len, GUEST_ACCESS_READ);
+    if (!src.host_ptr || src.available_bytes < core_len)
+        return;
+    guest_ptr_result_t dst = runtime_guest_to_host(
+        dst_guest, copy_len, GUEST_ACCESS_WRITE);
+    if (dst.host_ptr && dst.available_bytes >= copy_len &&
+        src.available_bytes >= copy_len) {
+        memcpy(dst.host_ptr, src.host_ptr, copy_len);
+        return;
+    }
+    dst = runtime_guest_to_host(dst_guest, core_len, GUEST_ACCESS_WRITE);
+    if (!dst.host_ptr || dst.available_bytes < core_len)
+        return;
+    memcpy(dst.host_ptr, src.host_ptr, core_len);
+    if (src.available_bytes >= copy_len) {
+        guest_ptr_result_t tail_dst = runtime_guest_to_host(
+            dst_guest + core_len, tail_len, GUEST_ACCESS_WRITE);
+        if (tail_dst.host_ptr && tail_dst.available_bytes >= tail_len)
+            memcpy(tail_dst.host_ptr, (const uint8_t*)src.host_ptr + core_len,
+                   tail_len);
+    }
+}
+
+static int lwk_stub_read_guest_u32(uint64_t va, uint32_t* out) {
+    if (!out) return -1;
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        va, sizeof(uint32_t), GUEST_ACCESS_READ);
+    if (!tr.host_ptr || tr.available_bytes < sizeof(uint32_t)) return -1;
+    memcpy(out, tr.host_ptr, sizeof(*out));
+    return 0;
+}
+
+static int lwk_stub_read_guest_u64(uint64_t va, uint64_t* out) {
+    if (!out) return -1;
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        va, sizeof(uint64_t), GUEST_ACCESS_READ);
+    if (!tr.host_ptr || tr.available_bytes < sizeof(uint64_t)) return -1;
+    memcpy(out, tr.host_ptr, sizeof(*out));
+    return 0;
+}
+
+static uint32_t lwk_stub_read_kuser_u32(uint32_t offset, uint32_t fallback) {
+    uint32_t value = fallback;
+    if (lwk_stub_read_guest_u32(
+            (uint64_t)KUSER_SHARED_DATA_ADDRESS + offset, &value) != 0)
+        return fallback;
+    return value;
+}
+
+__attribute__((ms_abi))
+int KeInitializeCrashDumpHeader(unsigned long DumpType, unsigned long Flags,
+                                void* Buffer, unsigned long BufferSize,
+                                unsigned long* BufferNeeded) {
+    runtime_trace_stub_call("KeInitializeCrashDumpHeader");
+    const unsigned long dump_header_size = 0x2000u;
+    if (BufferNeeded) {
+        guest_ptr_result_t needed = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)BufferNeeded, sizeof(*BufferNeeded),
+            GUEST_ACCESS_WRITE);
+        if (needed.host_ptr && needed.available_bytes >= sizeof(*BufferNeeded))
+            memcpy(needed.host_ptr, &dump_header_size, sizeof(dump_header_size));
+    }
+    /* Match ntoskrnl 28000 KeInitializeCrashDumpHeader validation codes. */
+    if (DumpType != 1) return (int)0xC00000EFu;
+    if (Flags != 0) return (int)0xC00000F0u;
+    if (BufferSize < dump_header_size) return (int)0xC00000F2u;
+    if (!Buffer) return STATUS_ACCESS_VIOLATION;
+    LWK_MODULE module;
+    if (lwk_guest_module_find("ntoskrnl.exe", &module) != 0)
+        return STATUS_UNSUCCESSFUL;
+    guest_ptr_result_t hdr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)Buffer, dump_header_size, GUEST_ACCESS_WRITE);
+    if (!hdr.host_ptr || hdr.available_bytes < dump_header_size)
+        return STATUS_ACCESS_VIOLATION;
+    uint8_t* h = (uint8_t*)hdr.host_ptr;
+
+    /* The real helper pre-fills the whole 0x2000 header with the repeating
+     * "PAGEPAGE" qword (aligned to the buffer pointer's bit 2). */
+    const uint64_t page_pattern = UINT64_C(0x4547415045474150);
+    if (((uintptr_t)Buffer & 4u) == 0) {
+        for (size_t off = 0; off < dump_header_size; off += 8)
+            memcpy(h + off, &page_pattern, 8);
+    } else {
+        uint32_t signature = 0x45474150u;
+        memcpy(h, &signature, 4);
+        for (size_t off = 4; off < 0x1ffcu; off += 8)
+            memcpy(h + off, &page_pattern, 8);
+        memcpy(h + 0x1ffc, &signature, 4);
+    }
+
+    uint32_t signature = 0x45474150u; /* 'PAGE' */
+    uint32_t valid_dump = 0x34365544u; /* 'DU64' */
+    uint32_t build = (uint32_t)lwk_profile_build_number();
+    uint64_t kdbg = module.guest_base + UINT64_C(0xE01070);
+    uint64_t cr3 = lwk_page_table_current_cr3();
+    uint64_t pfn_db = UINT64_C(0xFFFFFA8000000000);
+    (void)lwk_stub_read_guest_u64(module.guest_base + UINT64_C(0xFC1D88),
+                                   &pfn_db);
+    uint64_t loaded = 0;
+    if (lwk_guest_module_find_export("ntoskrnl.exe", "PsLoadedModuleList",
+                                     &loaded) != 0)
+        loaded = 0;
+    uint64_t active = 0;
+    if (lwk_guest_module_find_export("ntoskrnl.exe", "PsActiveProcessHead",
+                                     &active) != 0)
+        active = module.guest_base + UINT64_C(0xF0B520);
+    uint32_t num_procs = (uint32_t)(KeNumberProcessors ? KeNumberProcessors : 1);
+    uint32_t machine = 0x8664u;
+    memcpy(h + 0x00, &signature, 4);
+    memcpy(h + 0x04, &valid_dump, 4);
+    /* MajorVersion is the high nibble of NtBuildNumber; MinorVersion is its
+     * low word. */
+    uint32_t nt_build_raw = 0;
+    uint64_t nt_build_va = 0;
+    uint32_t major = 0;
+    if (lwk_guest_module_find_export("ntoskrnl.exe", "NtBuildNumber",
+                                     &nt_build_va) == 0 &&
+        lwk_stub_read_guest_u32(nt_build_va, &nt_build_raw) == 0) {
+        major = nt_build_raw >> 28;
+        build = nt_build_raw & 0xffffu;
+    } else {
+        major = 0xFu;
+    }
+    memcpy(h + 0x08, &major, 4);
+    memcpy(h + 0x0C, &build, 4);
+    memcpy(h + 0x10, &cr3, 8);
+    memcpy(h + 0x18, &pfn_db, 8);
+    memcpy(h + 0x20, &loaded, 8);
+    memcpy(h + 0x28, &active, 8);
+    memcpy(h + 0x30, &machine, 4);
+    memcpy(h + 0x34, &num_procs, 4);
+    /* BugCheckCode/Parameters (arguments 3..7 to the helper) are zero. */
+    memset(h + 0x38, 0, 0x24);
+    memcpy(h + 0x80, &kdbg, 8);
+
+    /* Physical memory block: with the modeled [nt+0xFC1CA8] null the real
+     * helper clears the 0x2bc-byte physical-memory descriptor instead of
+     * enumerating runs. */
+    memset(h + 0x88, 0, 0x2bc);
+    /* Triage/debugger area is zero-initialised by the real helper. */
+    memset(h + 0x348, 0, 0xbb8);
+
+    uint32_t dump_type = (uint32_t)DumpType;
+    memcpy(h + 0xF98, &dump_type, 4);
+    uint32_t bugcheck = 0x80000003u;
+    uint32_t value1 = 1u;
+    uint32_t value0 = 0u;
+    memcpy(h + 0xF00, &bugcheck, 4);
+    memcpy(h + 0xF04, &value1, 4);
+    memcpy(h + 0xF08, &(uint64_t){0}, 8);
+    memcpy(h + 0xF10, &(uint64_t){0}, 8);
+    memcpy(h + 0xF18, &value0, 4);
+    uint32_t system_low = lwk_stub_read_kuser_u32(0x14, 0);
+    uint32_t system_high = lwk_stub_read_kuser_u32(0x18, 0);
+    uint32_t interrupt_low = lwk_stub_read_kuser_u32(0x08, 0);
+    uint32_t interrupt_high = lwk_stub_read_kuser_u32(0x0C, 0);
+    memcpy(h + 0xFA8, &system_low, 4);
+    memcpy(h + 0xFAC, &system_high, 4);
+    memcpy(h + 0x1030, &interrupt_low, 4);
+    memcpy(h + 0x1034, &interrupt_high, 4);
+    uint8_t product_type_valid = 0;
+    {
+        uint32_t valid_word = lwk_stub_read_kuser_u32(0x268, 0);
+        product_type_valid = (uint8_t)(valid_word & 0xFFu);
+    }
+    uint32_t product_type = lwk_stub_read_kuser_u32(0x264, 1);
+    if (!product_type_valid) product_type = 1;
+    memcpy(h + 0x1040, &product_type, 4);
+    uint32_t kuser_2d0 = lwk_stub_read_kuser_u32(0x2D0, 0);
+    uint32_t kuser_2c4 = lwk_stub_read_kuser_u32(0x2C4, 0);
+    memcpy(h + 0x1044, &kuser_2d0, 4);
+    uint8_t crash_flags = 4; /* KeInitializeCrashDumpHeader helper stamps 4. */
+    memcpy(h + 0x104E, &crash_flags, 1);
+    uint32_t extended_flags = 0;
+    uint32_t secure_boot_flag = 0;
+    if (lwk_stub_read_guest_u32(
+            module.guest_base + UINT64_C(0xFC1B84), &secure_boot_flag) == 0 &&
+        (secure_boot_flag & 0xFFu) != 0)
+        extended_flags = 0x800u;
+    memcpy(h + 0x1050, &extended_flags, 4);
+    memcpy(h + 0x1054, &kuser_2c4, 4);
+    return STATUS_SUCCESS;
 }
 
 __attribute__((ms_abi))

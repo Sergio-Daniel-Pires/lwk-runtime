@@ -15,11 +15,16 @@
 #define SystemSecureBootPolicyInformation 0x8F
 #define SystemVsmProtectionInformation    0xA9
 #define SystemShadowStackInformation      0xB7
+#define SystemKernelVaShadowInformation   0xC4
 
 typedef struct _SYSTEM_CODEINTEGRITY_INFORMATION_LWK {
     ULONG Length;
     ULONG CodeIntegrityOptions;
 } SYSTEM_CODEINTEGRITY_INFORMATION_LWK;
+
+typedef struct _SYSTEM_KERNEL_VA_SHADOW_INFORMATION_LWK {
+    ULONG KvaShadowFlags;
+} SYSTEM_KERNEL_VA_SHADOW_INFORMATION_LWK;
 
 typedef struct _SYSTEM_VSM_PROTECTION_INFORMATION_LWK {
     ULONG Length;
@@ -60,6 +65,8 @@ void lwk_system_environment_reset(void);
 void lwk_system_environment_get(LWK_SYSTEM_ENVIRONMENT* out);
 void lwk_system_environment_set(const LWK_SYSTEM_ENVIRONMENT* value);
 void lwk_set_process_debug_port(void* port);
+/* OS build exposed to modeled time/version data; matches the mapped image. */
+ULONG lwk_profile_build_number(void);
 
 typedef struct _SYSTEM_BASIC_INFORMATION_LWK {
     ULONG Reserved;
@@ -170,10 +177,15 @@ __attribute__((ms_abi)) void ObfReferenceObject(void* Object);
 __attribute__((ms_abi)) void* IoGetCurrentProcess(void);
 __attribute__((ms_abi)) uint64_t PsGetCurrentProcessId(void);
 __attribute__((ms_abi)) uint64_t PsGetCurrentThreadProcessId(void);
+__attribute__((ms_abi)) uint64_t PsGetCurrentThreadId(void);
+__attribute__((ms_abi)) NTSTATUS ObReferenceObjectByPointer(
+    void* Object, ULONG DesiredAccess, void* ObjectType, uint8_t AccessMode);
 __attribute__((ms_abi)) uint64_t PsGetProcessId(void* Process);
 __attribute__((ms_abi)) char* PsGetProcessImageFileName(void* Process);
 __attribute__((ms_abi)) void* PsGetProcessSectionBaseAddress(void* Process);
 __attribute__((ms_abi)) uint32_t PsGetProcessSessionId(void* Process);
+__attribute__((ms_abi)) NTSTATUS PsGetProcessExitStatus(void* Process);
+__attribute__((ms_abi)) NTSTATUS PsGetThreadExitStatus(void* Thread);
 __attribute__((ms_abi)) NTSTATUS PsLookupProcessByProcessId(
     uint64_t ProcessId, void** ProcessOut);
 __attribute__((ms_abi)) NTSTATUS PsLookupThreadByThreadId(
@@ -249,6 +261,6 @@ __attribute__((ms_abi)) void* IoAllocateWorkItem(void* DeviceObject);
 __attribute__((ms_abi)) void IoInitializeWorkItem(void* DeviceObject, void* IoWorkItem);
 __attribute__((ms_abi)) void IoQueueWorkItem(void* IoWorkItem, void* WorkerRoutine, ULONG QueueType, void* Context);
 
-__attribute__((ms_abi)) ULONG KeIpiGenericCall(void* BroadcastFunction, ULONG Context);
+__attribute__((ms_abi)) uint64_t KeIpiGenericCall(void* BroadcastFunction, uint64_t Context);
 
 #endif

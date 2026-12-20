@@ -1,6 +1,12 @@
 #include "nt/cpu_environment.h"
 #include "nt/runtime_event_trace.h"
+#include <stdlib.h>
 #include <string.h>
+
+static int cpuid_strip_hypervisor(void) {
+    const char* v = getenv("LWK_CPUID_STRIP_HV");
+    return v && *v && strcmp(v, "0") != 0;
+}
 
 static LWK_CPU_ENVIRONMENT g_cpu = {
     "GenuineIntel", 1, 0, 0, 0, 0, 0, 0
@@ -102,6 +108,8 @@ void lwk_cpuid_raptorlake(ULONG leaf, ULONG subleaf, ULONG regs[4]) {
         regs[0] = 0x000b0671u;
         regs[1] = 0x00000800u;
         regs[2] = 0xced82203u;
+        if (cpuid_strip_hypervisor())
+            regs[2] &= ~0x80000000u;
         regs[3] = 0x078bfbfdu;
         break;
     case 0x2:
@@ -149,7 +157,9 @@ void lwk_cpuid_raptorlake(ULONG leaf, ULONG subleaf, ULONG regs[4]) {
         break;
     case 0x80000001u:
         regs[0] = 0x000b0671u;
-        regs[2] = 0x00000021u;
+        /* RDTSCP (ECX bit 27) is present on the modeled Raptor Lake and
+         * matches KUSER_SHARED_DATA.ProcessorFeatures[PF_RDTSCP_...]. */
+        regs[2] = 0x08000021u;
         regs[3] = 0x28100800u;
         break;
     case 0x80000002u:
@@ -167,12 +177,16 @@ void lwk_cpuid_raptorlake(ULONG leaf, ULONG subleaf, ULONG regs[4]) {
         regs[0] = 0x302eu;
         break;
     case 0x40000000u:
+        if (cpuid_strip_hypervisor())
+            break; /* bare metal: no hypervisor vendor leaf */
         regs[0] = 0x40000006u;
         regs[1] = 0x7263694du; /* Micr */
         regs[2] = 0x666f736fu; /* osof */
         regs[3] = 0x76482074u; /* t Hv */
         break;
     case 0x40000001u:
+        if (cpuid_strip_hypervisor())
+            break;
         regs[0] = 0x31237648u;
         break;
     default:

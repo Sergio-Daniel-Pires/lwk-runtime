@@ -104,6 +104,7 @@ size_t lwk_address_space_region_count(void);
 const LwkGuestRegion* lwk_address_space_region_at(size_t index);
 const LwkGuestRegion* lwk_address_space_lookup_guest(uint64_t guest_address);
 const LwkGuestRegion* lwk_address_space_lookup_host(const void* host_address);
+int lwk_address_space_is_guest_exec(uint64_t guest_address);
 void* lwk_address_space_translate_read(uint64_t guest_address, size_t size);
 void* lwk_address_space_translate_write(uint64_t guest_address, size_t size);
 void* lwk_address_space_translate_exec(uint64_t guest_address, size_t size);

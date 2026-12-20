@@ -1,6 +1,9 @@
 #include "nt/time_stubs.h"
 #include "nt/determinism.h"
 #include "driver/log.h"
+#include <stdlib.h>
+#include <stdio.h>
+#include <inttypes.h>
 #include <time.h>
 #include <string.h>
 #include <limits.h>
@@ -56,14 +59,22 @@ LARGE_INTEGER KeQueryPerformanceCounter(PLARGE_INTEGER PerformanceFrequency) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
 
-    int64_t counter = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+    /* Windows QPC ticks are 100 ns units (10 MHz), matching
+     * KUSER_SHARED_DATA.QpcFrequency and the deterministic model. */
+    int64_t counter = (int64_t)ts.tv_sec * (int64_t)NS100_PER_SEC +
+                      ts.tv_nsec / 100;
 
     if (PerformanceFrequency) {
-        PerformanceFrequency->QuadPart = 1000000000LL;
+        PerformanceFrequency->QuadPart = (int64_t)NS100_PER_SEC;
     }
 
     LARGE_INTEGER result;
     result.QuadPart = counter;
+    if (getenv("LWK_DIAG_RT"))
+        fprintf(stderr, "[DIAG_RT] KeQueryPerformanceCounter freq=%llu value=0x%016"
+                        PRIx64 " caller=%p\n",
+                (unsigned long long)NS100_PER_SEC, (uint64_t)counter,
+                __builtin_return_address(0));
     return result;
 }
 

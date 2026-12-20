@@ -1895,3 +1895,33 @@ caminho `KeSetEvent`/`KeResetEvent` e **hits=0** para cada um dos eventos 1..5
 (`driver_status=0x0`, `crashed=0`) — sem escritas diretas em `SignalState` no
 unload. Evidência: `fuzz140pairs_results.jsonl.gz`,
 `watch_event_unload_summary.txt`, `watch_ev0..5_unload.log.gz`.
+
+## 81. A/B nativo x ignore `.riot1` (2026-12-19)
+
+`FATO`: o AV nativo 1.18.2 com `LWK_RDTSC_PIN` é um trap de `RDTSCP` do host
+VDSO, não evidência contra o loop. `KeSetTimer` chama `clock_gettime` pelo
+VDSO; o no-step arma `PR_SET_TSC(PR_TSC_SIGSEGV)`, mas
+`emulate_rdtsc_pin()` só aceita RIP guest. Fault em `vdso+0xBB6` (`RDTSCP`,
+trap 13) termina `0xC0000005`. Single-step com ignore não arma o `prctl`,
+passa pelo mesmo `KeSetTimer` e termina `0xC0000022`. Comparação e artefatos
+detalhados em `docs/project_findings.md §81`; registros em
+`/tmp/opencode/tfwhy118_regs.log`.
+
+### 81.1. Correção de isolamento TSC (2026-12-19)
+
+Implementado isolamento TSC com tokens por frame/contexto (não pilha TLS),
+necessário para yields `ucontext` no mesmo TID. Host bindings suspendem
+`PR_SET_TSC`, callbacks `lwk_guest_call_msabi()` entram em GUEST, scheduler e
+relógio deep-search entram em HOST, e retorno por fault/`siglongjmp` desarma
+antes de relatório/cleanup. Fallback de host binding sem trampoline falha
+fechado com pin nativo. `test_tsc_control` cobre RDTSCP/clock host com GS guest,
+RDTSCP guest fixado, restauração do modo TSC original, dois ucontexts
+intercalados e o relógio do scheduler. Data-HWBPs podem sinalizar escritas host
+no backing monitorado; handlers agora descartam RIPs fora de regiões guest
+executáveis e `state` watchpoint é associado à TID. `address_space_registry`
+cobre a classificação guest-exec. Build e testes `amd64_unwind`,
+`address_space_registry` e `tsc_control` passaram. O run
+`/tmp/opencode/tfloop118_nostep_final2_tsc.log` percorreu dois host-binding
+trampolines, mas parou antes de `KeSetTimer` num fault guest em
+`RIP=0x142DA2258`, `EA=0x86`; não valida timer end-to-end. Veja
+`docs/project_findings.md §81.1` para limites.

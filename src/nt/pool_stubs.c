@@ -130,8 +130,15 @@ static void kernel_pool_init(void) {
 
     // Native preserves identity mapping; fidelity modes must exercise the
     // guest-to-backing fault path instead of making guest VAs directly valid.
+    // LWK_POOL_DIRECT_MAP=1 opts into identity mapping explicitly for large
+    // native-execution workloads (e.g. obfuscated drivers) without changing
+    // the default fidelity behavior.
+    int direct_map = lwk_address_mode() == LWK_ADDRESS_MODE_NATIVE;
+    const char* direct_env = getenv("LWK_POOL_DIRECT_MAP");
+    if (direct_env && *direct_env && strcmp(direct_env, "0") != 0)
+        direct_map = 1;
     void* mapped = NULL;
-    if (lwk_address_mode() == LWK_ADDRESS_MODE_NATIVE) {
+    if (direct_map) {
         mapped = lwk_vm_map((void*)(uintptr_t)g_pool_base, total_size,
                             LWK_VM_PROT_RW,
                             LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_FIXED_NOREPLACE);

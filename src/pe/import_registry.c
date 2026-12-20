@@ -66,6 +66,24 @@ extern void KeReleaseGuardedMutex(void* Mutex);
 extern char ExGetPreviousMode(void);
 extern void ExInitializeRundownProtection(void* RunRef);
 extern void ExWaitForRundownProtectionRelease(void* RunRef);
+extern unsigned char ExAcquireRundownProtection(void* RunRef);
+extern void ExReleaseRundownProtection(void* RunRef);
+extern void* ExAllocateCacheAwareRundownProtection(unsigned short Flags);
+extern void ExFreeCacheAwareRundownProtection(void* RunRef);
+extern unsigned char ExAcquireRundownProtectionCacheAwareEx(void* RunRef, unsigned long Flags);
+extern void ExReleaseRundownProtectionCacheAwareEx(void* RunRef, unsigned long Flags);
+extern void ExWaitForRundownProtectionReleaseCacheAware(void* RunRef);
+extern int DbgPrintEx(unsigned long ComponentId, unsigned long Level, const char* fmt, ...);
+extern unsigned long KeQueryActiveProcessorCountEx(unsigned short GroupNumber);
+extern long KeSetActualBasePriorityThread(void* Thread, long Priority);
+extern int KeInitializeCrashDumpHeader(unsigned long DumpType, unsigned long Flags,
+                                       void* Buffer, unsigned long BufferSize,
+                                       unsigned long* BufferNeeded);
+extern void lwk_stub_KdCopyDataBlock(void* Buffer);
+extern unsigned long KeGetCurrentProcessorNumberEx(void* ProcessorNumber);
+extern void* MmGetSystemRoutineAddress(UNICODE_STRING* SystemRoutineName);
+extern void lwk_stub_ProbeForWrite(const void* Address, unsigned long long Length, unsigned long Alignment);
+#include "nt/sync_stubs.h"
 extern int strcpy_s(char* dst, unsigned long long dst_size, const char* src);
 extern uint32_t RtlRandomEx(uint32_t* Seed);
 
@@ -166,6 +184,8 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "KeNumberProcessors", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
     {"ntoskrnl.exe", "MmHighestUserAddress", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
     {"ntoskrnl.exe", "IoFileObjectType", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
+    {"ntoskrnl.exe", "PsThreadType", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
+    {"ntoskrnl.exe", "ExEventObjectType", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
 
     {"ntoskrnl.exe", "RtlPrefixUnicodeString", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "RtlMultiByteToUnicodeN", NULL, IMPORT_STUB_FUNCTION},
@@ -178,6 +198,8 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "PsGetProcessImageFileName", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "PsGetProcessSectionBaseAddress", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "PsGetProcessSessionId", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "PsGetProcessExitStatus", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "PsGetThreadExitStatus", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "PsLookupProcessByProcessId", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "PsLookupThreadByThreadId", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "PsGetThreadProcess", NULL, IMPORT_STUB_FUNCTION},
@@ -298,6 +320,33 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "MmMapViewInSystemSpace", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "MmUnmapViewInSystemSpace", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "RtlRandomEx", NULL, IMPORT_STUB_FUNCTION},
+
+    {"ntoskrnl.exe", "ExAcquireRundownProtection", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ExReleaseRundownProtection", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ZwCreateKey", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "RtlCompareMemory", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ExAcquirePushLockExclusiveEx", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ExReleasePushLockExclusiveEx", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "_stricmp", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "__chkstk", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeEnterCriticalRegion", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeLeaveCriticalRegion", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ProbeForWrite", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ExAcquirePushLockSharedEx", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ExReleasePushLockSharedEx", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "MmGetSystemRoutineAddress", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "DbgPrintEx", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeQueryActiveProcessorCountEx", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeGetCurrentProcessorNumberEx", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ExAllocateCacheAwareRundownProtection", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ExFreeCacheAwareRundownProtection", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ExAcquireRundownProtectionCacheAwareEx", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ExReleaseRundownProtectionCacheAwareEx", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ExWaitForRundownProtectionReleaseCacheAware", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ObReferenceObjectByPointer", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "PsGetCurrentThreadId", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeSetActualBasePriorityThread", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeInitializeCrashDumpHeader", NULL, IMPORT_STUB_FUNCTION},
 
     {NULL, NULL, NULL, IMPORT_UNRESOLVED, IMPORT_SYMBOL_FUNCTION}
 };
@@ -480,6 +529,10 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = &MmHighestUserAddress;
         else if (strcmp(e->SymbolName, "IoFileObjectType") == 0)
             e->Address = &IoFileObjectType;
+        else if (strcmp(e->SymbolName, "PsThreadType") == 0)
+            e->Address = &PsThreadType;
+        else if (strcmp(e->SymbolName, "ExEventObjectType") == 0)
+            e->Address = &ExEventObjectType;
 #ifndef _WIN32
         else if (strcmp(e->SymbolName, "RtlPrefixUnicodeString") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&RtlPrefixUnicodeString);
@@ -504,6 +557,10 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsGetProcessSectionBaseAddress);
         else if (strcmp(e->SymbolName, "PsGetProcessSessionId") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsGetProcessSessionId);
+        else if (strcmp(e->SymbolName, "PsGetProcessExitStatus") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsGetProcessExitStatus);
+        else if (strcmp(e->SymbolName, "PsGetThreadExitStatus") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsGetThreadExitStatus);
         else if (strcmp(e->SymbolName, "PsLookupProcessByProcessId") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsLookupProcessByProcessId);
         else if (strcmp(e->SymbolName, "PsLookupThreadByThreadId") == 0)
@@ -694,6 +751,58 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&MmUnmapViewInSystemSpace);
         else if (strcmp(e->SymbolName, "RtlRandomEx") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&RtlRandomEx);
+        else if (strcmp(e->SymbolName, "ExAcquireRundownProtection") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExAcquireRundownProtection);
+        else if (strcmp(e->SymbolName, "ExReleaseRundownProtection") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExReleaseRundownProtection);
+        else if (strcmp(e->SymbolName, "ZwCreateKey") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwCreateKey);
+        else if (strcmp(e->SymbolName, "RtlCompareMemory") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&runtime_RtlCompareMemory);
+        else if (strcmp(e->SymbolName, "ExAcquirePushLockExclusiveEx") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExAcquirePushLockExclusiveEx);
+        else if (strcmp(e->SymbolName, "ExReleasePushLockExclusiveEx") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExReleasePushLockExclusiveEx);
+        else if (strcmp(e->SymbolName, "_stricmp") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&runtime_stricmp);
+        else if (strcmp(e->SymbolName, "__chkstk") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&lwk_stub_chkstk);
+        else if (strcmp(e->SymbolName, "KeEnterCriticalRegion") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeEnterCriticalRegion);
+        else if (strcmp(e->SymbolName, "KeLeaveCriticalRegion") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeLeaveCriticalRegion);
+        else if (strcmp(e->SymbolName, "ProbeForWrite") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&lwk_stub_ProbeForWrite);
+        else if (strcmp(e->SymbolName, "ExAcquirePushLockSharedEx") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExAcquirePushLockSharedEx);
+        else if (strcmp(e->SymbolName, "ExReleasePushLockSharedEx") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExReleasePushLockSharedEx);
+        else if (strcmp(e->SymbolName, "MmGetSystemRoutineAddress") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&MmGetSystemRoutineAddress);
+        else if (strcmp(e->SymbolName, "DbgPrintEx") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&DbgPrintEx);
+        else if (strcmp(e->SymbolName, "KeQueryActiveProcessorCountEx") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeQueryActiveProcessorCountEx);
+        else if (strcmp(e->SymbolName, "KeGetCurrentProcessorNumberEx") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeGetCurrentProcessorNumberEx);
+        else if (strcmp(e->SymbolName, "ExAllocateCacheAwareRundownProtection") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExAllocateCacheAwareRundownProtection);
+        else if (strcmp(e->SymbolName, "ExFreeCacheAwareRundownProtection") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExFreeCacheAwareRundownProtection);
+        else if (strcmp(e->SymbolName, "ExAcquireRundownProtectionCacheAwareEx") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExAcquireRundownProtectionCacheAwareEx);
+        else if (strcmp(e->SymbolName, "ExReleaseRundownProtectionCacheAwareEx") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExReleaseRundownProtectionCacheAwareEx);
+        else if (strcmp(e->SymbolName, "ExWaitForRundownProtectionReleaseCacheAware") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExWaitForRundownProtectionReleaseCacheAware);
+        else if (strcmp(e->SymbolName, "ObReferenceObjectByPointer") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ObReferenceObjectByPointer);
+        else if (strcmp(e->SymbolName, "PsGetCurrentThreadId") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsGetCurrentThreadId);
+        else if (strcmp(e->SymbolName, "KeSetActualBasePriorityThread") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeSetActualBasePriorityThread);
+        else if (strcmp(e->SymbolName, "KeInitializeCrashDumpHeader") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeInitializeCrashDumpHeader);
     }
     if (e->DllName && strcmp(e->DllName, "HAL.dll") == 0 && e->SymbolName) {
         if (strcmp(e->SymbolName, "KeQueryPerformanceCounter") == 0)
@@ -801,6 +910,9 @@ void import_registry_bind_guest_exports(const char* dll_name) {
                 (void)lwk_guest_module_bind_internal_rva(
                     "ntoskrnl.exe", "ObReferenceProcessHandleTable",
                     0x971D20u, import_function_address((IMPORT_FUNCTION_POINTER)&ObReferenceProcessHandleTable));
+                (void)lwk_guest_module_bind_internal_rva(
+                    "ntoskrnl.exe", "KdCopyDataBlock",
+                    0x603EE4u, import_function_address((IMPORT_FUNCTION_POINTER)&lwk_stub_KdCopyDataBlock));
             }
         }
     }

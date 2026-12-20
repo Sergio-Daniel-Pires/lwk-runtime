@@ -1,4 +1,5 @@
 #include "runtime/scheduler.h"
+#include "runtime/tsc_control.h"
 #include "runtime/guest_resources.h"
 #include "nt/process_registry.h"
 #include "nt/amd64_unwind.h"
@@ -245,10 +246,17 @@ static void run_host_items(void) {
 }
 
 size_t lwk_scheduler_run(void) {
+    /* Scheduler bookkeeping, timers and sleeps are host work even when this
+     * entry is reached from a guest-facing binding.  Guest routine execution
+     * below switches back to GUEST in lwk_guest_call_msabi(). */
+    LWK_TSC_SCOPE host_scope = {0};
+    if (lwk_tsc_scope_enter(LWK_TSC_DOMAIN_HOST, &host_scope) < 0)
+        return 0;
     if (g_current_thread) {
         /* A guest thread asking to be preempted/scheduled yields its slice to
          * the outer scheduler loop. */
         lwk_scheduler_yield_current();
+        if (lwk_tsc_scope_leave(&host_scope) != 0) return 0;
         return 0;
     }
     size_t ran = 0;
@@ -354,6 +362,7 @@ size_t lwk_scheduler_run(void) {
         g_sched_context = NULL;
     }
 #endif
+    if (lwk_tsc_scope_leave(&host_scope) != 0) return 0;
     return ran;
 }
 

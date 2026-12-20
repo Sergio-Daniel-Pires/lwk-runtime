@@ -432,6 +432,39 @@ NTSTATUS ZwOpenKey(void** KeyHandle, ULONG DesiredAccess, void* ObjectAttributes
 }
 
 __attribute__((ms_abi))
+NTSTATUS ZwCreateKey(void** KeyHandle, ULONG DesiredAccess,
+                     void* ObjectAttributes, ULONG TitleIndex, void* Class,
+                     ULONG CreateOptions, ULONG* Disposition) {
+    runtime_trace_stub_call("ZwCreateKey");
+    (void)DesiredAccess; (void)TitleIndex; (void)Class; (void)CreateOptions;
+    if (!KeyHandle || !ObjectAttributes) return STATUS_INVALID_PARAMETER;
+    if (Disposition) {
+        uint64_t guest_disposition = (uint64_t)(uintptr_t)Disposition;
+        uint32_t value = 1; /* REG_CREATED_NEW_KEY */
+        guest_ptr_result_t tr = runtime_guest_to_host(
+            guest_disposition, sizeof(value), GUEST_ACCESS_WRITE);
+        if (tr.host_ptr && tr.available_bytes >= sizeof(value))
+            memcpy(tr.host_ptr, &value, sizeof(value));
+    }
+#ifdef _WIN32
+    return STATUS_NOT_IMPLEMENTED;
+#else
+    char path[512];
+    if (registry_guest_read_attributes(ObjectAttributes, path, sizeof(path)) != 0)
+        return STATUS_INVALID_PARAMETER;
+    uint64_t handle = registry_model_store_handle(path);
+    if (!handle) return STATUS_INSUFFICIENT_RESOURCES;
+    guest_ptr_result_t out = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)KeyHandle, sizeof(uint64_t), GUEST_ACCESS_WRITE);
+    if (!out.host_ptr || out.available_bytes < sizeof(uint64_t))
+        return STATUS_ACCESS_VIOLATION;
+    uint64_t hv = handle;
+    memcpy(out.host_ptr, &hv, sizeof(hv));
+    return STATUS_SUCCESS;
+#endif
+}
+
+__attribute__((ms_abi))
 NTSTATUS ZwQueryValueKey(void* KeyHandle,
                          void* ValueName,
                          ULONG KeyValueInformationClass,

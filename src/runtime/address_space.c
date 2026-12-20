@@ -291,6 +291,12 @@ const LwkGuestRegion* lwk_address_space_lookup_guest(uint64_t guest_address) {
     return found;
 }
 
+int lwk_address_space_is_guest_exec(uint64_t guest_address) {
+    const LwkGuestRegion* region =
+        lwk_address_space_lookup_guest(guest_address);
+    return region && (region->permissions & LWK_REGION_PERM_EXEC) != 0;
+}
+
 const LwkGuestRegion* lwk_address_space_lookup_host(const void* host_address) {
     uint64_t address = (uint64_t)(uintptr_t)host_address;
     LWK_LOOKUP_SLOT* slot = lookup_slot(g_host_lookup_cache, address);

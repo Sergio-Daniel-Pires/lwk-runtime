@@ -133,16 +133,47 @@ int main(void) {
 
     if (runtime.image.image_size == 0x1459000u) {
         uint64_t base = runtime.image.guest_base;
+        uint64_t ntbuild_va = 0;
+        PE_EXPORT_KIND ntbuild_kind = PE_EXPORT_NAMED;
+        int rev_f231 = 0;
+        if (pe_find_export(&runtime.image, "NtBuildNumber", &ntbuild_va,
+                           &ntbuild_kind) == 0 &&
+            ntbuild_va >= base && ntbuild_va - base == UINT64_C(0xE0A840))
+            rev_f231 = 1;
         uint64_t value = 0;
         void* slot = lwk_address_space_translate_read(base + 0xfc1c40, 8);
         assert(slot);
         memcpy(&value, slot, 8);
         assert(value == base);
         uint32_t increment = 0;
-        slot = lwk_address_space_translate_read(base + 0xfc1c88, 4);
+        uint64_t time_rva = rev_f231 ? 0xfc1c8cu : 0xfc1c88u;
+        slot = lwk_address_space_translate_read(base + time_rva, 4);
         assert(slot);
         memcpy(&increment, slot, 4);
         assert(increment == 156250u);
+        uint32_t multiplier = 0;
+        uint64_t exp_rva = rev_f231 ? 0xf03a20u : 0xf03824u;
+        slot = lwk_address_space_translate_read(base + exp_rva, 4);
+        assert(slot);
+        memcpy(&multiplier, slot, 4);
+        assert(multiplier == 0x0fa00000u);
+        if (rev_f231) {
+            uint32_t ipt_msr_mask = 0xdeadbeefu;
+            slot = lwk_address_space_translate_read(base + 0xfc1c88, 4);
+            assert(slot);
+            memcpy(&ipt_msr_mask, slot, 4);
+            assert(ipt_msr_mask == 0);
+            uint32_t max_increment = 0;
+            slot = lwk_address_space_translate_read(base + 0xfc1ba0, 4);
+            assert(slot);
+            memcpy(&max_increment, slot, 4);
+            assert(max_increment == 156250u);
+            uint32_t kdbg_size = 0;
+            slot = lwk_address_space_translate_read(base + 0xe01070 + 0x14, 4);
+            assert(slot);
+            memcpy(&kdbg_size, slot, 4);
+            assert(kdbg_size == 0x3a8u);
+        }
     }
 
     lwk_kernel_runtime_destroy(&runtime);
