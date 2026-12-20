@@ -8,6 +8,24 @@
 static int failures;
 #define CHECK(c, m) do { if (!(c)) { printf("FAIL: %s\n", m); failures++; } } while (0)
 
+static NTSTATUS open_named_callback(const char* name, unsigned char create,
+                                    void** object) {
+    uint16_t wide[128];
+    size_t n = strlen(name);
+    if (n >= sizeof(wide) / sizeof(wide[0])) return STATUS_INVALID_PARAMETER;
+    for (size_t i = 0; i < n; ++i) wide[i] = (uint8_t)name[i];
+    UNICODE_STRING us = {(USHORT)(n * 2), (USHORT)(n * 2), wide};
+    struct {
+        uint32_t length;
+        uint32_t padding;
+        uint64_t root;
+        uint64_t name;
+        uint32_t attributes;
+        uint32_t padding2;
+    } oa = {sizeof(oa), 0, 0, (uint64_t)(uintptr_t)&us, 0, 0};
+    return ExCreateCallback(object, &oa, create, 0);
+}
+
 int main(void) {
     LWK_CPU_ENVIRONMENT cpu;
     ULONG regs[4];
@@ -82,6 +100,26 @@ int main(void) {
                                                (void*)UINT64_C(0x5678));
         CHECK(registration != NULL, "ExRegisterCallback returns registration");
         ExUnregisterCallback(registration);
+    }
+    {
+        void* object = NULL;
+        void* same = NULL;
+        CHECK(open_named_callback("\\Callback\\PowerState", 0, &object) ==
+                  STATUS_SUCCESS && object != NULL,
+              "system PowerState exists without create");
+        CHECK(open_named_callback("\\Callback\\PowerState", 0, &same) ==
+                  STATUS_SUCCESS && same == object,
+              "reopening PowerState returns the same object");
+        object = NULL;
+        CHECK(open_named_callback(
+                  "\\Callback\\542875F90F9B47F497B64BA219CACF69",
+                  0, &object) == STATUS_SUCCESS && object != NULL,
+              "modeled kernel callback exists without create");
+        void* sentinel = (void*)(uintptr_t)0x1234;
+        CHECK(open_named_callback("\\Callback\\NotASystemCallback", 0,
+                                  &sentinel) == STATUS_OBJECT_NAME_NOT_FOUND &&
+                  sentinel == (void*)(uintptr_t)0x1234,
+              "missing private callback is not created by open");
     }
 
     if (failures) {

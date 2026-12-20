@@ -914,6 +914,24 @@ void import_registry_bind_guest_exports(const char* dll_name) {
                     "ntoskrnl.exe", "KdCopyDataBlock",
                     0x603EE4u, import_function_address((IMPORT_FUNCTION_POINTER)&lwk_stub_KdCopyDataBlock));
             }
+            /* Windows 10 19041.7940: public ntkrnlmp.pdb RSDS identity
+             * 91D0DC35-E73A-CA63-040B-E3D2B7C9940A, age 1, resolves
+             * ObReferenceProcessHandleTable to PAGE:0xA6CEC (RVA 0x673CEC).
+             * Require both PE timestamp and the exact RSDS record. */
+            static const uint8_t rsds_19041[] = {
+                'R', 'S', 'D', 'S',
+                0x35, 0xDC, 0xD0, 0x91, 0x3A, 0xE7, 0x63, 0xCA,
+                0x04, 0x0B, 0xE3, 0xD2, 0xB7, 0xC9, 0x94, 0x0A,
+                0x01, 0x00, 0x00, 0x00
+            };
+            if (timestamp == 0x39584DE7u &&
+                module.image->image_size >= 0x41220u + sizeof(rsds_19041) &&
+                memcmp(bytes + 0x41220u, rsds_19041, sizeof(rsds_19041)) == 0) {
+                (void)lwk_guest_module_bind_internal_rva(
+                    "ntoskrnl.exe", "ObReferenceProcessHandleTable",
+                    0x673CECu,
+                    import_function_address((IMPORT_FUNCTION_POINTER)&ObReferenceProcessHandleTable));
+            }
         }
     }
 }

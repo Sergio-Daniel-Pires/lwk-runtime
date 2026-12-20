@@ -280,6 +280,51 @@ NTSTATUS lwk_fs_register_image_utf8(const char* path, const void* data,
     return status;
 }
 
+NTSTATUS lwk_fs_preseed_file_utf8(const char* path, const void* data,
+                                  size_t size) {
+    if (!path || !*path) return STATUS_INVALID_PARAMETER;
+    lwk_fs_init();
+    LWK_NT_PATH parsed;
+    NTSTATUS status = lwk_nt_path_from_utf8(path, &parsed);
+    if (!NT_SUCCESS(status)) return status;
+    LWK_RESOLVED_PATH resolved;
+    status = lwk_nt_path_resolve(&parsed, NULL, 0, &resolved);
+    lwk_nt_path_free(&parsed);
+    if (!NT_SUCCESS(status)) return status;
+    LWK_FS_NODE* node = (LWK_FS_NODE*)lwk_fs_find_path(
+        resolved.units, resolved.chars, 1);
+    memory_store* store = NULL;
+    if (node) {
+        if (node->ops != &g_memory_ops) {
+            lwk_nt_resolved_free(&resolved);
+            return STATUS_OBJECT_NAME_COLLISION;
+        }
+        store = (memory_store*)node->backend;
+    } else {
+        store = (memory_store*)calloc(1, sizeof(*store));
+        if (!store) {
+            lwk_nt_resolved_free(&resolved);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        node = node_create(resolved.units, resolved.chars, 0,
+                           &g_memory_ops, store);
+        if (!node) {
+            free(store);
+            lwk_nt_resolved_free(&resolved);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    lwk_nt_resolved_free(&resolved);
+    node->read_only = 0;
+    if (size && data) {
+        size_t actual = 0;
+        status = memory_write_at(store, 0, data, size, &actual);
+        if (!NT_SUCCESS(status) || actual != size)
+            return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    return STATUS_SUCCESS;
+}
+
 uint64_t lwk_fs_image_size_utf8(const char* path) {
     LWK_NT_PATH parsed;
     if (!NT_SUCCESS(lwk_nt_path_from_utf8(path, &parsed))) return 0;

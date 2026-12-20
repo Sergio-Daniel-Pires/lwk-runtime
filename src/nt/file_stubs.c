@@ -499,6 +499,18 @@ NTSTATUS ZwWriteFile(void* Handle, void* Event, void* ApcRoutine,
         else
             host = (const uint8_t*)translated.host_ptr;
     }
+    if (host && Length && getenv("LWK_FS_WRITE_SAVE")) {
+        const char* save = getenv("LWK_FS_WRITE_SAVE");
+        if (save && *save && Length >= 65536u) {
+            FILE* fp = fopen(save, "wb");
+            if (fp) {
+                (void)fwrite(host, 1, Length, fp);
+                fclose(fp);
+                fprintf(stderr, "[FS_WRITE_SAVE] length=%lu path=%s\n",
+                        (unsigned long)Length, save);
+            }
+        }
+    }
     if (host && Length && getenv("LWK_FS_WRITE_DUMP")) {
         fprintf(stderr, "[FS_WRITE_DUMP] handle=0x%llX length=%lu data=",
                 (unsigned long long)open->handle, (unsigned long)Length);

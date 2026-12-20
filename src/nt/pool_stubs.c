@@ -242,15 +242,28 @@ size_t g_failsink_pool_size = 0;
 uint64_t g_failsink_pool_tag = 0;
 void* g_failsink_pool_caller = NULL;
 
+static void* pool_diag_return(int enabled, SIZE_T size, ULONG tag,
+                              void* result, const char* reason) {
+    if (enabled)
+        fprintf(stderr, "[POOL_CALL_EXIT] size=%zu tag=0x%08lX result=%p reason=%s\n",
+                size, (unsigned long)tag, result, reason);
+    return result;
+}
+
 __attribute__((ms_abi))
 void* ExAllocatePoolWithTag(int PoolType, SIZE_T NumberOfBytes, ULONG Tag) {
+    const char* diag_env = getenv("LWK_POOL_CALL_DIAG");
+    int diag = diag_env && *diag_env && strcmp(diag_env, "0") != 0;
+    if (diag)
+        fprintf(stderr, "[POOL_CALL_ENTER] size=%zu tag=0x%08lX type=0x%X\n",
+                NumberOfBytes, (unsigned long)Tag, (unsigned)PoolType);
     (void)PoolType;
     lwk_scheduler_tick();
     TRACE_STUB_ENTER(STUB_EXALLOC, (uint64_t)NumberOfBytes, (uint64_t)Tag);
 
     if (NumberOfBytes == 0) {
         TRACE_STUB_EXIT(STUB_EXALLOC, 0);
-        return NULL;
+        return pool_diag_return(diag, NumberOfBytes, Tag, NULL, "zero_size");
     }
 
     // Legacy mode: use host heap calloc (set LWK_POOL_LEGACY_HOST_ADDR=1)
@@ -258,7 +271,7 @@ void* ExAllocatePoolWithTag(int PoolType, SIZE_T NumberOfBytes, ULONG Tag) {
     if (legacy_env && atoi(legacy_env) && !lwk_address_mode_is_strict()) {
         void* p = calloc(1, NumberOfBytes);
         if (!p) {
-            return NULL;
+            return pool_diag_return(diag, NumberOfBytes, Tag, NULL, "host_alloc");
         }
         char txt[96];
         snprintf(txt, sizeof(txt), "guest=HOST_HEAP host=%p size=%zu tag=0x%08lX",
@@ -267,21 +280,21 @@ void* ExAllocatePoolWithTag(int PoolType, SIZE_T NumberOfBytes, ULONG Tag) {
             (uintptr_t)NumberOfBytes, (uintptr_t)Tag, 0, 0, (uintptr_t)p, 0, txt);
         TRACE_POOL_ALLOC(p, NumberOfBytes, Tag, __builtin_return_address(0));
         TRACE_STUB_EXIT(STUB_EXALLOC, (uint64_t)(uintptr_t)p);
-        return p;
+        return pool_diag_return(diag, NumberOfBytes, Tag, p, "host");
     }
 
     // Default: allocate from kernel pool (mapped or fallback)
     if (!pool_metadata_available()) {
         LOG_ERROR("[KERNEL_POOL] allocation metadata exhausted");
         TRACE_STUB_EXIT(STUB_EXALLOC, 0);
-        return NULL;
+        return pool_diag_return(diag, NumberOfBytes, Tag, NULL, "metadata");
     }
     size_t rounded_size = 0;
     uint64_t previous_next = 0;
     void* kaddr = kernel_pool_alloc(NumberOfBytes, &rounded_size, &previous_next);
     if (!kaddr) {
         TRACE_STUB_EXIT(STUB_EXALLOC, 0);
-        return NULL;
+        return pool_diag_return(diag, NumberOfBytes, Tag, NULL, "pool_alloc");
     }
 
     uint64_t guest = (uint64_t)(uintptr_t)kaddr;
@@ -296,14 +309,14 @@ void* ExAllocatePoolWithTag(int PoolType, SIZE_T NumberOfBytes, ULONG Tag) {
         LOG_ERROR("[KERNEL_POOL] guest region registration failed guest=0x%lx size=%zu",
                   (unsigned long)guest, NumberOfBytes);
         TRACE_STUB_EXIT(STUB_EXALLOC, 0);
-        return NULL;
+        return pool_diag_return(diag, NumberOfBytes, Tag, NULL, "region");
     }
     if (!pool_track_alloc(guest, NumberOfBytes, rounded_size, (uint64_t)Tag, PoolType)) {
         (void)lwk_address_space_unregister(guest);
         g_pool_next = previous_next;
         LOG_ERROR("[KERNEL_POOL] allocation metadata exhausted after registration");
         TRACE_STUB_EXIT(STUB_EXALLOC, 0);
-        return NULL;
+        return pool_diag_return(diag, NumberOfBytes, Tag, NULL, "tracking");
     }
     (void)lwk_address_space_record_producer(
         guest, host, NumberOfBytes, LWK_REGION_POOL, "ExAllocatePoolWithTag");
@@ -330,7 +343,7 @@ void* ExAllocatePoolWithTag(int PoolType, SIZE_T NumberOfBytes, ULONG Tag) {
              (unsigned long)guest, host, g_pool_mapped);
 
     TRACE_STUB_EXIT(STUB_EXALLOC, (uint64_t)(uintptr_t)kaddr);
-    return kaddr;
+    return pool_diag_return(diag, NumberOfBytes, Tag, kaddr, "pool");
 }
 
 __attribute__((ms_abi))

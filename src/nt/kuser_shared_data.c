@@ -301,9 +301,10 @@ static void runtime_fill_kuser_shared_data(uint8_t* page) {
     // 0x3C4: ActiveGroupCount
     page[0x3C4] = 1;
 
-    if (kuser_fidelity_enabled()) {
-        /* Boot-time fields the kernel normally publishes.  Keep them
-         * coherent with the CPUID model and the QPC clock. */
+    /* Boot-time fields the kernel normally publishes.  Keep them coherent
+     * with the CPUID model and the QPC clock.  Deterministic profiles pin the
+     * comparison environment, so only override those when explicitly asked. */
+    if (!determinism || kuser_fidelity_enabled()) {
         uint32_t procs = *(uint32_t*)(page + 0x3C0);
         if (!procs) procs = 1;
         uint32_t boot_id = 0x6F3A1C5Du;
@@ -353,8 +354,7 @@ void runtime_refresh_kuser_shared_data(void) {
     write_ksystem_time(page, 0x008, (uint64_t)snapshot.interrupt_time);
     write_ksystem_time(page, 0x014, (uint64_t)snapshot.system_time);
     write_ksystem_time(page, 0x320, tick_count_quad);
-    if (kuser_fidelity_enabled())
-        write_kuser_qpc_baseline(page);
+    write_kuser_qpc_baseline(page);
 }
 
 int runtime_map_kuser_shared_data(void) {

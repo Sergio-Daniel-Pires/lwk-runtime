@@ -1,5 +1,122 @@
 # Investigação das 4 system threads (pós-DriverEntry)
 
+## v1.19: um worker logger no DriverEntry (2026-12-20)
+
+`OBSERVAÇÃO` — com `LWK_SCHEDULE_SYSTEM_THREAD=1`,
+`LWK_SCHEDULER_TRACE=1`, `LWK_THREAD_CREATE_TRACE=1`,
+`LWK_POST_DRIVER_ROUNDS=64`, `LWK_NO_SINGLE_STEP=1` e
+`LWK_POOL_DIRECT_MAP=1`, o alvo `target_driver_newest.sys` (v1.19) termina
+`driver_status=0x00000000 (STATUS_SUCCESS)`, `crashed=0`, mas cria **uma**
+system thread em `PsCreateSystemThread`
+(`start_routine=0x14018B4E8`, `context=0x700007016EE0`, handle `0x1008`);
+`[POST_DRIVER_PHASE_START] status=0x00000000 mode=1 pending=1 threads=1
+rounds=64` e todos os 64 rounds registram `ran=1 pending=1`
+(`out/v119_threads64_20261220.log`).
+
+`FATO` — o PE v1.19 tem um único callsite direto de
+`PsCreateSystemThread` (`.text 0x14017F123`, helper `0x14017F0C8`, IAT
+`0x1A8358`), chamado por `0x14017E5D8` (registro de worker) com índice 0 a
+partir de `0x14018BFF8`; o contexto de `0x14017E494` tem 0x20 slots
+(`0x18BE50` é outro caminho de registro com índice no input), mas o
+DriverEntry não o chama para os índices 1..3. As 4 threads conhecidas
+(Monitor/LBR/Scan×2) são do v1.18. A tentativa com o kernel alternativo
+19041.7940 criou o mesmo worker 0 e terminou `exit=139` ao chamar o VA
+`0xFFFFF80010511758` sem binding (`out/v119_k19041_threads64_20261220.log`).
+
+## Atualização: comparação da tag e callbacks (2026-12-20)
+
+`OBSERVAÇÃO` — a tag `NT_STATUS` (`e6abd53`) foi recompilada e executada
+nativamente com `target_driver.sys` e kernel cache `f231c783…`. Em
+`out/v118_ntstatus_tag_threads64_20261220.log`, os quatro índices de
+`COOP_THREAD_START` aparecem, `scan_tick` vai de `2` a `0x17`, e após 64
+rounds permanecem `pending=4`, `threads=4`, `crashed=0` e
+`driver_status=0`. O Monitor aguardava eventos; não se prova execução infinita.
+
+`OBSERVAÇÃO` — no commit `d778c4a`, duas execuções nativas sem pins nem
+scheduler retornaram `0xC0000365`, `crashed=0`, com 84 chamadas a stubs
+(`out/v118_native_preflight{,_repeat}_20261220.log`). Com
+`LWK_EXCREATE_NAMED_OPEN_CREATES=1` apenas como A/B, o retorno observado foi
+`0` com 343 chamadas (`out/v118_ab_legacy_callback_native.log`). O harness
+da tag ligado ao runtime novo continuou em `0xC0000365`, isolando a diferença
+no runtime (`out/v118_ab_old_harness_native.log`).
+
+`FATO` — o diagnóstico em `out/v118_callback_diag_native.log` mostra duas
+tentativas de abrir `\Callback\542875F90F9B47F497B64BA219CACF69` e uma de
+abrir `\Callback\PowerState`, todas com `Create=FALSE` e ausentes no modelo.
+`PowerState` é um callback de sistema documentado pela Microsoft. O nome
+`5428...` consta como string UTF-16 no `ntoskrnl.exe` cache `f231c783…`; uma
+[investigação externa](https://github.com/0xcpu/ExecutiveCallbackObjects/tree/master/542875F90F9B47F497B64BA219CACF69)
+documenta sua criação pelo kernel Windows build 19018, não pela build cache
+28000.3779. Sua presença no boot da build cache é portanto **hipótese**, não
+confirmada diretamente no Windows.
+
+`OBSERVAÇÃO` — com os nomes de sistema modelados, o run final com o kernel
+28000.3779 padrão, `LWK_NO_SINGLE_STEP=1`, sem pins, mutações ou scheduler,
+registrou `gate_seen=1 gate_error=0`, `driver_status=0`, `crashed=0`,
+`STUB_CALL_COUNTS total=343 unique=32` e `process_exit=4` (milestone legado):
+`out/v118_final_default28000_native_20261220.log`.
+Após modelar os callbacks de sistema, o run nativo com scheduler e 64 rounds
+(`out/v118_system_callback_threads64_20261220.log`) retorna `0` e chega a
+`scan_tick=0x17`, mas inicia **3**, não 4 threads. A thread Monitor está
+ausente. A associação da thread ausente com o callback `5428...` é hipótese,
+refutada como causa suficiente pelo A/B com
+`LWK_EXCREATE_NAMED_OPEN_CREATES=1`: também produz 3 threads e status `0`
+(`out/v118_legacy_callback_threads64_20261220.log`). Outro A/B com
+`LWK_IPI_LEGACY=1` também produziu 3
+(`out/v118_ipi_legacy_threads64_20261220.log`). Na primeira divergência antes
+da inicialização do Monitor, os runs leem `KUSER+0x260` (build): tag `19045`
+versus runtime atual `28000`, que corresponde ao kernel `f231c783…`. A
+causalidade da build permanece hipótese em teste; não usar um pin de build como
+correção para um ambiente de kernel diferente.
+
+`OBSERVAÇÃO` — o A/B com `LWK_BUILD_NUMBER=19045` e demais condições do run
+anterior iguais retorna `0`, inicia os quatro índices e termina 64 rounds com
+`pending=4`, `threads=4`, `scan_tick=0x17`, `crashed=0`
+(`out/v118_build19045_ab_threads64_20261220.log`). Isso confirma que o valor
+da build causa a diferença observada nessa configuração, mas é somente um
+experimento: a imagem de kernel continua sendo a build 28000.3779.
+Com `LWK_BUILD_NUMBER` ausente, o mesmo runtime informa 28000 e inicia três
+threads; não se deve forçar 19045 para simular uma quarta.
+
+`OBSERVAÇÃO` — imagem alternativa Windows 10
+`10.0.19041.7940`, SHA-256 `d2d660f0919b6e1f2cd8e31ca97e78ba720132393b6f63585ededbaa5340b9cd`,
+baixada do Microsoft Symbol Server em
+`out/kernel-19041-7940/ntoskrnl.exe`, sem `LWK_BUILD_NUMBER`: o primeiro run
+retornou `DriverEntry=0` e iniciou três threads antes de faultar no alvo interno
+`nt+0x673CEC` (`out/v118_kernel19041_threads64_20261220.log`,
+`process_exit=139`). O PDB correspondente, RSDS
+`91D0DC35-E73A-CA63-040B-E3D2B7C9940A`, age 1, identifica
+`ObReferenceProcessHandleTable` em `PAGE:0xA6CEC`; `PAGE` inicia em RVA
+`0x5CD000`, logo `0x673CEC`. Foi adicionado binding específico com checagem
+de identidade.
+
+`OBSERVAÇÃO` — a repetição após o binding, sem pin de build ou mutação, em
+`out/v118_kernel19041_bound_threads64_20261220.log`, registra
+`gate_seen=1 gate_error=0 status=0`, `COOP_THREAD_START` para os índices 0–3,
+`pending=4`, `threads=4`, `scan_tick=0x17` após 64 rounds, e
+`driver_status=0`, `crashed=0`, `process_exit=4` (gate legado de milestones).
+O kernel foi selecionado explicitamente como configuração Windows 10, não
+como substituição do kernel padrão 28000. A observação é limitada aos 64
+rounds: a thread Monitor aguarda eventos, enquanto as demais têm waits
+temporizados; não se prova que executam infinitamente. Para reproduzir:
+
+```sh
+GS_VARIANT=windows_minimal \
+LWK_TARGET_DRIVER_PATH="$PWD/data/drivers/target_driver.sys" \
+LWK_NTOSKRNL_PATH="$PWD/out/kernel-19041-7940/ntoskrnl.exe" \
+LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image \
+LWK_NO_SINGLE_STEP=1 LWK_NO_FAULT_ENTRY_LOG=1 \
+LWK_SCHEDULE_SYSTEM_THREAD=1 LWK_SCHEDULER_TRACE=1 \
+LWK_POST_DRIVER_ROUNDS=64 LWK_POST_DRIVER_TRACE_LOOPS=1 \
+./build-opt/test_target_driver_entry_experimental
+```
+
+`VALIDAÇÃO` — build completo, `ctest --test-dir build-opt --output-on-failure
+--timeout 60` (41/41 PASS), e `./build-opt/test_cpu_callbacks` (PASS). O
+kernel e o PDB em `out/` não são versionados; o kernel foi baixado de
+`https://msdl.microsoft.com/download/symbols/ntoskrnl.exe/39584DE71045000/ntoskrnl.exe`
+e o SHA-256 verificado conforme acima.
+
 Escopo deste documento: o ciclo de vida das **4 system threads criadas por
 `PsCreateSystemThread`** no alvo `target_driver.sys` e o que acontece depois que
 `DriverEntry` retorna `STATUS_SUCCESS`.  O alinhamento do `DriverEntry` em si

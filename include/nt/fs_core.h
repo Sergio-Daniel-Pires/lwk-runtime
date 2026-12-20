@@ -93,6 +93,9 @@ NTSTATUS lwk_fs_register_image_utf8(const char* path, const void* data,
                                     size_t size);
 /* Size of a registered read-only image, 0 when the path is not image-backed. */
 uint64_t lwk_fs_image_size_utf8(const char* path);
+/* Preload a writable in-memory file with initial contents (diagnostics). */
+NTSTATUS lwk_fs_preseed_file_utf8(const char* path, const void* data,
+                                  size_t size);
 /* Model whether the image file's Authenticode/catalog signature validates. */
 NTSTATUS lwk_fs_set_signature_valid_utf8(const char* path, int valid);
 int lwk_fs_object_signature_valid(const void* object);

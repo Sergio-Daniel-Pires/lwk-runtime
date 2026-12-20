@@ -305,6 +305,16 @@ static LWK_EX_CALLBACK_NAME* ex_callback_find_name(const char* name) {
     return NULL;
 }
 
+/* Windows creates these named callback objects at boot.  Materialize their
+ * guest backing on first open, without treating arbitrary missing names as
+ * existing objects. */
+static int ex_callback_system_name(const char* name) {
+    return strcmp(name, "\\Callback\\PowerState") == 0 ||
+           strcmp(name, "\\Callback\\SetSystemTime") == 0 ||
+           strcmp(name, "\\Callback\\ProcessorAdd") == 0 ||
+           strcmp(name, "\\Callback\\542875F90F9B47F497B64BA219CACF69") == 0;
+}
+
 static int ex_callback_read_name(void* object_attributes, char* name,
                                  size_t name_size) {
     if (!name || name_size == 0) return 0;
@@ -335,6 +345,11 @@ NTSTATUS ExCreateCallback(void** CallbackObject, void* ObjectAttributes,
     char name[LWK_EX_CALLBACK_NAME_MAX];
     if (!ex_callback_read_name(ObjectAttributes, name, sizeof(name)))
         name[0] = 0;
+    if (getenv("LWK_EX_CALLBACK_DIAGNOSTICS"))
+        fprintf(stderr, "[EX_CALLBACK_OPEN] name='%s' create=%u multiple=%u"
+                        " present=%d\n", name, (unsigned)CreateIfDoesNotExist,
+                (unsigned)AllowMultipleCallbacks,
+                name[0] && ex_callback_find_name(name) != NULL);
 
     if (!name[0] && !CreateIfDoesNotExist)
         return STATUS_UNSUCCESSFUL;
@@ -352,7 +367,7 @@ NTSTATUS ExCreateCallback(void** CallbackObject, void* ObjectAttributes,
          * callback object with ObOpenObjectByNameEx; when the open fails and
          * Create is FALSE it returns that error without creating or writing
          * the out pointer.  Only Create=TRUE creates a new named object. */
-        if (!CreateIfDoesNotExist) {
+        if (!CreateIfDoesNotExist && !ex_callback_system_name(name)) {
             const char* legacy = getenv("LWK_EXCREATE_NAMED_OPEN_CREATES");
             if (!(legacy && *legacy && strcmp(legacy, "0") != 0))
                 return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -379,13 +394,14 @@ NTSTATUS ExCreateCallback(void** CallbackObject, void* ObjectAttributes,
     uint64_t list_head = addr + 0x10;
     memcpy(body + 0x10, &list_head, sizeof(list_head));
     memcpy(body + 0x18, &list_head, sizeof(list_head));
-    body[0x20] = AllowMultipleCallbacks ? 1 : 0;
+    body[0x20] = (ex_callback_system_name(name) ||
+                  AllowMultipleCallbacks) ? 1 : 0;
     if (!guest_ptr_write(addr, body, sizeof(body)))
         return STATUS_INVALID_PARAMETER;
 
     slot->in_use = 1;
     slot->guest_addr = addr;
-    slot->allow_multiple = AllowMultipleCallbacks ? 1 : 0;
+    slot->allow_multiple = body[0x20];
     slot->registration_count = 0;
 
     if (name[0]) {
