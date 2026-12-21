@@ -55,6 +55,44 @@ So a flag or register comparison across runs is not sound today; the *flow*
 4. When a trace is captured for comparison, record the exact env (pin value,
    determinism flags, ignore/allow pairs) next to the artifact.
 
+## 3.1 Pinned vs real: o que é necessário no dia a dia (2026-12-18)
+
+`FATO` — os pins de TSC/relógio são opcionais para o alvo chegar a
+`STATUS_SUCCESS` neste ambiente modelado. O run nativo
+`/tmp/opencode/real_default_native.log` (`GS_VARIANT=windows_minimal
+LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image LWK_NO_SINGLE_STEP=1
+LWK_NO_FAULT_ENTRY_LOG=1`, **sem** `LWK_RDTSC_PIN`, sem
+`LWK_DETERMINISM_PROFILE`, sem `LWK_DETERMINISM` e sem pin de kernel/bases)
+terminou em `driver_status=0x00000000 (STATUS_SUCCESS)`, `crashed=0`,
+`STUB_CALL_COUNTS total=345 unique=32`, usando o kernel do cache
+(`f231c783…`, build 28000.3779) e `RDTSC`/relógio reais do host.
+
+`FATO` — semântica das variáveis:
+- `LWK_RDTSC_PIN=<valor>` (opt-in): com `LWK_NO_SINGLE_STEP=1`, arma
+  `PR_SET_TSC(PR_TSC_SIGSEGV)` e substitui `RDTSC`/`RDTSCP` do guest pelo valor
+  fixo (no modo TF reescreve após a instrução). Sem ela, `RDTSC` é real. O
+  valor `0x186529B8A004E0` é o espelho de `KERNEMUL_RDTSC_VALUE` para
+  comparação LWK×KE.
+- `LWK_DETERMINISM_PROFILE=<json>` (opt-in): ativa e carrega o perfil
+  determinístico de relógio/KUSER/QPC/build/cookie/processor count; o
+  `determinism-ke.json` usa `system_time_base_100ns = boot_time_100ns =
+  0x01DC000000000000`, `tick_base_ms=0`, `clock_increment_100ns=10000`, que
+  casa com os defaults do Kernemul.
+- `LWK_DETERMINISM=1`: fallback quando não há profile (defaults internos:
+  1 hora de uptime, `tick_base_ms=3600000`, pid 4, tid 372, 4 CPUs, build
+  19045, cookie `0x12345678`, RNG determinístico). Com `LWK_DETERMINISM_PROFILE`
+  presente é redundante, porque o profile já ativa `enabled=1`.
+- `LWK_NO_FAULT_ENTRY_LOG=1`: somente log — por presença (qualquer valor,
+  inclusive `0`) suprime a linha `[FAULT_ENTRY]` por fault; não altera
+  semântica.
+- `LWK_NO_SINGLE_STEP=1`: modo de execução (desliga TF/single-step); não é
+  input de tempo/TSC.
+
+Regra: use os pins de TSC/relógio/kernel/bases para **comparação LWK×KE e
+reprodutibilidade de chunks/flags**; para o teste funcional do alvo no dia a
+dia, o caminho sem pins também é válido e chegou a `STATUS_SUCCESS`. Detalhes
+e limites em `docs/d449_investigation.md §35`.
+
 ## 4. Run anchors measured on 2026-11-17 (Kernemul, `idx` = driver instructions)
 
 ```text

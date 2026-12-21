@@ -40,6 +40,30 @@ int lwk_process_registry_get_thread_at(size_t index, LWK_THREAD_RECORD* out) {
     return 0;
 }
 
+int lwk_process_registry_find_thread_by_guest(uint64_t guest_ethread,
+                                              uint64_t guest_kthread,
+                                              LWK_THREAD_RECORD* out) {
+    if (!out || (!guest_ethread && !guest_kthread)) return -1;
+    for (size_t i = 0; i < g_thread_count; ++i)
+        if ((guest_ethread && g_threads[i].guest_ethread == guest_ethread) ||
+            (guest_kthread && g_threads[i].guest_kthread == guest_kthread)) {
+            *out = g_threads[i];
+            return 0;
+        }
+    return -1;
+}
+
+int lwk_process_registry_set_thread_state(uint64_t guest_ethread,
+                                          LWK_THREAD_STATE state) {
+    if (!guest_ethread) return -1;
+    for (size_t i = 0; i < g_thread_count; ++i)
+        if (g_threads[i].guest_ethread == guest_ethread) {
+            g_threads[i].state = state;
+            return 0;
+        }
+    return -1;
+}
+
 __attribute__((constructor)) static void lwk_process_registry_ctor(void) {
     lwk_process_registry_reset();
 }

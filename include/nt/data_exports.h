@@ -7,5 +7,8 @@
 extern unsigned char KeNumberProcessors;
 extern void* MmHighestUserAddress;
 extern void* IoFileObjectType;
+extern void* PsThreadType;
+extern void* ExEventObjectType;
+extern uint32_t LwkCurrentProcessorNumber;
 
 #endif

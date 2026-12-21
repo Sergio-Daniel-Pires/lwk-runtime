@@ -27,6 +27,10 @@ void ptr_classify_init(uintptr_t image_base, uintptr_t image_end,
     g_ptr_ctx.initialized = 1;
 }
 
+int ptr_is_host_addressable(uintptr_t p) {
+    return lwk_address_space_lookup_host((const void*)p) != NULL;
+}
+
 ptr_class_t ptr_classify(uintptr_t p) {
     /* The live address-space registry takes precedence over legacy range
      * profiles. This keeps guest identity independent from VA placement. */

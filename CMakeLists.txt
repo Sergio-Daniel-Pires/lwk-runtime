@@ -68,6 +68,12 @@ add_executable(run_driver
 
 target_link_libraries(run_driver runtime m)
 
+add_executable(lwk_ipc_server
+    src/tools/lwk_ipc_server.c
+)
+
+target_link_libraries(lwk_ipc_server runtime m)
+
 # ========================
 # Tests
 # ========================
@@ -118,6 +124,10 @@ add_executable(test_debug_flags tests/test_debug_flags.c)
 target_link_libraries(test_debug_flags runtime m)
 add_test(NAME debug_flags COMMAND test_debug_flags)
 
+add_executable(test_tsc_control tests/test_tsc_control.c)
+target_link_libraries(test_tsc_control runtime m)
+add_test(NAME tsc_control COMMAND test_tsc_control)
+
 add_executable(test_driver_runtime tests/test_driver_runtime.c)
 target_link_libraries(test_driver_runtime runtime m)
 
@@ -155,6 +165,17 @@ target_link_libraries(test_irp_get_device_control_info_buffered runtime m)
 add_executable(test_irp_direct_mdl_byte_count tests/irp/test_irp_direct_mdl_byte_count.c)
 target_link_libraries(test_irp_direct_mdl_byte_count runtime m)
 
+add_executable(test_irp_buffer_sentinel tests/irp/test_irp_buffer_sentinel.c)
+target_link_libraries(test_irp_buffer_sentinel runtime m)
+add_test(NAME irp_buffer_sentinel COMMAND test_irp_buffer_sentinel)
+
+add_executable(test_irp_completion_contract tests/irp/test_irp_completion_contract.c)
+target_link_libraries(test_irp_completion_contract runtime m)
+add_test(NAME irp_completion_contract COMMAND test_irp_completion_contract)
+
+add_executable(test_runtime_fixture_persistent tests/test_runtime_fixture_persistent.c)
+target_link_libraries(test_runtime_fixture_persistent runtime m)
+
 # Dispatch unit tests
 add_executable(test_dispatch_sets_stack_device_object tests/dispatch/test_dispatch_sets_stack_device_object.c)
 target_link_libraries(test_dispatch_sets_stack_device_object runtime m)
@@ -177,6 +198,14 @@ target_link_libraries(test_abi_integrity runtime m)
 
 add_executable(test_driver_runtime_api tests/test_driver_runtime_api.c)
 target_link_libraries(test_driver_runtime_api runtime m)
+
+add_executable(test_device_namespace tests/test_device_namespace.c)
+target_link_libraries(test_device_namespace runtime m)
+add_test(NAME device_namespace COMMAND test_device_namespace)
+
+add_executable(test_irp_guest_dispatch tests/irp/test_irp_guest_dispatch.c)
+target_link_libraries(test_irp_guest_dispatch runtime m)
+add_test(NAME irp_guest_dispatch COMMAND test_irp_guest_dispatch)
 
 add_executable(test_runtime_mdl_helpers tests/test_runtime_mdl_helpers.c)
 target_link_libraries(test_runtime_mdl_helpers runtime m)
@@ -281,6 +310,10 @@ target_link_libraries(test_ntcrt_stubs runtime m)
 add_executable(test_pool_stubs tests/test_pool_stubs.c)
 target_link_libraries(test_pool_stubs runtime m)
 
+add_executable(test_ci_stubs tests/test_ci_stubs.c)
+target_link_libraries(test_ci_stubs runtime m)
+add_test(NAME ci_stubs COMMAND test_ci_stubs)
+
 add_executable(test_file_stubs tests/test_file_stubs.c)
 target_link_libraries(test_file_stubs runtime m)
 
@@ -317,9 +350,17 @@ add_executable(test_physical_memory tests/test_physical_memory.c)
 target_link_libraries(test_physical_memory runtime m)
 add_test(NAME physical_memory COMMAND test_physical_memory)
 
+add_executable(test_page_table tests/test_page_table.c)
+target_link_libraries(test_page_table runtime m)
+add_test(NAME page_table COMMAND test_page_table)
+
 add_executable(test_kernel_boot_state tests/test_kernel_boot_state.c)
 target_link_libraries(test_kernel_boot_state runtime m)
 add_test(NAME kernel_boot_state COMMAND test_kernel_boot_state)
+
+add_executable(test_kernel_runtime_globals tests/test_kernel_runtime_globals.c)
+target_link_libraries(test_kernel_runtime_globals runtime m)
+add_test(NAME kernel_runtime_globals COMMAND test_kernel_runtime_globals)
 
 add_executable(test_kernel_execution_context tests/test_kernel_execution_context.c)
 target_link_libraries(test_kernel_execution_context runtime m)
@@ -365,7 +406,7 @@ target_link_libraries(test_pe_delay_imports_fallback_scan runtime m)
 add_executable(test_delay_import_diag tests/test_delay_import_diag.c)
 target_link_libraries(test_delay_import_diag runtime m)
 
-set(TARGET_DRIVER_PATH "${CMAKE_SOURCE_DIR}/data/drivers/target_driver.sys"
+set(TARGET_DRIVER_PATH "${CMAKE_SOURCE_DIR}/data/drivers/target_driver_newest.sys"
     CACHE FILEPATH "PE image used by target-driver integration tests")
 if(EXISTS "${TARGET_DRIVER_PATH}")
     add_executable(test_import_audit_target_driver tests/test_import_audit_target_driver.c)
@@ -388,6 +429,42 @@ if(EXISTS "${TARGET_DRIVER_PATH}")
     target_compile_definitions(test_target_driver_entry_experimental PRIVATE
         TARGET_DRIVER_PATH="${TARGET_DRIVER_PATH}"
     )
+
+    # Opt-in Unicorn CPU backend (LWK_CPU_BACKEND=unicorn).  Native stays the
+    # default; this only adds a switchable execution engine for comparisons.
+    option(LWK_WITH_UNICORN "Build the optional Unicorn CPU backend" OFF)
+    if(LWK_WITH_UNICORN)
+        set(LWK_UNICORN_INCLUDE_DIR
+            "/root/workplace/kernemul/build-x64/_deps/unicorn-src/include"
+            CACHE PATH "Unicorn public headers")
+        set(LWK_UNICORN_LIBRARY
+            "/root/workplace/kernemul/build-x64/_deps/unicorn-build/libunicorn.a"
+            CACHE FILEPATH "Unicorn static library (patched build)")
+        if(NOT EXISTS "${LWK_UNICORN_INCLUDE_DIR}/unicorn/unicorn.h")
+            message(FATAL_ERROR "Unicorn headers not found at ${LWK_UNICORN_INCLUDE_DIR}")
+        endif()
+        if(NOT EXISTS "${LWK_UNICORN_LIBRARY}")
+            message(FATAL_ERROR "Unicorn library not found at ${LWK_UNICORN_LIBRARY}")
+        endif()
+        target_compile_definitions(test_target_driver_entry_experimental PRIVATE
+            LWK_HAVE_UNICORN=1
+        )
+        target_include_directories(test_target_driver_entry_experimental PRIVATE
+            "${LWK_UNICORN_INCLUDE_DIR}"
+        )
+        get_filename_component(LWK_UNICORN_LIB_DIR "${LWK_UNICORN_LIBRARY}" DIRECTORY)
+        # libunicorn.a references per-arch register helpers from every
+        # *-softmmu archive; group them so the static link resolves.
+        file(GLOB LWK_UNICORN_ARCH_LIBS "${LWK_UNICORN_LIB_DIR}/lib*-softmmu.a")
+        target_link_libraries(test_target_driver_entry_experimental
+            -Wl,--start-group
+            "${LWK_UNICORN_LIBRARY}"
+            ${LWK_UNICORN_ARCH_LIBS}
+            "${LWK_UNICORN_LIB_DIR}/libunicorn-common.a"
+            -Wl,--end-group
+            pthread m dl
+        )
+    endif()
 
     if(NOT WIN32)
         target_link_options(test_target_driver_entry_experimental PRIVATE -rdynamic)

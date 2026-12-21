@@ -54,3 +54,8 @@ experiments/
 
 # local optimized build dir
 build-opt/
+build-unicorn/
+
+# Engineering loop: versioned docs and native agents (see docs/engineering_loop.md)
+!docs/engineering_loop.md
+!.opencode/agents/*.md

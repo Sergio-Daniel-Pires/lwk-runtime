@@ -45,9 +45,26 @@ void* runtime_memset(void* dst, int c, size_t n);
 __attribute__((ms_abi))
 char* runtime_strchr(const char* s, int c);
 
+__attribute__((ms_abi))
+int runtime_stricmp(const char* a, const char* b);
+
+__attribute__((ms_abi))
+SIZE_T runtime_RtlCompareMemory(const void* a, const void* b, SIZE_T length);
+
+/* Windows x64 stack-probe helper: preserves all argument registers and
+ * returns with RSP unchanged; the caller subtracts the frame afterwards. */
+__attribute__((ms_abi))
+void lwk_stub_chkstk(void);
+
 #ifndef _WIN32
 __attribute__((ms_abi)) int RtlPrefixUnicodeString(const void* String1, const void* String2, int CaseInSensitive);
 #endif
 __attribute__((ms_abi)) NTSTATUS RtlMultiByteToUnicodeN(void* UnicodeString, ULONG MaxBytesInUnicodeString, ULONG* BytesInUnicodeString, const char* MultiByteString, ULONG BytesInMultiByteString);
+#ifndef _WIN32
+__attribute__((ms_abi)) void lwk_stub_qsort(void* Base, uint64_t NumOfElements,
+    uint64_t SizeOfElements, void* PtFuncCompare);
+__attribute__((ms_abi)) void* lwk_stub_bsearch(const void* Key, const void* Base,
+    uint64_t NumOfElements, uint64_t SizeOfElements, void* PtFuncCompare);
+#endif
 
 #endif

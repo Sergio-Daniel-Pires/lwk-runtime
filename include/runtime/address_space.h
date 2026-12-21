@@ -97,6 +97,7 @@ int lwk_address_space_register(uint64_t guest_base, void* host_base, size_t size
                                uint32_t permissions, LwkRegionClass region_class,
                                uint64_t owner_id, uint64_t* generation_out);
 int lwk_address_space_unregister(uint64_t guest_base);
+int lwk_address_space_set_permissions(uint64_t guest_base, uint32_t permissions);
 /* Adds write access to an existing IMAGE_DATA region without changing identity. */
 int lwk_address_space_promote_image_write(uint64_t guest_address, size_t size);
 int lwk_address_space_check_invariants(const char* phase);
@@ -104,6 +105,7 @@ size_t lwk_address_space_region_count(void);
 const LwkGuestRegion* lwk_address_space_region_at(size_t index);
 const LwkGuestRegion* lwk_address_space_lookup_guest(uint64_t guest_address);
 const LwkGuestRegion* lwk_address_space_lookup_host(const void* host_address);
+int lwk_address_space_is_guest_exec(uint64_t guest_address);
 void* lwk_address_space_translate_read(uint64_t guest_address, size_t size);
 void* lwk_address_space_translate_write(uint64_t guest_address, size_t size);
 void* lwk_address_space_translate_exec(uint64_t guest_address, size_t size);

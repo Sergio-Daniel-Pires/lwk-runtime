@@ -44,6 +44,12 @@ const IMPORT_REGISTRY_ENTRY* import_registry_lookup(
  * separate "unknown module" from "known module, missing symbol". */
 int import_registry_has_module(const char* dll_name);
 
+/* Bind every implemented registry entry for dll_name to its matching export
+ * VA in the loaded guest module image.  This covers exports that the target
+ * resolves dynamically by walking the PE export directory instead of through
+ * a static IAT slot. */
+void import_registry_bind_guest_exports(const char* dll_name);
+
 const char* import_resolution_kind_to_string(IMPORT_RESOLUTION_KIND kind);
 
 #endif

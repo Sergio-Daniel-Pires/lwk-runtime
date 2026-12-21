@@ -79,7 +79,14 @@ int lwk_guest_kernel_alloc_paged(size_t size, size_t alignment, const char* name
                                  LWK_GUEST_OBJECT* out) {
     if (!size || size > SIZE_MAX - (LWK_PAGE_SIZE - 1)) return -1;
     size_t rounded = (size + LWK_PAGE_SIZE - 1) & ~(size_t)(LWK_PAGE_SIZE - 1);
-    if (lwk_guest_kernel_alloc(rounded, alignment, name, out) != 0) return -1;
+    if (lwk_guest_kernel_alloc(rounded, alignment, name, out) != 0) {
+        if (getenv("LWK_ALLOC_DIAG"))
+            fprintf(stderr, "[PAGED_ALLOC_FAIL] name=%s size=0x%zx"
+                            " regions=%zu next=0x%016" PRIX64 "\n",
+                    name ? name : "?", rounded, lwk_address_space_region_count(),
+                    g_next_object);
+        return -1;
+    }
     for (size_t offset = 0; offset < rounded; offset += LWK_PAGE_SIZE) {
         LWK_PAGE_INFO page = {
             out->guest_va + offset,
@@ -89,6 +96,13 @@ int lwk_guest_kernel_alloc_paged(size_t size, size_t alignment, const char* name
             (uint8_t*)out->host_ptr + offset
         };
         if (lwk_page_provider_register(&page) != 0) {
+            if (getenv("LWK_ALLOC_DIAG"))
+                fprintf(stderr, "[PAGED_PAGE_FAIL] name=%s base=0x%016" PRIX64
+                                " size=0x%zx offset=0x%zx page=0x%016" PRIX64
+                                " pages=%zu regions=%zu\n",
+                        name ? name : "?", out->guest_va, rounded, offset,
+                        page.guest_page, lwk_page_provider_count(),
+                        lwk_address_space_region_count());
             lwk_page_provider_unregister_range(out->guest_va, rounded);
             lwk_driver_entry_free_object(out);
             return -1;
@@ -282,10 +296,12 @@ int lwk_driver_entry_build_module_list(LWK_DRIVER_ENTRY_OBJECTS* objects,
                                        LWK_LOADED_MODULE_LIST* out) {
     if (!out || !driver_module_name) return -1;
     memset(out, 0, sizeof(*out));
-    if (lwk_guest_kernel_alloc(0x10, 0x10, "PsLoadedModuleList", &out->head) != 0) {
+    if (lwk_guest_kernel_alloc(0x10, 0x10, "PsLoadedModuleList",
+                               &out->allocated_head) != 0) {
         module_list_debug("head_alloc", -1);
         return -1;
     }
+    out->head = out->allocated_head;
     module_list_debug("modules", (int)lwk_guest_module_count());
     if (lwk_list_init(out->head.guest_va) != LWK_LIST_OK) {
         module_list_debug("list_init", -1);
@@ -357,13 +373,64 @@ int lwk_driver_entry_validate_module_list(const LWK_LOADED_MODULE_LIST* list,
     return 0;
 }
 
+int lwk_driver_entry_publish_module_list(LWK_LOADED_MODULE_LIST* list) {
+    if (!list || !list->head.guest_va) return -1;
+    if (lwk_driver_entry_validate_module_list(list, NULL) != 0) return -1;
+    uint64_t export_va = 0;
+    if (lwk_guest_module_find_export("ntoskrnl.exe", "PsLoadedModuleList",
+                                     &export_va) != 0 || !export_va)
+        return -1;
+    if (export_va == list->head.guest_va) return 0;
+
+    uint64_t old_head = list->head.guest_va;
+    guest_ptr_result_t old_tr = runtime_guest_to_host(
+        old_head, sizeof(LWK_LIST_ENTRY), GUEST_ACCESS_READ);
+    if (!old_tr.host_ptr || old_tr.available_bytes < sizeof(LWK_LIST_ENTRY))
+        return -1;
+    LWK_LIST_ENTRY old_link;
+    memcpy(&old_link, old_tr.host_ptr, sizeof(old_link));
+
+    uint64_t entries[LWK_LOADED_MODULE_MAX];
+    size_t count = 0;
+    uint64_t cursor = old_link.flink;
+    while (cursor != old_head && count < LWK_LOADED_MODULE_MAX) {
+        if (!cursor) return -1;
+        entries[count++] = cursor;
+        guest_ptr_result_t tr = runtime_guest_to_host(
+            cursor, sizeof(LWK_LIST_ENTRY), GUEST_ACCESS_READ);
+        if (!tr.host_ptr || tr.available_bytes < sizeof(LWK_LIST_ENTRY))
+            return -1;
+        LWK_LIST_ENTRY link;
+        memcpy(&link, tr.host_ptr, sizeof(link));
+        cursor = link.flink;
+    }
+    if (cursor != old_head || count != list->module_count) return -1;
+
+    guest_ptr_result_t new_tr = runtime_guest_to_host(
+        export_va, sizeof(LWK_LIST_ENTRY), GUEST_ACCESS_WRITE);
+    if (!new_tr.host_ptr || new_tr.available_bytes < sizeof(LWK_LIST_ENTRY))
+        return -1;
+    if (lwk_list_init(export_va) != LWK_LIST_OK) return -1;
+    for (size_t i = 0; i < count; ++i)
+        if (lwk_list_insert_tail(export_va, entries[i]) != LWK_LIST_OK)
+            return -1;
+    list->head.guest_va = export_va;
+    list->head.host_ptr = new_tr.host_ptr;
+    list->head.size = sizeof(LWK_LIST_ENTRY);
+    if (lwk_driver_entry_validate_module_list(list, NULL) != 0) return -1;
+    return 0;
+}
+
 void lwk_driver_entry_free_module_list(LWK_LOADED_MODULE_LIST* list) {
     if (!list) return;
     for (size_t i = 0; i < list->name_buffer_count; ++i)
         lwk_driver_entry_free_object(&list->name_buffers[i]);
     for (size_t i = 0; i < list->block_count; ++i)
         lwk_driver_entry_free_object(&list->blocks[i]);
-    lwk_driver_entry_free_object(&list->head);
+    if (list->allocated_head.host_ptr)
+        lwk_driver_entry_free_object(&list->allocated_head);
+    else
+        lwk_driver_entry_free_object(&list->head);
     memset(list, 0, sizeof(*list));
 }
 

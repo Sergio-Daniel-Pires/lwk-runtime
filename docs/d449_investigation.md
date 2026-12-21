@@ -1,6 +1,8 @@
 # Investigação do magic `0xD4494E49`
 
-> **ESTADO ATUAL: ver as seções P0..P7 no final deste arquivo.**
+> **ESTADO ATUAL (2026-12-18): ver também §35 no final — o target retorna
+> `STATUS_SUCCESS` no ambiente modelado; `D449 reached=NO`.**
+> **Ver as seções P0..P7 no final deste arquivo.**
 > As seções acima são o histórico evolutivo; quando houver conflito, a consolidação final vale.
 >
 > A tabela normativa de claims esta consolidada na secao final deste arquivo.
@@ -4507,3 +4509,638 @@ status C365.
 
 O inventário de valores hardcoded e o padrão de derivação estão em
 `docs/hardcoded_inventory.md`.
+
+# 20. Redução de dependência do SGM (2026-12-10)
+
+**FATO (estático)** — artefato `out/engineering/sgm_dependency.json`, produzido
+por `lwk-tools/engineering/sgm_dependency.py --bytes 0x2200`.
+
+Baixando o corpo do SGM `0x142E7CE6F..+0x2200` (1905 instruções, 4115 nós,
+0 `UNRESOLVED`), o store da cauda `[rsp+0x280]` em `0x142E7EFA6` tem como
+únicos inputs estruturais:
+
+```text
+frame_input_+0x28    lido em 0x142E7CE82
+frame_input_+0xc8    lido em 0x142E7CE8A
+frame_input_+0xd0    lido em 0x142E7CE92
+frame_input_+0x1c0   lido em 0x142E7CEB9
++ 45 constantes (coeficientes do normal form afim)
++ 1 leitura de memória não resolvida (mem_input_2097)
+```
+
+O gate `bt r15, 0x36` (bit 54) em `0x142E7D5F9` tem:
+
+```text
+os mesmos 4 frame slots
++ 12 constantes
++ 1 leitura não resolvida DIFERENTE (mem_input_439)
+```
+
+A interseção é **exatamente** os 4 slots de entrada:
+
+```text
+shared    = {+0x28, +0xc8, +0xd0, +0x1c0}
+tail_only = mem_input_2097
+gate_only = mem_input_439
+```
+
+Leitura: `R9`, `RCX` e `RAX` da fórmula observada
+`R8 = 0xDC5738802E42BD99 * R9 + RCX + RAX` são valores **intermediários**; a
+base real do R8 são quatro slots do frame de entrada. O gate do bit 54 e o R8
+compartilham essa mesma base. Isso **não** prova que as leituras não resolvidas
+dependem dos slots (são over-approximation conservadora por alias de memória) e
+**não** decide o valor do bit.
+
+**CORREÇÃO DE FERRAMENTA** — `dependency_slice`/`_subgraph_nodes` seguiam apenas
+`node.args`; nós `AFFINE` guardam coeficientes e termos em
+`metadata["terms"]`/`commutative_normal_form`, então a fatia perdia produtores
+(por exemplo o coeficiente `0xDC5738802E42BD99`). `producer_ids()` agora inclui
+essas arestas, e o teste `ProducerIdsTests` fixa o comportamento.
+
+**Limite conhecido**: a janela é lowering linear, não CFG; e as leituras
+`MEM_INPUT` são o ponto onde o modelo de memória não prova ausência de alias.
+
+# 21. SGM#1 no trace canônico: o slot é 1, o zero é do modelo (2026-12-10)
+
+**Método** — janela de 1000 registros do RKTRACE canônico
+`out/2mi-artifacts/frame4-skip-10m/frame4-skip.rktrace`, regenerada com o
+pipeline existente:
+
+```text
+lwk-tools/triton_trace_semantics.py --start-idx 591250 --end-idx 592250 \
+  --outdir /tmp/opencode/sgm1-window
+```
+
+Artefato: `/tmp/opencode/sgm1-window/semantic_events.jsonl`. O replay dos
+`changed_regs` a partir do PRE_STATE reproduz exatamente `R15 =
+0xFFBFF6DEA13723AC` no gate, o mesmo valor da tabela de route gate — é o
+SGM#1 documentado.
+
+**FATO — a cadeia de AL no trace:**
+
+```text
+idx 591338  0x142D444C1  mov [rsp+0x128], rax   EA 0x6000007FDDB8 = 1
+idx 591763  0x142E7D601  mov rax, [rsp+rcx+0x688]  EA 0x6000007FDDB8 = 1
+idx 591761  0x142E7D5F9  bt r15, 0x36          R15=0xFFBFF6DEA13723AC, CF=0 (bit54=0)
+idx 591762  0x142E7D5FE  setae dl              DL=1
+idx 591767  0x142E7D61C  test eax, eax          ZF=0 (eax=1)
+idx 591768  0x142E7D61E  setne al              AL=1
+idx 591769  0x142E7D621  bt r14, 0x3b          R14=0x8050B10122D087B9, CF=0 (bit59=0)
+idx 591770  0x142E7D626  setae bl              BL=1
+idx 591771  0x142E7D629  and bl, al            BL=1
+idx 591772  0x142E7D62B  xor bl, 1             BL=0, ZF=1
+idx 591777  0x142E7D64B  test dl, bl           DL=1, BL=0 -> ZF=1 (igual)
+idx 591779  0x142E7D651  mov [rsp+0x638], rcx  EA 0x6000007FDCA0 = 0xDEDD9
+```
+
+Ou seja, no trace o slot escrito por `0x142D444C1` é **1** (o mesmo valor que o
+HyperDbg reporta para o helper), o `and bl,al` propaga 1, o `xor bl,1` zera BL
+e o `cmovne` **não** é tomado: o selector é `0xDEDD9`.
+
+**FATO — o zero é do Triton, não do trace.** O próprio evento registra:
+
+```text
+idx 591763 validation: registers_ok=false
+  register_mismatches: ["rax:triton=0000000000000000/trace=0000000000000001"]
+```
+
+A afirmação documentada de que "no trace/provenance usado pelo LWK o mesmo slot
+chega como zero" é, portanto, o valor do **modelo Triton**; o trace observado
+entrega 1. A divergência `triton=0/trace=1` é uma divergência de modelo de
+memória nessa instrução, não um estado diferente do guest.
+
+**Consequência para o route gate.** A tabela anterior (`SGM#1: DL=1, BL=1,
+test dl,bl verdadeiro, selector 0xDEDDE`) descreve o caminho do modelo. No
+trace canônico o caminho é `DL=1, BL=0, test falso, selector 0xDEDD9`. Antes de
+atribuir D449 ao `and bl,al`, é preciso reconciliar qual dos dois caminhos é o
+do run de referência: a diferença de 5 entre `0xDEDD9` e `0xDEDDE` vem de
+`imul ecx, r9d, 0x1cbc2a5d` vs `imul eax, r9d, 0xed166d16`, e depende de o
+`cmovne` ser tomado.
+
+**Limite**: janela de 1000 registros; o PRE_STATE é o estado do início da
+janela; a store em `0x142E7D651` é inferida do trace (`inferred=true`), mas
+`trace` e `triton_store` concordam em `0xDEDD9`.
+
+# 22. Bloco do gate do SGM#1 desobfuscado (2026-12-10)
+
+**Bloco**: `0x142E7D5F2..0x142E7D659` (20 instruções, 69 nós IR, 4 definições
+de memória, **0 `UNRESOLVED`**). É a cauda do gate que materializa o selector.
+
+**Pseudocódigo do store `0x142E7D651`** (expressão canônica do reducer):
+
+```c
+uint32_t r9d = (uint32_t)r9;
+bool cond = (DL != 0) && (BL == 0);
+uint32_t selector = cond ? (0x1CBC2A5D * r9d)     /* cmovne não tomado */
+                        : (0xED166D16 * r9d);     /* cmovne tomado     */
+store64(rsp + 0x638, selector);
+```
+
+A expressão crua emitida por `sgm_probe.py`:
+
+```text
+select(zext32_to_32((482093661 * (low32(in_r9)))),
+       zext32_to_32((317297386 * (-low32(in_r9)))),
+       not_bool(ZERO_TEST8((low8(write_low8(in_rdx, not_bool(BIT_TEST(in_r15, 0x36))))
+                            & low8((... ^ 0x1))) == 0)))
+```
+
+`482093661 = 0x1CBC2A5D`; `317297386 = 0x12E992EA = -0xED166D16 (signed)`.
+
+**Prova numérica contra o trace** (`selector_proof.py`, janela de
+`sgm_selector_trace.json`):
+
+```text
+r9d = 0x0E57B1AD
+branch 0: 0x1CBC2A5D * r9d = 0x000DEDD9  <- observado
+branch 1: 0xED166D16 * r9d = 0x000DEDDE
+observed store = 0x000DEDD9
+proved: selector is one constant multiple of r9d
+```
+
+Ou seja: o gate não é uma caixa preta; o selector é **um de dois múltiplos
+constantes de `r9d`**, escolhido por `DL && !BL`. No trace canônico (`DL=1`,
+`BL=0`) o valor é `0xDEDD9`, coerente com a §21.
+
+**Reprodução**:
+
+```text
+python3.10 lwk-tools/engineering/sgm_probe.py --start 0x142E7D5F2 --bytes 0x67 \
+  --store-rip 0x142E7D651
+python3.10 lwk-tools/engineering/selector_proof.py --start 0x142E7D5F2 \
+  --end 0x142E7D659 --store-rip 0x142E7D651 \
+  --trace-window out/engineering/sgm_selector_trace.json
+```
+
+**Limites**: janela linear (o bloco é straight-line até o store); a condição é
+lida do IR e confirmada pelo trace, não provada por SMT; `DL`/`BL` vêm do
+caminho executado, não de todos os caminhos.
+
+# 23. Cauda do SGM desobfuscada e provada (2026-12-10)
+
+**Bloco**: `0x142E7EF92..0x142E7EFB0` (5 instruções, 26 nós IR, **0
+`UNRESOLVED`**). É a cauda que grava `[rsp+0x280]`.
+
+**Forma fechada** (termos do AFFINE canônico):
+
+```c
+uint64_t r8 = 0xDC5738802E42BD99 * r9 + rcx + rax;   /* mod 2^64 */
+store64(rsp + 0x280, r8);
+```
+
+Pseudocódigo emitido:
+
+```text
+store 0x142e7efa6: (-2569522939208483431 * in_r9 + in_rcx + in_rax)
+```
+
+`-2569522939208483431 = 0xDC5738802E42BD99` como inteiro de 64 bits com sinal.
+
+**Prova numérica** (`selector_proof.py`, `out/engineering/sgm_tail_trace.json`):
+
+```text
+r9  = 0xFFFFFFF7AA2FE3E9
+rcx = 0x3FF85F9FBBAC88EB
+rax = 0x85F11076644B1D3C
+evaluated      = 0x864DAB8CD1EBE168
+observed store = 0x864DAB8CD1EBE168
+```
+
+Esta é a confirmação do que a §9 registrava como fórmula observada: o valor não
+é uma coincidência de um run; é a expressão afim exata do bloco.
+
+**Reprodução**:
+
+```text
+python3.10 lwk-tools/engineering/trace_window.py \
+  --trace out/2mi-artifacts/frame4-skip-10m/frame4-skip.rktrace \
+  --start-idx 593180 --end-idx 593240 --rips 0x142E7EFA6 \
+  --out out/engineering/sgm_tail_trace.json
+python3.10 lwk-tools/engineering/selector_proof.py \
+  --start 0x142E7EF92 --end 0x142E7EFB0 --store-rip 0x142E7EFA6 \
+  --trace-window out/engineering/sgm_tail_trace.json
+```
+
+**Correção de legibilidade**: o printer juntava termos afins com espaço
+(`-2569... * in_r9 in_rcx in_rax`); agora junta com `+`/`-` explícitos. Testes
+de região continuam passando (74).
+
+**Limites**: janela linear; a expressão é provada para os valores do trace, não
+para todo estado.
+
+# 24. Cadeia do R14 no gate: RESOLVED até o frame (2026-12-10)
+
+**Método** — janela `591338..591770` do RKTRACE canônico (433 eventos) e
+`trace_provenance.py --backward --at-rip 0x142E7D621 --explain-reg R14`:
+
+```text
+backward: target_pos=431 nodes=29
+budget_status=COMPLETE cap_hit=0
+REG R14 node=28 status=RESOLVED
+```
+
+**Cadeia** (artefato `out/engineering/sgm_r14_prov.explain.txt`):
+
+```text
+R14 = imul r8, r9          @0x142E7D412 (idx 591663)
+  R8 = imul r8, r9         @0x142E7D3ED
+    R8 = movabs 0xB512186C75E5A52A
+    R9 = imul r9, rax      @0x142E7D018
+      R9 = movabs 0xA9542F8F43F8935A
+      RAX = and rax, r10
+        R10 = not/and/not sobre RDX e RSI
+          RDX = [rsp+0x750]  (EA 0x6000007FDDB8 = 1)
+          RSI = not [rsp+0x6b0]
+          RCX = [rsp+0x758]  (0x142CBE13C)
+```
+
+**FATO — as duas metades do gate compartilham o mesmo slot.** O `[rsp+0x750]`
+lido em `0x142E7CE8A` tem EA `0x6000007FDDB8`, exatamente o slot que
+`0x142D444C1` gravou (`[rsp+0x128]` = retorno do helper = 1). Ou seja, o `AL`
+do gate (`0x142E7D601`) e a cadeia que produz `BL` (`R14.bit59`) **não são
+independentes**: ambos derivam do mesmo slot de retorno do helper. Isso corrige
+a leitura anterior de que `AL` e `BL` eram entradas separadas.
+
+**Reprodução**:
+
+```text
+python3.10 lwk-tools/engineering/run.py loop --iterations 1 --minutes 15 \
+  --run-id sgm-r14-i3      # improve-sgm-r14-provenance -> VERIFIED
+```
+
+**Nota de rerun**: a primeira execução foi `REJECTED` porque o `verify` greps
+`status=RESOLVED` no arquivo errado (`.summary.txt`; o status está em
+`.explain.txt`). O `verify` foi corrigido e a tarefa re-executada; a linha
+rejeitada foi removida do ledger para não contar como falha da análise.
+
+**Limites**: 29 nós, sem cap; os valores dos imuls aparecem como `UNKNOWN` no
+explain porque o evento não carrega o valor simbólico, mas a estrutura está
+fechada e o trace do gate confirma `R14=0x8050B10122D087B9` (bit59=0).
+
+# 25. Começo inteiro: entry → big_block_obf_1 (2026-12-10)
+
+**Escopo**: do entry `0x142CBE13C` até `0x142F83016` (`big_block_obf_1`),
+passando pelos blocos do índice de execução. 15 blocos, 24.588 bytes.
+
+| bloco | bytes | insns | nós | `UNRESOLVED` | memdefs |
+|---|---:|---:|---:|---:|---:|
+| `0x142CBE13C` wrapper | 70 | 27 | 74 | 0 | 6 |
+| `0x142CB5E27` | 1 | 0 | 1 | 0 | 0 |
+| `0x142D43471` call | 17 | 9 | 21 | 0 | 8 |
+| `0x142CD1D41` | 1 | 0 | 1 | 0 | 0 |
+| `0x142CD1D42` | 17 | 3 | 9 | 0 | 1 |
+| `0x142D30ECD` hidden jmp | 258 | 56 | 249 | **3** | 18 |
+| `0x142D30FDF` | 1 | 0 | 1 | 0 | 0 |
+| `0x1432847A0` | 4009 | 888 | 1601 | 0 | 149 |
+| `0x14328574A` | 14 | 3 | 14 | 0 | 0 |
+| `0x143285764` | 1638 | 335 | 683 | 0 | 52 |
+| `0x143285DCB` | 9 | 3 | 13 | 0 | 0 |
+| `0x143285DDD` | 2578 | 587 | 963 | 0 | 57 |
+| `0x1432867F0` | 6 | 2 | 13 | 0 | 0 |
+| **`0x1432867FB` big obf** | 12222 | 3238 | 6145 | 0 | 70 |
+| `0x142F83016` big obf 1 | 3747 | 743 | 2752 | 0 | 144 |
+
+Totais: **5.894 instruções, 12.540 nós, 3 `UNRESOLVED`**.
+
+**Único gap do começo**: o bloco `0x142D30ECD` (hidden jump) tem três
+instruções não modeladas:
+
+```text
+cbw   ; AX = sext8(AL)
+cwde  ; EAX = sext16(AX)
+cmc   ; CF = !CF
+```
+
+Todo o resto do caminho de entrada, incluindo o big obf de 12.222 bytes
+(3.238 instruções) e o `big_block_obf_1`, baixa com zero `UNRESOLVED`.
+
+**Artefatos**: `out/engineering/entry/0x<start>.json` (um por bloco, com
+`stores` e expressões). Execução: `run-id entry-all-i1`, 15/15 `VERIFIED`.
+
+**Próximo alvo semântico**: modelar `cbw`/`cwde`/`cdqe`/`cmc` para zerar o
+último gap do começo.
+
+# 26. Fechamento de gaps do sweep: popfq, cbw/cwde, xchg (2026-12-10)
+
+Primeiro lote de mnemônicos modelados no reducer:
+
+- `popfq`/`popfd`: não deixam mais um `UNRESOLVED` órfão ao lado do nó
+  `RESTORE_FLAGS` que já existia. Eram **162 blocos**.
+- `cbw`/`cwde`/`cdqe`: `SEXT` de `al`/`ax`/`eax` (o `read_reg_node` já entrega
+  `TRUNC8/16/32`). Fecha o hidden jump `0x142D30ECD` (**3 → 0**).
+- `xchg r32, r32` (inclui `xchg esp,eax`): duas saídas `COPY` explícitas; se
+  `rsp` participa, `stack_delta` é invalidado. Eram **31 blocos**.
+
+**Medição** (rebaixando os 509 blocos que tinham gap, fora dos spans de loop):
+
+```text
+antes:  2.249 blocos, 1.753 limpos, 509 com gap
+depois: 2.263 blocos, 1.938 limpos, 325 com gap
+fixos:  185 blocos
+```
+
+Gaps restantes (top): `scasd` 54, `leave` 10, `retf` 10, `xlatb` 8, `int1` 7,
+`cli` 7, `iretd` 7, `sti` 6, `int 0x48` 6, `lahf` 6. Vários desses blocos
+começam em decode sobreposto (ex.: `0x14069D277`, que começa no meio de um
+`add`), então parte do número é artefato de fronteira, não lacuna semântica.
+
+Testes: 77 de regiões (+3 novos: `cbw/cwde/cmc`, `xchg`, `popfq`) e 34 do
+supervisor.
+
+# 27. Corpo inteiro do SGM: 54 chunks, 6 gaps (2026-12-11)
+
+O sweep anterior nunca chegou ao SGM (morreu nos chunks dos spans de loop). O
+run `sgm-full-i1` processou `0x142E7CE6F..0x142E8129F`:
+
+```text
+54 chunks, 51.307 bytes, 9.852 instruções
+48 chunks com UNRESOLVED = 0
+6 gaps totais (no máximo 1 por chunk)
+```
+
+Gaps (todos instruções isoladas, provavelmente de fronteira/decodificação):
+
+```text
+invd, scasd, movsb, loopne 0x142e7f153, fisttp, enter -0x76b7
+```
+
+**Observação de performance**: o chunk `0x142E7FCB4` (1 KB) gerou **239.325
+nós IR** com 0 gaps — um blow-up de lowering, não um erro semântico. Vale
+investigar separadamente (provavelmente decode desincronizado dentro do span).
+
+Fora do SGM, o estado global segue ~2.311 blocos, ~1.855 limpos, ~318 com gap
+(dominados por `scasd`/`retf`/`xlatb`/`int`/`cli`/`sti`).
+
+# 28. Consumidor e produtor do slot-array: localizados (2026-12-11)
+
+Busca estática por operandos `[rsp+0x638]` (selector) e `[rsp+0x688]` (array)
+na janela `0x142E7CE6F..0x142EA0000`:
+
+**Consumidor do selector**
+```text
+0x142E81554  mov rbx, [rsp+0x638]     ; rbx = selector
+0x142E8155C  add rbx, r11
+0x142E8155F  imul rbx, [rsp+0xb0]     ; selector entra na MBA seguinte
+0x142E94D4D  mov rdx, [rsp+0x638]
+0x142E94D55  not rdx
+0x142E94D60  mov [rax], rdx           ; ~selector gravado no ponteiro
+```
+Ou seja: o selector **não** é um `jmp` direto; ele alimenta outra computação MBA
+(`0x142E81554`) e é invertido/gravado em memória (`0x142E94D4D..60`).
+
+**Produtor do slot-array (`[rsp+index+0x688]`)**
+```text
+0x142E908CF  mov [rsp+0x688], rcx
+0x142E908E0  mov [rsp+0x690], r15
+0x142E908F6  mov [rsp+0x698], rcx
+0x142E9090D  mov [rsp+0x6a0], rcx
+```
+As expressões canônicas mostram que cada elemento é um `select` controlado
+pelo mesmo estado de flags `UNKNOWN_FLAGS_0x142E908BF`:
+```text
+[rsp+0x688] = select(in_rcx,  slot_p1C0, flags_142E908BF)
+[rsp+0x690] = select(in_r15,  slot_p1F0, flags_142E908BF)
+[rsp+0x698] = select(slot_p60, slot_pD0, flags_142E908BF)
+[rsp+0x6a0] = select(in_rbx,  slot_p98, flags_142E908BF)
+```
+Os quatro blocos (`0x142E81540`, `0x142E94D3D`, `0x142E908BF`, `0x142E81554`)
+baixam com **0 `UNRESOLVED`**.
+
+**O que ainda falta para fechar o contrato**: o estado de flags
+`0x142E908BF` que controla os quatro `select` do produtor, e o alvo do
+ponteiro gravado em `0x142E94D60`.
+
+## 28.1 Flags do produtor resolvidas (2026-12-12)
+
+O estado `UNKNOWN_FLAGS_0x142E908BF` que controla os quatro `select` do
+slot-array foi resolvido a partir de `0x142E9086D`:
+
+```asm
+0x142E9087B  mov  r8, [rsp+0x258]
+0x142E90883  and  al, r8b
+0x142E90886  xor  al, 1
+0x142E9088B  mov  r8, [rsp+0x1e8]
+0x142E90893  test r8b, al
+```
+
+Expressão canônica do store `[rsp+0x688]`:
+
+```text
+select(slot_p100, slot_p1C0,
+       not_bool(ZERO_TEST8((low8(slot_p1E8) &
+                            low8((write_low8(in_rax, (slot_p258 & ...)) ^ 1))) == 0)))
+```
+
+Em forma legível:
+
+```text
+cond = ([rsp+0x1e8] & (((AL & [rsp+0x258]) ^ 1))) != 0
+[rsp+0x688] = cond ? [rsp+0x100] : [rsp+0x1c0]
+```
+
+Os quatro stores usam o mesmo `cond` (o mesmo `test`). Entradas: `[rsp+0x1e8]`,
+`[rsp+0x258]` e `AL`. O `AL` é `INPUT` na janela porque o bloco começa em
+`0x142E9086D` (antes dele há bytes de anti-disassembly); o upstream de `AL` é o
+que resta desse elo.
+
+## 28.2 Correção: o produtor estático não está no caminho (2026-12-13)
+
+Checagem contra o índice de blocos executados (`frame4-skip-10m.blocks.csv`):
+
+```text
+0x142E908CF  store [rsp+0x688]   NÃO executado
+0x142E92287  store [rsp+0x638]   NÃO executado
+0x142E944A5  load  [rsp+0x688]   NÃO executado
+0x142E94D4D  load  [rsp+0x638]   NÃO executado
+0x142E81554  load  [rsp+0x638]   EXECUTADO
+```
+
+Portanto o bloco `0x142E908CF` é um produtor **estático alternativo**, não o do
+run observado. O único consumidor confirmado no caminho é `0x142E81554`.
+
+**Onde o array realmente vive**: no gate, `rsp` do SGM é `0x60000007FD668` e
+`[rsp+0x688]` = `0x60000007FDE30`; o `rsp` do caller em `0x142D444C1` é
+`0x60000007FDC90`. Logo:
+
+```text
+[sgm_rsp + 0x688] == [caller_rsp + 0x1A0]
+```
+
+O slot-array está no **frame do caller**, não no frame do SGM. Os reads dentro
+do SGM são somente leitura; o produtor é o setup do frame, **antes** da entrada
+do SGM.
+
+**Tentativa de provenance**: janelas `589000..591400` e `591000..591400` com
+`--explain-addr 0x60000007FDE30` retornam `target not found`. O frame foi
+escrito muito antes; o write não está nessas janelas.
+
+**Estado**: consumidor confirmado (`0x142E81554`); produtor do array segue
+aberto, agora localizado no setup do frame do caller (bootstrap), não no SGM.
+
+# 29. O que as fórmulas significam e de onde vêm os inputs (2026-12-13)
+
+**O que são**: as duas formas fechadas são passos de **mixer/hash de estado**,
+não um algoritmo nomeado. `selector` é uma transição linear condicional
+(`y = (k1 ou k2) * x`) e a cauda é um passo multiplica-soma
+(`y = k3*x + a + b`). Os coeficientes são ímpares, típicos de mixer; não são
+primos FNV (`c64 mod 0x100000001B3 = 0x7EB7DA8971`) e não bateram com
+constantes conhecidas.
+
+**Inputs do gate (valores do trace)**
+```text
+r15 = [rsp+rax+0x688] = 0x4009215EC8DC5300   bit54=0 -> DL=1
+r14 = 0x8050B10122D087B9                     bit59=0
+AL  = 1 (slot do helper)                     -> BL=0
+r9d = 0x0E57B1AD
+```
+
+**Inputs da cauda (valores do trace)**
+```text
+r9  = 0xFFFFFFF7AA2FE3E9
+rcx = 0x3FF85F9FBBAC88EB
+rax = 0x85F11076644B1D3C
+```
+
+**Ligação nova (redução de verdade)**: o `r9` da cauda foi resolvido em 210
+nós (`out/engineering/sgm_r9_tail.explain.txt`) até o **mesmo slot-array**:
+
+```text
+0x142E7EFA6  R8 <- ... r9
+0x142E7EF8C  r9 = not r9
+0x142E7EF89  r9 = and r9, r15          ; 0x855D01C16 & r15 -> FFFFFFF7AA2FE3E9
+0x142E7EF86  r9 = not r9
+0x142E7EF78  r9 <- [rsp+0x178] = 0
+0x142E7E8E9  [rsp+0xf8] <- rdx
+0x142E7E685  rdx <- rbx
+0x142E7E513  rbx <- rdx
+0x142E7E502  rdx <- [rsp+rcx+0x688] = 0x60000007FDF10 (valor 0x855D01C16)
+```
+
+Portanto **gate e cauda consomem o mesmo slot-array**. O SGM é um mixer que
+percorre os elementos de `[caller_rsp + ...]` e os dobra em `R8`; o gate escolhe
+qual dos dois multiplicadores aplicar ao estado.
+
+**Próxima redução**: resolver `rcx` e `rax` da cauda pelo mesmo caminho. Se os
+três vierem do slot-array, a cauda vira `R8 = F(slot_array)` e o mixer fica
+fechado.
+
+## 35. STATUS_SUCCESS ambiental e semântica dos pins de tempo/TSC (2026-12-18)
+
+`FATO` — depois das correções ambientais desta rodada (CPUID/HWBP, globais de
+objeto/ntoskrnl, `moffs64`/KUSER, emulação XCHG + correção SIB e binding de
+`ZwCreateFile`/`NtCreateFile`), o run pinned nativo
+(`/tmp/opencode/fix_zwcreate_native.log`) termina em:
+
+```text
+[NATIVE_DRIVER_ENTRY] entry=0x0000000142CBE13C guest_rsp=0x00006000007FDFD8 gate=0x0000670000000000 gate_seen=1 gate_error=0 status=0x00000000
+driver_status=0x00000000 (STATUS_SUCCESS)
+crashed=0 trace_active=0 trace_done=0 trace_lost=0 steps_captured=0
+[STUB_CALL_COUNTS] total=345 unique=32
+[HOST_LEAK_AUDIT] modeled_regions=3 leaks=0
+[ENV_MILESTONE] D449 reached=NO value=0x00000000
+environment_milestones=FAIL strict=YES
+exit=4
+```
+
+O `0` é o `RAX` real capturado no return gate do `DriverEntry`
+(`gate_seen=1`, `gate_error=0`), não um valor injetado. O `exit=4` do processo
+é só o gate legado `environment_milestones` (milestones do caminho D449), não o
+status do driver. O target permanece com SHA-256
+`04a449c0ff862b87d3f0c67201d2f9264d0965591b45feae30ba1eedc28dc188`.
+
+`FATO` — a rota que produzia `D4494E49`/C22/C7A não é percorrida neste ambiente
+modelado: `D449 reached=NO value=0x00000000`. As seções históricas de origem,
+gate, encoder e cadeia de slots de D449 continuam válidas para os traces em que
+aquela rota era selecionada; não são removidas nem promovidas a “causa única”.
+
+`FATO` — **não é necessário** pinar TSC/relógio para o alvo chegar a
+`STATUS_SUCCESS`. O run de dia a dia
+`/tmp/opencode/real_default_native.log`, com apenas:
+
+```text
+GS_VARIANT=windows_minimal
+LWK_ADDRESS_MODE=hybrid
+LWK_NT_MODE=image
+LWK_NO_SINGLE_STEP=1
+LWK_NO_FAULT_ENTRY_LOG=1
+./build-opt/test_target_driver_entry_experimental
+```
+
+(sem `LWK_RDTSC_PIN`, sem `LWK_DETERMINISM_PROFILE`, sem `LWK_DETERMINISM`, sem
+`LWK_NTOSKRNL_PATH` e sem pins de base) também termina com:
+
+```text
+[NATIVE_DRIVER_ENTRY] ... gate_seen=1 gate_error=0 status=0x00000000
+driver_status=0x00000000 (STATUS_SUCCESS)
+crashed=0
+[STUB_CALL_COUNTS] total=345 unique=32
+D449 reached=NO value=0x00000000
+exit=4
+```
+
+Esse run usou o kernel real do cache (`current.json`, sha `f231c783…`,
+build `10.0.28000.3779`) em `guest=0xFFFFF80010000000`; não há linha
+`[RDTSC_PIN_CONFIG]` nem `[RDTSC_PIN_NATIVE]`/`PR_SET_TSC`: o `RDTSC` executou
+nativamente com o TSC real do host, e o relógio/KUSER vieram do host. Portanto
+os pins de TSC/determinismo são para **reprodutibilidade/comparação LWK×KE**,
+não uma dependência funcional do caminho atual.
+
+### 35.1 O que cada variável desta config faz
+
+- **`LWK_NO_SINGLE_STEP=1`** — modo de execução, não input de ambiente: desliga
+  TF/single-step (limpa trace flag, usa execução nativa com faults/HWBP) e
+  liga os traps nativos de CPUID e, se houver pin, de `RDTSC`. Sem ela o
+  harness ainda entra no modo traçado legado; isso deveria idealmente ser
+  invertido (nativo default, single-step opt-in), mas o default atual ainda
+  não foi alterado.
+- **`LWK_RDTSC_PIN=0x...`** — opt-in; com `LWK_NO_SINGLE_STEP=1`, arma
+  `prctl(PR_SET_TSC, PR_TSC_SIGSEGV)` e emula/reescreve `RDTSC` (`0F 31`,
+  e `RDTSCP` `0F 01 F9` com `RCX=0`) para o valor fixo `EDX:EAX` informado
+  (no modo TF, reescreve após a instrução aposentada). O valor
+  `0x186529B8A004E0` é o mesmo `KERNEMUL_RDTSC_VALUE` do `run_pinned.sh`; o
+  pacote usa TSC como entropia/estado de VM, então fixar dos dois lados é
+  necessário para comparar chunks/flags. Sem a variável, o `RDTSC` é real.
+- **`LWK_DETERMINISM_PROFILE=...`** — opt-in; carrega o JSON
+  (`tests/profiles/determinism-ke.json`) e ativa o perfil determinístico:
+  `system_time_base_100ns = boot_time_100ns = 0x01DC000000000000`,
+  `tick_base_ms=0`, `clock_increment_100ns=10000`, usado por
+  `KeQuerySystemTimePrecise`, `KeQueryPerformanceCounter`,
+  `ExSystemTimeToLocalTime`, `SystemTimeOfDayInformation`, KUSER
+  (`SystemTime`/`InterruptTime`/`TickCount`/TimeZone/Qpc/build/cookie/processor
+  count) e stubs de ambiente correspondentes. É o perfil que casa com os
+  defaults do Kernemul para comparação.
+- **`LWK_DETERMINISM=1`** — fallback opt-in quando **não** há profile: ativa os
+  defaults internos (base `0x01DC000000000000` com 1 hora de uptime,
+  `tick_base_ms=3600000`, pid 4, tid 372, 4 processadores, build 19045,
+  cookie `0x12345678`, RNG determinístico). Quando `LWK_DETERMINISM_PROFILE`
+  está presente, o profile já seta `enabled=1`; `LWK_DETERMINISM=1` é
+  redundante (o `run_pinned.sh` mantém os dois). Sem ambos, os stubs usam
+  relógio/KUSER reais do host.
+- **`LWK_NO_FAULT_ENTRY_LOG=1`** — só log: por presença
+  (`getenv(...) == NULL ? 1 : 0`; qualquer valor, inclusive `0`, desliga),
+  suprime a linha `[FAULT_ENTRY]` por fault no handler de SIGSEGV. Não altera
+  memória, registradores, fluxo nem status.
+
+### 35.2 Limites e escopo do resultado
+
+- `PsCreateSystemThread` foi chamado 4 vezes no run pinned e no run real
+  (4 pares `SystemThread.KTHREAD/ETHREAD` + 4 stacks guest). O stub apenas
+  enfileira no scheduler cooperativo; `LWK_SCHEDULE_SYSTEM_THREAD` não estava
+  setado, então nenhuma das 4 threads foi escalonada/executada
+  (`PsTerminateSystemThread` ausente, sem marcadores de scheduler). O harness
+  inicia o `DriverEntry`, para no return gate e destrói o estado guest; não
+  modela o driver carregado depois nem IRQs/dispatch. Logo, `STATUS_SUCCESS`
+  aqui é o retorno do `DriverEntry`, não validação das 4 worker threads
+  pós-load.  Investigação dedicada das 4 threads e das fases de runtime
+  pós-load ausentes: `docs/threads_investigation.md`.
+- Em modo nativo o harness ativa por default os fast-paths direcionados para
+  os loops `0x9F800`/`0x9F961` (cópia/fill SSE) e o helper de busca `0x8E435`;
+  eles reproduzem a semântica de memória em bloco, mas não constituem um
+  emulador genérico instruction-by-instruction nessas regiões. Não havia
+  mutações/forçamento ativos (`manual semantic patches=0`,
+  `force_zero_predicates=0`, `sgm_mutation=0`, `invert_zf_at_cmov=0`,
+  `mut_route_r15_bit54=0`, `KUSER byte rewriting=0`).
+- A validação single-step do mesmo input pinned estourou timeout de 300 s
+  (`exit=124`) no loop de virtualização de `PUSHFQ` em
+  `0x142D3F939`/`0x142D3F94E`; o run nativo é a referência deste resultado.
+  Detalhes em `docs/lwk_ke_alignment.md §8.26–§8.27`.

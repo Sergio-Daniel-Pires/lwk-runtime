@@ -8,6 +8,15 @@ __attribute__((ms_abi)) NTSTATUS ZwOpenKey(
     ULONG DesiredAccess,
     void* ObjectAttributes);
 
+__attribute__((ms_abi)) NTSTATUS ZwCreateKey(
+    void** KeyHandle,
+    ULONG DesiredAccess,
+    void* ObjectAttributes,
+    ULONG TitleIndex,
+    void* Class,
+    ULONG CreateOptions,
+    ULONG* Disposition);
+
 __attribute__((ms_abi)) NTSTATUS ZwQueryValueKey(
     void* KeyHandle,
     void* ValueName,
@@ -15,6 +24,14 @@ __attribute__((ms_abi)) NTSTATUS ZwQueryValueKey(
     void* KeyValueInformation,
     ULONG Length,
     ULONG* ResultLength);
+
+__attribute__((ms_abi)) NTSTATUS ZwSetValueKey(
+    void* KeyHandle,
+    void* ValueName,
+    ULONG TitleIndex,
+    ULONG Type,
+    void* Data,
+    ULONG DataSize);
 
 NTSTATUS lwk_registry_handle_close(void* Handle);
 

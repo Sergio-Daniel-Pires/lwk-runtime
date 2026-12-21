@@ -23,5 +23,10 @@ int lwk_process_registry_add_thread(const LWK_THREAD_RECORD* thread);
 int lwk_process_registry_get_thread(uint64_t tid, LWK_THREAD_RECORD* out);
 size_t lwk_process_registry_thread_count(void);
 int lwk_process_registry_get_thread_at(size_t index, LWK_THREAD_RECORD* out);
+int lwk_process_registry_find_thread_by_guest(uint64_t guest_ethread,
+                                              uint64_t guest_kthread,
+                                              LWK_THREAD_RECORD* out);
+int lwk_process_registry_set_thread_state(uint64_t guest_ethread,
+                                          LWK_THREAD_STATE state);
 
 #endif

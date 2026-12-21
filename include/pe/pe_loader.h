@@ -82,6 +82,13 @@ int pe_find_export_ordinal(const PE_IMAGE* image, uint16_t ordinal,
 int pe_resolve_imports(PE_IMAGE* image);
 int pe_resolve_delay_imports(PE_IMAGE* image);
 
+/* Validate the PE exception directory, or recover a valid RUNTIME_FUNCTION
+ * table from a non-executable section when the header directory is corrupt. */
+int pe_validate_exception_directory(const PE_IMAGE* image, uint32_t rva,
+                                    uint32_t size);
+int pe_resolve_exception_directory(const PE_IMAGE* image, uint32_t* rva,
+                                   uint32_t* size);
+
 void pe_scan_and_remap_absolute_refs(PE_IMAGE* image);
 void pe_absref_diag_scan_text(PE_IMAGE* image, uintptr_t crash_fault_addr, uintptr_t crash_rip);
 void pe_scan_external_branches(PE_IMAGE* image, uintptr_t focus_offset);

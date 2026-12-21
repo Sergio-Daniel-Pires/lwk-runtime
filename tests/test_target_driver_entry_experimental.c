@@ -8,6 +8,8 @@
 #include "nt/stub_override.h"
 #include "driver/driver_runtime.h"
 #include "driver/dispatch.h"
+#include "driver/device.h"
+#include "driver/irp.h"
 #include "driver/log.h"
 #include "trace/lwk_chunk.h"
 #include "runtime/memory_region.h"
@@ -16,11 +18,14 @@
 #include "runtime/native_stack.h"
 #include "runtime/execution_domain.h"
 #include "runtime/native_frames.h"
+#include "runtime/tsc_control.h"
 #include "nt/guest_ptr.h"
 #include "nt/guest_memory_operand.h"
 #include "nt/privileged_register.h"
 #include "nt/sync_stubs.h"
+#include "nt/timer_stubs.h"
 #include "nt/file_stubs.h"
+#include "nt/fs_core.h"
 #include "nt/kuser_shared_data.h"
 #include "nt/trap_stubs.h"
 #include "nt/object_manager.h"
@@ -29,21 +34,30 @@
 #include "nt/runtime_event_trace.h"
 #include "nt/trace_ring.h"
 #include "runtime/address_space.h"
+#include "runtime/scheduler.h"
 #include "nt/ntstatus_decode.h"
 #include "nt/nt_image_fetch.h"
 #include "nt/utf16.h"
 #include "nt/guest_exception.h"
+#include "nt/cpu_environment.h"
+#include "nt/process_registry.h"
 #include "nt/page_provider.h"
 #include "nt/amd64_unwind.h"
 #include "nt/exception_dispatch.h"
 #include "nt/c_specific_handler.h"
 #include "nt/kernel_profile.h"
 #include "nt/kernel_execution_context.h"
+#include "nt/page_table.h"
+#include "nt/thread_environment.h"
 #include "nt/list_entry.h"
 #include "nt/guest_copy.h"
 #include "nt/module_runtime.h"
 #include "nt/guest_address_profile.h"
 #include "nt/amd64_processor_layout.h"
+
+#include "nt/kernel_callbacks.h"
+#include "nt/system_stubs.h"
+#include "lwk_ipc_proto.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -65,11 +79,16 @@
 #include <unistd.h>
 
 extern void* RtlPcToFileHeader(void* PcValue, void** BaseOfImage);
+extern uint32_t DbgPrompt(const char* Prompt, void* Response, uint32_t Length);
 #include <errno.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <fcntl.h>
 #include <linux/perf_event.h>
 #include <linux/hw_breakpoint.h>
@@ -89,14 +108,139 @@ static int diagnostic_trace_enabled(void) {
     if (enabled < 0) enabled = getenv("LWK_VERBOSE_DIAGNOSTICS") != NULL;
     return enabled;
 }
+
+/* Serve real Windows system files from the reference host fs_x86_64 tree.
+ * The driver opens these paths during its module-integrity scan; on Windows
+ * they always exist, so the guest FS must not report NOT_FOUND for them.
+ * The image backend does not own its backing bytes; the allocation lives for
+ * the rest of the harness process. */
+static uint8_t* lwk_read_host_file_bytes(const char* path, size_t* size_out) {
+    if (!path || !*path || !size_out) return NULL;
+    FILE* file = fopen(path, "rb");
+    if (!file) return NULL;
+    if (fseek(file, 0, SEEK_END) != 0) { fclose(file); return NULL; }
+    long length = ftell(file);
+    if (length <= 0) { fclose(file); return NULL; }
+    if (fseek(file, 0, SEEK_SET) != 0) { fclose(file); return NULL; }
+    uint8_t* data = (uint8_t*)malloc((size_t)length);
+    if (!data) { fclose(file); return NULL; }
+    if (fread(data, 1, (size_t)length, file) != (size_t)length) {
+        free(data);
+        fclose(file);
+        return NULL;
+    }
+    fclose(file);
+    *size_out = (size_t)length;
+    return data;
+}
+
+static void lwk_register_host_system_image(const char* guest_path,
+                                           const char* const* candidates,
+                                           size_t candidate_count) {
+    if (!guest_path || !candidates) return;
+    const char* chosen = NULL;
+    for (size_t i = 0; i < candidate_count; ++i) {
+        const char* path = candidates[i];
+        if (path && *path && access(path, R_OK) == 0) {
+            chosen = path;
+            break;
+        }
+    }
+    if (!chosen) {
+        fprintf(stderr, "[SYSTEM_FILE_IMAGE] path=%s source=missing\n",
+                guest_path);
+        return;
+    }
+    size_t size = 0;
+    uint8_t* data = lwk_read_host_file_bytes(chosen, &size);
+    if (!data) {
+        fprintf(stderr, "[SYSTEM_FILE_IMAGE] path=%s source=%s read=failed\n",
+                guest_path, chosen);
+        return;
+    }
+    int status = lwk_file_stub_register_image(guest_path, data, size);
+    fprintf(stderr, "[SYSTEM_FILE_IMAGE] path=%s source=%s size=0x%zX status=%d\n",
+            guest_path, chosen, size, status);
+    if (status != 0) free(data);
+}
+
+static void lwk_register_support_module(PE_IMAGE* image,
+                                        const char* module_name,
+                                        uint64_t guest_base,
+                                        const char* guest_file_path,
+                                        const char* rel_path,
+                                        const char* alt_rel_path) {
+    static const char* const roots[] = {
+        "../kernemul/run-lwkernel/fs_x86_64/Windows/System32",
+        "/root/workplace/kernemul/run-lwkernel/fs_x86_64/Windows/System32",
+        "../kernemul/fs_x86_64/Windows/System32",
+        "/root/workplace/kernemul/fs_x86_64/Windows/System32",
+        "/tmp/opencode/kernemul/run-lwkernel/fs_x86_64/Windows/System32",
+        "/tmp/opencode/kernemul/fs_x86_64/Windows/System32",
+        NULL
+    };
+    char chosen[PATH_MAX];
+    chosen[0] = 0;
+    for (size_t r = 0; roots[r] && !chosen[0]; ++r) {
+        const char* rels[2] = { rel_path, alt_rel_path };
+        for (size_t k = 0; k < 2 && !chosen[0]; ++k) {
+            if (!rels[k] || !*rels[k]) continue;
+            char candidate[PATH_MAX];
+            int n = snprintf(candidate, sizeof(candidate), "%s/%s",
+                             roots[r], rels[k]);
+            if (n > 0 && (size_t)n < sizeof(candidate) &&
+                access(candidate, R_OK) == 0)
+                snprintf(chosen, sizeof(chosen), "%s", candidate);
+        }
+    }
+    if (!chosen[0]) {
+        fprintf(stderr, "[SUPPORT_MODULE_IMAGE] name=%s path=missing\n",
+                module_name);
+        return;
+    }
+    if (guest_file_path && *guest_file_path) {
+        const char* candidates[2] = { chosen, NULL };
+        lwk_register_host_system_image(guest_file_path, candidates, 1);
+    }
+    if (!image) return;
+    *image = pe_load_at_guest_base(chosen, guest_base);
+    if (!image->base_address) {
+        fprintf(stderr, "[SUPPORT_MODULE_IMAGE] name=%s path=%s load=failed\n",
+                module_name, chosen);
+        return;
+    }
+    if (!image->fixed_base && pe_apply_relocations(image) != 0)
+        fprintf(stderr, "[SUPPORT_MODULE_RELOC] name=%s status=failed\n",
+                module_name);
+    (void)lwk_guest_module_register_image(module_name, image);
+    fprintf(stderr, "[SUPPORT_MODULE_IMAGE] name=%s path=%s"
+                    " guest=0x%016" PRIX64 " size=0x%zX\n",
+            module_name, chosen, image->guest_base, image->image_size);
+}
+
+static int fault_entry_log_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0)
+        enabled = getenv("LWK_NO_FAULT_ENTRY_LOG") == NULL ? 1 : 0;
+    return enabled;
+}
 #ifndef ARCH_SET_GS
 #define ARCH_SET_GS 0x1001
 #endif
 #endif
 
 #ifndef TARGET_DRIVER_PATH
-#define TARGET_DRIVER_PATH "data/drivers/target_driver.sys"
+#define TARGET_DRIVER_PATH "data/drivers/target_driver_newest.sys"
 #endif
+
+static const char* harness_target_driver_path(void) {
+    static const char* cached = NULL;
+    if (!cached) {
+        const char* env = getenv("LWK_TARGET_DRIVER_PATH");
+        cached = (env && *env) ? env : TARGET_DRIVER_PATH;
+    }
+    return cached;
+}
 
 #ifdef _WIN32
 
@@ -220,7 +364,7 @@ int main(void) {
     AddVectoredExceptionHandler(1, win32_veh_handler);
 
     DRIVER_RUNTIME runtime = {0};
-    NTSTATUS status = driver_runtime_load(&runtime, TARGET_DRIVER_PATH);
+    NTSTATUS status = driver_runtime_load(&runtime, harness_target_driver_path());
     if (!NT_SUCCESS(status)) {
         fprintf(stderr, "driver_runtime_load failed: 0x%08X\n", status);
         return 1;
@@ -835,6 +979,7 @@ static uint64_t g_guest_exec_faults = 0;
 static uint64_t g_guest_unknown_faults = 0;
 static uintptr_t g_host_image_base = 0;
 static uintptr_t g_driver_object_host = 0;
+static uint64_t g_post_driver_vgc_process = 0;
 static uintptr_t g_registry_path_host = 0;
 static uintptr_t g_registry_buffer_host = 0;
 static uintptr_t g_driver_object_guest = 0;
@@ -954,6 +1099,27 @@ static BREAKPOINT g_sgm1_bp = {0};
 static BREAKPOINT g_sink_bp = {0};
 static BREAKPOINT g_single_step_after_bp = {0};
 static int g_single_step_after_active = 0;
+/* Diagnostic: arm a software breakpoint only after a specific
+ * ExFreePoolWithTag returns (avoids invoking startup code-identity checks). */
+static uintptr_t g_late_bp_after_free_rip = 0;
+static uint64_t g_late_bp_after_free_rcx = 0;
+static int g_late_bp_after_free_armed = 0;
+/* Temporary targeted loop trace: arm a breakpoint at the ring-3 return from
+ * MmGetPhysicalAddress for slot 493, then single-step-log RVAs/registers. */
+static int g_loop_trace_enabled = 0;
+static int g_loop_trace_active = 0;
+static int g_loop_trace_done = 0;
+static const char* g_loop_trace_path = NULL;
+static uint64_t g_loop_trace_limit = 200000;
+static uint64_t g_loop_trace_steps = 0;
+static uintptr_t g_loop_trace_prev_rip = 0;
+static int g_loop_trace_compact = 0;
+static int g_loop_trace_has_prev = 0;
+static GPR_SNAPSHOT g_loop_trace_prev_state;
+static int g_loop_trace_value_watch_enabled = 0;
+static uint64_t g_loop_trace_value_watch = 0;
+static unsigned g_loop_trace_value_watch_hits = 0;
+static void loop_trace_stop(greg_t* raw, const char* reason);
 static BREAKPOINT g_host_swap_bp[4] = {0};
 static const char* g_host_swap_bp_names[4] = {
     "B1_SWAP_ENTRY", "B2_PRE_RSP", "B3_MOV_RSP", "B4_POST_RSP"
@@ -1000,6 +1166,7 @@ static int g_state_watch_fd = -1;
 static uintptr_t g_state_watch_ea = 0;
 static WATCHPOINT_HIT g_state_watch_hits[16];
 static unsigned g_state_watch_hit_count = 0;
+static uint64_t g_state_watch_host_hits = 0;
 
 /* One-shot write watchpoint used to catch the first writer that puts a
  * TF-bearing value into a specific guest stack slot (absolute EA). */
@@ -1008,6 +1175,7 @@ static uintptr_t g_tf_slot_watch_ea = 0;
 static uint64_t g_tf_slot_watch_arm_step = 0;
 static int g_tf_slot_watch_armed = 0;
 static int g_tf_slot_watch_done = 0;
+static uint64_t g_tf_slot_watch_host_hits = 0;
 
 /* Generic hardware WRITE watchpoint (perf_event HW_BREAKPOINT_W) that fires
  * even while the target executes natively, i.e. outside tracer single-step.
@@ -1036,6 +1204,7 @@ static int g_hwwrite_armed = 0;   /* 0 no, 1 armed, -1 pending arm */
 static int g_hwwrite_done = 0;
 static int g_hwwrite_dump_all = 0;
 static uint64_t g_hwwrite_hits = 0;
+static uint64_t g_hwwrite_host_hits = 0;
 /* How many hits the store decoder could attribute (vs. the memory-read
  * fallback).  Tells "value never stored" apart from "decoder missed the
  * store form" when the value filter logs nothing. */
@@ -2220,7 +2389,8 @@ static void trace_ignore_abort_fast_path(uintptr_t rip) {
 static int rktrace_fill_sha256(uint8_t digest[32]) {
     char command[512];
     char hex[65] = {0};
-    snprintf(command, sizeof(command), "sha256sum -- %s", TARGET_DRIVER_PATH);
+    snprintf(command, sizeof(command), "sha256sum -- %s",
+             harness_target_driver_path());
     FILE* pipe = popen(command, "r");
     if (!pipe || fscanf(pipe, "%64[0-9A-Fa-f]", hex) != 1) {
         if (pipe) pclose(pipe);
@@ -2411,6 +2581,8 @@ static uint64_t g_gs_kpcr_guest = LWK_DEFAULT_KPCR_GUEST_BASE;
 static uint64_t g_gs_prcb_offset;
 static uint64_t g_gs_lock_queue_offset;
 static uint64_t g_gs_lock_array_guest = 0;
+static uint64_t g_last_binding_guest_va;
+static int g_last_binding_rax_reported;
 static uint64_t g_gs_nonpaged_lock_guest = 0;
 static size_t g_gs_map_size = 0;
 static uint64_t g_nt_kernel_guest_base = LWK_DEFAULT_NT_GUEST_BASE;
@@ -2498,6 +2670,24 @@ void lwk_test_guest_memory_milestone(uint64_t guest_address, size_t size,
                                      int access, const void* host_ptr) {
     int is_store = access == GUEST_ACCESS_WRITE;
     int is_read = !is_store;
+    uint64_t lock_base =
+        g_nt_kernel_guest_base + g_nt_gs_lock_field_rva;
+    if (guest_address >= lock_base && guest_address < lock_base + 0x80) {
+        static unsigned range_host_reports;
+        if (range_host_reports < 256) {
+            ++range_host_reports;
+            uint64_t value = 0;
+            if (host_ptr && size <= sizeof(value))
+                memcpy(&value, host_ptr, size);
+            fprintf(stderr,
+                    "[LOCK_RANGE_HOST] #%u api_guest=0x%016" PRIX64
+                    " ea=0x%016" PRIX64 " off=0x%02" PRIX64
+                    " size=%zu access=%s current=0x%016" PRIX64 "\n",
+                    range_host_reports, g_last_binding_guest_va,
+                    guest_address, guest_address - lock_base, size,
+                    is_store ? "WRITE" : "READ", value);
+        }
+    }
     if (guest_address >= g_nt_kernel_guest_base &&
         guest_address - g_nt_kernel_guest_base < g_nt_kernel_guest_size &&
         size <= sizeof(uint64_t)) {
@@ -2963,13 +3153,31 @@ static void exercise_target_guest_code_cpu(void) {
 static void exercise_target_guest_image_cpu(const PE_IMAGE* image) {
     if (!lwk_import_guest_lazy_enabled() || !image) return;
 
-    /* This RIP is a known RET in the complete DriverEntry trace. */
+    /* This RIP is a known RET in the v1.18 DriverEntry image map.  The image
+     * differs between driver builds, so verify the mapped first byte before
+     * calling the probe target as a function; otherwise another target build
+     * (e.g. v1.19 has 0x89 at this RVA) faults in the harness before
+     * DriverEntry runs. */
     uintptr_t guest_ret = image->guest_base + UINT64_C(0x2CBE181);
     typedef void (*guest_ret_fn)(void);
     void* mapped_ret = lwk_address_space_translate_exec(guest_ret, 1);
     if (mapped_ret) lwk_address_space_record_code_dispatch(1);
     fprintf(stderr, "[TARGET_GUEST_IMAGE_MAP] guest_va=0x%016" PRIXPTR
                     " host_target=%p\n", guest_ret, mapped_ret);
+    if (!mapped_ret) {
+        fprintf(stderr,
+                "[TARGET_GUEST_IMAGE_CPU_SKIP] guest_va=0x%016" PRIXPTR
+                " reason=unmapped\n", guest_ret);
+        return;
+    }
+    const uint8_t first_byte = *(const uint8_t*)mapped_ret;
+    if (first_byte != 0xC3) {
+        fprintf(stderr,
+                "[TARGET_GUEST_IMAGE_CPU_SKIP] guest_va=0x%016" PRIXPTR
+                " host_target=%p first_byte=0x%02X expected_ret=0xC3\n",
+                guest_ret, mapped_ret, (unsigned)first_byte);
+        return;
+    }
     fprintf(stderr, "[TARGET_GUEST_IMAGE_CPU_BEGIN] guest_va=0x%016" PRIXPTR "\n",
             guest_ret);
     ((guest_ret_fn)guest_ret)();
@@ -4630,9 +4838,144 @@ static void stack_snapshot_capture(unsigned phase, const char* name);
 static void stack_snapshot_print_critical(void);
 static int stack_snapshot_value(unsigned phase, uintptr_t ea, uint64_t* value);
 
+static const uint32_t g_cpuid_trap_rvas[] = {
+    0x15488, 0x15785, 0x1a69b, 0x1aa04, 0x1ad01,
+    0x8ea22, 0x8ea31, 0x8ea82, 0x96d71,
+    0x9d7d6, 0x9d7f3, 0x9d876, 0x9d896, 0x9d8dd, 0x9d8fa,
+    0x9d966, 0x9d986, 0x9da5e, 0x9da77, 0x9dada, 0x9daf3,
+    0x2c98520, 0x2c9bb13, 0x2cfe16e, 0x2d05082, 0x2d50491,
+};
+static int g_cpuid_traps_installed;
+static unsigned g_cpuid_emu_count;
+static uint32_t g_cpuid_extra_rvas[256];
+static size_t g_cpuid_extra_count;
+static uint32_t g_cpuid_extra_seen[128];
+static size_t g_cpuid_extra_seen_count;
+
+static void patch_cpuid_rva(uint32_t rva, size_t* installed) {
+    uintptr_t address = g_image_base + (uintptr_t)rva;
+    if (address + 2 > g_image_end) return;
+    volatile uint8_t* p = (volatile uint8_t*)address;
+    if (p[0] != 0x0F || p[1] != 0xA2) return;
+    uintptr_t page = address & ~(uintptr_t)0xFFF;
+    (void)mprotect((void*)page, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC);
+    p[0] = 0x0F;
+    p[1] = 0x0B; /* UD2: trap to the CPUID model below */
+    __builtin___clear_cache((char*)address, (char*)address + 2);
+    ++*installed;
+}
+
+static int g_cpuid_deferred_after_stub;
+static unsigned long g_guest_api_dispatch_count;
+
+static void install_cpuid_ud2_patches(void) {
+    const char* extra = getenv("LWK_CPUID_UD2_EXTRA");
+    int use_base = getenv("LWK_CPUID_UD2_TRAP") != NULL;
+    if ((!use_base && (!extra || !*extra)) ||
+        g_cpuid_traps_installed || !g_image_base)
+        return;
+    g_cpuid_extra_count = 0;
+    if (extra && *extra) {
+        const char* cursor = extra;
+        while (*cursor && g_cpuid_extra_count <
+                                sizeof(g_cpuid_extra_rvas) /
+                                sizeof(g_cpuid_extra_rvas[0])) {
+            while (*cursor == ',' || *cursor == ' ' || *cursor == '\t')
+                ++cursor;
+            if (!*cursor) break;
+            char* end = NULL;
+            unsigned long long v = strtoull(cursor, &end, 0);
+            if (end == cursor) break;
+            g_cpuid_extra_rvas[g_cpuid_extra_count++] = (uint32_t)v;
+            cursor = end;
+        }
+    }
+    size_t installed = 0;
+    size_t total = sizeof(g_cpuid_trap_rvas) / sizeof(g_cpuid_trap_rvas[0]);
+    if (use_base) {
+        for (size_t i = 0; i < total; ++i)
+            patch_cpuid_rva(g_cpuid_trap_rvas[i], &installed);
+    }
+    for (size_t i = 0; i < g_cpuid_extra_count; ++i)
+        patch_cpuid_rva(g_cpuid_extra_rvas[i], &installed);
+    g_cpuid_traps_installed = 1;
+    fprintf(stderr, "[CPUID_TRAP_SETUP] installed=%zu base_total=%zu"
+                    " extra_total=%zu mode=native\n",
+            installed, total, g_cpuid_extra_count);
+}
+
+static void install_cpuid_traps(void) {
+    const char* deferred = getenv("LWK_CPUID_UD2_AFTER_STUB");
+    if (deferred && *deferred) {
+        long n = strtol(deferred, NULL, 0);
+        if (n > 0) {
+            g_cpuid_deferred_after_stub = (int)n;
+            fprintf(stderr, "[CPUID_TRAP_SETUP] deferred_after_stub=%ld\n",
+                    n);
+            return;
+        }
+    }
+    install_cpuid_ud2_patches();
+}
+
+static int emulate_cpuid_trap(ucontext_t* context) {
+    if (!context || !g_cpuid_traps_installed || !g_image_base) return 0;
+    greg_t* raw = context->uc_mcontext.gregs;
+    uintptr_t rip = (uintptr_t)raw[REG_RIP];
+    if (rip < g_image_base || rip >= g_image_end) return 0;
+    uint32_t rva = (uint32_t)(rip - g_image_base);
+    int match = 0;
+    int is_extra = 0;
+    for (size_t i = 0;
+         i < sizeof(g_cpuid_trap_rvas) / sizeof(g_cpuid_trap_rvas[0]); ++i)
+        if (g_cpuid_trap_rvas[i] == rva) { match = 1; break; }
+    if (!match) {
+        for (size_t i = 0; i < g_cpuid_extra_count; ++i)
+            if (g_cpuid_extra_rvas[i] == rva) {
+                match = 1;
+                is_extra = 1;
+                break;
+            }
+    }
+    if (!match) return 0;
+    ULONG leaf = (ULONG)raw[REG_RAX];
+    ULONG subleaf = (ULONG)raw[REG_RCX];
+    ULONG regs[4] = {0, 0, 0, 0};
+    lwk_cpuid_raptorlake(leaf, subleaf, regs);
+    raw[REG_RAX] = (greg_t)regs[0];
+    raw[REG_RBX] = (greg_t)regs[1];
+    raw[REG_RCX] = (greg_t)regs[2];
+    raw[REG_RDX] = (greg_t)regs[3];
+    raw[REG_RIP] = (greg_t)(rip + 2);
+    ++g_cpuid_emu_count;
+    if (is_extra) {
+        int seen = 0;
+        for (size_t i = 0; i < g_cpuid_extra_seen_count; ++i)
+            if (g_cpuid_extra_seen[i] == rva) { seen = 1; break; }
+        if (!seen && g_cpuid_extra_seen_count <
+                         sizeof(g_cpuid_extra_seen) /
+                         sizeof(g_cpuid_extra_seen[0])) {
+            g_cpuid_extra_seen[g_cpuid_extra_seen_count++] = rva;
+            fprintf(stderr, "[CPUID_EMU_EXTRA] rip=0x%016" PRIXPTR
+                            " leaf=0x%08X sub=0x%08X -> eax=0x%08X"
+                            " ebx=0x%08X ecx=0x%08X edx=0x%08X\n",
+                    rip, leaf, subleaf, regs[0], regs[1], regs[2], regs[3]);
+        }
+    }
+    if (g_cpuid_emu_count <= 16)
+        fprintf(stderr, "[CPUID_EMU] rip=0x%016" PRIXPTR
+                        " leaf=0x%08X sub=0x%08X -> eax=0x%08X ebx=0x%08X"
+                        " ecx=0x%08X edx=0x%08X\n",
+                rip, leaf, subleaf, regs[0], regs[1], regs[2], regs[3]);
+    return 1;
+}
+
 static void native_return_gate_handler(int signal_number, siginfo_t* info,
                                        void* opaque) {
     (void)info;
+    if (signal_number == SIGILL && opaque) {
+        if (emulate_cpuid_trap((ucontext_t*)opaque)) return;
+    }
     if (signal_number != SIGILL || !opaque || !g_native_gate.registered) {
         g_native_gate_error = 1;
         return;
@@ -4645,6 +4988,13 @@ static void native_return_gate_handler(int signal_number, siginfo_t* info,
         g_native_gate_error = 1;
         return;
     }
+    if (lwk_tsc_pin_disarm() != 0) {
+        static const char message[] =
+            "[RDTSC_PIN_NATIVE] failed to disarm at guest return gate\n";
+        ssize_t ignored = write(STDERR_FILENO, message, sizeof(message) - 1);
+        (void)ignored;
+        _exit(127);
+    }
     if (lwk_native_frame_mark_gate(&g_native_frames,
                                    g_native_gate.guest_base,
                                    (uint64_t)raw[REG_RSP]) != LWK_FRAME_OK) {
@@ -4656,6 +5006,1998 @@ static void native_return_gate_handler(int signal_number, siginfo_t* info,
     raw[REG_RIP] = (greg_t)g_native_frame->continuation_address;
     raw[REG_RSP] = (greg_t)g_native_context.host_rsp;
     raw[REG_RDI] = (greg_t)(uintptr_t)&g_native_context;
+}
+
+static uint64_t post_driver_read_u64(uint64_t guest_va) {
+    const void* host = lwk_address_space_translate_read(guest_va, 8);
+    if (!host) return UINT64_MAX;
+    uint64_t value = 0;
+    memcpy(&value, host, sizeof(value));
+    return value;
+}
+
+static uint32_t post_driver_read_u32(uint64_t guest_va) {
+    const void* host = lwk_address_space_translate_read(guest_va, 4);
+    if (!host) return UINT32_MAX;
+    uint32_t value = 0;
+    memcpy(&value, host, sizeof(value));
+    return value;
+}
+
+static int post_driver_write_guest(uint64_t guest_va, const void* data,
+                                   size_t length) {
+    if (!guest_va || !data) return 0;
+    const uint8_t* src = (const uint8_t*)data;
+    while (length) {
+        guest_ptr_result_t tr = runtime_guest_to_host(
+            guest_va, length, GUEST_ACCESS_WRITE);
+        if (!tr.host_ptr) return 0;
+        size_t chunk = tr.available_bytes ? tr.available_bytes : length;
+        if (chunk > length) chunk = length;
+        memcpy(tr.host_ptr, src, chunk);
+        guest_va += chunk;
+        src += chunk;
+        length -= chunk;
+    }
+    return 1;
+}
+
+static int post_driver_zero_guest(uint64_t guest_va, size_t length) {
+    if (!guest_va) return 0;
+    while (length) {
+        guest_ptr_result_t tr = runtime_guest_to_host(
+            guest_va, length, GUEST_ACCESS_WRITE);
+        if (!tr.host_ptr) return 0;
+        size_t chunk = tr.available_bytes ? tr.available_bytes : length;
+        if (chunk > length) chunk = length;
+        memset(tr.host_ptr, 0, chunk);
+        guest_va += chunk;
+        length -= chunk;
+    }
+    return 1;
+}
+
+static const uint64_t g_post_monitor_events[6] = {
+    UINT64_C(0x1400B4058), UINT64_C(0x1400B4080),
+    UINT64_C(0x1400B40A8), UINT64_C(0x1400B40D0),
+    UINT64_C(0x1400B40F8), UINT64_C(0x1400B4120),
+};
+
+static void post_driver_log_monitor_event(const char* phase, int index) {
+    if (index < 0 || index >= 6) return;
+    uint64_t event = g_post_monitor_events[index];
+    uint32_t signal = post_driver_read_u32(event + 4);
+    uint32_t status = post_driver_read_u32(event + 0x1c);
+    uint64_t context = post_driver_read_u64(event + 0x20);
+    fprintf(stderr,
+            "[POST_DRIVER_MONITOR_EVENT] phase=%s index=%d event=0x%016" PRIX64
+            " signal=%u status=0x%08X context=0x%016" PRIX64 "\n",
+            phase, index, event, signal, status, context);
+}
+
+static void post_driver_log_scan_ring_at(const char* phase, const char* label,
+                                         uint64_t base) {
+    unsigned used = 0;
+    for (unsigned i = 0; i < 32; ++i) {
+        uint64_t slot = base + (uint64_t)i * 0x20u;
+        uint64_t q0 = post_driver_read_u64(slot);
+        uint64_t q1 = post_driver_read_u64(slot + 8);
+        uint64_t q2 = post_driver_read_u64(slot + 0x10);
+        uint64_t q3 = post_driver_read_u64(slot + 0x18);
+        if (!q0 && !q1 && !q2 && !q3) continue;
+        ++used;
+        if (used <= 8) {
+            fprintf(stderr,
+                    "[POST_DRIVER_%s_SCAN_SLOT] phase=%s index=%u"
+                    " q0=0x%016" PRIX64 " q1=0x%016" PRIX64
+                    " q2=0x%016" PRIX64 " q3=0x%016" PRIX64 "\n",
+                    label, phase, i, q0, q1, q2, q3);
+        }
+    }
+    fprintf(stderr, "[POST_DRIVER_%s_SCAN_RING] phase=%s used=%u\n", label,
+            phase, used);
+}
+
+static void post_driver_log_scan_ring(const char* phase) {
+    post_driver_log_scan_ring_at(phase, "", UINT64_C(0x1400B36E8));
+    post_driver_log_scan_ring_at(phase, "THREAD", UINT64_C(0x1400B3AF0));
+}
+
+static void post_driver_write_utf16(uint64_t guest_va, size_t capacity_chars,
+                                    const char* text) {
+    if (!guest_va || !text) return;
+    size_t len = strlen(text);
+    if (len + 1 > capacity_chars) len = capacity_chars - 1;
+    for (size_t i = 0; i <= len; ++i) {
+        uint16_t ch = i < len ? (uint16_t)(uint8_t)text[i] : 0;
+        (void)post_driver_write_guest(guest_va + i * 2, &ch, sizeof(ch));
+    }
+}
+
+static void post_driver_register_synthetic_vgc_image(void);
+
+static uint64_t post_driver_alloc_synthetic_process(const char* image_name,
+                                                    uint64_t pid) {
+    uint64_t process = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+        0, 0x1000, 0x43524F50u);
+    if (!process) return 0;
+    (void)post_driver_zero_guest(process, 0x1000);
+    uint64_t section_base = UINT64_C(0x140000000);
+    const char* riot_env = getenv("LWK_SYNTH_PROCESS_RIOT_HEADER");
+    if (riot_env && *riot_env) {
+        post_driver_register_synthetic_vgc_image();
+        uint64_t image = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+            0, 0x1000, 0x474D4952u); /* 'RIMG' */
+        if (image) {
+            (void)post_driver_zero_guest(image, 0x1000);
+            const uint8_t dos[0x20] = {
+                'M','Z',0x90,0x00,0x03,0x00,0x00,0x00,
+                0x04,0x00,0x00,0x00,0xff,0xff,'R','I',
+                'O','T',0x00,0x00,0x07,0x14,0x03,0xba,
+                0x40,0x00,0x00,0x00,0x00,0x00,0x00,0x00
+            };
+            (void)post_driver_write_guest(image, dos, sizeof(dos));
+            uint32_t pe_off = 0x80;
+            const uint8_t pe_sig[4] = { 'P', 'E', 0, 0 };
+            (void)post_driver_write_guest(image + 0x3c, &pe_off, 4);
+            (void)post_driver_write_guest(image + pe_off, pe_sig, 4);
+            section_base = image;
+        }
+    }
+    uint64_t unique_pid = pid;
+    uint32_t active_threads = 1;
+    uint64_t session = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+        0, 0x20, 0x53534553u);
+    if (session) {
+        (void)post_driver_zero_guest(session, 0x20);
+        uint32_t session_id = 1;
+        (void)post_driver_write_guest(session + 8, &session_id,
+                                      sizeof(session_id));
+        (void)post_driver_write_guest(process + 0x2e8, &session,
+                                      sizeof(session));
+    }
+    (void)post_driver_write_guest(process + 0x1d0, &unique_pid, 8);
+    (void)post_driver_write_guest(process + 0x2b0, &section_base, 8);
+    (void)post_driver_write_guest(process + 0x380, &active_threads, 4);
+    size_t name_len = strlen(image_name);
+    if (name_len > 15) name_len = 15;
+    (void)post_driver_write_guest(process + 0x338, image_name, name_len);
+    fprintf(stderr,
+            "[POST_DRIVER_SYNTH_PROCESS] guest=0x%016" PRIX64
+            " pid=%" PRIu64 " name=%s read_pid=%" PRIu64
+            " read_name=%s read_section=0x%016" PRIX64
+            " read_session=0x%016" PRIX64 "\n",
+            process, pid, image_name,
+            post_driver_read_u64(process + 0x1d0),
+            (const char*)(lwk_address_space_translate_read(process + 0x338, 1)
+                              ? (const char*)lwk_address_space_translate_read(
+                                    process + 0x338, 1)
+                              : ""),
+            post_driver_read_u64(process + 0x2b0),
+            post_driver_read_u64(process + 0x2e8));
+    return process;
+}
+
+static void post_driver_find_pointer(const char* phase, uint64_t value) {
+    if (!value) return;
+    unsigned hits = 0;
+    for (uint64_t addr = UINT64_C(0x1400AF000);
+         addr + 8 <= UINT64_C(0x1400C4000); addr += 8) {
+        if (post_driver_read_u64(addr) == value) {
+            ++hits;
+            if (hits <= 8)
+                fprintf(stderr,
+                        "[POST_DRIVER_PTR_HIT] phase=%s value=0x%016" PRIX64
+                        " addr=0x%016" PRIX64 "\n",
+                        phase, value, addr);
+        }
+    }
+    fprintf(stderr,
+            "[POST_DRIVER_PTR_SCAN] phase=%s value=0x%016" PRIX64
+            " hits=%u\n", phase, value, hits);
+}
+
+static void post_driver_register_synthetic_vgc_image(void) {
+    static int registered = 0;
+    if (registered) return;
+    registered = 1;
+    static uint8_t image[0x2000];
+    memset(image, 0, sizeof(image));
+    static const uint8_t dos[0x20] = {
+        'M','Z',0x90,0x00,0x03,0x00,0x00,0x00,
+        0x04,0x00,0x00,0x00,0xff,0xff,'R','I',
+        'O','T',0x00,0x00,0x07,0x14,0x03,0xba,
+        0x40,0x00,0x00,0x00,0x00,0x00,0x00,0x00
+    };
+    memcpy(image, dos, sizeof(dos));
+    uint32_t pe_off = 0x80;
+    memcpy(image + 0x3c, &pe_off, sizeof(pe_off));
+    static const uint8_t pe_sig[4] = { 'P','E',0,0 };
+    memcpy(image + pe_off, pe_sig, sizeof(pe_sig));
+    (void)lwk_file_stub_register_image(
+        "\\SystemRoot\\System32\\vgc.exe", image, sizeof(image));
+    (void)lwk_file_stub_register_image(
+        "\\Device\\HarddiskVolume1\\Windows\\System32\\vgc.exe",
+        image, sizeof(image));
+    (void)lwk_fs_set_signature_valid_utf8(
+        "\\SystemRoot\\System32\\vgc.exe", 1);
+    (void)lwk_fs_set_signature_valid_utf8(
+        "\\Device\\HarddiskVolume1\\Windows\\System32\\vgc.exe", 1);
+    fprintf(stderr,
+            "[POST_DRIVER_CLASSIFY_IMAGE] paths=2 size=0x%zX marker=RIOT"
+            " signature=valid\n",
+            sizeof(image));
+}
+
+static void post_driver_probe_classify(void) {
+    LWK_GUEST_STACK probe_stack;
+    memset(&probe_stack, 0, sizeof(probe_stack));
+    const char* riot_env = getenv("LWK_SYNTH_PROCESS_RIOT_HEADER");
+    if (riot_env && *riot_env) post_driver_register_synthetic_vgc_image();
+    uint64_t probe_rsp = 0;
+    if (lwk_guest_stack_create_owned(&probe_stack, UINT64_C(0x50524F42),
+                                     0, 0x100000) == 0)
+        probe_rsp = (probe_stack.guest_base + probe_stack.size - 0x200) &
+                    ~UINT64_C(0xF);
+    uint64_t vgc_process = post_driver_alloc_synthetic_process("vgc.exe", 12);
+    uint64_t model_vgc = 0;
+    {
+        /* model process index 40 (pid 164) when LWK_MODEL_PROCESS_OVERRIDE is set */
+        uint64_t pid = 164;
+        void* out = NULL;
+        if (NT_SUCCESS(PsLookupProcessByProcessId(pid, &out)))
+            model_vgc = (uint64_t)(uintptr_t)out;
+    }
+    uint64_t candidates[3] = { vgc_process, model_vgc, UINT64_C(0) };
+    const char* names[3] = { "synth_vgc", "model_pid164", "none" };
+    for (int i = 0; i < 3; ++i) {
+        if (!candidates[i]) continue;
+        uint64_t out_buf = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+            0, 0x100, 0x434C4153u);
+        if (!out_buf) continue;
+        (void)post_driver_zero_guest(out_buf, 0x100);
+        LWK_GUEST_CALL call1;
+        memset(&call1, 0, sizeof(call1));
+        call1.entry = UINT64_C(0x140080028);
+        call1.rcx = candidates[i];
+        call1.rdx = out_buf;
+        call1.rsp = probe_rsp;
+        int rc1 = lwk_guest_call_msabi(&call1);
+        fprintf(stderr,
+                "[POST_DRIVER_CLASSIFY] name=%s fn=0x140080028 rc=%d"
+                " rax=0x%016" PRIX64 " out0=0x%016" PRIX64
+                " out8=0x%016" PRIX64 "\n",
+                names[i], rc1, call1.result_rax,
+                post_driver_read_u64(out_buf),
+                post_driver_read_u64(out_buf + 8));
+
+        (void)post_driver_zero_guest(out_buf, 0x100);
+        LWK_GUEST_CALL call2;
+        memset(&call2, 0, sizeof(call2));
+        call2.entry = UINT64_C(0x14007fdc0);
+        call2.rcx = candidates[i];
+        call2.rdx = out_buf;
+        call2.r8 = out_buf + 0x10;
+        call2.rsp = probe_rsp;
+        int rc2 = lwk_guest_call_msabi(&call2);
+        fprintf(stderr,
+                "[POST_DRIVER_CLASSIFY] name=%s fn=0x14007fdc0 rc=%d"
+                " rax=0x%016" PRIX64 " out0=0x%016" PRIX64
+                " out8=0x%016" PRIX64 " out10=0x%016" PRIX64 "\n",
+                names[i], rc2, call2.result_rax,
+                post_driver_read_u64(out_buf),
+                post_driver_read_u64(out_buf + 8),
+                post_driver_read_u64(out_buf + 0x10));
+    }
+    if (probe_stack.registered) lwk_guest_stack_destroy(&probe_stack);
+}
+
+static void post_driver_invoke_callbacks(void) {
+    fprintf(stderr,
+            "[POST_DRIVER_CALLBACKS] counts process_legacy=%zu process_ex=%zu"
+            " thread=%zu image=%zu object=%zu registry=%zu\n",
+            lwk_kernel_callbacks_count(6), lwk_kernel_callbacks_count(1),
+            lwk_kernel_callbacks_count(2), lwk_kernel_callbacks_count(3),
+            lwk_kernel_callbacks_count(4), lwk_kernel_callbacks_count(5));
+    post_driver_log_scan_ring("before-callbacks");
+
+    uint64_t vgc_process = post_driver_alloc_synthetic_process("vgc.exe", 12);
+    g_post_driver_vgc_process = vgc_process;
+    uint64_t val_process = post_driver_alloc_synthetic_process(
+        "VALORANT-Win64-Shipping.exe", 16);
+    const char* callback_pid_env = getenv("LWK_POST_DRIVER_CALLBACK_PID");
+    uint64_t callback_pid = (callback_pid_env && *callback_pid_env)
+        ? strtoull(callback_pid_env, NULL, 0) : 12;
+    const char* callback_image_env = getenv("LWK_POST_DRIVER_CALLBACK_IMAGE");
+    const char* load_image_name = (callback_image_env && *callback_image_env)
+        ? callback_image_env : "\\SystemRoot\\System32\\loader.exe";
+    uint64_t result = 0;
+    int rc = 0;
+
+    /* Legacy process notify: ParentId, ProcessId, Create. */
+    rc = lwk_kernel_callbacks_invoke_kind(6, 4, 12, 1, 0, &result);
+    fprintf(stderr,
+            "[POST_DRIVER_CALLBACK_RESULT] kind=6 invoked=%d result=0x%016"
+            PRIX64 " flags=0x%08X\n", rc, result,
+            post_driver_read_u32(UINT64_C(0x1400B36D8)));
+
+    /* Extended process notify: EPROCESS, ProcessId, PS_CREATE_NOTIFY_INFO. */
+    if (vgc_process) {
+        uint64_t info = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+            0, 0x100, 0x4E435450u);
+        if (info) {
+            (void)post_driver_zero_guest(info, 0x100);
+            uint64_t size = 0x48;
+            uint32_t flags = 1;
+            uint64_t parent = 4;
+            uint64_t creating_process = 4;
+            uint64_t creating_thread = 0x800;
+            uint64_t image_name = info + 0x60;
+            uint64_t image_buffer = info + 0x80;
+            uint32_t image_length = 14;
+            uint32_t image_maximum = 16;
+            uint16_t image_text[8] = { 'v','g','c','.','e','x','e', 0 };
+            (void)post_driver_write_guest(info + 0x00, &size, 8);
+            (void)post_driver_write_guest(info + 0x08, &flags, 4);
+            (void)post_driver_write_guest(info + 0x10, &parent, 8);
+            (void)post_driver_write_guest(info + 0x18, &creating_process, 8);
+            (void)post_driver_write_guest(info + 0x20, &creating_thread, 8);
+            (void)post_driver_write_guest(info + 0x30, &image_name, 8);
+            (void)post_driver_write_guest(image_name + 0, &image_length, 2);
+            (void)post_driver_write_guest(image_name + 2, &image_maximum, 2);
+            (void)post_driver_write_guest(image_name + 8, &image_buffer, 8);
+            (void)post_driver_write_guest(image_buffer, image_text,
+                                          sizeof(image_text));
+            rc = lwk_kernel_callbacks_invoke_kind(1, vgc_process, 12, info, 0,
+                                                  &result);
+            fprintf(stderr,
+                    "[POST_DRIVER_CALLBACK_RESULT] kind=1 invoked=%d"
+                    " result=0x%016" PRIX64 " flags=0x%08X\n", rc, result,
+                    post_driver_read_u32(UINT64_C(0x1400B36D8)));
+        }
+    }
+    if (val_process) {
+        rc = lwk_kernel_callbacks_invoke_kind(1, val_process, 16, 0, 0,
+                                              &result);
+        fprintf(stderr,
+                "[POST_DRIVER_CALLBACK_RESULT] kind=1(exit) invoked=%d"
+                " result=0x%016" PRIX64 " flags=0x%08X\n", rc, result,
+                post_driver_read_u32(UINT64_C(0x1400B36D8)));
+    }
+
+    /* Thread notify: ProcessId, ThreadId, Create.  Give the synthetic thread
+     * the synthetic vgc.exe EPROCESS so the callback sees a consistent pair. */
+    uint64_t thread_out_guest = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+        0, 8, 0x4D485452u);
+    uint64_t ethread = 0;
+    if (thread_out_guest) {
+        (void)post_driver_zero_guest(thread_out_guest, 8);
+        (void)PsLookupThreadByThreadId(
+            (uint64_t)0x800, (void*)(uintptr_t)thread_out_guest);
+        ethread = post_driver_read_u64(thread_out_guest);
+        if (ethread && vgc_process)
+            (void)post_driver_write_guest(ethread + 0x220, &vgc_process, 8);
+    }
+    fprintf(stderr,
+            "[POST_DRIVER_CALLBACK_THREAD] ethread=0x%016" PRIX64
+            " process=0x%016" PRIX64 "\n", ethread, vgc_process);
+    rc = lwk_kernel_callbacks_invoke_kind(2, 12, 0x800, 1, 0, &result);
+    fprintf(stderr,
+            "[POST_DRIVER_CALLBACK_RESULT] kind=2 invoked=%d result=0x%016"
+            PRIX64 " flags=0x%08X\n", rc, result,
+            post_driver_read_u32(UINT64_C(0x1400B36D8)));
+
+    /* Load-image notify: FullImageName, ProcessId, IMAGE_INFO. */
+    {
+        uint64_t name_info = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+            0, 0x100, 0x4D47494Cu);
+        uint64_t image_info = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+            0, 0x40, 0x494D4749u);
+        if (name_info && image_info) {
+            (void)post_driver_zero_guest(name_info, 0x100);
+            (void)post_driver_zero_guest(image_info, 0x40);
+            uint64_t image_base = UINT64_C(0x140000000);
+            uint64_t image_size = UINT64_C(0x100000);
+            uint32_t properties = 0;
+            (void)post_driver_write_guest(image_info + 0x00, &properties, 4);
+            (void)post_driver_write_guest(image_info + 0x08, &image_base, 8);
+            (void)post_driver_write_guest(image_info + 0x18, &image_size, 8);
+            const char* all_images_env = getenv("LWK_POST_DRIVER_CALLBACK_ALL_IMAGES");
+            const char* candidate_images[] = {
+                "\\SystemRoot\\System32\\gamingservices.exe",
+                "\\SystemRoot\\System32\\WmiPrvSE.exe",
+                "\\SystemRoot\\System32\\loader.exe",
+                "\\SystemRoot\\System32\\RiotClientServices.exe",
+            };
+            int candidate_count = (all_images_env && *all_images_env) ? 4 : 1;
+            for (int ci = 0; ci < candidate_count; ++ci) {
+                const char* full_path = (candidate_count > 1)
+                    ? candidate_images[ci] : load_image_name;
+                uint16_t length = (uint16_t)(strlen(full_path) * 2);
+                uint16_t maximum = (uint16_t)(length + 2);
+                uint64_t buffer_va = name_info + 0x40;
+                (void)post_driver_zero_guest(name_info, 0x80);
+                (void)post_driver_write_guest(name_info + 0, &length, 2);
+                (void)post_driver_write_guest(name_info + 2, &maximum, 2);
+                (void)post_driver_write_guest(name_info + 8, &buffer_va, 8);
+                post_driver_write_utf16(buffer_va, 64, full_path);
+                rc = lwk_kernel_callbacks_invoke_kind(3, name_info, callback_pid,
+                                                      image_info, 0, &result);
+                fprintf(stderr,
+                        "[POST_DRIVER_CALLBACK_RESULT] kind=3 image=%s invoked=%d"
+                        " result=0x%016" PRIX64 " flags=0x%08X\n",
+                        full_path, rc, result,
+                        post_driver_read_u32(UINT64_C(0x1400B36D8)));
+                post_driver_log_scan_ring("after-image");
+            }
+        }
+    }
+
+    const char* cb_matrix_env = getenv("LWK_POST_DRIVER_CALLBACK_MATRIX");
+    if (cb_matrix_env && *cb_matrix_env) {
+        static const char* image_names[] = {
+            "\\SystemRoot\\System32\\vgc.exe",
+            "\\SystemRoot\\System32\\drivers\\vgk.sys",
+            "\\SystemRoot\\System32\\VALORANT-Win64-Shipping.exe",
+            "\\SystemRoot\\System32\\League of Legends.exe",
+            "\\SystemRoot\\System32\\gamingservices.exe",
+            "\\SystemRoot\\System32\\WmiPrvSE.exe",
+            "\\SystemRoot\\System32\\RiotClientServices.exe",
+            "\\SystemRoot\\System32\\vgtray.exe",
+        };
+        if (vgc_process) {
+            rc = lwk_kernel_callbacks_invoke_kind(1, vgc_process, 12, 0, 0,
+                                                  &result);
+            fprintf(stderr,
+                    "[POST_DRIVER_CALLBACK_RESULT] matrix=kind1_vgc_exit"
+                    " invoked=%d result=0x%016" PRIX64 " flags=0x%08X\n",
+                    rc, result,
+                    post_driver_read_u32(UINT64_C(0x1400B36D8)));
+        }
+        if (val_process) {
+            uint64_t minfo = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+                0, 0x100, 0x4E435450u);
+            if (minfo) {
+                (void)post_driver_zero_guest(minfo, 0x100);
+                uint64_t size = 0x48;
+                uint32_t flags = 1;
+                uint64_t parent = 4;
+                uint64_t creating_process = 4;
+                uint64_t creating_thread = 0x800;
+                uint64_t image_name = minfo + 0x60;
+                uint64_t image_buffer = minfo + 0x80;
+                const char* vn = "VALORANT-Win64-Shipping.exe";
+                uint32_t image_length = (uint32_t)(strlen(vn) * 2);
+                uint32_t image_maximum = image_length + 2;
+                uint16_t image_text[64];
+                memset(image_text, 0, sizeof(image_text));
+                for (size_t ci = 0; vn[ci] && ci < 63; ++ci)
+                    image_text[ci] = (uint16_t)(unsigned char)vn[ci];
+                (void)post_driver_write_guest(minfo + 0x00, &size, 8);
+                (void)post_driver_write_guest(minfo + 0x08, &flags, 4);
+                (void)post_driver_write_guest(minfo + 0x10, &parent, 8);
+                (void)post_driver_write_guest(minfo + 0x18, &creating_process,
+                                              8);
+                (void)post_driver_write_guest(minfo + 0x20, &creating_thread,
+                                              8);
+                (void)post_driver_write_guest(minfo + 0x30, &image_name, 8);
+                (void)post_driver_write_guest(image_name + 0, &image_length,
+                                              2);
+                (void)post_driver_write_guest(image_name + 2, &image_maximum,
+                                              2);
+                (void)post_driver_write_guest(image_name + 8, &image_buffer,
+                                              8);
+                (void)post_driver_write_guest(image_buffer, image_text,
+                                              sizeof(image_text));
+                rc = lwk_kernel_callbacks_invoke_kind(1, val_process, 16,
+                                                      minfo, 0, &result);
+                fprintf(stderr,
+                        "[POST_DRIVER_CALLBACK_RESULT] matrix=kind1_val_create"
+                        " invoked=%d result=0x%016" PRIX64 " flags=0x%08X\n",
+                        rc, result,
+                        post_driver_read_u32(UINT64_C(0x1400B36D8)));
+            }
+        }
+        for (int pi = 0; pi < 2; ++pi) {
+            uint64_t p = pi ? val_process : vgc_process;
+            uint64_t pid = pi ? 16 : 12;
+            if (!p) continue;
+            for (int create = 1; create >= 0; --create) {
+                rc = lwk_kernel_callbacks_invoke_kind(
+                    6, 4, pid, (uint64_t)create, 0, &result);
+                fprintf(stderr,
+                        "[POST_DRIVER_CALLBACK_RESULT] matrix=kind6 pid=%" PRIu64
+                        " create=%d invoked=%d result=0x%016" PRIX64
+                        " flags=0x%08X\n",
+                        pid, create, rc, result,
+                        post_driver_read_u32(UINT64_C(0x1400B36D8)));
+                rc = lwk_kernel_callbacks_invoke_kind(
+                    2, pid, 0x800 + (uint64_t)pi, (uint64_t)create, 0,
+                    &result);
+                fprintf(stderr,
+                        "[POST_DRIVER_CALLBACK_RESULT] matrix=kind2 pid=%" PRIu64
+                        " create=%d invoked=%d result=0x%016" PRIX64
+                        " flags=0x%08X\n",
+                        pid, create, rc, result,
+                        post_driver_read_u32(UINT64_C(0x1400B36D8)));
+            }
+        }
+        uint64_t mname = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+            0, 0x100, 0x4D47494Cu);
+        uint64_t mimage = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+            0, 0x40, 0x494D4749u);
+        if (mname && mimage &&
+            lwk_kernel_callbacks_count(3) > 0) {
+            for (size_t ii = 0;
+                 ii < sizeof(image_names) / sizeof(image_names[0]); ++ii) {
+                (void)post_driver_zero_guest(mname, 0x100);
+                (void)post_driver_zero_guest(mimage, 0x40);
+                uint64_t image_base = UINT64_C(0x140000000);
+                uint64_t image_size = UINT64_C(0x100000);
+                uint32_t properties = 0;
+                (void)post_driver_write_guest(mimage + 0x00, &properties, 4);
+                (void)post_driver_write_guest(mimage + 0x08, &image_base, 8);
+                (void)post_driver_write_guest(mimage + 0x18, &image_size, 8);
+                const char* full_path = image_names[ii];
+                uint16_t length = (uint16_t)(strlen(full_path) * 2);
+                uint16_t maximum = (uint16_t)(length + 2);
+                uint64_t buffer_va = mname + 0x40;
+                (void)post_driver_write_guest(mname + 0, &length, 2);
+                (void)post_driver_write_guest(mname + 2, &maximum, 2);
+                (void)post_driver_write_guest(mname + 8, &buffer_va, 8);
+                post_driver_write_utf16(buffer_va, 64, full_path);
+                rc = lwk_kernel_callbacks_invoke_kind(3, mname, callback_pid,
+                                                      mimage, 0, &result);
+                fprintf(stderr,
+                        "[POST_DRIVER_CALLBACK_RESULT] matrix=kind3 image=%s"
+                        " invoked=%d result=0x%016" PRIX64
+                        " flags=0x%08X\n",
+                        full_path, rc, result,
+                        post_driver_read_u32(UINT64_C(0x1400B36D8)));
+            }
+        }
+    }
+
+    const char* ext_cb_env = getenv("LWK_POST_DRIVER_INVOKE_EXT_CALLBACKS");
+    if (ext_cb_env && *ext_cb_env) {
+        uint64_t ext_result = 0;
+        fprintf(stderr, "[POST_DRIVER_EXT_CALLBACKS] begin vgc=0x%016" PRIX64
+                        " ethread=0x%016" PRIX64 "\n",
+                vgc_process, ethread);
+        for (uint64_t operation = 1; operation <= 2; ++operation) {
+            int inv = lwk_kernel_callbacks_invoke_ob(
+                operation, vgc_process, 0, 0x1FFFFF, 0, &ext_result);
+            fprintf(stderr,
+                    "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=ob_pre"
+                    " operation=%" PRIu64 " object=0x%016" PRIX64
+                    " invoked=%d result=0x%016" PRIX64 "\n",
+                    operation, vgc_process, inv, ext_result);
+            inv = lwk_kernel_callbacks_invoke_ob(
+                operation, vgc_process, 0, 0x1FFFFF, 1, &ext_result);
+            fprintf(stderr,
+                    "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=ob_post"
+                    " operation=%" PRIu64 " object=0x%016" PRIX64
+                    " invoked=%d result=0x%016" PRIX64 "\n",
+                    operation, vgc_process, inv, ext_result);
+            if (ethread) {
+                inv = lwk_kernel_callbacks_invoke_ob(
+                    operation, ethread, 0, 0x1FFFFF, 0, &ext_result);
+                fprintf(stderr,
+                        "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=ob_pre"
+                        " operation=%" PRIu64 " object=0x%016" PRIX64
+                        " invoked=%d result=0x%016" PRIX64 "\n",
+                        operation, ethread, inv, ext_result);
+                inv = lwk_kernel_callbacks_invoke_ob(
+                    operation, ethread, 0, 0x1FFFFF, 1, &ext_result);
+                fprintf(stderr,
+                        "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=ob_post"
+                        " operation=%" PRIu64 " object=0x%016" PRIX64
+                        " invoked=%d result=0x%016" PRIX64 "\n",
+                        operation, ethread, inv, ext_result);
+            }
+        }
+        uint64_t cm_info = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+            0, 0x200, 0x434D496Eu);
+        if (cm_info) {
+            uint8_t zero[0x200];
+            memset(zero, 0, sizeof(zero));
+            (void)guest_ptr_write(cm_info, zero, sizeof(zero));
+            static const uint32_t default_classes[] = {
+                0, 1, 2, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+                20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+            };
+            const char* classes_env =
+                getenv("LWK_POST_DRIVER_EXT_CALLBACK_CLASSES");
+            if (classes_env && *classes_env) {
+                const char* cursor = classes_env;
+                while (*cursor) {
+                    char* end = NULL;
+                    unsigned long cls = strtoul(cursor, &end, 0);
+                    if (end == cursor) break;
+                    fprintf(stderr,
+                            "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=cm"
+                            " class=0x%lX\n", cls);
+                    int inv = lwk_kernel_callbacks_invoke_cm(
+                        cls, cm_info, &ext_result);
+                    fprintf(stderr,
+                            "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=cm_done"
+                            " class=0x%lX invoked=%d result=0x%016" PRIX64 "\n",
+                            cls, inv, ext_result);
+                    cursor = end;
+                    while (*cursor == ',' || *cursor == ' ')
+                        ++cursor;
+                }
+            } else {
+                for (size_t ci = 0;
+                     ci < sizeof(default_classes) / sizeof(default_classes[0]);
+                     ++ci) {
+                    uint32_t cls = default_classes[ci];
+                    fprintf(stderr,
+                            "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=cm"
+                            " class=0x%X\n", cls);
+                    int inv = lwk_kernel_callbacks_invoke_cm(
+                        cls, cm_info, &ext_result);
+                    fprintf(stderr,
+                            "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=cm_done"
+                            " class=0x%X invoked=%d result=0x%016" PRIX64 "\n",
+                            cls, inv, ext_result);
+                }
+            }
+        }
+        fprintf(stderr, "[POST_DRIVER_EXT_CALLBACKS] end\n");
+    }
+
+    const char* ex_cb_env = getenv("LWK_POST_DRIVER_INVOKE_EX_CALLBACKS");
+    if (ex_cb_env && *ex_cb_env) {
+        uint64_t ex_result = 0;
+        static const uint64_t ex_values[] = {
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0xFFFFFFFFFFFFFFFFULL
+        };
+        uint64_t ex_info = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+            0, 0x100, 0x4558494Eu);
+        if (ex_info) {
+            uint8_t zero[0x100];
+            memset(zero, 0, sizeof(zero));
+            (void)guest_ptr_write(ex_info, zero, sizeof(zero));
+        }
+        int inv = lwk_kernel_callbacks_invoke_ex(0, 0, &ex_result);
+        fprintf(stderr,
+                "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=ex arg1=0 arg2=0"
+                " invoked=%d result=0x%016" PRIX64 "\n",
+                inv, ex_result);
+        for (size_t vi = 0;
+             vi < sizeof(ex_values) / sizeof(ex_values[0]); ++vi) {
+            inv = lwk_kernel_callbacks_invoke_ex(ex_values[vi], 0,
+                                                 &ex_result);
+            fprintf(stderr,
+                    "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=ex"
+                    " arg1=0x%" PRIX64 " arg2=0 invoked=%d result=0x%016"
+                    PRIX64 "\n",
+                    ex_values[vi], inv, ex_result);
+            inv = lwk_kernel_callbacks_invoke_ex(0, ex_values[vi],
+                                                 &ex_result);
+            fprintf(stderr,
+                    "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=ex"
+                    " arg1=0 arg2=0x%" PRIX64 " invoked=%d result=0x%016"
+                    PRIX64 "\n",
+                    ex_values[vi], inv, ex_result);
+            if (ex_info) {
+                inv = lwk_kernel_callbacks_invoke_ex(ex_values[vi], ex_info,
+                                                     &ex_result);
+                fprintf(stderr,
+                        "[POST_DRIVER_EXT_CALLBACK_RESULT] phase=ex"
+                        " arg1=0x%" PRIX64 " arg2=info invoked=%d"
+                        " result=0x%016" PRIX64 "\n",
+                        ex_values[vi], inv, ex_result);
+            }
+        }
+    }
+
+    post_driver_log_scan_ring("after-callbacks");
+    post_driver_find_pointer("after-callbacks", vgc_process);
+    post_driver_find_pointer("after-callbacks", val_process);
+    post_driver_find_pointer("after-callbacks", UINT64_C(0xFFFF9000002AE000));
+}
+
+static int post_driver_parse_env_pair_u64(const char* name,
+                                          uint64_t* out0, uint64_t* out1,
+                                          int base) {
+    const char* v = getenv(name);
+    if (!v || !*v || !out0 || !out1) return 0;
+    char* end = NULL;
+    unsigned long long a = strtoull(v, &end, base);
+    if (end == v) return 0;
+    unsigned long long b = a;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end == ',') {
+        const char* second = end + 1;
+        char* end2 = NULL;
+        unsigned long long parsed = strtoull(second, &end2, base);
+        if (end2 != second) b = parsed;
+    }
+    *out0 = (uint64_t)a;
+    *out1 = (uint64_t)b;
+    return 1;
+}
+
+static void post_driver_inject_scan_ring(void) {
+    uint64_t vgc_process = post_driver_alloc_synthetic_process("vgc.exe", 0x200);
+    uint64_t val_process = post_driver_alloc_synthetic_process(
+        "VALORANT-Win64-Shipping.exe", 0x204);
+    uint64_t slot0 = UINT64_C(0x1400B36E8);
+    uint64_t slot1 = slot0 + 0x20;
+    uint64_t age_ms[2] = {0, 0};
+    uint64_t timestamps[2] = {0, 0};
+    uint64_t flags[2] = {0x18, 0x18};
+    int age_set = post_driver_parse_env_pair_u64(
+        "LWK_POST_DRIVER_INJECT_RING_AGE_MS", &age_ms[0], &age_ms[1], 10);
+    int ts_set = post_driver_parse_env_pair_u64(
+        "LWK_POST_DRIVER_INJECT_RING_TIMESTAMP", &timestamps[0],
+        &timestamps[1], 0);
+    int flags_set = post_driver_parse_env_pair_u64(
+        "LWK_POST_DRIVER_INJECT_RING_FLAGS", &flags[0], &flags[1], 0);
+    uint64_t now_100ns = post_driver_read_u64(UINT64_C(0xFFFFF78000000014));
+    if (now_100ns == UINT64_MAX) now_100ns = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (ts_set) continue;
+        if (!age_set) {
+            timestamps[i] = 0;
+            continue;
+        }
+        uint64_t delta = age_ms[i] > UINT64_MAX / 10000
+                             ? UINT64_MAX
+                             : age_ms[i] * UINT64_C(10000);
+        timestamps[i] = now_100ns > delta ? now_100ns - delta : 0;
+    }
+    if (!flags_set) {
+        flags[0] = 0x18;
+        flags[1] = 0x18;
+    }
+    if (vgc_process) {
+        uint16_t type = 7;
+        uint32_t reason = 0x122;
+        uint32_t sub_record = (uint32_t)flags[0];
+        (void)post_driver_zero_guest(slot0, 0x20);
+        (void)post_driver_write_guest(slot0 + 0, &type, 2);
+        (void)post_driver_write_guest(slot0 + 8, &reason, 4);
+        (void)post_driver_write_guest(slot0 + 0x0c, &sub_record, 4);
+        (void)post_driver_write_guest(slot0 + 0x10, &vgc_process, 8);
+        (void)post_driver_write_guest(slot0 + 0x18, &timestamps[0], 8);
+    }
+    if (val_process) {
+        uint16_t type = 6;
+        uint32_t reason = 0x1FDF;
+        uint32_t sub_record = (uint32_t)flags[1];
+        (void)post_driver_zero_guest(slot1, 0x20);
+        (void)post_driver_write_guest(slot1 + 0, &type, 2);
+        (void)post_driver_write_guest(slot1 + 8, &reason, 4);
+        (void)post_driver_write_guest(slot1 + 0x0c, &sub_record, 4);
+        (void)post_driver_write_guest(slot1 + 0x10, &val_process, 8);
+        (void)post_driver_write_guest(slot1 + 0x18, &timestamps[1], 8);
+    }
+    fprintf(stderr,
+            "[POST_DRIVER_RING_INJECT] vgc_process=0x%016" PRIX64
+            " val_process=0x%016" PRIX64
+            " flags0=0x%08X flags1=0x%08X"
+            " age_ms0=%" PRIu64 " age_ms1=%" PRIu64
+            " stamp0=0x%016" PRIX64 " stamp1=0x%016" PRIX64
+            " kuser_0x14=0x%016" PRIX64 " age_env=%d ts_env=%d flags_env=%d\n",
+            vgc_process, val_process, (unsigned)flags[0], (unsigned)flags[1],
+            age_ms[0], age_ms[1], timestamps[0], timestamps[1], now_100ns,
+            age_set, ts_set, flags_set);
+    post_driver_log_scan_ring("after-ring-inject");
+}
+
+static void post_driver_signal_monitor_event(int index) {
+    if (index < 0 || index >= 6) return;
+    uint64_t event = g_post_monitor_events[index];
+    uint64_t context = 0;
+    if (index != 0) {
+        context = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+            0, 0x1000, 0x58544350u);
+        if (context) {
+            (void)post_driver_zero_guest(context, 0x1000);
+            uint32_t request_length = 0x40u;
+            (void)post_driver_write_guest(context, &request_length,
+                                          sizeof(request_length));
+            (void)post_driver_write_guest(event + 0x20, &context,
+                                          sizeof(context));
+            uint32_t zero_status = 0;
+            (void)post_driver_write_guest(event + 0x1c, &zero_status,
+                                          sizeof(zero_status));
+        }
+    }
+    int32_t previous = KeSetEvent((void*)(uintptr_t)event, 1, 0);
+    fprintf(stderr,
+            "[POST_DRIVER_EVENT_SIGNAL] index=%d event=0x%016" PRIX64
+            " context=0x%016" PRIX64 " previous_state=%d\n",
+            index, event, context, (int)previous);
+    post_driver_log_monitor_event("after-signal", index);
+}
+
+#define POST_DRIVER_LBR_CTX_BASE UINT64_C(0x1400BF4D0)
+#define POST_DRIVER_LBR_CTX_LEN 0x80u
+#define POST_DRIVER_LBR_GLOBAL_BASE UINT64_C(0x1400C2FD0)
+#define POST_DRIVER_LBR_GLOBAL_LEN 0x660u
+#define POST_DRIVER_LBR_SNAPSHOT_QWORDS \
+    ((POST_DRIVER_LBR_CTX_LEN + POST_DRIVER_LBR_GLOBAL_LEN) / 8u)
+
+static void post_driver_lbr_snapshot(const char* phase) {
+    static uint64_t prev[POST_DRIVER_LBR_SNAPSHOT_QWORDS];
+    static int have_prev = 0;
+    uint64_t cur[POST_DRIVER_LBR_SNAPSHOT_QWORDS];
+    size_t index = 0;
+    for (uint64_t off = 0; off < POST_DRIVER_LBR_CTX_LEN; off += 8)
+        cur[index++] = post_driver_read_u64(POST_DRIVER_LBR_CTX_BASE + off);
+    for (uint64_t off = 0; off < POST_DRIVER_LBR_GLOBAL_LEN; off += 8)
+        cur[index++] = post_driver_read_u64(POST_DRIVER_LBR_GLOBAL_BASE + off);
+    fprintf(stderr,
+            "[POST_DRIVER_LBR_STATE] phase=%s"
+            " ctx00=0x%016" PRIX64 " ctx08=0x%016" PRIX64
+            " ctx10=0x%016" PRIX64 " ctx18=0x%016" PRIX64
+            " ctx20=0x%016" PRIX64 " ctx28=0x%016" PRIX64
+            " ctx30=0x%016" PRIX64 " ctx38=0x%016" PRIX64
+            " ring1=0x%016" PRIX64 " ring2=0x%016" PRIX64
+            " ring1_alias=0x%016" PRIX64 " ring2_alias=0x%016" PRIX64
+            " count1=0x%016" PRIX64 " entry1=0x%016" PRIX64
+            " count2=0x%016" PRIX64 " entry2=0x%016" PRIX64
+            " lockA=0x%016" PRIX64 " lockB=0x%016" PRIX64
+            " lockC=0x%016" PRIX64 " vendor=0x%016" PRIX64
+            " lockB3AE8=0x%016" PRIX64 "\n",
+            phase, cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6],
+            cur[7],
+            post_driver_read_u64(UINT64_C(0x1400C3530)),
+            post_driver_read_u64(UINT64_C(0x1400C3538)),
+            post_driver_read_u64(UINT64_C(0x1400C35B8)),
+            post_driver_read_u64(UINT64_C(0x1400C35E8)),
+            post_driver_read_u64(UINT64_C(0x1400C35D0)),
+            post_driver_read_u64(UINT64_C(0x1400C35D8)),
+            post_driver_read_u64(UINT64_C(0x1400C3600)),
+            post_driver_read_u64(UINT64_C(0x1400C3608)),
+            post_driver_read_u64(UINT64_C(0x1400C2FE8)),
+            post_driver_read_u64(UINT64_C(0x1400C35E0)),
+            post_driver_read_u64(UINT64_C(0x1400C3610)),
+            post_driver_read_u64(UINT64_C(0x1400C3558)),
+            post_driver_read_u64(UINT64_C(0x1400B3AE8)));
+    if (have_prev) {
+        unsigned shown = 0;
+        for (size_t i = 0; i < index; ++i) {
+            if (cur[i] == prev[i]) continue;
+            uint64_t addr = i < (POST_DRIVER_LBR_CTX_LEN / 8u)
+                                ? POST_DRIVER_LBR_CTX_BASE + i * 8u
+                                : POST_DRIVER_LBR_GLOBAL_BASE +
+                                      (i - POST_DRIVER_LBR_CTX_LEN / 8u) * 8u;
+            if (shown < 24)
+                fprintf(stderr,
+                        "[POST_DRIVER_LBR_DIFF] phase=%s addr=0x%016" PRIX64
+                        " old=0x%016" PRIX64 " new=0x%016" PRIX64 "\n",
+                        phase, addr, prev[i], cur[i]);
+            ++shown;
+        }
+        if (shown)
+            fprintf(stderr,
+                    "[POST_DRIVER_LBR_DIFF_SUMMARY] phase=%s changed=%u\n",
+                    phase, shown);
+    }
+    memcpy(prev, cur, sizeof(prev));
+    have_prev = 1;
+}
+
+#define POST_DRIVER_QUEUE_DPC_CONTEXT UINT64_C(0x1111111111111111)
+#define POST_DRIVER_QUEUE_DPC_ARG1 UINT64_C(0x2222222222222222)
+#define POST_DRIVER_QUEUE_DPC_ARG2 UINT64_C(0x3333333333333333)
+#define POST_DRIVER_QUEUE_APC_CONTEXT UINT64_C(0x4444444444444444)
+#define POST_DRIVER_QUEUE_APC_ARG1 UINT64_C(0x5555555555555555)
+#define POST_DRIVER_QUEUE_APC_ARG2 UINT64_C(0x6666666666666666)
+#define POST_DRIVER_QUEUE_WORK_DEVICE UINT64_C(0x7777777777777777)
+#define POST_DRIVER_QUEUE_WORK_CONTEXT UINT64_C(0x8888888888888888)
+
+static int g_post_driver_dpc_hits = 0;
+static int g_post_driver_dpc_args_ok = 0;
+static int g_post_driver_apc_hits = 0;
+static int g_post_driver_apc_args_ok = 0;
+static int g_post_driver_work_hits = 0;
+static int g_post_driver_work_args_ok = 0;
+
+static void __attribute__((ms_abi))
+post_driver_queue_dpc_callback(void* dpc, void* context, void* arg1,
+                               void* arg2) {
+    int args_ok = (uint64_t)(uintptr_t)context ==
+                      POST_DRIVER_QUEUE_DPC_CONTEXT &&
+                  (uint64_t)(uintptr_t)arg1 == POST_DRIVER_QUEUE_DPC_ARG1 &&
+                  (uint64_t)(uintptr_t)arg2 == POST_DRIVER_QUEUE_DPC_ARG2;
+    ++g_post_driver_dpc_hits;
+    if (args_ok) ++g_post_driver_dpc_args_ok;
+    fprintf(stderr,
+            "[POST_DRIVER_QUEUE_PROBE] phase=execute kind=dpc hit=%d"
+            " dpc=0x%016" PRIX64 " context=0x%016" PRIX64
+            " arg1=0x%016" PRIX64 " arg2=0x%016" PRIX64 " args_ok=%d\n",
+            g_post_driver_dpc_hits, (uint64_t)(uintptr_t)dpc,
+            (uint64_t)(uintptr_t)context, (uint64_t)(uintptr_t)arg1,
+            (uint64_t)(uintptr_t)arg2, args_ok);
+    post_driver_signal_monitor_event(1);
+}
+
+static void __attribute__((ms_abi))
+post_driver_queue_apc_callback(void* context, void* arg1, void* arg2) {
+    int args_ok = (uint64_t)(uintptr_t)context ==
+                      POST_DRIVER_QUEUE_APC_CONTEXT &&
+                  (uint64_t)(uintptr_t)arg1 == POST_DRIVER_QUEUE_APC_ARG1 &&
+                  (uint64_t)(uintptr_t)arg2 == POST_DRIVER_QUEUE_APC_ARG2;
+    ++g_post_driver_apc_hits;
+    if (args_ok) ++g_post_driver_apc_args_ok;
+    fprintf(stderr,
+            "[POST_DRIVER_QUEUE_PROBE] phase=execute kind=apc hit=%d"
+            " context=0x%016" PRIX64 " arg1=0x%016" PRIX64
+            " arg2=0x%016" PRIX64 " args_ok=%d\n",
+            g_post_driver_apc_hits, (uint64_t)(uintptr_t)context,
+            (uint64_t)(uintptr_t)arg1, (uint64_t)(uintptr_t)arg2, args_ok);
+    post_driver_signal_monitor_event(2);
+}
+
+static void __attribute__((ms_abi))
+post_driver_queue_work_callback(void* device, void* context) {
+    int args_ok = (uint64_t)(uintptr_t)device ==
+                      POST_DRIVER_QUEUE_WORK_DEVICE &&
+                  (uint64_t)(uintptr_t)context ==
+                      POST_DRIVER_QUEUE_WORK_CONTEXT;
+    ++g_post_driver_work_hits;
+    if (args_ok) ++g_post_driver_work_args_ok;
+    fprintf(stderr,
+            "[POST_DRIVER_QUEUE_PROBE] phase=execute kind=work_item hit=%d"
+            " device=0x%016" PRIX64 " context=0x%016" PRIX64
+            " args_ok=%d\n",
+            g_post_driver_work_hits, (uint64_t)(uintptr_t)device,
+            (uint64_t)(uintptr_t)context, args_ok);
+    post_driver_signal_monitor_event(3);
+}
+
+static void post_driver_probe_queue(void) {
+    if (!getenv("LWK_QUEUE_DIAG")) setenv("LWK_QUEUE_DIAG", "1", 1);
+    g_post_driver_dpc_hits = 0;
+    g_post_driver_dpc_args_ok = 0;
+    g_post_driver_apc_hits = 0;
+    g_post_driver_apc_args_ok = 0;
+    g_post_driver_work_hits = 0;
+    g_post_driver_work_args_ok = 0;
+    uint64_t dpc = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+        0, 0x40, 0x4350444Bu);
+    uint64_t apc = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+        0, 0x40, 0x4150434Bu);
+    if (dpc)
+        KeInitializeDpc((void*)(uintptr_t)dpc,
+                        (void*)post_driver_queue_dpc_callback,
+                        (void*)(uintptr_t)POST_DRIVER_QUEUE_DPC_CONTEXT);
+    int dpc_queued = dpc ? KeInsertQueueDpc(
+        (void*)(uintptr_t)dpc, (void*)(uintptr_t)POST_DRIVER_QUEUE_DPC_ARG1,
+        (void*)(uintptr_t)POST_DRIVER_QUEUE_DPC_ARG2) : 0;
+    int dpc_dup = dpc ? KeInsertQueueDpc(
+        (void*)(uintptr_t)dpc, NULL, NULL) : 0;
+    if (apc)
+        KeInitializeApc((void*)(uintptr_t)apc, NULL, 0, NULL, NULL,
+                        (void*)post_driver_queue_apc_callback, 0,
+                        (void*)(uintptr_t)POST_DRIVER_QUEUE_APC_CONTEXT);
+    int apc_queued = apc ? KeInsertQueueApc(
+        (void*)(uintptr_t)apc, (void*)(uintptr_t)POST_DRIVER_QUEUE_APC_ARG1,
+        (void*)(uintptr_t)POST_DRIVER_QUEUE_APC_ARG2, 0) : 0;
+    int apc_dup = apc ? KeInsertQueueApc(
+        (void*)(uintptr_t)apc, NULL, NULL, 0) : 0;
+    void* work = IoAllocateWorkItem(
+        (void*)(uintptr_t)POST_DRIVER_QUEUE_WORK_DEVICE);
+    if (work)
+        IoQueueWorkItem(work, (void*)post_driver_queue_work_callback, 0,
+                        (void*)(uintptr_t)POST_DRIVER_QUEUE_WORK_CONTEXT);
+    fprintf(stderr,
+            "[POST_DRIVER_QUEUE_PROBE] phase=enqueue dpc=0x%016" PRIX64
+            " apc=0x%016" PRIX64 " work=0x%016" PRIX64
+            " dpc_queued=%d dpc_dup=%d apc_queued=%d apc_dup=%d work_queued=%d\n",
+            dpc, apc, (uint64_t)(uintptr_t)work, dpc_queued, dpc_dup,
+            apc_queued, apc_dup, work != NULL);
+}
+
+static void post_driver_queue_probe_summary(void) {
+    uint32_t signal[4] = {0, 0, 0, 0};
+    uint32_t status[4] = {0, 0, 0, 0};
+    for (int index = 1; index <= 3; ++index) {
+        uint64_t event = g_post_monitor_events[index];
+        signal[index] = post_driver_read_u32(event + 4);
+        status[index] = post_driver_read_u32(event + 0x1c);
+    }
+    fprintf(stderr,
+            "[POST_DRIVER_QUEUE_PROBE] phase=summary"
+            " dpc_hits=%d dpc_args_ok=%d apc_hits=%d apc_args_ok=%d"
+            " work_hits=%d work_args_ok=%d"
+            " event1_signal=%u event1_status=0x%08X"
+            " event2_signal=%u event2_status=0x%08X"
+            " event3_signal=%u event3_status=0x%08X\n",
+            g_post_driver_dpc_hits, g_post_driver_dpc_args_ok,
+            g_post_driver_apc_hits, g_post_driver_apc_args_ok,
+            g_post_driver_work_hits, g_post_driver_work_args_ok,
+            signal[1], status[1], signal[2], status[2], signal[3],
+            status[3]);
+}
+
+static void post_driver_phase_log(const char* phase) {
+    if (!phase) phase = "?";
+    const uint64_t tick = post_driver_read_u64(UINT64_C(0x1400B36E0));
+    const uint64_t flags = post_driver_read_u64(UINT64_C(0x1400B36D8));
+    const uint64_t mailbox = post_driver_read_u64(UINT64_C(0x1400B36B4));
+    const uint64_t mailbox_prev = post_driver_read_u64(UINT64_C(0x1400B36B8));
+    const uint64_t scan1 = post_driver_read_u64(UINT64_C(0x1400B3348));
+    const uint64_t scan1_cfg = post_driver_read_u64(UINT64_C(0x1400B3350));
+    const uint64_t scan2 = post_driver_read_u64(UINT64_C(0x1400B3358));
+    const uint64_t scan2_cfg = post_driver_read_u64(UINT64_C(0x1400B3360));
+    const uint64_t scan_event = post_driver_read_u64(UINT64_C(0x1400B3368));
+    fprintf(stderr,
+            "[POST_DRIVER_SNAPSHOT] phase=%s pending=%zu threads=%zu"
+            " scan_tick=0x%016" PRIX64 " scan_flags=0x%016" PRIX64
+            " mailbox_new=0x%016" PRIX64 " mailbox_old=0x%016" PRIX64
+            " scan1_ctx=0x%016" PRIX64 " scan1_cfg=0x%016" PRIX64
+            " scan2_ctx=0x%016" PRIX64 " scan2_cfg=0x%016" PRIX64
+            " scan_event_header=0x%016" PRIX64 "\n",
+            phase, lwk_scheduler_pending(),
+            lwk_process_registry_thread_count(), tick, flags, mailbox,
+            mailbox_prev, scan1, scan1_cfg, scan2, scan2_cfg, scan_event);
+}
+
+static void post_driver_log_device_namespace(const char* phase) {
+    if (!phase) phase = "?";
+    const size_t devices = device_count();
+    const size_t links = device_symbolic_link_count();
+    fprintf(stderr,
+            "[POST_DRIVER_DEVICE_NAMESPACE] phase=%s devices=%zu links=%zu\n",
+            phase, devices, links);
+    for (size_t i = 0; i < devices; ++i) {
+        PDEVICE_OBJECT device = device_at(i);
+        if (!device) continue;
+        const char* name = device_get_name(device);
+        uint64_t guest_va = device_get_guest_address(device);
+        fprintf(stderr,
+                "[POST_DRIVER_DEVICE] phase=%s index=%zu name=%s"
+                " host=%p guest=0x%016" PRIX64 " type=0x%X flags=0x%X"
+                " device_type=0x%X characteristics=0x%X extension=%p\n",
+                phase, i, name ? name : "<unnamed>", (void*)device, guest_va,
+                (unsigned)device->Type, (unsigned)device->Flags,
+                (unsigned)device->DeviceType,
+                (unsigned)device->Characteristics, device->DeviceExtension);
+        if (guest_va) {
+            uint64_t guest_flags = post_driver_read_u32(guest_va + 0x30);
+            uint64_t guest_type = post_driver_read_u32(guest_va + 0x48);
+            uint64_t guest_extension = post_driver_read_u64(guest_va + 0x40);
+            fprintf(stderr,
+                    "[POST_DRIVER_DEVICE_GUEST_VIEW] phase=%s index=%zu"
+                    " flags=0x%llX device_type=0x%llX extension=0x%016" PRIX64
+                    "\n",
+                    phase, i, (unsigned long long)guest_flags,
+                    (unsigned long long)guest_type, guest_extension);
+        }
+    }
+    for (size_t i = 0; i < links; ++i) {
+        const char* link_name = NULL;
+        const char* target_name = NULL;
+        PDEVICE_OBJECT target = NULL;
+        if (device_symbolic_link_at(i, &link_name, &target_name, &target) == 0) {
+            fprintf(stderr,
+                    "[POST_DRIVER_SYMLINK] phase=%s index=%zu link=%s"
+                    " target=%s device=%p\n",
+                    phase, i, link_name ? link_name : "<null>",
+                    target_name ? target_name : "<null>", (void*)target);
+        }
+    }
+    if (g_driver_object_host) {
+        PDRIVER_OBJECT live = (PDRIVER_OBJECT)(uintptr_t)g_driver_object_host;
+        fprintf(stderr,
+                "[POST_DRIVER_DRIVER_OBJECT] phase=%s host=%p guest=0x%016" PRIX64
+                " type=%u size=0x%X flags=0x%X DeviceObject=%p"
+                " DriverUnload=%p\n",
+                phase, (void*)live, (uint64_t)g_driver_object_guest,
+                (unsigned)live->Type, (unsigned)live->Size,
+                (unsigned)live->Flags, (void*)live->DeviceObject,
+                (void*)(uintptr_t)live->DriverUnload);
+        for (int i = 0; i < IRP_MJ_FUNCTION_COUNT; ++i) {
+            uint64_t handler = (uint64_t)(uintptr_t)live->MajorFunction[i];
+            if (!handler) continue;
+            fprintf(stderr,
+                    "[POST_DRIVER_MAJOR_FUNCTION] phase=%s major=0x%02X"
+                    " handler=0x%016" PRIX64,
+                    phase, i, handler);
+            if (g_image_base && handler >= g_image_base &&
+                handler < g_image_end)
+                fprintf(stderr, " rva=0x%016" PRIX64,
+                        handler - (uint64_t)g_image_base);
+            fprintf(stderr, "\n");
+        }
+    }
+}
+
+typedef struct _POST_DRIVER_PROBE_PROCESS {
+    int bound;
+    uint64_t saved_thread_process;
+    uint64_t kthread_va;
+    uint64_t saved_kthread_process;
+    uint64_t saved_kthread_apc_process;
+    int kthread_modified;
+    uint64_t probe_process;
+} POST_DRIVER_PROBE_PROCESS;
+
+static uint64_t post_driver_bind_probe_process(
+    const char* image_name, POST_DRIVER_PROBE_PROCESS* context) {
+    memset(context, 0, sizeof(*context));
+    if (!image_name || !*image_name || strcmp(image_name, "none") == 0)
+        return 0;
+
+    /* Use an EPROCESS that PsLookupProcessByProcessId() also resolves, so
+     * a driver that cross-checks current-process pid/name sees one object. */
+    uint64_t pid = 164;
+    void* looked_up = NULL;
+    uint64_t process = 0;
+    if (NT_SUCCESS(PsLookupProcessByProcessId(pid, &looked_up)) && looked_up)
+        process = (uint64_t)(uintptr_t)looked_up;
+    if (!process)
+        process = post_driver_alloc_synthetic_process(image_name, pid);
+    if (!process) return 0;
+
+    (void)post_driver_write_guest(
+        process + LWK_CONTEXT_EPROCESS_UNIQUE_PROCESS_ID_OFFSET,
+        &pid, sizeof(pid));
+    char truncated[16];
+    memset(truncated, 0, sizeof(truncated));
+    size_t name_len = strlen(image_name);
+    if (name_len > 15) name_len = 15;
+    memcpy(truncated, image_name, name_len);
+    (void)post_driver_zero_guest(
+        process + LWK_CONTEXT_EPROCESS_IMAGE_FILE_NAME_OFFSET,
+        sizeof(truncated));
+    (void)post_driver_write_guest(
+        process + LWK_CONTEXT_EPROCESS_IMAGE_FILE_NAME_OFFSET,
+        truncated, sizeof(truncated));
+    uint64_t section_base = UINT64_C(0x140000000);
+    (void)post_driver_write_guest(
+        process + LWK_CONTEXT_EPROCESS_SECTION_BASE_ADDRESS_OFFSET,
+        &section_base, sizeof(section_base));
+
+    LWK_THREAD_CONTEXT* thread = lwk_current_thread_context();
+    context->saved_thread_process = thread->guest_process_va;
+    context->kthread_va = thread->guest_kthread_va;
+    context->probe_process = process;
+    if (context->kthread_va) {
+        context->saved_kthread_process = post_driver_read_u64(
+            context->kthread_va + LWK_CONTEXT_KTHREAD_PROCESS_OFFSET);
+        context->saved_kthread_apc_process = post_driver_read_u64(
+            context->kthread_va +
+                LWK_CONTEXT_KTHREAD_APC_STATE_PROCESS_OFFSET);
+        (void)post_driver_write_guest(
+            context->kthread_va + LWK_CONTEXT_KTHREAD_PROCESS_OFFSET,
+            &process, sizeof(process));
+        (void)post_driver_write_guest(
+            context->kthread_va +
+                LWK_CONTEXT_KTHREAD_APC_STATE_PROCESS_OFFSET,
+            &process, sizeof(process));
+        context->kthread_modified = 1;
+    }
+    thread->guest_process_va = process;
+    context->bound = 1;
+    fprintf(stderr,
+            "[POST_DRIVER_DEVICE_PROCESS] phase=bind guest=0x%016" PRIX64
+            " pid=%" PRIu64 " name=%s saved_process=0x%016" PRIX64
+            " kthread=0x%016" PRIX64 "\n",
+            process, pid, truncated, context->saved_thread_process,
+            context->kthread_va);
+    return process;
+}
+
+static void post_driver_restore_probe_process(
+    POST_DRIVER_PROBE_PROCESS* context) {
+    if (!context || !context->bound) return;
+    LWK_THREAD_CONTEXT* thread = lwk_current_thread_context();
+    thread->guest_process_va = context->saved_thread_process;
+    if (context->kthread_modified && context->kthread_va) {
+        (void)post_driver_write_guest(
+            context->kthread_va + LWK_CONTEXT_KTHREAD_PROCESS_OFFSET,
+            &context->saved_kthread_process,
+            sizeof(context->saved_kthread_process));
+        (void)post_driver_write_guest(
+            context->kthread_va +
+                LWK_CONTEXT_KTHREAD_APC_STATE_PROCESS_OFFSET,
+            &context->saved_kthread_apc_process,
+            sizeof(context->saved_kthread_apc_process));
+    }
+    fprintf(stderr,
+            "[POST_DRIVER_DEVICE_PROCESS] phase=restore process=0x%016" PRIX64
+            "\n", context->saved_thread_process);
+    context->bound = 0;
+}
+
+static int post_driver_probe_ring_add_process(const char* image_name,
+                                              uint64_t process,
+                                              uint8_t saved_slot[0x20],
+                                              uint64_t* slot_out) {
+    if (!process || !saved_slot || !slot_out) return 0;
+    const uint64_t ring_base = UINT64_C(0x1400B36E8);
+    for (unsigned i = 0; i < 32; ++i) {
+        uint64_t slot = ring_base + (uint64_t)i * 0x20u;
+        if (post_driver_read_u64(slot) || post_driver_read_u64(slot + 8) ||
+            post_driver_read_u64(slot + 0x10) ||
+            post_driver_read_u64(slot + 0x18))
+            continue;
+        if (lwk_guest_read(slot, saved_slot, 0x20) != STATUS_SUCCESS) return 0;
+        uint16_t type = 7;
+        uint32_t reason = 0x122u;
+        if (image_name && strstr(image_name, "VALORANT")) {
+            type = 6;
+            reason = 0x1FDFu;
+        }
+        uint32_t sub_record = 0x18u;
+        uint64_t stamp = 0;
+        (void)post_driver_zero_guest(slot, 0x20);
+        (void)post_driver_write_guest(slot + 0x00, &type, sizeof(type));
+        (void)post_driver_write_guest(slot + 0x08, &reason, sizeof(reason));
+        (void)post_driver_write_guest(slot + 0x0c, &sub_record,
+                                      sizeof(sub_record));
+        (void)post_driver_write_guest(slot + 0x10, &process,
+                                      sizeof(process));
+        (void)post_driver_write_guest(slot + 0x18, &stamp, sizeof(stamp));
+        *slot_out = slot;
+        fprintf(stderr,
+                "[POST_DRIVER_DEVICE_RING] phase=insert slot=0x%016" PRIX64
+                " process=0x%016" PRIX64 " type=%u reason=0x%X\n",
+                slot, process, (unsigned)type, reason);
+        return 1;
+    }
+    fprintf(stderr, "[POST_DRIVER_DEVICE_RING] no empty ring slot\n");
+    return 0;
+}
+
+static void post_driver_probe_ring_remove_process(uint64_t slot,
+                                                  const uint8_t saved_slot[0x20]) {
+    if (!slot || !saved_slot) return;
+    (void)post_driver_write_guest(slot, saved_slot, 0x20);
+    fprintf(stderr, "[POST_DRIVER_DEVICE_RING] phase=remove slot=0x%016"
+                    PRIX64 "\n", slot);
+}
+
+static void post_driver_log_device_file_object(const char* phase,
+                                               uint64_t file_object_guest) {
+    if (!file_object_guest) return;
+    uint64_t device = post_driver_read_u64(file_object_guest + 0x08);
+    uint64_t fs_context = post_driver_read_u64(file_object_guest + 0x18);
+    uint64_t fs_context2 = post_driver_read_u64(file_object_guest + 0x20);
+    uint64_t flags = post_driver_read_u64(file_object_guest + 0x50);
+    uint32_t type = post_driver_read_u32(file_object_guest + 0x00);
+    uint32_t size = post_driver_read_u32(file_object_guest + 0x02);
+    fprintf(stderr,
+            "[POST_DRIVER_DEVICE_FILE_OBJECT] phase=%s guest=0x%016" PRIX64
+            " type=0x%X size=0x%X device=0x%016" PRIX64
+            " fs_context=0x%016" PRIX64 " fs_context2=0x%016" PRIX64
+            " flags=0x%016" PRIX64 "\n",
+            phase, file_object_guest, type, size & 0xFFFF, device,
+            fs_context, fs_context2, flags);
+}
+
+static uint64_t g_post_driver_probe_irp_information = 0;
+
+static NTSTATUS post_driver_dispatch_probe_irp(
+    PDRIVER_OBJECT live, uint64_t device_guest, int major, ULONG code,
+    const char* input, ULONG input_length, uint8_t* output,
+    ULONG output_length, uint64_t file_object_guest,
+    uint32_t create_options, const char* tag) {
+    g_post_driver_probe_irp_information = 0;
+    uint64_t handler = (uint64_t)(uintptr_t)live->MajorFunction[major];
+    KPROCESSOR_MODE previous_mode = runtime_get_previous_mode();
+    runtime_set_previous_mode(UserMode);
+    PIRP irp = NULL;
+    if (major == IRP_MJ_DEVICE_CONTROL) {
+        irp = irp_create_guest_device_control(
+            code, (void*)input, input_length, output, output_length);
+    } else {
+        irp = irp_create_guest();
+    }
+    runtime_set_previous_mode(previous_mode);
+    fprintf(stderr,
+            "[POST_DRIVER_DEVICE_IOCTL_START] tag=%s major=0x%02X"
+            " code=0x%08X device=0x%016" PRIX64 " handler=0x%016" PRIX64
+            " input_len=%lu output_len=%lu file_object=0x%016" PRIX64
+            " requestor_mode=%d\n",
+            tag ? tag : "", major, code, device_guest, handler,
+            (unsigned long)input_length, (unsigned long)output_length,
+            file_object_guest, (int)UserMode);
+    if (!irp) {
+        fprintf(stderr, "[POST_DRIVER_DEVICE_IOCTL] IRP creation failed\n");
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    irp->RequestorMode = (char)UserMode;
+    if (major == IRP_MJ_CREATE)
+        irp->Flags |= 0x80u;  /* IRP_CREATE_OPERATION */
+    else if (major == IRP_MJ_CLOSE)
+        irp->Flags |= 0x400u; /* IRP_CLOSE_OPERATION */
+    else if (major == IRP_MJ_DEVICE_CONTROL) {
+        irp->Flags |= 0x10u;  /* IRP_BUFFERED_IO */
+        if (input_length) irp->Flags |= 0x40u; /* IRP_INPUT_OPERATION */
+    }
+    if (file_object_guest)
+        irp->Tail.Overlay.OriginalFileObject =
+            (PVOID)(uintptr_t)file_object_guest;
+
+    PIO_STACK_LOCATION stack = irp_get_current_stack_location(irp);
+    if (stack) {
+        if (file_object_guest && !stack->FileObject)
+            stack->FileObject = (PVOID)(uintptr_t)file_object_guest;
+        if (major == IRP_MJ_CREATE) {
+            /* IO_STACK_LOCATION.Parameters.Create (Win64 offsets). */
+            uint8_t* raw = (uint8_t*)stack;
+            uint64_t security_context = 0;
+            uint16_t file_attributes = 0x80;
+            uint16_t share_access = 3;
+            ULONG ea_length = 0;
+            memcpy(raw + 0x08, &security_context, sizeof(security_context));
+            memcpy(raw + 0x10, &create_options, sizeof(create_options));
+            memcpy(raw + 0x14, &file_attributes, sizeof(file_attributes));
+            memcpy(raw + 0x16, &share_access, sizeof(share_access));
+            memcpy(raw + 0x18, &ea_length, sizeof(ea_length));
+        }
+    }
+
+    LWK_GUEST_OBJECT iosb_object = {0};
+    uint64_t iosb_guest = 0;
+    if (lwk_guest_kernel_alloc(sizeof(IO_STATUS_BLOCK), 8,
+                               "ProbeIrp.IoStatus", &iosb_object) == 0) {
+        iosb_guest = iosb_object.guest_va;
+        irp->UserIosb = (PVOID)(uintptr_t)iosb_guest;
+    }
+
+    NTSTATUS dispatch_status = dispatch_irp(
+        live, (PDEVICE_OBJECT)(uintptr_t)device_guest, major, irp);
+    NTSTATUS io_status = dispatch_status;
+    uint64_t information = 0;
+    if (irp_is_completed(irp)) {
+        NTSTATUS finalize_status = irp_finalize(irp);
+        io_status = irp_get_completion_status(irp);
+        information = irp_get_completion_information(irp);
+        g_post_driver_probe_irp_information = information;
+        fprintf(stderr,
+                "[POST_DRIVER_DEVICE_IOCTL_RESULT] tag=%s major=0x%02X"
+                " dispatch=0x%08X io=0x%08X"
+                " info=%" PRIu64 " finalize=0x%08X bytes=",
+                tag ? tag : "", major, (unsigned)dispatch_status,
+                (unsigned)io_status, information, (unsigned)finalize_status);
+        if (major == IRP_MJ_DEVICE_CONTROL) {
+            size_t shown = information < 32 ? (size_t)information : 32;
+            for (size_t i = 0; i < shown; ++i)
+                fprintf(stderr, "%02X", output[i]);
+        }
+        fprintf(stderr, "\n");
+        (void)irp_free_request(irp, irp_get_request_id(irp));
+    } else {
+        fprintf(stderr,
+                "[POST_DRIVER_DEVICE_IOCTL_RESULT] tag=%s major=0x%02X"
+                " dispatch=0x%08X io=0x%08X completed=0 (left owned)\n",
+                tag ? tag : "", major, (unsigned)dispatch_status,
+                (unsigned)irp->IoStatus.Status);
+        if (dispatch_status != STATUS_PENDING)
+            (void)irp_free_request(irp, irp_get_request_id(irp));
+    }
+    if (iosb_guest) (void)iosb_guest;
+    if (iosb_object.host_ptr) lwk_driver_entry_free_object(&iosb_object);
+    return io_status;
+}
+
+static void post_driver_probe_device_ioctl(void) {
+    const char* code_env = getenv("LWK_POST_DRIVER_PROBE_IOCTL");
+    if (!code_env || !*code_env) return;
+    if (!g_driver_object_host) {
+        fprintf(stderr, "[POST_DRIVER_DEVICE_IOCTL] no live DriverObject\n");
+        return;
+    }
+    PDRIVER_OBJECT live = (PDRIVER_OBJECT)(uintptr_t)g_driver_object_host;
+    ULONG code = (ULONG)strtoul(code_env, NULL, 0);
+    int major = IRP_MJ_DEVICE_CONTROL;
+    const char* major_env = getenv("LWK_POST_DRIVER_PROBE_MAJOR");
+    if (major_env && *major_env) major = (int)strtol(major_env, NULL, 0);
+    if (major < 0 || major >= IRP_MJ_FUNCTION_COUNT) major = IRP_MJ_DEVICE_CONTROL;
+
+    const char* input_env = getenv("LWK_POST_DRIVER_PROBE_INPUT");
+    const char* input_hex_env = getenv("LWK_POST_DRIVER_PROBE_INPUT_HEX");
+    static uint8_t probe_input_hex[4096];
+    const char* input = (input_env && *input_env) ? input_env
+                                                   : "device-ioctl-probe";
+    ULONG input_length = (ULONG)(strlen(input) + 1);
+    if (input_hex_env && *input_hex_env) {
+        size_t hex_len = strlen(input_hex_env);
+        size_t bytes = 0;
+        for (size_t i = 0; i + 1 < hex_len && bytes < sizeof(probe_input_hex);
+             i += 2) {
+            unsigned int byte = 0;
+            if (sscanf(input_hex_env + i, "%2x", &byte) != 1) break;
+            probe_input_hex[bytes++] = (uint8_t)byte;
+        }
+        input = (const char*)probe_input_hex;
+        input_length = (ULONG)bytes;
+        fprintf(stderr, "[POST_DRIVER_DEVICE_INPUT_HEX] bytes=%zu\n", bytes);
+    }
+    uint8_t output[4096];
+    memset(output, 0xCC, sizeof(output));
+    ULONG output_length = 256;
+    const char* output_len_env = getenv("LWK_POST_DRIVER_PROBE_OUTPUT_LEN");
+    if (output_len_env && *output_len_env) {
+        unsigned long parsed = strtoul(output_len_env, NULL, 0);
+        if (parsed > 0 && parsed <= sizeof(output))
+            output_length = (ULONG)parsed;
+    }
+
+    uint64_t device_guest = (uint64_t)(uintptr_t)live->DeviceObject;
+    if (!device_guest && device_count() > 0)
+        device_guest = device_get_guest_address(device_at(0));
+    if (!device_guest) {
+        fprintf(stderr, "[POST_DRIVER_DEVICE_IOCTL] no device object\n");
+        return;
+    }
+    PDEVICE_OBJECT host_device = NULL;
+    for (size_t i = 0; i < device_count(); ++i) {
+        PDEVICE_OBJECT candidate = device_at(i);
+        if (candidate && device_get_guest_address(candidate) == device_guest) {
+            host_device = candidate;
+            break;
+        }
+    }
+    if (!host_device && device_count() > 0) host_device = device_at(0);
+
+    POST_DRIVER_PROBE_PROCESS process_context;
+    const char* process_env = getenv("LWK_POST_DRIVER_PROBE_PROCESS");
+    const char* process_name =
+        (process_env && *process_env) ? process_env : "vgc.exe";
+    uint64_t probe_process =
+        post_driver_bind_probe_process(process_name, &process_context);
+    uint8_t saved_ring_slot[0x20];
+    uint64_t probe_ring_slot = 0;
+    if (probe_process)
+        (void)post_driver_probe_ring_add_process(
+            process_name, probe_process, saved_ring_slot,
+            &probe_ring_slot);
+
+    LWK_GUEST_OBJECT file_object = {0};
+    uint64_t file_object_guest = 0;
+    const char* fileobj_env = getenv("LWK_POST_DRIVER_PROBE_FILEOBJECT");
+    if (host_device &&
+        device_file_object_create(host_device, &file_object) ==
+            STATUS_SUCCESS) {
+        file_object_guest = file_object.guest_va;
+        post_driver_log_device_file_object("created", file_object_guest);
+    } else if (fileobj_env && *fileobj_env) {
+        file_object_guest = strtoull(fileobj_env, NULL, 0);
+    }
+
+    ULONG create_options = 0x20; /* FILE_SYNCHRONOUS_IO_NONALERT */
+    const char* options_env = getenv("LWK_POST_DRIVER_PROBE_CREATE_OPTIONS");
+    if (options_env && *options_env)
+        create_options = (ULONG)strtoul(options_env, NULL, 0);
+    int no_create = getenv("LWK_POST_DRIVER_PROBE_NO_CREATE") &&
+                    *getenv("LWK_POST_DRIVER_PROBE_NO_CREATE");
+    int do_close = getenv("LWK_POST_DRIVER_PROBE_CLOSE") &&
+                   *getenv("LWK_POST_DRIVER_PROBE_CLOSE");
+
+    NTSTATUS open_status = STATUS_SUCCESS;
+    int ran_open = 0;
+    if (major == IRP_MJ_CREATE ||
+        (major == IRP_MJ_DEVICE_CONTROL && !no_create)) {
+        open_status = post_driver_dispatch_probe_irp(
+            live, device_guest, IRP_MJ_CREATE, 0, input, input_length,
+            output, output_length, file_object_guest, create_options,
+            "open");
+        ran_open = 1;
+        post_driver_log_device_file_object("after-create", file_object_guest);
+    }
+    if (major != IRP_MJ_CREATE) {
+        if (major == IRP_MJ_DEVICE_CONTROL) {
+            (void)post_driver_dispatch_probe_irp(
+                live, device_guest, major, code, input, input_length,
+                output, output_length, file_object_guest,
+                create_options, "ioctl");
+        } else {
+            (void)post_driver_dispatch_probe_irp(
+                live, device_guest, major, code, input, input_length,
+                output, output_length, file_object_guest,
+                create_options, "major");
+        }
+        post_driver_log_device_file_object("after-major", file_object_guest);
+        if (major != IRP_MJ_CLOSE && do_close) {
+            (void)post_driver_dispatch_probe_irp(
+                live, device_guest, IRP_MJ_CLOSE, 0, input, input_length,
+                output, output_length, file_object_guest,
+                create_options, "close");
+            post_driver_log_device_file_object("after-close",
+                                               file_object_guest);
+        }
+    }
+    fprintf(stderr,
+            "[POST_DRIVER_DEVICE_PROBE_SUMMARY] process=%s open_ran=%d"
+            " open_status=0x%08X file_object=0x%016" PRIX64 "\n",
+            process_name, ran_open, (unsigned)open_status, file_object_guest);
+
+    post_driver_probe_ring_remove_process(probe_ring_slot, saved_ring_slot);
+    post_driver_restore_probe_process(&process_context);
+    if (file_object.guest_va)
+        device_file_object_destroy(&file_object);
+}
+
+static void post_driver_probe_lifecycle(void) {
+    const char* shutdown_env = getenv("LWK_POST_DRIVER_PROBE_SHUTDOWN");
+    const char* unload_env = getenv("LWK_POST_DRIVER_PROBE_UNLOAD");
+    int do_shutdown = shutdown_env && *shutdown_env;
+    int do_unload = unload_env && *unload_env;
+    if (!do_shutdown && !do_unload) return;
+    if (!g_driver_object_host) {
+        fprintf(stderr, "[POST_DRIVER_LIFECYCLE] no live DriverObject\n");
+        return;
+    }
+    DRIVER_RUNTIME runtime;
+    memset(&runtime, 0, sizeof(runtime));
+    runtime.Loaded = 1;
+    runtime.DriverObjectHost = (PDRIVER_OBJECT)(uintptr_t)g_driver_object_host;
+    runtime.DriverObjectGuest = g_driver_object_guest;
+    runtime.DeviceObject = device_count() ? device_at(0) : NULL;
+    runtime.DeviceObjectGuest = runtime.DeviceObject
+        ? device_get_guest_address(runtime.DeviceObject) : 0;
+
+    if (do_shutdown) {
+        NTSTATUS shutdown_status = driver_runtime_shutdown(&runtime);
+        fprintf(stderr,
+                "[POST_DRIVER_LIFECYCLE] shutdown=0x%08X"
+                " stage=0x%08X valid=%d notifications=%zu\n",
+                (unsigned)shutdown_status,
+                (unsigned)runtime.Stages.ShutdownStatus,
+                runtime.Stages.ShutdownStatusValid,
+                device_shutdown_notification_count());
+    }
+    if (do_unload) {
+        driver_runtime_unload(&runtime);
+        fprintf(stderr,
+                "[POST_DRIVER_LIFECYCLE] unload loaded=%d device=%p"
+                " stage=0x%08X valid=%d devices=%zu shutdown_notifications=%zu\n",
+                runtime.Loaded, (void*)runtime.DeviceObject,
+                (unsigned)runtime.Stages.ShutdownStatus,
+                runtime.Stages.ShutdownStatusValid,
+                device_count(), device_shutdown_notification_count());
+    }
+}
+
+#ifndef _WIN32
+static int post_driver_bind_explicit_process(uint64_t process,
+                                             POST_DRIVER_PROBE_PROCESS* context) {
+    memset(context, 0, sizeof(*context));
+    if (!process) return 0;
+    LWK_THREAD_CONTEXT* thread = lwk_current_thread_context();
+    context->saved_thread_process = thread->guest_process_va;
+    context->kthread_va = thread->guest_kthread_va;
+    context->probe_process = process;
+    if (context->kthread_va) {
+        context->saved_kthread_process = post_driver_read_u64(
+            context->kthread_va + LWK_CONTEXT_KTHREAD_PROCESS_OFFSET);
+        context->saved_kthread_apc_process = post_driver_read_u64(
+            context->kthread_va +
+                LWK_CONTEXT_KTHREAD_APC_STATE_PROCESS_OFFSET);
+        (void)post_driver_write_guest(
+            context->kthread_va + LWK_CONTEXT_KTHREAD_PROCESS_OFFSET,
+            &process, sizeof(process));
+        (void)post_driver_write_guest(
+            context->kthread_va +
+                LWK_CONTEXT_KTHREAD_APC_STATE_PROCESS_OFFSET,
+            &process, sizeof(process));
+        context->kthread_modified = 1;
+    }
+    thread->guest_process_va = process;
+    context->bound = 1;
+    return 1;
+}
+
+static int post_driver_ipc_read_full(int fd, void* buffer, size_t length) {
+    uint8_t* p = (uint8_t*)buffer;
+    while (length) {
+        ssize_t n = read(fd, p, length);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return length ? 0 : 1;
+        p += (size_t)n;
+        length -= (size_t)n;
+    }
+    return 1;
+}
+
+static int post_driver_ipc_write_full(int fd, const void* buffer, size_t length) {
+    const uint8_t* p = (const uint8_t*)buffer;
+    while (length) {
+        ssize_t n = write(fd, p, length);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        p += (size_t)n;
+        length -= (size_t)n;
+    }
+    return 0;
+}
+
+static void post_driver_ipc_server(void) {
+    const char* path = getenv("LWK_POST_DRIVER_IPC_SOCKET");
+    if (!path || !*path) return;
+    if (!g_driver_object_host) {
+        fprintf(stderr, "[POST_DRIVER_IPC] no live DriverObject\n");
+        return;
+    }
+    PDRIVER_OBJECT live = (PDRIVER_OBJECT)(uintptr_t)g_driver_object_host;
+    uint64_t device_guest = (uint64_t)(uintptr_t)live->DeviceObject;
+    if (!device_guest && device_count() > 0)
+        device_guest = device_get_guest_address(device_at(0));
+    PDEVICE_OBJECT host_device = NULL;
+    for (size_t i = 0; i < device_count(); ++i) {
+        PDEVICE_OBJECT candidate = device_at(i);
+        if (candidate && device_get_guest_address(candidate) == device_guest) {
+            host_device = candidate;
+            break;
+        }
+    }
+    if (!host_device && device_count() > 0) host_device = device_at(0);
+    if (!host_device || !device_guest) {
+        fprintf(stderr, "[POST_DRIVER_IPC] no device object\n");
+        return;
+    }
+
+    /* Model vgc.exe process/load notifications through the driver's real
+     * registered callbacks; the classifier/insert path fills B36E8 naturally. */
+    if (!g_post_driver_vgc_process) post_driver_invoke_callbacks();
+    uint64_t vgc_process = g_post_driver_vgc_process;
+    post_driver_log_scan_ring("ipc-setup");
+    if (!vgc_process) {
+        fprintf(stderr, "[POST_DRIVER_IPC] no vgc process model\n");
+        return;
+    }
+    POST_DRIVER_PROBE_PROCESS process_context;
+    post_driver_bind_explicit_process(vgc_process, &process_context);
+    fprintf(stderr,
+            "[POST_DRIVER_IPC_SETUP] path=%s device=%s guest=0x%016" PRIX64
+            " process=0x%016" PRIX64 "\n", path,
+            device_get_name(host_device) ? device_get_name(host_device) : "?",
+            device_guest, vgc_process);
+
+    struct sockaddr_un addr;
+    if (strlen(path) >= sizeof(addr.sun_path)) {
+        fprintf(stderr, "[POST_DRIVER_IPC] socket path too long\n");
+        post_driver_restore_probe_process(&process_context);
+        return;
+    }
+    int listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listen_fd < 0) {
+        fprintf(stderr, "[POST_DRIVER_IPC] socket failed errno=%d\n", errno);
+        post_driver_restore_probe_process(&process_context);
+        return;
+    }
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+    unlink(path);
+    if (bind(listen_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0 ||
+        listen(listen_fd, 8) < 0) {
+        fprintf(stderr, "[POST_DRIVER_IPC] bind/listen failed errno=%d\n", errno);
+        close(listen_fd);
+        post_driver_restore_probe_process(&process_context);
+        return;
+    }
+    chmod(path, 0666);
+    unsigned long max_requests = 0;
+    const char* max_env = getenv("LWK_POST_DRIVER_IPC_MAX_REQUESTS");
+    if (max_env && *max_env) max_requests = strtoul(max_env, NULL, 0);
+    fprintf(stderr, "[POST_DRIVER_IPC_LISTEN] path=%s max_requests=%lu\n",
+            path, max_requests);
+    fflush(stderr);
+
+    LWK_GUEST_OBJECT file_object;
+    memset(&file_object, 0, sizeof(file_object));
+    uint64_t file_object_guest = 0;
+    unsigned long served = 0;
+    int stop = 0;
+    while (!stop) {
+        int client_fd = accept(listen_fd, NULL, NULL);
+        if (client_fd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        for (;;) {
+            struct lwk_ipc_header request;
+            struct lwk_ipc_header response;
+            memset(&request, 0, sizeof(request));
+            int rr = post_driver_ipc_read_full(client_fd, &request, sizeof(request));
+            if (rr <= 0) break;
+            memset(&response, 0, sizeof(response));
+            response.magic = LWK_IPC_MAGIC;
+            response.op = request.op;
+            response.code = request.code;
+            response.handle = request.handle;
+            uint8_t* input = NULL;
+            uint8_t* output = NULL;
+            if (request.magic != LWK_IPC_MAGIC ||
+                request.input_len > LWK_IPC_MAX_PAYLOAD ||
+                request.output_len > LWK_IPC_MAX_PAYLOAD) {
+                response.status = LWK_NT_INVALID_DEVICE_REQUEST;
+                (void)post_driver_ipc_write_full(client_fd, &response,
+                                                 sizeof(response));
+                served++;
+                if (max_requests && served >= max_requests) stop = 1;
+                break;
+            }
+            if (request.input_len) {
+                input = (uint8_t*)malloc(request.input_len);
+                if (!input ||
+                    post_driver_ipc_read_full(client_fd, input,
+                                              request.input_len) <= 0) {
+                    free(input);
+                    break;
+                }
+            }
+            if (request.output_len) {
+                output = (uint8_t*)calloc(1, request.output_len);
+                if (!output) {
+                    free(input);
+                    response.status = LWK_NT_UNSUCCESSFUL;
+                    (void)post_driver_ipc_write_full(client_fd, &response,
+                                                     sizeof(response));
+                    served++;
+                    if (max_requests && served >= max_requests) stop = 1;
+                    break;
+                }
+            }
+            NTSTATUS status = STATUS_SUCCESS;
+            switch (request.op) {
+                case LWK_IPC_OP_PING:
+                    status = STATUS_SUCCESS;
+                    break;
+                case LWK_IPC_OP_OPEN:
+                    if (!file_object_guest) {
+                        if (device_file_object_create(host_device, &file_object) !=
+                            STATUS_SUCCESS) {
+                            status = STATUS_INSUFFICIENT_RESOURCES;
+                            break;
+                        }
+                        file_object_guest = file_object.guest_va;
+                        status = post_driver_dispatch_probe_irp(
+                            live, device_guest, IRP_MJ_CREATE, 0, NULL, 0,
+                            NULL, 0, file_object_guest, 0x20, "ipc-open");
+                    }
+                    if (NT_SUCCESS(status)) response.handle = 1;
+                    break;
+                case LWK_IPC_OP_IOCTL:
+                    if (!file_object_guest) {
+                        status = STATUS_INVALID_HANDLE;
+                        break;
+                    }
+                    status = post_driver_dispatch_probe_irp(
+                        live, device_guest, IRP_MJ_DEVICE_CONTROL,
+                        request.code, (const char*)input, request.input_len,
+                        output, request.output_len, file_object_guest, 0x20,
+                        "ipc-ioctl");
+                    if (NT_SUCCESS(status)) {
+                        uint64_t info = g_post_driver_probe_irp_information;
+                        if (info > request.output_len) {
+                            status = STATUS_INFO_LENGTH_MISMATCH;
+                        } else {
+                            response.bytes_returned = (uint32_t)info;
+                            response.output_len = (uint32_t)info;
+                        }
+                    }
+                    break;
+                case LWK_IPC_OP_CLOSE:
+                    if (file_object_guest) {
+                        status = post_driver_dispatch_probe_irp(
+                            live, device_guest, IRP_MJ_CLOSE, 0, NULL, 0,
+                            NULL, 0, file_object_guest, 0x20, "ipc-close");
+                        device_file_object_destroy(&file_object);
+                        file_object_guest = 0;
+                    }
+                    break;
+                default:
+                    status = LWK_NT_NOT_IMPLEMENTED;
+                    break;
+            }
+            response.status = (int32_t)status;
+            if (post_driver_ipc_write_full(client_fd, &response,
+                                           sizeof(response)) < 0) {
+                free(input);
+                free(output);
+                break;
+            }
+            if (response.output_len &&
+                post_driver_ipc_write_full(client_fd, output,
+                                           response.output_len) < 0) {
+                free(input);
+                free(output);
+                break;
+            }
+            free(input);
+            free(output);
+            served++;
+            if (max_requests && served >= max_requests) {
+                stop = 1;
+                break;
+            }
+        }
+        close(client_fd);
+    }
+    close(listen_fd);
+    unlink(path);
+    if (file_object.guest_va) device_file_object_destroy(&file_object);
+    post_driver_restore_probe_process(&process_context);
+    fprintf(stderr, "[POST_DRIVER_IPC_DONE] served=%lu\n", served);
+}
+#endif
+
+/* Opt-in post-DriverEntry phase.  The canonical daily run leaves
+ * LWK_SCHEDULE_SYSTEM_THREAD unset and still stops at the return gate; setting
+ * it to a nonzero value now schedules the queued worker threads after
+ * DriverEntry returns instead of running them inside PsCreateSystemThread. */
+static void run_post_driver_phase(NTSTATUS status) {
+    const char* mode = getenv("LWK_SCHEDULE_SYSTEM_THREAD");
+    if (!mode || strcmp(mode, "0") == 0) return;
+    if (!NT_SUCCESS(status)) {
+        fprintf(stderr, "[POST_DRIVER_PHASE_SKIP] status=0x%08X non-success\n",
+                (unsigned)status);
+        return;
+    }
+    if (lwk_scheduler_pending() == 0) {
+        fprintf(stderr, "[POST_DRIVER_PHASE_SKIP] no pending threads\n");
+        return;
+    }
+    const char* rounds_env = getenv("LWK_POST_DRIVER_ROUNDS");
+    unsigned rounds = 4;
+    if (rounds_env && *rounds_env) {
+        unsigned long parsed = strtoul(rounds_env, NULL, 0);
+        if (parsed <= 1000) rounds = (unsigned)parsed;
+    }
+    fprintf(stderr,
+            "[POST_DRIVER_PHASE_START] status=0x%08X mode=%s pending=%zu"
+            " threads=%zu rounds=%u\n",
+            (unsigned)status, mode, lwk_scheduler_pending(),
+            lwk_process_registry_thread_count(), rounds);
+    const char* trace_loops_env = getenv("LWK_POST_DRIVER_TRACE_LOOPS");
+    int trace_loops = trace_loops_env && *trace_loops_env &&
+                      strcmp(trace_loops_env, "0") != 0;
+    const char* queue_probe_env = getenv("LWK_POST_DRIVER_PROBE_QUEUE");
+    int queue_probe = queue_probe_env && *queue_probe_env &&
+                      strcmp(queue_probe_env, "0") != 0;
+    const char* ring_inject_env = getenv("LWK_POST_DRIVER_INJECT_RING");
+    int ring_inject = ring_inject_env && *ring_inject_env &&
+                      strcmp(ring_inject_env, "0") != 0;
+    const RUNTIME_TRAP_STATE* trap_before = runtime_trap_get_state();
+    uint64_t trap_hits_before = trap_before ? trap_before->HitCount : 0;
+    post_driver_phase_log("before");
+    if (trace_loops) post_driver_lbr_snapshot("before");
+    const char* dump_env = getenv("LWK_POST_DRIVER_DUMP_RANGE");
+    if (dump_env && *dump_env) {
+        char range_buf[256];
+        strncpy(range_buf, dump_env, sizeof(range_buf) - 1);
+        range_buf[sizeof(range_buf) - 1] = '\0';
+        char* second = strchr(range_buf, ':');
+        char* third = second ? strchr(second + 1, ':') : NULL;
+        if (second && third) {
+            *second = '\0';
+            *third = '\0';
+            uint64_t dump_va = strtoull(range_buf, NULL, 0);
+            size_t dump_len = (size_t)strtoull(second + 1, NULL, 0);
+            const char* dump_path = third + 1;
+            uint8_t* dump_buf = dump_len ? malloc(dump_len) : NULL;
+            if (dump_buf && lwk_guest_read(dump_va, dump_buf, dump_len) == 0) {
+                FILE* dump_fp = fopen(dump_path, "wb");
+                if (dump_fp) {
+                    size_t wrote = fwrite(dump_buf, 1, dump_len, dump_fp);
+                    fclose(dump_fp);
+                    fprintf(stderr,
+                            "[POST_DRIVER_DUMP_RANGE] va=0x%016" PRIX64
+                            " len=0x%zX path=%s wrote=0x%zX\n",
+                            dump_va, dump_len, dump_path, wrote);
+                } else {
+                    fprintf(stderr,
+                            "[POST_DRIVER_DUMP_RANGE] open failed path=%s\n",
+                            dump_path);
+                }
+            } else {
+                fprintf(stderr,
+                        "[POST_DRIVER_DUMP_RANGE] read failed va=0x%016" PRIX64
+                        " len=0x%zX\n", dump_va, dump_len);
+            }
+            free(dump_buf);
+        }
+    }
+    const char* probe_classify_env = getenv("LWK_POST_DRIVER_PROBE_CLASSIFY");
+    if (probe_classify_env && *probe_classify_env)
+        post_driver_probe_classify();
+    const char* invoke_env = getenv("LWK_POST_DRIVER_INVOKE_CALLBACKS");
+    if (invoke_env && *invoke_env) {
+        post_driver_invoke_callbacks();
+        post_driver_phase_log("after-callbacks");
+    }
+    if (ring_inject) post_driver_inject_scan_ring();
+    if (trace_loops) post_driver_lbr_snapshot("after-ring-inject");
+    if (queue_probe) post_driver_probe_queue();
+    int signal_events[16];
+    unsigned signal_round = 0;
+    int signal_event_count = 0;
+    const char* signal_env = getenv("LWK_POST_DRIVER_SIGNAL_EVENT");
+    if (signal_env && *signal_env) {
+        const char* cursor = signal_env;
+        while (*cursor && signal_event_count < 16) {
+            char* end = NULL;
+            long parsed = strtol(cursor, &end, 0);
+            if (end == cursor) break;
+            if (parsed >= 0 && parsed <= 5)
+                signal_events[signal_event_count++] = (int)parsed;
+            cursor = end;
+            while (*cursor == ',' || *cursor == ' ' || *cursor == '\t')
+                ++cursor;
+        }
+    }
+    const char* signal_round_env = getenv("LWK_POST_DRIVER_EVENT_ROUND");
+    if (signal_round_env && *signal_round_env) {
+        unsigned long parsed = strtoul(signal_round_env, NULL, 0);
+        if (parsed < 1000) signal_round = (unsigned)parsed;
+    }
+    int signaled_count = 0;
+    unsigned ran_total = 0;
+    for (unsigned round = 0; round < rounds; ++round) {
+        size_t ran = lwk_scheduler_run();
+        ran_total += (unsigned)ran;
+        fprintf(stderr,
+                "[POST_DRIVER_ROUND] index=%u ran=%zu pending=%zu"
+                " ran_total=%u\n",
+                round, ran, lwk_scheduler_pending(), ran_total);
+        post_driver_phase_log("round");
+        if (trace_loops) {
+            char phase_buf[32];
+            snprintf(phase_buf, sizeof(phase_buf), "round%u", round);
+            post_driver_lbr_snapshot(phase_buf);
+            post_driver_log_scan_ring(phase_buf);
+        }
+        while (signaled_count < signal_event_count &&
+               round >= signal_round + (unsigned)signaled_count) {
+            post_driver_signal_monitor_event(
+                signal_events[signaled_count++]);
+        }
+        if (ran == 0) break;
+        if (lwk_scheduler_pending() == 0) break;
+    }
+    if (trace_loops) post_driver_lbr_snapshot("after");
+    if (queue_probe) post_driver_queue_probe_summary();
+    if (trace_loops || ring_inject || queue_probe) {
+        const RUNTIME_TRAP_STATE* trap = runtime_trap_get_state();
+        uint64_t hits = trap ? trap->HitCount : 0;
+        fprintf(stderr,
+                "[POST_DRIVER_TRAP_STATE] phase=after hit=%d name=%s"
+                " hit_count=%" PRIu64 " delta=%" PRIu64
+                " arg0=0x%016" PRIX64 " arg1=0x%016" PRIX64 "\n",
+                trap ? trap->Hit : 0,
+                trap && trap->Name ? trap->Name : "<none>",
+                hits, hits >= trap_hits_before ? hits - trap_hits_before : 0,
+                trap ? trap->Args[0] : 0, trap ? trap->Args[1] : 0);
+    }
+    if (invoke_env && *invoke_env) post_driver_find_pointer(
+        "after-rounds", UINT64_C(0xFFFF9000002AE000));
+    post_driver_log_scan_ring("after-rounds");
+    for (int i = 0; i < signal_event_count; ++i)
+        post_driver_log_monitor_event("final", signal_events[i]);
+    size_t count = lwk_process_registry_thread_count();
+    for (size_t i = 0; i < count; ++i) {
+        LWK_THREAD_RECORD record;
+        if (lwk_process_registry_get_thread_at(i, &record) != 0) continue;
+        fprintf(stderr,
+                "[POST_DRIVER_THREAD] index=%zu start=0x%016" PRIX64
+                " context=0x%016" PRIX64 " ethread=0x%016" PRIX64
+                " state=%d\n",
+                i, (uint64_t)(uintptr_t)record.start_routine,
+                (uint64_t)(uintptr_t)record.start_context,
+                record.guest_ethread, (int)record.state);
+    }
+    post_driver_phase_log("after");
+    fprintf(stderr,
+            "[POST_DRIVER_PHASE_END] ran_total=%u pending=%zu threads=%zu\n",
+            ran_total, lwk_scheduler_pending(), count);
 }
 
 static void early_snapshot_capture(unsigned phase, const char* name) {
@@ -4917,11 +7259,13 @@ static int install_state_watchpoint(uintptr_t ea) {
     attr.sample_type = PERF_SAMPLE_IP;
     attr.wakeup_events = 1;
     attr.disabled = 1;
-    g_state_watch_fd = (int)syscall(__NR_perf_event_open, &attr, 0, -1, -1, 0);
+    g_state_watch_fd = (int)syscall(__NR_perf_event_open, &attr, gettid(),
+                                    -1, -1, 0);
     if (g_state_watch_fd < 0) return -1;
     g_state_watch_ea = ea;
+    struct f_owner_ex owner = { .type = F_OWNER_TID, .pid = gettid() };
     if (fcntl(g_state_watch_fd, F_SETFL, O_ASYNC | O_NONBLOCK) != 0 ||
-        fcntl(g_state_watch_fd, F_SETOWN, getpid()) != 0 ||
+        fcntl(g_state_watch_fd, F_SETOWN_EX, &owner) != 0 ||
         fcntl(g_state_watch_fd, F_SETSIG, SIGTRAP) != 0) {
         close(g_state_watch_fd);
         g_state_watch_fd = -1;
@@ -5458,6 +7802,31 @@ static void exec_probe_handler(int sig, siginfo_t* info, void* ctx) {
     g_exec_probe_entries[index].fd = -1;
     bp_slot_release("exec_probe");
     ++g_exec_probe_next;
+    if (getenv("LWK_EXEC_PROBE_START_TRACE") && uc) {
+        greg_t* tr = uc->uc_mcontext.gregs;
+        GPR_SNAPSHOT current;
+        snapshot_regs(tr, &current);
+        current.rip = (uintptr_t)tr[REG_RIP];
+        g_trace_active = 1;
+        g_trace_done = 0;
+        g_single_step_disabled = 0;
+        if (!g_debug_flags_initialized) {
+            lwk_debug_flags_init(&g_debug_flags, current.rflags);
+            g_debug_flags_initialized = 1;
+        }
+        lwk_debug_flags_set_tracer(&g_debug_flags, 1);
+        g_prev_rip = current.rip;
+        g_prev_regs = current;
+        g_guest_tf_before_instruction =
+            (guest_visible_rflags(&current) & LWK_X86_EFLAGS_TF) != 0;
+        g_guest_tf_before_valid = 1;
+        rktrace_emit_pre(&current);
+        tracer_resume_flags(tr);
+        fprintf(stderr, "[EXEC_PROBE_TRACE_START] rip=0x%016" PRIXPTR
+                        " max_steps=%" PRIu64 "\n",
+                current.rip, g_trace_max_steps);
+        return;
+    }
     if ((unsigned)g_exec_probe_next < g_exec_probe_count) {
         unsigned next = (unsigned)g_exec_probe_next;
         g_exec_probe_entries[next].fd = exec_probe_open_disabled(
@@ -5567,6 +7936,255 @@ static void disable_exec_probe(void) {
                         " completed=%u count=%u\n", g_exec_probe_hits,
                 (unsigned)g_exec_probe_next, g_exec_probe_count);
     g_exec_probe_count = 0;
+}
+
+#define CPUID_HWBP_MAX 16
+#define CPUID_HWBP_HW_SLOTS 4
+typedef struct _CPUID_HWBP_ENTRY {
+    uintptr_t address;
+    int fd;
+} CPUID_HWBP_ENTRY;
+
+static CPUID_HWBP_ENTRY g_cpuid_hwbp[CPUID_HWBP_MAX];
+static unsigned g_cpuid_hwbp_count;
+static unsigned g_cpuid_hwbp_armed;
+static uintptr_t g_cpuid_hwbp_pending[CPUID_HWBP_MAX];
+static unsigned g_cpuid_hwbp_pending_count;
+static struct sigaction g_cpuid_hwbp_old_action;
+static int g_cpuid_hwbp_sigaction_installed;
+
+static int cpuid_hwbp_open(uintptr_t address) {
+    struct perf_event_attr attr;
+    if (!address) return -1;
+    memset(&attr, 0, sizeof(attr));
+    attr.type = PERF_TYPE_BREAKPOINT;
+    attr.size = sizeof(attr);
+    attr.bp_type = HW_BREAKPOINT_X;
+    attr.bp_addr = address;
+    attr.bp_len = sizeof(long);
+    attr.sample_period = 1;
+    attr.wakeup_events = 1;
+    attr.disabled = 1;
+    attr.exclude_kernel = 1;
+    attr.exclude_hv = 1;
+    int fd = (int)syscall(__NR_perf_event_open, &attr, gettid(),
+                          -1, -1, PERF_FLAG_FD_CLOEXEC);
+    if (fd < 0) return -1;
+    struct f_owner_ex owner = { .type = F_OWNER_TID, .pid = gettid() };
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETOWN_EX, &owner) != 0 ||
+        fcntl(fd, F_SETSIG, SIGRTMIN + 9) != 0 ||
+        fcntl(fd, F_SETFL, flags | O_ASYNC | O_NONBLOCK) != 0 ||
+        ioctl(fd, PERF_EVENT_IOC_RESET, 0) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int cpuid_hwbp_arm_one(uintptr_t address, const char* phase,
+                               uintptr_t released) {
+    int fd = cpuid_hwbp_open(address);
+    if (fd < 0) return -1;
+    if (ioctl(fd, PERF_EVENT_IOC_ENABLE, 0) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (g_cpuid_hwbp_count >= CPUID_HWBP_MAX) {
+        (void)ioctl(fd, PERF_EVENT_IOC_DISABLE, 0);
+        close(fd);
+        return -1;
+    }
+    unsigned index = g_cpuid_hwbp_count++;
+    g_cpuid_hwbp[index].address = address;
+    g_cpuid_hwbp[index].fd = fd;
+    ++g_cpuid_hwbp_armed;
+    if (released)
+        fprintf(stderr, "[CPUID_HWBP_SWAP] phase=%s released=0x%016" PRIXPTR
+                        " armed=0x%016" PRIXPTR " index=%u fd=%d armed=%u"
+                        " pending=%u\n", phase, released, address, index, fd,
+                g_cpuid_hwbp_armed, g_cpuid_hwbp_pending_count);
+    else
+        fprintf(stderr, "[CPUID_HWBP_SETUP] index=%u rip=0x%016" PRIXPTR
+                        " fd=%d armed\n", index, address, fd);
+    return (int)index;
+}
+
+static void cpuid_hwbp_handler(int sig, siginfo_t* info, void* context_ptr) {
+    (void)sig;
+    if (!info || !context_ptr) return;
+    ucontext_t* ctx = (ucontext_t*)context_ptr;
+    greg_t* raw = ctx->uc_mcontext.gregs;
+    int slot = -1;
+    for (unsigned i = 0; i < g_cpuid_hwbp_count; ++i)
+        if (g_cpuid_hwbp[i].fd >= 0 && g_cpuid_hwbp[i].fd == info->si_fd) {
+            slot = (int)i;
+            break;
+        }
+    if (slot < 0) return;
+    uintptr_t rip = (uintptr_t)raw[REG_RIP];
+    if (rip != g_cpuid_hwbp[slot].address) {
+        fprintf(stderr, "[CPUID_HWBP_MISMATCH] expected=0x%016" PRIXPTR
+                        " rip=0x%016" PRIXPTR " signal=%d si_code=%d fd=%d\n",
+                g_cpuid_hwbp[slot].address, rip, sig,
+                info->si_code, info->si_fd);
+        return;
+    }
+    ULONG leaf = (ULONG)raw[REG_RAX];
+    ULONG subleaf = (ULONG)raw[REG_RCX];
+    ULONG out[4] = {0, 0, 0, 0};
+    lwk_cpuid_raptorlake(leaf, subleaf, out);
+    raw[REG_RAX] = (greg_t)out[0];
+    raw[REG_RBX] = (greg_t)out[1];
+    raw[REG_RCX] = (greg_t)out[2];
+    raw[REG_RDX] = (greg_t)out[3];
+    raw[REG_RIP] = (greg_t)(rip + 2);
+    ++g_cpuid_emu_count;
+    if (g_cpuid_emu_count <= 16)
+        fprintf(stderr, "[CPUID_EMU] hwbp rip=0x%016" PRIXPTR
+                        " leaf=0x%08X sub=0x%08X -> eax=0x%08X ebx=0x%08X"
+                        " ecx=0x%08X edx=0x%08X\n",
+                rip, leaf, subleaf, out[0], out[1], out[2], out[3]);
+    /* Only four hardware breakpoint slots exist.  Once this site fired, hand
+     * its slot to the next queued CPUID site (late .grfn1 sites execute after
+     * the startup helper sites).  Remaining armed sites stay armed. */
+    if (g_cpuid_hwbp_pending_count > 0) {
+        int old_fd = g_cpuid_hwbp[slot].fd;
+        uintptr_t released = g_cpuid_hwbp[slot].address;
+        g_cpuid_hwbp[slot].fd = -1;
+        if (old_fd >= 0) {
+            (void)ioctl(old_fd, PERF_EVENT_IOC_DISABLE, 0);
+            close(old_fd);
+            --g_cpuid_hwbp_armed;
+        }
+        uintptr_t next = g_cpuid_hwbp_pending[0];
+        for (unsigned i = 1; i < g_cpuid_hwbp_pending_count; ++i)
+            g_cpuid_hwbp_pending[i - 1] = g_cpuid_hwbp_pending[i];
+        --g_cpuid_hwbp_pending_count;
+        if (cpuid_hwbp_arm_one(next, "after_hit", released) < 0) {
+            fprintf(stderr, "[CPUID_HWBP_SWAP_FAIL] released=0x%016" PRIXPTR
+                            " next=0x%016" PRIXPTR " errno=%d\n",
+                    released, next, errno);
+        }
+    }
+    /* A pending LWK_HWWRITE_EA watchpoint could not open at startup because
+     * the four CPUID hardware slots were all armed.  Once the queued CPUID
+     * sites are exhausted, retire this hit site and hand its slot to the
+     * write watchpoint. */
+    if (g_cpuid_hwbp_pending_count == 0 && g_hwwrite_ea &&
+        g_hwwrite_armed != 1 && g_hwwrite_fd < 0) {
+        int old_fd = g_cpuid_hwbp[slot].fd;
+        uintptr_t released = g_cpuid_hwbp[slot].address;
+        g_cpuid_hwbp[slot].fd = -1;
+        if (old_fd >= 0) {
+            (void)ioctl(old_fd, PERF_EVENT_IOC_DISABLE, 0);
+            close(old_fd);
+            --g_cpuid_hwbp_armed;
+        }
+        int hw_rc = install_hwwrite_watchpoint(g_hwwrite_ea);
+        g_hwwrite_armed = (hw_rc == 0) ? 1 : 0;
+        fprintf(stderr, "[HWWRITE_ARM_AFTER_CPUID] released=0x%016" PRIXPTR
+                        " ea=0x%016" PRIXPTR " armed=%d\n",
+                released, g_hwwrite_ea, g_hwwrite_armed);
+    }
+}
+
+static void release_cpuid_hwbp(void) {
+    for (unsigned i = 0; i < g_cpuid_hwbp_count; ++i) {
+        if (g_cpuid_hwbp[i].fd >= 0) {
+            (void)ioctl(g_cpuid_hwbp[i].fd, PERF_EVENT_IOC_DISABLE, 0);
+            close(g_cpuid_hwbp[i].fd);
+            g_cpuid_hwbp[i].fd = -1;
+        }
+    }
+    if (g_cpuid_hwbp_count) {
+        if (g_cpuid_hwbp_sigaction_installed)
+            (void)sigaction(SIGRTMIN + 9, &g_cpuid_hwbp_old_action, NULL);
+        g_cpuid_hwbp_sigaction_installed = 0;
+        fprintf(stderr, "[CPUID_HWBP_RELEASE] count=%u\n",
+                g_cpuid_hwbp_count);
+    }
+    g_cpuid_hwbp_count = 0;
+    g_cpuid_hwbp_armed = 0;
+    g_cpuid_hwbp_pending_count = 0;
+}
+
+static int install_cpuid_hwbp(void) {
+    const char* env = getenv("LWK_CPUID_HWBP");
+    if (env && strcmp(env, "0") == 0) return 0;
+    if (!g_image_base) return 0;
+    uintptr_t addresses[CPUID_HWBP_MAX] = {0};
+    unsigned count = 0;
+    if (env && *env) {
+        const char* cursor = env;
+        while (*cursor && count < CPUID_HWBP_MAX) {
+            while (*cursor == ',' || *cursor == ' ' || *cursor == '\t')
+                ++cursor;
+            if (!*cursor) break;
+            char* end = NULL;
+            unsigned long long v = strtoull(cursor, &end, 0);
+            if (end == cursor) break;
+            addresses[count++] = (uintptr_t)v;
+            cursor = end;
+        }
+    } else {
+        /* Default CPUID sites for the known target builds.  Select by the
+         * actual 0F A2 bytes at each candidate RVA so a build never arms a
+         * v1.19 site in v1.18 (or vice versa).  v1.19 additionally executes
+         * four .grfn1 sites during core init and one later .grfn1 leaf
+         * 0x80000008 site after the physical-address scan. */
+        static const uint64_t cpuid_site_rvas[] = {
+            UINT64_C(0x8ea22), UINT64_C(0x8ea31),
+            UINT64_C(0x8ea82), UINT64_C(0x290e29),
+            UINT64_C(0x191762), UINT64_C(0x191771),
+            UINT64_C(0x1917c2), UINT64_C(0x3302991),
+            UINT64_C(0x40b869a), UINT64_C(0x1fa9e7c),
+            UINT64_C(0x1aec96e), UINT64_C(0x61afaf7),
+        };
+        for (size_t i = 0;
+             i < sizeof(cpuid_site_rvas) / sizeof(cpuid_site_rvas[0]) &&
+             count < CPUID_HWBP_MAX;
+             ++i) {
+            uintptr_t addr = g_image_base + (uintptr_t)cpuid_site_rvas[i];
+            if (!g_image_end || addr + 2 > g_image_end) continue;
+            const uint8_t* code =
+                (const uint8_t*)lwk_address_space_translate_read(addr, 2);
+            if (!code) code = (const uint8_t*)addr;
+            if (code && code[0] == 0x0f && code[1] == 0xa2)
+                addresses[count++] = addr;
+        }
+    }
+    if (!count) return 0;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = cpuid_hwbp_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGRTMIN + 9, &sa, &g_cpuid_hwbp_old_action) != 0) {
+        fprintf(stderr, "[CPUID_HWBP_SETUP] sigaction failed errno=%d\n", errno);
+        return -1;
+    }
+    g_cpuid_hwbp_sigaction_installed = 1;
+    g_cpuid_hwbp_count = 0;
+    g_cpuid_hwbp_armed = 0;
+    g_cpuid_hwbp_pending_count = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        if (g_cpuid_hwbp_armed < CPUID_HWBP_HW_SLOTS &&
+            cpuid_hwbp_arm_one(addresses[i], NULL, 0) >= 0)
+            continue;
+        if (g_cpuid_hwbp_pending_count < CPUID_HWBP_MAX) {
+            g_cpuid_hwbp_pending[g_cpuid_hwbp_pending_count++] = addresses[i];
+            fprintf(stderr, "[CPUID_HWBP_QUEUED] rip=0x%016" PRIXPTR
+                            " pending=%u\n", addresses[i],
+                    g_cpuid_hwbp_pending_count);
+        }
+    }
+    if (!g_cpuid_hwbp_armed) {
+        (void)sigaction(SIGRTMIN + 9, &g_cpuid_hwbp_old_action, NULL);
+        g_cpuid_hwbp_sigaction_installed = 0;
+        return -1;
+    }
+    return 0;
 }
 
 static int install_frame_return_breakpoint(FRAME_RETURN_BREAKPOINT* bp,
@@ -5842,6 +8460,15 @@ static void tf_slot_hwbp_handler(int signal_number, siginfo_t* info,
     if (!context_ptr || !info || info->si_fd != g_tf_slot_watch_fd) return;
     ucontext_t* ctx = (ucontext_t*)context_ptr;
     greg_t* raw = ctx->uc_mcontext.gregs;
+    uintptr_t writer_rip = (uintptr_t)raw[REG_RIP];
+    if (!lwk_address_space_is_guest_exec(writer_rip)) {
+        ++g_tf_slot_watch_host_hits;
+        if (g_tf_slot_watch_host_hits <= 4)
+            fprintf(stderr, "[TF_SLOT_HWBP_HOST_IGNORED] rip=0x%016" PRIXPTR
+                            " ea=0x%016" PRIXPTR " count=%" PRIu64 "\n",
+                    writer_rip, g_tf_slot_watch_ea, g_tf_slot_watch_host_hits);
+        return;
+    }
     uint64_t slot_value = load_memory_value(g_tf_slot_watch_ea, 8);
     if ((slot_value & LWK_X86_EFLAGS_TF) == 0) return;
     g_tf_slot_watch_done = 1;
@@ -6009,10 +8636,19 @@ static void hwwrite_hwbp_handler(int signal_number, siginfo_t* info,
         return;
     drain_hwwrite_ring();
     /* A throttled sampling event is re-armed through REFRESH; combined with
-     * draining this keeps notifications flowing during dense store bursts. */
+     * draining this keeps notifications flowing for both guest and host hits. */
     (void)ioctl(g_hwwrite_fd, PERF_EVENT_IOC_REFRESH, 1);
     ucontext_t* ctx = (ucontext_t*)context_ptr;
     greg_t* raw = ctx->uc_mcontext.gregs;
+    uintptr_t writer_rip = (uintptr_t)raw[REG_RIP];
+    if (!lwk_address_space_is_guest_exec(writer_rip)) {
+        ++g_hwwrite_host_hits;
+        if (g_hwwrite_host_hits <= 4)
+            fprintf(stderr, "[HWWRITE_HOST_IGNORED] rip=0x%016" PRIXPTR
+                            " ea=0x%016" PRIXPTR " count=%" PRIu64 "\n",
+                    writer_rip, g_hwwrite_ea, g_hwwrite_host_hits);
+        return;
+    }
     uint64_t value = load_memory_value(g_hwwrite_ea, 8);
     int store_width = 8;
     {
@@ -6242,6 +8878,129 @@ static struct {
     uintptr_t return_address;
     greg_t rcx, rdx, r8, r9, r10, r11;
 } g_import_redirect;
+
+/* Host-binding trampoline.
+ *
+ * Host stubs are real ms_abi C functions; they must not run on the guest stack
+ * (that leaves host return addresses/frames in guest stack slots the packer
+ * later reuses) and they must not leak their caller-saved register clobbers
+ * into the guest's saved VM state (Kernemul's redirect changes only RAX).  Run
+ * each binding on a dedicated host stack segment under the same MS ABI frame
+ * (copied stack args/shadow space), returning through a tiny assembly
+ * trampoline that restores RFLAGS and the volatile GPRs and jumps back to the
+ * original guest return with the guest RSP advanced exactly as a `ret` would.
+ * In traced mode the existing return-execution HWBP still fires at the guest
+ * return address after the trampoline jumps there. */
+typedef struct _HOST_BINDING_FRAME {
+    uint64_t guest_rsp_post; /* 0x00 guest RSP after the call returns */
+    uint64_t rflags;         /* 0x08 guest EFLAGS (TF masked) */
+    uint64_t rcx;            /* 0x10 */
+    uint64_t rdx;            /* 0x18 */
+    uint64_t r8;             /* 0x20 */
+    uint64_t r9;             /* 0x28 */
+    uint64_t r10;            /* 0x30 */
+    uint64_t r11;            /* 0x38 */
+    uint64_t prev;           /* 0x40 previous frame (nested bindings) */
+    LWK_TSC_SCOPE tsc_scope;  /* 0x48 token survives guest ucontext suspension */
+    uint64_t host_return_rax; /* 0x50 result preserved around scope restore */
+} HOST_BINDING_FRAME;
+_Static_assert(offsetof(HOST_BINDING_FRAME, guest_rsp_post) == 0x00, "frame.guest_rsp_post");
+_Static_assert(offsetof(HOST_BINDING_FRAME, rflags) == 0x08, "frame.rflags");
+_Static_assert(offsetof(HOST_BINDING_FRAME, rcx) == 0x10, "frame.rcx");
+_Static_assert(offsetof(HOST_BINDING_FRAME, rdx) == 0x18, "frame.rdx");
+_Static_assert(offsetof(HOST_BINDING_FRAME, r8) == 0x20, "frame.r8");
+_Static_assert(offsetof(HOST_BINDING_FRAME, r9) == 0x28, "frame.r9");
+_Static_assert(offsetof(HOST_BINDING_FRAME, r10) == 0x30, "frame.r10");
+_Static_assert(offsetof(HOST_BINDING_FRAME, r11) == 0x38, "frame.r11");
+_Static_assert(offsetof(HOST_BINDING_FRAME, prev) == 0x40, "frame.prev");
+_Static_assert(offsetof(HOST_BINDING_FRAME, tsc_scope) == 0x48,
+               "frame.tsc_scope");
+_Static_assert(offsetof(HOST_BINDING_FRAME, host_return_rax) == 0x50,
+               "frame.host_return_rax");
+
+#define HOST_BINDING_MAX_DEPTH 16
+#define HOST_BINDING_STACK_SIZE 0x20000u
+#define HOST_BINDING_ARG_WINDOW 0x800u
+HOST_BINDING_FRAME g_host_binding_frames[HOST_BINDING_MAX_DEPTH];
+HOST_BINDING_FRAME* g_host_binding_top;
+unsigned g_host_binding_depth;
+uint8_t g_host_binding_stacks[HOST_BINDING_MAX_DEPTH][HOST_BINDING_STACK_SIZE]
+    __attribute__((aligned(16)));
+static uint64_t g_host_binding_trampoline_uses;
+uint64_t g_last_binding_rax;
+
+static void check_last_binding_host_leak(const char* where) {
+    if (!g_last_binding_guest_va || g_last_binding_rax_reported) return;
+    g_last_binding_rax_reported = 1;
+    uint64_t value = g_last_binding_rax;
+    if (!value) return;
+    if (!((value >= UINT64_C(0x500000000000) &&
+           value < UINT64_C(0x600000000000)) ||
+          (value >= UINT64_C(0x7F0000000000) &&
+           value < UINT64_C(0x800000000000))))
+        return;
+    const LwkGuestRegion* host_region =
+        lwk_address_space_lookup_host((const void*)(uintptr_t)value);
+    const LwkGuestRegion* guest_region =
+        lwk_address_space_lookup_guest(value);
+    if (host_region && !guest_region) {
+        static unsigned reports;
+        if (reports < 64) {
+            ++reports;
+            fprintf(stderr,
+                    "[API_RET_HOST_BACKING] #%u where=%s api_guest=0x%016" PRIX64
+                    " rax=0x%016" PRIX64 " region_guest=0x%016" PRIX64
+                    " region_class=%d offset=0x%016" PRIX64 "\n",
+                    reports, where, g_last_binding_guest_va, value,
+                    host_region->guest_base, (int)host_region->region_class,
+                    value - (uint64_t)(uintptr_t)host_region->host_base);
+        }
+    }
+}
+
+extern void lwk_host_binding_return_trampoline(void);
+__attribute__((used, noinline))
+void lwk_host_binding_tsc_scope_leave_or_abort(void) {
+    HOST_BINDING_FRAME* frame = g_host_binding_top;
+    if (!frame ||
+        lwk_tsc_scope_leave(&frame->tsc_scope) != 0) {
+        static const char message[] =
+            "[RDTSC_HOST_SCOPE] failed to restore guest TSC trap\n";
+        ssize_t ignored = write(STDERR_FILENO, message, sizeof(message) - 1);
+        (void)ignored;
+        _exit(127);
+    }
+}
+
+__asm__(
+".text\n"
+".globl lwk_host_binding_return_trampoline\n"
+".type lwk_host_binding_return_trampoline,@function\n"
+"lwk_host_binding_return_trampoline:\n"
+"    movq %rax, g_last_binding_rax(%rip)\n"
+"    movq g_host_binding_top(%rip), %r11\n"
+"    movq %rax, 0x50(%r11)\n"
+"    cmpq $0, 0x48(%r11)\n"
+"    je 1f\n"
+"    call lwk_host_binding_tsc_scope_leave_or_abort\n"
+"1:\n"
+"    movq g_host_binding_top(%rip), %r11\n"
+"    movq 0x50(%r11), %rax\n"
+"    movq 0x40(%r11), %r10\n"
+"    movq %r10, g_host_binding_top(%rip)\n"
+"    subl $1, g_host_binding_depth(%rip)\n"
+"    pushq 0x08(%r11)\n"
+"    popfq\n"
+"    movq 0x10(%r11), %rcx\n"
+"    movq 0x18(%r11), %rdx\n"
+"    movq 0x20(%r11), %r8\n"
+"    movq 0x28(%r11), %r9\n"
+"    movq 0x30(%r11), %r10\n"
+"    movq 0x00(%r11), %rsp\n"
+"    movq 0x38(%r11), %r11\n"
+"    jmp *-8(%rsp)\n"
+".size lwk_host_binding_return_trampoline, .-lwk_host_binding_return_trampoline\n"
+);
 
 static void trace_allow_return_handler(int signal_number, siginfo_t* info,
                                        void* context_ptr) {
@@ -6523,6 +9282,26 @@ static void restore_breakpoint(BREAKPOINT* bp) {
     *(volatile uint8_t*)bp->address = bp->original;
     __builtin___clear_cache((char*)bp->address, (char*)bp->address + 1);
     bp->installed = 0;
+}
+
+static FILE* g_loop_trace_fp = NULL;
+
+static void loop_trace_stop(greg_t* raw, const char* reason) {
+    if (raw) raw[REG_EFL] &= ~((greg_t)0x100);
+    if (g_loop_trace_fp) {
+        fflush(g_loop_trace_fp);
+        fclose(g_loop_trace_fp);
+        g_loop_trace_fp = NULL;
+    }
+    if (g_loop_trace_active || g_loop_trace_enabled) {
+        fprintf(stderr, "[LOOP_TRACE_STOP] reason=%s steps=%" PRIu64
+                        " prev_rip=0x%016" PRIXPTR "\n",
+                reason ? reason : "?", g_loop_trace_steps,
+                g_loop_trace_prev_rip);
+    }
+    g_loop_trace_active = 0;
+    g_loop_trace_done = 1;
+    g_loop_trace_has_prev = 0;
 }
 
 static int host_swap_bp_index(uintptr_t address) {
@@ -7110,10 +9889,47 @@ static uint64_t fault_width_mask(unsigned width) {
     return width == 8 ? UINT64_MAX : ((UINT64_C(1) << (width * 8)) - 1);
 }
 
+static uint64_t fault_xchg_reg_load(greg_t* regs, unsigned index,
+                                    unsigned width, uint8_t opcode,
+                                    uint8_t rex) {
+    if (opcode == 0x86 && width == 1 && rex == 0 &&
+        index >= 4 && index <= 7) {
+        uint64_t value = fault_reg_value(regs, index - 4);
+        return (value >> 8) & UINT64_C(0xFF);
+    }
+    return fault_reg_value(regs, index) & fault_width_mask(width);
+}
+
+static void fault_xchg_reg_store(greg_t* regs, unsigned index,
+                                 unsigned width, uint8_t opcode,
+                                 uint8_t rex, uint64_t value) {
+    if (opcode == 0x86 && width == 1 && rex == 0 &&
+        index >= 4 && index <= 7) {
+        greg_t* slot = &regs[g_ucontext_regs[(index - 4) & 15]];
+        *slot = (*slot & ~(greg_t)UINT64_C(0xFF00)) |
+                (greg_t)((value & UINT64_C(0xFF)) << 8);
+        return;
+    }
+    fault_reg_store(regs, index, value, width);
+}
+
 static unsigned fault_parity8(uint8_t value) {
     unsigned ones = 0;
     for (unsigned i = 0; i < 8; ++i) ones += (value >> i) & 1;
     return (ones & 1) == 0;
+}
+
+static void fault_set_logic_flags(greg_t* regs, uint64_t result,
+                                  unsigned width) {
+    uint64_t mask = fault_width_mask(width);
+    result &= mask;
+    uint64_t sign = UINT64_C(1) << (width * 8 - 1);
+    uint64_t flags = (uint64_t)regs[REG_EFL];
+    flags &= ~(UINT64_C(0x8D5)); /* CF,PF,AF,ZF,SF,OF */
+    if (fault_parity8((uint8_t)result) != 0) flags |= UINT64_C(0x004);
+    if (result == 0) flags |= UINT64_C(0x040);
+    if (result & sign) flags |= UINT64_C(0x080);
+    regs[REG_EFL] = (greg_t)flags;
 }
 
 static void fault_set_sub_flags(greg_t* regs, uint64_t left, uint64_t right,
@@ -7190,6 +10006,17 @@ static void fault_tx_log_mapping(const char* phase, uint64_t guest, size_t width
 
 static uint64_t g_priv_reg_emulations;
 
+static int lwk_modeled_process_dtb(uint64_t* out) {
+    LWK_THREAD_CONTEXT* thread = lwk_current_thread_context();
+    if (!out || !thread || !thread->guest_process_va) return -1;
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        thread->guest_process_va + UINT64_C(0x28), sizeof(uint64_t),
+        GUEST_ACCESS_READ);
+    if (!tr.host_ptr || tr.available_bytes < sizeof(uint64_t)) return -1;
+    memcpy(out, tr.host_ptr, sizeof(*out));
+    return *out ? 0 : -1;
+}
+
 /* Windows kernel code may move CR/DR registers; the instruction is privileged
  * and faults in the user-mode harness.  Apply the move against the modeled
  * register file and resume after it. */
@@ -7203,7 +10030,7 @@ static int emulate_privileged_register(ucontext_t* ctx) {
     static int initialized;
     if (!initialized) {
         cr[0] = UINT64_C(0x80050033);   /* PE, MP, ET, NE, WP, AM, paging */
-        cr[3] = UINT64_C(0x1000);       /* modeled directory base */
+        cr[3] = UINT64_C(0x100000000);  /* modeled directory base (Kernemul MMU phys base) */
         cr[4] = UINT64_C(0x000406F0);   /* PAE, MCE, PGE, OSFXSR, OSXMMEXCPT */
         initialized = 1;
     }
@@ -7213,10 +10040,44 @@ static int emulate_privileged_register(ucontext_t* ctx) {
                   access.kind == LWK_PRIV_REG_READ_DR;
     uint64_t* table = is_cr ? cr : dr;
     if (access.index >= 16) return 0;
-    if (is_read)
+    if (is_read) {
+        if (is_cr && access.index == 3) {
+            static int cr3_contract_logged;
+            uint64_t dtb = 0;
+            if (lwk_modeled_process_dtb(&dtb) == 0) {
+                if (table[3] != dtb) {
+                    fprintf(stderr,
+                            "[PRIV_REG_CONTRACT] kind=read_cr3"
+                            " value=0x%016" PRIX64
+                            " modeled_dtb=0x%016" PRIX64 " match=NO rip=0x%016" PRIXPTR "\n",
+                            table[3], dtb, (uintptr_t)regs[REG_RIP]);
+                } else if (!cr3_contract_logged) {
+                    cr3_contract_logged = 1;
+                    fprintf(stderr,
+                            "[PRIV_REG_CONTRACT] kind=read_cr3"
+                            " value=0x%016" PRIX64
+                            " modeled_dtb=0x%016" PRIX64 " match=YES rip=0x%016" PRIXPTR "\n",
+                            table[3], dtb, (uintptr_t)regs[REG_RIP]);
+                }
+            }
+        }
         fault_reg_store(regs, access.gpr, table[access.index], 8);
-    else
+    } else {
         table[access.index] = fault_reg_value(regs, access.gpr);
+        if (is_cr && access.index == 3 &&
+            lwk_page_table_set_cr3(table[3]) != 0) {
+            fprintf(stderr,
+                    "[PRIV_REG_CONTRACT] kind=write_cr3"
+                    " value=0x%016" PRIX64 " rejected=1 reason=%s\n",
+                    table[3], lwk_page_table_last_error());
+        }
+    }
+    if (getenv("LWK_PRIV_DIAG"))
+        fprintf(stderr, "[PRIV_REG_DIAG] kind=%s index=%u gpr=%u read=%d"
+                " value=0x%016" PRIX64 " rip=0x%016" PRIXPTR "\n",
+                lwk_priv_reg_kind_name(access.kind), access.index,
+                access.gpr, is_read, table[access.index],
+                (uintptr_t)regs[REG_RIP]);
     regs[REG_RIP] += (greg_t)access.length;
     ++g_priv_reg_emulations;
     if (diagnostic_trace_enabled() && g_priv_reg_emulations <= 8)
@@ -7228,9 +10089,364 @@ static int emulate_privileged_register(ucontext_t* ctx) {
     return 1;
 }
 
+static int emulate_guest_software_interrupt(siginfo_t* info, ucontext_t* ctx) {
+    if (!info || !ctx || info->si_code != SI_KERNEL) return 0;
+    greg_t* regs = ctx->uc_mcontext.gregs;
+    if (regs[REG_TRAPNO] != 13) return 0; /* #GP from user-mode INT gate */
+    uintptr_t rip = (uintptr_t)regs[REG_RIP];
+    const uint8_t* code =
+        (const uint8_t*)lwk_address_space_translate_read(rip, 2);
+    if (!code) {
+        if (rip >= g_image_base && rip + 2 <= g_image_end)
+            code = (const uint8_t*)(uintptr_t)rip;
+        else if (g_host_image_base && rip >= g_host_image_base &&
+                 rip + 2 <= g_host_image_base + (g_image_end - g_image_base))
+            code = (const uint8_t*)(uintptr_t)rip;
+        else
+            return 0;
+    }
+    if (code[0] != 0xCD || code[1] < 32) return 0;
+    /* Windows' IDT vectors >=32 are interrupts.  The native guest executes
+     * `int 0x20` (CD 20) as a probe; Linux's IDT DPL=0 turns it into #GP.
+     * Kernemul's Unicorn hook treats vector >=32 as an interrupt and resumes
+     * after the instruction without dispatching a handler.  Model the same
+     * contract here: consume the two-byte instruction, no registers/flags. */
+    regs[REG_RIP] = (greg_t)(rip + 2);
+    return 1;
+}
+
+static uint64_t g_priv_io_emulations;
+
+/* Privileged port I/O (IN/OUT) is legal in the guest kernel but raises #GP
+ * when the translated code runs in the user-mode host.  Model the PC
+ * floating-bus default (unmapped ports read all ones; OUT is ignored) and
+ * keep the guest-visible register width exact. */
+static int emulate_privileged_io_instruction(siginfo_t* info, ucontext_t* ctx) {
+    if (!info || !ctx || info->si_code != SI_KERNEL) return 0;
+    greg_t* regs = ctx->uc_mcontext.gregs;
+    if (regs[REG_TRAPNO] != 13) return 0;
+    uintptr_t rip = (uintptr_t)regs[REG_RIP];
+    const uint8_t* code = (const uint8_t*)lwk_address_space_translate_read(rip, 8);
+    if (!code) {
+        if (rip >= g_image_base && rip + 8 <= g_image_end)
+            code = (const uint8_t*)(uintptr_t)rip;
+        else if (g_host_image_base && rip >= g_host_image_base &&
+                 rip + 8 <= g_host_image_base + (g_image_end - g_image_base))
+            code = (const uint8_t*)(uintptr_t)rip;
+        else
+            return 0;
+    }
+    size_t pos = 0;
+    int operand16 = 0;
+    while (pos < 6) {
+        uint8_t b = code[pos];
+        if (b == 0x66) { operand16 = 1; ++pos; continue; }
+        if (b == 0x67 || (b >= 0x40 && b <= 0x4f)) { ++pos; continue; }
+        break;
+    }
+    if (pos >= 7) return 0;
+    uint8_t opcode = code[pos];
+    int is_in = opcode == 0xE4 || opcode == 0xE5 || opcode == 0xEC || opcode == 0xED;
+    int is_out = opcode == 0xE6 || opcode == 0xE7 || opcode == 0xEE || opcode == 0xEF;
+    if (!is_in && !is_out) return 0;
+    uint32_t port = 0;
+    size_t length = 0;
+    if (opcode == 0xE4 || opcode == 0xE5 || opcode == 0xE6 || opcode == 0xE7) {
+        port = code[pos + 1];
+        length = pos + 2;
+    } else {
+        port = (uint32_t)regs[REG_RDX] & 0xFFFFu;
+        length = pos + 1;
+    }
+    int width = (opcode == 0xE4 || opcode == 0xEC ||
+                 opcode == 0xE6 || opcode == 0xEE) ? 1 : (operand16 ? 2 : 4);
+    uint64_t value = 0;
+    if (is_in) {
+        /* Floating bus / unassigned legacy port. */
+        switch (width) {
+            case 1: value = 0xFFu; break;
+            case 2: value = 0xFFFFu; break;
+            default: value = 0xFFFFFFFFu; break;
+        }
+        if (width == 1) {
+            regs[REG_RAX] = (greg_t)(((uint64_t)regs[REG_RAX] & ~UINT64_C(0xFF)) |
+                                     (value & 0xFF));
+        } else if (width == 2) {
+            regs[REG_RAX] = (greg_t)(((uint64_t)regs[REG_RAX] & ~UINT64_C(0xFFFF)) |
+                                     (value & 0xFFFF));
+        } else {
+            regs[REG_RAX] = (greg_t)(uint32_t)value;
+        }
+    } else {
+        /* OUT ports are accepted and discarded in the modeled machine. */
+        value = regs[REG_RAX] & ((width == 1) ? 0xFFu : (width == 2) ? 0xFFFFu : 0xFFFFFFFFu);
+    }
+    regs[REG_RIP] = (greg_t)(rip + length);
+    ++g_priv_io_emulations;
+    if (g_priv_io_emulations <= 8)
+        fprintf(stderr,
+                "[PRIV_IO] op=%s width=%d port=0x%04X value=0x%08" PRIX64
+                " rip=0x%016" PRIXPTR "\n",
+                is_in ? "in" : "out", width, port, value, rip);
+    return 1;
+}
+
+static uint64_t g_priv_flags_emulations;
+static int emulate_privileged_flags_instruction(siginfo_t* info, ucontext_t* ctx) {
+    if (!info || !ctx || info->si_code != SI_KERNEL) return 0;
+    greg_t* regs = ctx->uc_mcontext.gregs;
+    if (regs[REG_TRAPNO] != 13) return 0;
+    uintptr_t rip = (uintptr_t)regs[REG_RIP];
+    const uint8_t* code =
+        (const uint8_t*)lwk_address_space_translate_read(rip, 2);
+    if (!code) {
+        if (rip >= g_image_base && rip + 2 <= g_image_end)
+            code = (const uint8_t*)(uintptr_t)rip;
+        else if (g_host_image_base && rip >= g_host_image_base &&
+                 rip + 2 <= g_host_image_base + (g_image_end - g_image_base))
+            code = (const uint8_t*)(uintptr_t)rip;
+        else
+            return 0;
+    }
+    /* Windows kernel code executes CLI/STI around critical sections.  In the
+     * user-mode host those opcodes raise #GP with si_addr==NULL.  Model them
+     * as architectural IF updates and advance past the one-byte instruction. */
+    if (code[0] != 0xFA && code[0] != 0xFB) return 0;
+    const uint64_t eflags_if = UINT64_C(0x200);
+    if (code[0] == 0xFA)
+        g_debug_flags.guest_rflags &= ~eflags_if;
+    else
+        g_debug_flags.guest_rflags |= eflags_if;
+    regs[REG_RIP] = (greg_t)(rip + 1);
+    ++g_priv_flags_emulations;
+    if (diagnostic_trace_enabled() && g_priv_flags_emulations <= 8)
+        fprintf(stderr, "[PRIV_FLAGS] op=%s guest_if=%d rip=0x%016" PRIXPTR "\n",
+                code[0] == 0xFA ? "CLI" : "STI",
+                (int)((g_debug_flags.guest_rflags & eflags_if) != 0),
+                rip + 1);
+    return 1;
+}
+
+static int emulate_guest_msr(siginfo_t* info, ucontext_t* ctx) {
+    if (!info || !ctx || info->si_code != SI_KERNEL) return 0;
+    greg_t* regs = ctx->uc_mcontext.gregs;
+    if (regs[REG_TRAPNO] != 13) return 0;
+    uintptr_t rip = (uintptr_t)regs[REG_RIP];
+    int in_guest_image = (rip >= g_image_base && rip + 2 <= g_image_end) ||
+        (g_host_image_base && rip >= g_host_image_base &&
+         rip + 2 <= g_host_image_base + (g_image_end - g_image_base));
+    if (!in_guest_image) return 0;
+    const uint8_t* code = (const uint8_t*)rip;
+    int is_rdmsr = code[0] == 0x0F && code[1] == 0x32;
+    int is_wrmsr = code[0] == 0x0F && code[1] == 0x30;
+    if (!is_rdmsr && !is_wrmsr) return 0;
+    uint32_t msr = (uint32_t)regs[REG_RCX];
+    NTSTATUS status;
+    if (is_rdmsr) {
+        uint64_t value = 0;
+        status = lwk_read_msr(msr, &value);
+        if (NT_SUCCESS(status)) {
+            regs[REG_RAX] = (greg_t)(uint32_t)value;
+            regs[REG_RDX] = (greg_t)(uint32_t)(value >> 32);
+            regs[REG_RIP] += 2;
+            ++g_priv_reg_emulations;
+            if (g_priv_reg_emulations <= 16)
+                fprintf(stderr, "[MSR_EMU] rdmsr msr=0x%08X -> 0x%016" PRIX64
+                                " rip=0x%016" PRIXPTR "\n",
+                        msr, value, rip);
+            return 1;
+        }
+    } else {
+        uint64_t value = ((uint64_t)(uint32_t)regs[REG_RDX] << 32) |
+                         (uint64_t)(uint32_t)regs[REG_RAX];
+        status = lwk_write_msr(msr, value);
+        if (NT_SUCCESS(status)) {
+            regs[REG_RIP] += 2;
+            ++g_priv_reg_emulations;
+            if (g_priv_reg_emulations <= 16)
+                fprintf(stderr, "[MSR_EMU] wrmsr msr=0x%08X <- 0x%016" PRIX64
+                                " rip=0x%016" PRIXPTR "\n",
+                        msr, value, rip);
+            return 1;
+        }
+    }
+    LWK_GUEST_EXCEPTION exc = {
+        LWK_EXCEPTION_INVALID_MSR, (uint64_t)rip, 0, 0, 0, 0
+    };
+    LWK_AMD64_CONTEXT before, after;
+    uint64_t est = 0;
+    if (lwk_amd64_context_from_ucontext(ctx, &before) != 0) return 0;
+    before.rip = (uint64_t)rip;
+    before.rflags &= ~(UINT64_C(0x100) | UINT64_C(0x10000));
+    LWK_EXCEPTION_DISPATCH_RESULT dr =
+        lwk_exception_dispatch(&exc, &before, &after, &est);
+    fprintf(stderr, "[MSR_EXCEPTION] op=%s msr=0x%08X status=0x%08X"
+                    " rip=0x%016" PRIXPTR " dispatch=%d est=0x%016" PRIX64
+                    " after_rip=0x%016" PRIX64 " after_rsp=0x%016" PRIX64 "\n",
+            is_rdmsr ? "rdmsr" : "wrmsr", msr, (unsigned)status, rip,
+            dr, est, after.rip, after.rsp);
+    if (dr == LWK_EXCEPTION_DISPATCH_CONTINUE_EXECUTION) {
+        lwk_amd64_context_to_ucontext(&after, ctx);
+        ++g_priv_reg_emulations;
+        return 1;
+    }
+    return 0;
+}
+
+static int fast_bulk_sse_enabled(void) {
+    const char* env = getenv("LWK_FAST_SSE_BULK");
+    if (env && *env) return atoi(env) != 0;
+    return g_single_step_disabled || !g_trace_active;
+}
+
+/* The target CRT does 128 MiB copies through SSE loops.  In hybrid/strict
+ * modes the pool is translated, so each vector load/store faults; emulating
+ * the loop one vector at a time costs millions of signal round trips.  The
+ * loop bodies below are pure copy/fill loops, so retire the remaining
+ * iterations in one pass with the same architectural end state.  The tail
+ * code after the loop still runs natively (and its few faults are handled by
+ * the normal decoder). */
+static void fault_set_dec_zero_flags(greg_t* regs, int carry) {
+    uint64_t flags = (uint64_t)regs[REG_EFL];
+    flags &= ~UINT64_C(0x8D5); /* CF,PF,AF,ZF,SF,OF */
+    if (carry) flags |= UINT64_C(0x001);
+    flags |= UINT64_C(0x004) | UINT64_C(0x040); /* PF=1, ZF=1 */
+    regs[REG_EFL] = (greg_t)flags;
+}
+
+static int emulate_bulk_sse_loop(greg_t* regs, ucontext_t* ctx) {
+    if (!g_image_base || !fast_bulk_sse_enabled()) return 0;
+    uintptr_t rip = (uintptr_t)regs[REG_RIP];
+    if (rip < g_image_base) return 0;
+    uint64_t rva = (uint64_t)(rip - g_image_base);
+
+    if (rva == UINT64_C(0x9F800)) {
+        /* 0x14009f800..0x14009f832: 64-byte non-temporal copy loop.
+         * xmm0 holds the pending 16 bytes for [rcx-0x10]; r9 is the number
+         * of 64-byte blocks still to process; rdx is src-dest. */
+        if (!ctx->uc_mcontext.fpregs) return 0;
+        uint64_t rcx = fault_reg_value(regs, 1);
+        uint64_t rdx = fault_reg_value(regs, 2);
+        uint64_t r9 = fault_reg_value(regs, 9);
+        if (!r9 || r9 > (SIZE_MAX - 16) / 64) return 0;
+        size_t total = (size_t)(16 + r9 * 64);
+        uint64_t dst_guest = rcx - 16;
+        uint64_t src_guest = rcx + rdx - 16;
+        guest_ptr_result_t dst = runtime_guest_to_host(
+            dst_guest, total, GUEST_ACCESS_WRITE);
+        guest_ptr_result_t src = runtime_guest_to_host(
+            src_guest, total, GUEST_ACCESS_READ);
+        if (!dst.host_ptr || !src.host_ptr || !dst.exact || !src.exact ||
+            dst.available_bytes < total || src.available_bytes < total)
+            return 0;
+        uint8_t* d = (uint8_t*)dst.host_ptr;
+        memmove(d, src.host_ptr, total);
+        uint8_t pending[16];
+        memcpy(pending, d + total - 16, sizeof(pending));
+        memcpy(&ctx->uc_mcontext.fpregs->_xmm[0], pending, sizeof(pending));
+        fault_reg_store(regs, 1, rcx + r9 * 64, 8);
+        fault_reg_store(regs, 9, 0, 8);
+        fault_set_dec_zero_flags(regs, 0);
+        regs[REG_RIP] = (greg_t)(g_image_base + UINT64_C(0x9F834));
+        return 1;
+    }
+
+    if (rva == UINT64_C(0x8E435)) {
+        /* 0x14008e3e0..0x14008e4bf: pattern search over a guest buffer.
+         * rcx/rbx is the current haystack cursor, rdx/r15 the stop cursor,
+         * r8/r12 the needle pointer, r9/rsi the needle length and
+         * r14b the needle's last byte used as the prefilter.  Searching
+         * through the fault path costs one signal per byte; translate both
+         * ranges once and run the same last-byte prefilter + memcmp on the
+         * host backing. */
+        uint64_t hay_cur = fault_reg_value(regs, 3);   /* RBX */
+        uint64_t hay_stop = fault_reg_value(regs, 15); /* R15 */
+        uint64_t needle_ptr = fault_reg_value(regs, 12); /* R12 */
+        uint64_t needle_len = fault_reg_value(regs, 6);  /* RSI */
+        if (!needle_len || hay_cur >= hay_stop) return 0;
+        uint64_t span_limit = hay_stop + needle_len - 1;
+        if (span_limit <= hay_cur) return 0;
+        size_t hay_len = (size_t)(span_limit - hay_cur);
+        if ((uint64_t)hay_len != span_limit - hay_cur) return 0;
+        guest_ptr_result_t hay = runtime_guest_to_host(
+            hay_cur, hay_len, GUEST_ACCESS_READ);
+        guest_ptr_result_t needle = runtime_guest_to_host(
+            needle_ptr, (size_t)needle_len, GUEST_ACCESS_READ);
+        if (!needle.host_ptr && g_image_base &&
+            needle_ptr >= g_image_base &&
+            needle_ptr + needle_len <= g_image_end) {
+            needle.host_ptr = (void*)(uintptr_t)needle_ptr;
+            needle.available_bytes = (size_t)needle_len;
+            needle.exact = 1;
+        }
+        if (!hay.host_ptr || !hay.exact || hay.available_bytes < hay_len ||
+            !needle.host_ptr || !needle.exact ||
+            needle.available_bytes < (size_t)needle_len)
+            return 0;
+        const uint8_t* hp = (const uint8_t*)hay.host_ptr;
+        const uint8_t* np = (const uint8_t*)needle.host_ptr;
+        size_t nlen = (size_t)needle_len;
+        uint64_t candidates = hay_stop - hay_cur;
+        uint64_t result = 0;
+        if (candidates) {
+            const uint8_t* search = hp + (nlen - 1);
+            const uint8_t* sentinel = hp + (nlen - 1) + candidates;
+            while (search < sentinel) {
+                const uint8_t* hit = memchr(search, np[nlen - 1],
+                                           (size_t)(sentinel - search));
+                if (!hit) break;
+                size_t off = (size_t)(hit - (hp + (nlen - 1)));
+                if (memcmp(hp + off, np, nlen) == 0) {
+                    result = hay_cur + off;
+                    break;
+                }
+                search = hit + 1;
+            }
+        }
+        fault_reg_store(regs, 0, result, 8);
+        regs[REG_RIP] = (greg_t)(g_image_base + UINT64_C(0x8E4B2));
+        return 1;
+    }
+
+    if (rva == UINT64_C(0x9F961)) {
+        /* 0x14009f961..0x14009f977: 64-byte fill loop.  rcx is the aligned
+         * destination, r8 the block count, rdx end-0x10, rax original dest,
+         * xmm0 the repeated fill byte. */
+        if (!ctx->uc_mcontext.fpregs) return 0;
+        uint64_t rcx = fault_reg_value(regs, 1);
+        uint64_t rdx = fault_reg_value(regs, 2);
+        uint64_t r8 = fault_reg_value(regs, 8);
+        uint64_t rax = fault_reg_value(regs, 0);
+        uint64_t end = rdx + 16;
+        if (!r8 || end <= rax) return 0;
+        size_t total = (size_t)(end - rax);
+        if ((uint64_t)total != end - rax) return 0;
+        guest_ptr_result_t dst = runtime_guest_to_host(
+            rax, total, GUEST_ACCESS_WRITE);
+        if (!dst.host_ptr || !dst.exact || dst.available_bytes < total)
+            return 0;
+        uint8_t fill;
+        memcpy(&fill, &ctx->uc_mcontext.fpregs->_xmm[0], 1);
+        memset(dst.host_ptr, fill, total);
+        uint64_t remaining = end - rcx;
+        uint64_t tail = remaining & 0x3f;
+        fault_reg_store(regs, 1, rcx + r8 * 64, 8);
+        fault_reg_store(regs, 8, 0, 8);
+        fault_set_dec_zero_flags(regs, (int)((tail >> 5) & 1));
+        regs[REG_RIP] = (greg_t)(g_image_base + UINT64_C(0x9F979));
+        return 1;
+    }
+    return 0;
+}
+
 static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
     greg_t* regs = ctx->uc_mcontext.gregs;
+    if (emulate_guest_software_interrupt(info, ctx)) return 1;
     if (emulate_privileged_register(ctx)) return 1;
+    if (emulate_privileged_io_instruction(info, ctx)) return 1;
+    if (emulate_privileged_flags_instruction(info, ctx)) return 1;
+    if (emulate_guest_msr(info, ctx)) return 1;
+    if (emulate_bulk_sse_loop(regs, ctx)) return 1;
     const int pool_decode_focus =
         (uint64_t)regs[REG_RIP] == g_image_base + g_target_profile.pool_decode_rva;
     const uint8_t* code = (const uint8_t*)(uintptr_t)regs[REG_RIP];
@@ -7250,10 +10466,59 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
     int two_byte = opcode == 0x0F;
     if (two_byte) opcode2 = code[off++];
 
-    int is_compare = opcode == 0x39 || opcode == 0x3B;
+    /* A REP STOSB/D/Q over a large guest range is the driver CRT's memset.
+     * The generic fault redirect below can only resume one instruction under
+     * TF, and on x86 a repeated string instruction with TF traps after every
+     * iteration: a 128 MiB memset would take tens of millions of traps (and
+     * the register-redirect restore would even rewrite the same first byte).
+     * When the entire destination range is already translatable, execute the
+     * architectural operation in one pass and advance RIP past the REP. */
+    if (mandatory_f3 && !operand16 && (opcode == 0xAA || opcode == 0xAB)) {
+        unsigned width = opcode == 0xAA ? 1u : ((rex & 8) ? 8u : 4u);
+        uint64_t count = fault_reg_value(regs, 1);
+        if (count > 0 && count <= SIZE_MAX / width) {
+            size_t total = (size_t)count * width;
+            if (total >= 0x10000u) {
+                uint64_t rdi = fault_reg_value(regs, 7);
+                int df = ((uint64_t)regs[REG_EFL] & UINT64_C(0x400)) != 0;
+                uint64_t low = rdi;
+                if (df) {
+                    if (rdi < (uint64_t)total - width) return 0;
+                    low = rdi - ((uint64_t)total - width);
+                }
+                guest_ptr_result_t dst = runtime_guest_to_host(
+                    low, total, GUEST_ACCESS_WRITE);
+                if (dst.host_ptr && dst.exact && dst.available_bytes >= total) {
+                    uint64_t value = fault_reg_value(regs, 0) & fault_width_mask(width);
+                    if (width == 1) {
+                        memset(dst.host_ptr, (int)(value & 0xFFu), total);
+                    } else {
+                        uint8_t* out = (uint8_t*)dst.host_ptr;
+                        uint8_t elem[8];
+                        memcpy(elem, &value, width);
+                        for (size_t i = 0; i < (size_t)count; ++i)
+                            memcpy(out + i * width, elem, width);
+                    }
+                    uint64_t new_rdi = df ? rdi - (uint64_t)total
+                                         : rdi + (uint64_t)total;
+                    fault_reg_store(regs, 7, new_rdi, 8);
+                    fault_reg_store(regs, 1, 0, 8);
+                    regs[REG_RIP] += (greg_t)off;
+                    return 1;
+                }
+            }
+        }
+    }
+
+    int is_compare = opcode == 0x38 || opcode == 0x39 ||
+                     opcode == 0x3A || opcode == 0x3B;
+    int is_test = opcode == 0x84 || opcode == 0x85 ||
+                  opcode == 0xF6 || opcode == 0xF7;
     int is_immediate_compare = opcode == 0x80 || opcode == 0x81 || opcode == 0x83;
     int is_movsxd = opcode == 0x63;
+    int is_moffs = opcode >= 0xA0 && opcode <= 0xA3;
     int is_cmpxchg = two_byte && opcode2 == 0xB1;
+    int is_xchg = opcode == 0x86 || opcode == 0x87;
     /* SSE/SSE2 vector moves are the only memory operands a guest memmove uses
      * for lengths above 0x20 (the CRT large-copy branch).  Classification and
      * width come from the shared, unit-tested decoder so the runtime cannot
@@ -7270,66 +10535,109 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
     unsigned sse_width = decoded_ok && decoded.sse ? decoded.width : 16;
     (void)mandatory_f2;
     (void)mandatory_f3;
-    int is_load = opcode == 0x8A || opcode == 0x8B || is_movsxd || is_compare ||
-        is_immediate_compare || is_sse_load || (two_byte &&
+    int is_load = opcode == 0x8A || opcode == 0x8B || opcode == 0xA0 ||
+        opcode == 0xA1 || is_movsxd || is_compare ||
+        is_test || is_immediate_compare || is_sse_load || (two_byte &&
         (opcode2 == 0xB1 || opcode2 == 0xB6 || opcode2 == 0xB7 ||
          opcode2 == 0xBE || opcode2 == 0xBF));
-    int is_store = opcode == 0x88 || opcode == 0x89 || opcode == 0xC6 || opcode == 0xC7 ||
-        is_sse_store || is_cmpxchg;
+    int is_store = opcode == 0x88 || opcode == 0x89 || opcode == 0xA2 ||
+        opcode == 0xA3 || opcode == 0xC6 || opcode == 0xC7 ||
+        is_sse_store || is_cmpxchg || is_xchg;
     (void)lock_prefix;
     if (!is_load && !is_store) {
         if (pool_decode_focus)
             fprintf(stderr, "[POOL_DECODE_EMULATE_REJECT] reason=opcode opcode=0x%02X\n", opcode);
         return 0;
     }
-    if (!is_cmpxchg && ((regs[REG_ERR] & 0x2) != 0) != is_store) {
-        if (pool_decode_focus)
-            fprintf(stderr, "[POOL_DECODE_EMULATE_REJECT] reason=access err=0x%llX is_store=%d\n",
-                    (unsigned long long)regs[REG_ERR], is_store);
-        return 0;
-    }
-
-    uint8_t modrm = code[off++];
-    unsigned mod = modrm >> 6;
-    unsigned reg = ((modrm >> 3) & 7) | ((rex & 4) ? 8 : 0);
-    unsigned rm = (modrm & 7) | ((rex & 1) ? 8 : 0);
-    if (mod == 3) return 0;
-    if (is_immediate_compare) {
-        if (((modrm >> 3) & 7) != 7) return 0;
-        is_compare = 1;
-    }
-
+    uint8_t modrm = 0;
+    unsigned reg = 0;
     uint64_t ea = 0;
-    if ((rm & 7) == 4) {
-        uint8_t sib = code[off++];
-        unsigned scale = sib >> 6;
-        unsigned index = ((sib >> 3) & 7) | ((rex & 2) ? 8 : 0);
-        unsigned base = (sib & 7) | ((rex & 1) ? 8 : 0);
-        if ((sib & 7) == 5 && mod == 0) {
+    if (is_moffs) {
+        /* MOV AL/rAX, moffs64 and MOV moffs64, AL/rAX use a full-width
+         * absolute address immediate instead of a ModRM/SIB operand. */
+        uint64_t moffs = 0;
+        memcpy(&moffs, code + off, sizeof(moffs));
+        off += sizeof(moffs);
+        ea = moffs;
+        reg = 0;
+    } else {
+        modrm = code[off++];
+        unsigned mod = modrm >> 6;
+        reg = ((modrm >> 3) & 7) | ((rex & 4) ? 8 : 0);
+        unsigned rm = (modrm & 7) | ((rex & 1) ? 8 : 0);
+        if (mod == 3) return 0;
+        if ((opcode == 0xF6 || opcode == 0xF7) && ((modrm >> 3) & 7) != 0)
+            return 0; /* only TEST r/m, imm8/imm32 is modeled */
+        if (is_immediate_compare) {
+            if (((modrm >> 3) & 7) != 7) return 0;
+            is_compare = 1;
+        }
+        if ((rm & 7) == 4) {
+            uint8_t sib = code[off++];
+            unsigned scale = sib >> 6;
+            unsigned index = ((sib >> 3) & 7) | ((rex & 2) ? 8 : 0);
+            unsigned base = (sib & 7) | ((rex & 1) ? 8 : 0);
+            if ((sib & 7) == 5 && mod == 0) {
+                int32_t disp;
+                memcpy(&disp, code + off, sizeof(disp)); off += sizeof(disp);
+                ea = (uint64_t)(uintptr_t)regs[REG_RIP] + off + disp;
+            } else {
+                ea = fault_reg_value(regs, base);
+                /* SIB index field=4 means no index unless REX.X selects R12. */
+                if (((sib >> 3) & 7) != 4 || (rex & 2))
+                    ea += fault_reg_value(regs, index) << scale;
+            }
+        } else if ((rm & 7) == 5 && mod == 0) {
             int32_t disp;
             memcpy(&disp, code + off, sizeof(disp)); off += sizeof(disp);
             ea = (uint64_t)(uintptr_t)regs[REG_RIP] + off + disp;
         } else {
-            ea = fault_reg_value(regs, base);
-            /* SIB index=4 means no index unless REX.X selects R12. */
-            if ((sib & 7) != 4 || (rex & 2))
-                ea += fault_reg_value(regs, index) << scale;
+            ea = fault_reg_value(regs, rm);
         }
-    } else if ((rm & 7) == 5 && mod == 0) {
-        int32_t disp;
-        memcpy(&disp, code + off, sizeof(disp)); off += sizeof(disp);
-        ea = (uint64_t)(uintptr_t)regs[REG_RIP] + off + disp;
-    } else {
-        ea = fault_reg_value(regs, rm);
+        if (mod == 1) { int8_t disp = (int8_t)code[off++]; ea += disp; }
+        if (mod == 2) { int32_t disp; memcpy(&disp, code + off, sizeof(disp)); off += sizeof(disp); ea += disp; }
     }
-    if (mod == 1) { int8_t disp = (int8_t)code[off++]; ea += disp; }
-    if (mod == 2) { int32_t disp; memcpy(&disp, code + off, sizeof(disp)); off += sizeof(disp); ea += disp; }
-    if ((uintptr_t)info->si_addr != (uintptr_t)ea) {
+    int noncanonical_pool_alias = 0;
+    uint64_t lookup_ea = ea;
+    if (info && ctx && info->si_code == SI_KERNEL &&
+        (uintptr_t)info->si_addr == 0 &&
+        regs[REG_TRAPNO] == 13) {
+        uint64_t top = ea >> 48;
+        int bit47 = (int)((ea >> 47) & 1u);
+        uint64_t candidate = ea & UINT64_C(0x0000FFFFFFFFFFFF);
+        if (((top == UINT64_C(0xFFFF) && !bit47) ||
+             (top == 0 && bit47)) && candidate) {
+            const LwkGuestRegion* alias_region =
+                lwk_address_space_lookup_guest(candidate);
+            if (alias_region && alias_region->region_class == LWK_REGION_POOL) {
+                noncanonical_pool_alias = 1;
+                lookup_ea = candidate;
+                static unsigned alias_reports;
+                if (alias_reports < 16) {
+                    ++alias_reports;
+                    fprintf(stderr,
+                            "[NONCANONICAL_POOL_ALIAS] #%u rip=0x%016" PRIX64
+                            " guest_ea=0x%016" PRIX64 " pool_ea=0x%016" PRIX64
+                            " access=%s\n",
+                            alias_reports, (uint64_t)regs[REG_RIP], ea,
+                            candidate, is_store ? "WRITE" : "READ");
+                }
+            }
+        }
+    }
+    if (!noncanonical_pool_alias && (uintptr_t)info->si_addr != (uintptr_t)ea) {
         if (pool_decode_focus)
             fprintf(stderr,
                     "[POOL_DECODE_EMULATE_REJECT] reason=ea fault=0x%016" PRIXPTR
                     " decoded=0x%016" PRIX64 " r12=0x%016" PRIX64 " modrm=0x%02X\n",
                     (uintptr_t)info->si_addr, ea, fault_reg_value(regs, 12), modrm);
+        return 0;
+    }
+    if (!noncanonical_pool_alias && !is_cmpxchg && !is_xchg &&
+        ((regs[REG_ERR] & 0x2) != 0) != is_store) {
+        if (pool_decode_focus)
+            fprintf(stderr, "[POOL_DECODE_EMULATE_REJECT] reason=access err=0x%llX is_store=%d\n",
+                    (unsigned long long)regs[REG_ERR], is_store);
         return 0;
     }
     int fault_tx = g_fault_tx_active;
@@ -7364,6 +10672,12 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
         width = sse_width;
     else if (is_cmpxchg)
         width = (rex & 8) ? 8 : (operand16 ? 2 : 4);
+    else if (is_xchg)
+        width = opcode == 0x86 ? 1
+            : ((rex & 8) ? 8 : (operand16 ? 2 : 4));
+    else if (is_moffs)
+        width = (opcode == 0xA0 || opcode == 0xA2)
+            ? 1 : ((rex & 8) ? 8 : (operand16 ? 2 : 4));
     else if (two_byte)
         width = (opcode2 == 0xB6 || opcode2 == 0xBE) ? 1 : 2;
     else if (opcode == 0xC6) {
@@ -7378,14 +10692,16 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
     }
     else if (is_movsxd)
         width = 4;
-    else if (opcode == 0x80 || opcode == 0x8A || opcode == 0x88)
+    else if (opcode == 0x80 || opcode == 0x8A || opcode == 0x88 ||
+             opcode == 0x38 || opcode == 0x3A || opcode == 0x84 ||
+             opcode == 0xF6)
         width = 1;
-    else if (is_compare || opcode == 0x8B || opcode == 0x89)
+    else if (is_compare || is_test || opcode == 0x8B || opcode == 0x89)
         width = (rex & 8) ? 8 : (operand16 ? 2 : 4);
     if (is_immediate_compare)
         immediate_width = (opcode == 0x80 || opcode == 0x83)
             ? 1 : (operand16 ? 2 : 4);
-    guest_ptr_result_t translation = runtime_guest_to_host(ea, width,
+    guest_ptr_result_t translation = runtime_guest_to_host(lookup_ea, width,
         is_store ? GUEST_ACCESS_WRITE : GUEST_ACCESS_READ);
     if (!translation.host_ptr && g_nt_mock_backing &&
         ea >= g_nt_kernel_guest_base &&
@@ -7399,6 +10715,32 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
             width, permissions, LWK_REGION_IMAGE_DATA, 0, NULL);
         translation = runtime_guest_to_host(ea, width,
             is_store ? GUEST_ACCESS_WRITE : GUEST_ACCESS_READ);
+    }
+    uint8_t page_table_buffer[16] = {0};
+    int page_table_access = 0;
+    if (!translation.host_ptr && width <= sizeof(page_table_buffer)) {
+        uint64_t current_cr3 = lwk_page_table_current_cr3();
+        if (current_cr3 &&
+            lwk_page_table_virtual_read(current_cr3, ea, page_table_buffer,
+                                        width) == 0) {
+            page_table_access = 1;
+            translation.host_ptr = page_table_buffer;
+            translation.available_bytes = width;
+            translation.exact = 1;
+            translation.region = GUEST_REGION_MEMREGION;
+            translation.region_name = "PAGE_TABLE";
+            translation.status = LWK_TRANSLATE_OK;
+        }
+    }
+    if (page_table_access && getenv("LWK_PT_ACCESS_TRACE")) {
+        uint64_t pt_value = 0;
+        size_t pt_n = width <= sizeof(pt_value) ? width : sizeof(pt_value);
+        memcpy(&pt_value, page_table_buffer, pt_n);
+        fprintf(stderr,
+                "[PT_ACCESS] rip=0x%016" PRIX64 " ea=0x%016" PRIX64
+                " width=%u %s value=0x%016" PRIX64 "\n",
+                (uint64_t)regs[REG_RIP], ea, width,
+                is_store ? "WRITE" : "READ", pt_value);
     }
     void* host = translation.host_ptr;
     if (!host) {
@@ -7421,6 +10763,7 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
 
     if (translation.region == GUEST_REGION_KUSER) {
         static unsigned kuser_fault_count;
+        if (!is_store) runtime_refresh_kuser_shared_data();
         fprintf(stderr,
                 "[KUSER_FAULT #%u] rip=0x%016" PRIX64
                 " access=%s width=%u guest_ea=0x%016" PRIX64
@@ -7446,12 +10789,27 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
     }
 
     uint64_t value = 0;
-    if (is_compare) {
+    if (is_test) {
+        memcpy(&value, host, width);
+        uint64_t reg_value;
+        if (opcode == 0xF6 || opcode == 0xF7) {
+            uint64_t immediate = 0;
+            unsigned imm_width = opcode == 0xF6 ? 1 : (operand16 ? 2 : 4);
+            memcpy(&immediate, code + off, imm_width);
+            off += imm_width;
+            if (width == 8)
+                immediate = (uint64_t)(int64_t)(int32_t)immediate;
+            reg_value = immediate & fault_width_mask(width);
+        } else {
+            reg_value = fault_reg_value(regs, reg) & fault_width_mask(width);
+        }
+        fault_set_logic_flags(regs, value & reg_value, width);
+    } else if (is_compare) {
         memcpy(&value, host, width);
         uint64_t reg_value = fault_reg_value(regs, reg) & fault_width_mask(width);
         uint64_t left = value;
         uint64_t right = reg_value;
-        if (opcode == 0x3B) {
+        if (opcode == 0x3B || opcode == 0x3A) {
             left = reg_value;
             right = value;
         } else if (is_immediate_compare) {
@@ -7510,6 +10868,15 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
                         memory_after & UINT64_C(0xFFFFFFFF));
             }
         }
+    } else if (is_xchg) {
+        uint64_t old_value = 0;
+        memcpy(&old_value, host, width);
+        old_value &= fault_width_mask(width);
+        uint64_t new_value = fault_xchg_reg_load(regs, reg, width,
+                                                 opcode, rex);
+        memcpy(host, &new_value, width);
+        fault_xchg_reg_store(regs, reg, width, opcode, rex, old_value);
+        value = new_value;
     } else if (is_store) {
         if (opcode == 0xC6 || opcode == 0xC7) {
             if (opcode == 0xC7 && width == 8 && immediate_width == 4) {
@@ -7547,6 +10914,37 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
             fault_reg_store(regs, reg, value, width);
         }
     }
+    if (width == 8 && value &&
+        ((value >= UINT64_C(0x500000000000) &&
+          value < UINT64_C(0x600000000000)) ||
+         (value >= UINT64_C(0x7F0000000000) &&
+          value < UINT64_C(0x800000000000)))) {
+        const LwkGuestRegion* host_region =
+            lwk_address_space_lookup_host((const void*)(uintptr_t)value);
+        const LwkGuestRegion* guest_region =
+            lwk_address_space_lookup_guest(value);
+        if (host_region && !guest_region) {
+            static unsigned backing_load_reports;
+            if (backing_load_reports < 64) {
+                ++backing_load_reports;
+                fprintf(stderr,
+                        "[HOST_BACKING_VALUE] #%u rip=0x%016" PRIX64
+                        " ea=0x%016" PRIX64 " %s value=0x%016" PRIX64
+                        " region_guest=0x%016" PRIX64 " region_class=%d\n",
+                        backing_load_reports, (uint64_t)regs[REG_RIP], ea,
+                        is_store ? "store" : "load", value,
+                        host_region->guest_base,
+                        (int)host_region->region_class);
+            }
+        }
+    }
+    if (page_table_access && is_store) {
+        uint64_t current_cr3 = lwk_page_table_current_cr3();
+        if (!current_cr3 ||
+            lwk_page_table_virtual_write(current_cr3, ea, page_table_buffer,
+                                         width) != 0)
+            return 0;
+    }
     if (fault_tx) {
         uint64_t post_value = 0;
         if (width <= sizeof(post_value)) memcpy(&post_value, host, width);
@@ -7569,6 +10967,25 @@ static int emulate_guest_memory_fault(siginfo_t* info, ucontext_t* ctx) {
                     (uint64_t)regs[REG_RIP], opcode2,
                     is_store ? "WRITE" : "READ", width, ea,
                     translation.region_name ? translation.region_name : "UNKNOWN");
+    }
+    {
+        uint64_t lock_base =
+            g_nt_kernel_guest_base + g_nt_gs_lock_field_rva;
+        if (ea >= lock_base && ea < lock_base + 0x80) {
+            static unsigned range_guest_reports;
+            if (range_guest_reports < 256) {
+                ++range_guest_reports;
+                fprintf(stderr,
+                        "[LOCK_RANGE_GUEST] #%u rip=0x%016" PRIX64
+                        " ea=0x%016" PRIX64 " off=0x%02" PRIX64
+                        " width=%u access=%s opcode=0x%02X%02X"
+                        " sse=%d value=0x%016" PRIX64 "\n",
+                        range_guest_reports, (uint64_t)regs[REG_RIP],
+                        ea, ea - lock_base, width,
+                        is_store ? "WRITE" : "READ", opcode, opcode2,
+                        (is_sse_load || is_sse_store) ? 1 : 0, value);
+            }
+        }
     }
     record_nt_environment_access(ea, width, is_load || is_compare, is_store,
                                  value);
@@ -7868,6 +11285,9 @@ static sigjmp_buf g_crash_jump;
 static CRASH_RESULT g_crash = {0};
 static LWK_HOST_SIGNAL_STACK g_host_signal_stack;
 static volatile sig_atomic_t g_segv_handler_active = 0;
+static volatile sig_atomic_t g_spin_trace_left = 0;
+static volatile sig_atomic_t g_spin_trace_done = 0;
+static uintptr_t g_spin_trace_origin = 0;
 /* Guest faults classified by kind: a #PF (SEGV_MAPERR) on a canonical
  * kernel-half address is an access the model must answer (no PTE can exist
  * above TASK_SIZE_MAX in a user process); si_code == SI_KERNEL marks a
@@ -7991,8 +11411,8 @@ static void db_loop_log(const GPR_SNAPSHOT* current) {
     fprintf(stderr,
             " rsp=0x%016" PRIX64 " stack0=0x%016" PRIX64
             " logical_tf=%d physical_tf=%d\n",
-            (uint64_t)current->gpr[REG_RSP],
-            load_memory_value((uintptr_t)current->gpr[REG_RSP], 8),
+            (uint64_t)current->gpr[4],
+            load_memory_value((uintptr_t)current->gpr[4], 8),
             (lwk_debug_flags_guest_visible(&g_debug_flags) & LWK_X86_EFLAGS_TF) != 0,
             ((uint64_t)current->rflags & LWK_X86_EFLAGS_TF) != 0);
 }
@@ -8344,6 +11764,7 @@ static uint32_t g_df_max_depth_seen = 0;
 static uint64_t g_df_loops_counted = 0;
 static uint64_t g_df_loop_iterations_total = 0;
 static uint64_t g_df_nodes_created = 0;
+static uint32_t g_df_reg_snapshot_count = 0;
 
 static int g_df_expand_valid = 0;
 static uint32_t g_df_expand_depth = 0;
@@ -8381,7 +11802,12 @@ static const char* df_status_name(uint32_t status) {
 
 static uint64_t df_now_ms(void) {
     struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    LWK_TSC_SCOPE host_scope = {0};
+    if (lwk_tsc_scope_enter(LWK_TSC_DOMAIN_HOST, &host_scope) < 0)
+        return 0;
+    int clock_result = clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (lwk_tsc_scope_leave(&host_scope) != 0 || clock_result != 0)
+        return 0;
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
 }
 
@@ -8634,13 +12060,11 @@ static void df_close_frame(int index, const char* reason) {
     if (frame->mode == DF_MODE_RUN_RETURN &&
         stat->confidence < DF_CONF_RUN_RETURN_CONFIRMED)
         stat->confidence = DF_CONF_RUN_RETURN_CONFIRMED;
-    if (stat->status == DF_STATUS_OPEN) {
+    if (stat->status == DF_STATUS_OPEN || stat->status == DF_STATUS_ELIDED) {
         stat->status = DF_STATUS_RETURNED;
         fprintf(stderr, "[DEEP_CLOSE] sid=%u status=RETURNED returns=%" PRIu64
                         " stepped=%" PRIu64 " reason=%s\n",
                 frame->sid, stat->returns, stat->stepped, reason);
-    } else if (stat->status == DF_STATUS_ELIDED) {
-        stat->status = DF_STATUS_RETURNED;
     }
     df_release_sid_probes(frame->sid);
     g_df_sp = (uint32_t)index;
@@ -8767,6 +12191,42 @@ static void df_note_backedge(DF_OPEN_FRAME* frame, uintptr_t from,
     g_df_pending_mode = DF_MODE_RUN_LOOP;
 }
 
+static int df_reg_snapshot_requested(uintptr_t entry) {
+    const char* list = getenv("LWK_DEEPSEARCH_REG_SNAPSHOT");
+    if (!list || !*list) return 0;
+    while (*list) {
+        while (*list == ',' || *list == ';' || *list == ' ' || *list == '\t')
+            ++list;
+        if (!*list) break;
+        char* end = NULL;
+        unsigned long long value = strtoull(list, &end, 0);
+        if (end == list) {
+            while (*list && *list != ',' && *list != ';') ++list;
+            continue;
+        }
+        if ((uintptr_t)value == entry) return 1;
+        list = end;
+        while (*list && *list != ',' && *list != ';') ++list;
+    }
+    return 0;
+}
+
+static void df_log_entry_registers(uintptr_t from, uintptr_t to,
+                                  uint32_t depth,
+                                  const GPR_SNAPSHOT* entry_regs) {
+    if (!df_reg_snapshot_requested(to) || g_df_reg_snapshot_count >= 128)
+        return;
+    unsigned sample = ++g_df_reg_snapshot_count;
+    fprintf(stderr, "[DEEP_REG_SNAPSHOT] sample=%u depth=%u callsite=0x%016"
+                    PRIXPTR " entry=0x%016" PRIXPTR " rsp=0x%016" PRIX64
+                    " rflags=0x%016" PRIX64,
+            sample, depth, from, to, entry_regs->gpr[4], entry_regs->rflags);
+    for (unsigned i = 0; i < 16; ++i)
+        fprintf(stderr, " %s=0x%016" PRIX64, g_reg_names[i],
+                entry_regs->gpr[i]);
+    fputc('\n', stderr);
+}
+
 static void df_open_child(DF_OPEN_FRAME* parent, uintptr_t from, uintptr_t to,
                           const GPR_SNAPSHOT* pre) {
     uintptr_t pre_rsp = (uintptr_t)pre->gpr[4];
@@ -8849,6 +12309,31 @@ static void df_handle_return_event(const DF_ASYNC_EVENT* event) {
                             " counted, not logged)\n",
                     event->sid, frame->expected_return_rsp, event->rsp);
         }
+        /*
+         * The return address can be reached by a nested invocation of the
+         * same callsite.  A matching RIP alone is not enough to close this
+         * frame: keep RUN until the exact caller RSP is observed.
+         */
+        if (df_probe_alloc(DF_ROLE_RETURN, frame->return_rip, frame->sid, -1,
+                           frame->generation, 0) >= 0) {
+            frame->mode = DF_MODE_RUN_RETURN;
+            g_df_pending_mode = DF_MODE_RUN_RETURN;
+            if (stat->rsp_mismatches == 1) {
+                fprintf(stderr, "[DEEP_RETURN_REARM] sid=%u"
+                                " target=0x%016" PRIXPTR
+                                " expected_rsp=0x%016" PRIX64
+                                " observed_rsp=0x%016" PRIX64 "\n",
+                        event->sid, frame->return_rip,
+                        frame->expected_return_rsp, event->rsp);
+            }
+        } else {
+            /* Probe exhaustion: safely fall back to STEP instead of claiming
+             * a return we did not verify. */
+            frame->mode = DF_MODE_STEP;
+            stat->status = DF_STATUS_OPEN;
+            g_df_pending_mode = DF_MODE_STEP;
+        }
+        return;
     }
     df_close_frame(index, "return");
 }
@@ -8975,6 +12460,7 @@ static void deep_search_on_retired(uintptr_t from, const GPR_SNAPSHOT* pre,
     stat->stepped++;
 
     if (top->mode != DF_MODE_STEP) return;
+    df_log_entry_registers(from, to, g_df_sp - 1, post);
 
     if (top->return_rip && to == top->return_rip &&
         (top->expected_return_rsp == 0 ||
@@ -9287,6 +12773,7 @@ static void regdump_step(const greg_t* raw) {
 static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) {
     (void)signal_number;
     if (!context_ptr) return;
+    check_last_binding_host_leak("trap");
     STEP_PROFILE_SCOPE step_profile
         __attribute__((cleanup(step_profile_scope_end))) = {0, 0};
     if (g_step_profile_enabled) {
@@ -9296,6 +12783,72 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
 
     ucontext_t* ctx = (ucontext_t*)context_ptr;
     greg_t* raw = ctx->uc_mcontext.gregs;
+    if (g_spin_trace_left > 0) {
+        const uint8_t* c = (const uint8_t*)(uintptr_t)raw[REG_RIP];
+        static int spin_trace_mem = -1;
+        if (spin_trace_mem < 0)
+            spin_trace_mem = getenv("LWK_SPIN_TRACE_MEM") != NULL;
+        if (spin_trace_mem) {
+            GPR_SNAPSHOT snap;
+            snapshot_regs(raw, &snap);
+            lwk_mem_operand_t op;
+            if (lwk_guest_memory_operand_decode(
+                    c, 16, snap.gpr, (uint64_t)(uintptr_t)raw[REG_RIP],
+                    &op) == 0 &&
+                op.access != LWK_MEM_OPERAND_ACCESS_NONE) {
+                uint64_t ea = op.effective_address;
+                int on_main_stack =
+                    ea >= UINT64_C(0x600000000000) &&
+                    ea < UINT64_C(0x600001000000);
+                if (!on_main_stack) {
+                    uint64_t val = 0;
+                    unsigned width = op.width ? op.width : 8;
+                    if (width > 8) width = 8;
+                    void* host = lwk_address_space_translate_read(ea, width);
+                    if (host) memcpy(&val, host, width);
+                    fprintf(stderr,
+                            "[SPIN_MEM] left=%d rip=0x%016" PRIXPTR
+                            " access=%s width=%u ea=0x%016" PRIX64
+                            " val=0x%016" PRIX64 " host=%p\n",
+                            (int)g_spin_trace_left,
+                            (uintptr_t)raw[REG_RIP],
+                            lwk_mem_operand_access_name(op.access),
+                            op.width ? op.width : 0,
+                            (uint64_t)ea, val, host);
+                }
+            }
+        }
+        uint8_t b0 = c[0], b1 = c[1];
+        int is_branch = (b0 == 0xE8 || b0 == 0xE9 || b0 == 0xEB ||
+                         b0 == 0xC3 || b0 == 0xC2 || b0 == 0xE2 ||
+                         b0 == 0xE3 || (b0 >= 0x70 && b0 <= 0x7F) ||
+                         b0 == 0xFF ||
+                         (b0 == 0x0F && b1 >= 0x80 && b1 <= 0x8F));
+        if (is_branch) {
+            fprintf(stderr,
+                    "[SPIN_TRACE] left=%d rip=0x%016" PRIXPTR
+                    " rax=0x%016" PRIX64 " rbx=0x%016" PRIX64
+                    " rcx=0x%016" PRIX64 " rdx=0x%016" PRIX64
+                    " rsi=0x%016" PRIX64 " rdi=0x%016" PRIX64
+                    " rsp=0x%016" PRIX64 " eflags=0x%016" PRIX64
+                    " bytes=%02X%02X%02X%02X\n",
+                    (int)g_spin_trace_left, (uintptr_t)raw[REG_RIP],
+                    (uint64_t)raw[REG_RAX], (uint64_t)raw[REG_RBX],
+                    (uint64_t)raw[REG_RCX], (uint64_t)raw[REG_RDX],
+                    (uint64_t)raw[REG_RSI], (uint64_t)raw[REG_RDI],
+                    (uint64_t)raw[REG_RSP], (uint64_t)raw[REG_EFL],
+                    c[0], c[1], c[2], c[3]);
+        }
+        --g_spin_trace_left;
+        if (g_spin_trace_left == 0) {
+            fprintf(stderr, "[SPIN_TRACE_LIMIT] rip=0x%016" PRIXPTR "\n",
+                    (uintptr_t)raw[REG_RIP]);
+            raw[REG_EFL] &= ~(greg_t)0x100;
+        } else {
+            raw[REG_EFL] |= (greg_t)0x100;
+        }
+        return;
+    }
     int trap_code = info ? info->si_code : 0;
     /* First guest boundary after a host binding: report what the stub wrote
      * into the guest stack window captured at dispatch. */
@@ -9502,8 +13055,8 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                             " source_class=%s\n",
                     ((const uint8_t*)event.rip)[0], ((const uint8_t*)event.rip)[1],
                     ((const uint8_t*)event.rip)[2], ((const uint8_t*)event.rip)[3],
-                    event.pre.gpr[REG_RDI], event.pre.gpr[REG_R11],
-                    event.pre.gpr[REG_RDX], event.pre.gpr[REG_RDI] + event.pre.gpr[REG_R11],
+                    event.pre.gpr[7], event.pre.gpr[11],
+                    event.pre.gpr[2], event.pre.gpr[7] + event.pre.gpr[11],
                     event.rip >= g_image_base && event.rip < g_image_end
                         ? "TARGET_IMAGE" : "HOST_OR_RUNTIME");
         }
@@ -9543,6 +13096,15 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                          (trap_code == SI_KERNEL && !is_watchpoint));
     if (host_swap_bp_dispatch(raw, is_breakpoint, trap_code)) return;
     if (is_watchpoint) {
+        if (!lwk_address_space_is_guest_exec(rip)) {
+            ++g_state_watch_host_hits;
+            if (g_state_watch_host_hits <= 4)
+                fprintf(stderr,
+                        "[STATE_WATCH_HOST_IGNORED] rip=0x%016" PRIXPTR
+                        " ea=0x%016" PRIXPTR " count=%" PRIu64 "\n",
+                        rip, g_state_watch_ea, g_state_watch_host_hits);
+            return;
+        }
         GPR_SNAPSHOT current;
         snapshot_regs(raw, &current);
         record_state_watchpoint_hit(&current);
@@ -9578,17 +13140,67 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
             bp_address == g_single_step_after_bp.address) {
             restore_breakpoint(&g_single_step_after_bp);
             raw[REG_RIP] = (greg_t)bp_address;
+            if (g_loop_trace_enabled && !g_loop_trace_done) {
+                if (!g_loop_trace_fp) {
+                    g_loop_trace_fp = fopen(g_loop_trace_path, "w");
+                    if (!g_loop_trace_fp) g_loop_trace_fp = stderr;
+                }
+                const char* compact_env = getenv("LWK_LOOP_TRACE_COMPACT");
+                g_loop_trace_compact = compact_env && *compact_env &&
+                    strcmp(compact_env, "0") != 0;
+                const char* value_env = getenv("LWK_LOOP_TRACE_WATCH_VALUE");
+                g_loop_trace_value_watch_enabled = value_env && *value_env &&
+                    strcmp(value_env, "0") != 0;
+                g_loop_trace_value_watch = g_loop_trace_value_watch_enabled
+                    ? strtoull(value_env, NULL, 0) : 0;
+                g_loop_trace_value_watch_hits = 0;
+                g_loop_trace_active = 1;
+                g_loop_trace_prev_rip = bp_address;
+                g_loop_trace_steps = 0;
+                snapshot_regs(raw, &g_loop_trace_prev_state);
+                g_loop_trace_has_prev = 1;
+                raw[REG_EFL] |= (greg_t)0x100;
+                tracer_claim_tf();
+                fprintf(stderr, "[LOOP_TRACE_START] rip=0x%016" PRIXPTR
+                                " rax=0x%016" PRIX64 " rsp=0x%016" PRIX64
+                                " rflags=0x%016" PRIX64 "\n",
+                        bp_address, (uint64_t)raw[REG_RAX],
+                        (uint64_t)raw[REG_RSP], (uint64_t)raw[REG_EFL]);
+                return;
+            }
             g_single_step_after_active = 1;
             raw[REG_EFL] |= (greg_t)0x100;
             tracer_claim_tf();
             fprintf(stderr, "[SINGLE_STEP_AFTER_ARMED] before_rip=0x%016" PRIXPTR
                             " rax=0x%016" PRIX64 " rbx=0x%016" PRIX64
                             " rcx=0x%016" PRIX64 " rdx=0x%016" PRIX64
+                            " rsi=0x%016" PRIX64 " rdi=0x%016" PRIX64
+                            " rbp=0x%016" PRIX64 " r8=0x%016" PRIX64
+                            " r9=0x%016" PRIX64 " r10=0x%016" PRIX64
+                            " r11=0x%016" PRIX64 " r12=0x%016" PRIX64
+                            " r13=0x%016" PRIX64 " r14=0x%016" PRIX64
+                            " r15=0x%016" PRIX64
                             " rsp=0x%016" PRIX64 " rflags=0x%016" PRIX64
                             " next_transfer=one_instruction\n", bp_address,
                     (uint64_t)raw[REG_RAX], (uint64_t)raw[REG_RBX],
                     (uint64_t)raw[REG_RCX], (uint64_t)raw[REG_RDX],
+                    (uint64_t)raw[REG_RSI], (uint64_t)raw[REG_RDI],
+                    (uint64_t)raw[REG_RBP], (uint64_t)raw[REG_R8],
+                    (uint64_t)raw[REG_R9], (uint64_t)raw[REG_R10],
+                    (uint64_t)raw[REG_R11], (uint64_t)raw[REG_R12],
+                    (uint64_t)raw[REG_R13], (uint64_t)raw[REG_R14],
+                    (uint64_t)raw[REG_R15],
                     (uint64_t)raw[REG_RSP], (uint64_t)raw[REG_EFL]);
+            if (getenv("LWK_LATE_SWBP_STACK")) {
+                uintptr_t sp = (uintptr_t)raw[REG_RSP];
+                fprintf(stderr, "[LATE_SWBP_STACK] rsp=0x%016" PRIXPTR, sp);
+                for (unsigned i = 0; i < 32; ++i) {
+                    uint64_t v = 0;
+                    memcpy(&v, (const void*)(sp + i * 8), sizeof(v));
+                    fprintf(stderr, " %016" PRIX64, v);
+                }
+                fprintf(stderr, "\n");
+            }
             return;
         }
 
@@ -9649,6 +13261,111 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         return;
     }
 
+    if (trap_code == TRAP_TRACE && g_loop_trace_active) {
+        FILE* fp = g_loop_trace_fp ? g_loop_trace_fp : stderr;
+        if (g_loop_trace_has_prev && g_loop_trace_prev_rip >= g_image_base &&
+            g_loop_trace_prev_rip + 8 <= g_image_end) {
+            const uint8_t* code = (const uint8_t*)g_loop_trace_prev_rip;
+            size_t pos = 0;
+            while (pos < 7 && (code[pos] == 0x66 || code[pos] == 0x67 ||
+                               code[pos] == 0xf0 || code[pos] == 0xf2 ||
+                               code[pos] == 0xf3 ||
+                               (code[pos] >= 0x40 && code[pos] <= 0x4f)))
+                ++pos;
+            if (pos + 1 < 8 && code[pos] == 0x0f && code[pos + 1] == 0xa2) {
+                ULONG leaf = (ULONG)g_loop_trace_prev_state.gpr[0];
+                ULONG subleaf = (ULONG)g_loop_trace_prev_state.gpr[1];
+                ULONG out[4] = {0, 0, 0, 0};
+                lwk_cpuid_raptorlake(leaf, subleaf, out);
+                raw[REG_RAX] = (greg_t)out[0];
+                raw[REG_RBX] = (greg_t)out[1];
+                raw[REG_RCX] = (greg_t)out[2];
+                raw[REG_RDX] = (greg_t)out[3];
+                ++g_cpuid_emu_count;
+                fprintf(stderr,
+                        "[LOOP_TRACE_CPUID] step=%" PRIu64
+                        " rip=0x%016" PRIXPTR " leaf=0x%08X sub=0x%08X"
+                        " -> eax=0x%08X ebx=0x%08X ecx=0x%08X edx=0x%08X\n",
+                        g_loop_trace_steps, g_loop_trace_prev_rip, leaf,
+                        subleaf, out[0], out[1], out[2], out[3]);
+            }
+        }
+        if (g_loop_trace_value_watch_enabled && g_loop_trace_has_prev) {
+            int post_hit = -1;
+            int pre_hit = -1;
+            for (unsigned gi = 0; gi < 16; ++gi) {
+                uint64_t post_value = (uint64_t)raw[g_ucontext_regs[gi]];
+                if (post_value == g_loop_trace_value_watch)
+                    post_hit = (int)gi;
+                if (g_loop_trace_prev_state.gpr[gi] ==
+                    g_loop_trace_value_watch)
+                    pre_hit = (int)gi;
+            }
+            if (post_hit >= 0 && pre_hit < 0 &&
+                g_loop_trace_value_watch_hits < 32) {
+                ++g_loop_trace_value_watch_hits;
+                fprintf(stderr,
+                        "[LOOP_TRACE_VALUE_HIT] step=%" PRIu64
+                        " executed_rip=0x%016" PRIXPTR
+                        " next_rip=0x%016" PRIX64 " reg=%s value=0x%016" PRIX64
+                        " bytes=",
+                        g_loop_trace_steps, g_loop_trace_prev_rip,
+                        (uint64_t)raw[REG_RIP], g_reg_names[post_hit],
+                        g_loop_trace_value_watch);
+                const uint8_t* code =
+                    (const uint8_t*)g_loop_trace_prev_rip;
+                for (unsigned bi = 0; bi < 15; ++bi)
+                    fprintf(stderr, "%02X", code[bi]);
+                fprintf(stderr, "\n");
+                fprintf(stderr, "[LOOP_TRACE_VALUE_PRE]");
+                for (unsigned gi = 0; gi < 16; ++gi)
+                    fprintf(stderr, " %s=0x%016" PRIX64, g_reg_names[gi],
+                            g_loop_trace_prev_state.gpr[gi]);
+                fprintf(stderr, "\n[LOOP_TRACE_VALUE_POST]");
+                for (unsigned gi = 0; gi < 16; ++gi)
+                    fprintf(stderr, " %s=0x%016" PRIX64, g_reg_names[gi],
+                            (uint64_t)raw[g_ucontext_regs[gi]]);
+                fprintf(stderr, "\n");
+            }
+        }
+        if (g_loop_trace_compact) {
+            fprintf(fp, "%llX\n",
+                    (unsigned long long)(g_loop_trace_prev_rip - g_image_base));
+        } else {
+            fprintf(fp,
+                    "%llX eff=%016" PRIX64 " rax=%016" PRIX64 " rbx=%016" PRIX64
+                    " rcx=%016" PRIX64 " rdx=%016" PRIX64 " rsi=%016" PRIX64
+                    " rdi=%016" PRIX64 " rbp=%016" PRIX64 " rsp=%016" PRIX64
+                    " r8=%016" PRIX64 " r9=%016" PRIX64 " r10=%016" PRIX64
+                    " r11=%016" PRIX64 " r12=%016" PRIX64 " r13=%016" PRIX64
+                    " r14=%016" PRIX64 " r15=%016" PRIX64 " next=%016" PRIX64 "\n",
+                    (unsigned long long)(g_loop_trace_prev_rip - g_image_base),
+                    (uint64_t)raw[REG_EFL],
+                    (uint64_t)raw[REG_RAX], (uint64_t)raw[REG_RBX],
+                    (uint64_t)raw[REG_RCX], (uint64_t)raw[REG_RDX],
+                    (uint64_t)raw[REG_RSI], (uint64_t)raw[REG_RDI],
+                    (uint64_t)raw[REG_RBP], (uint64_t)raw[REG_RSP],
+                    (uint64_t)raw[REG_R8], (uint64_t)raw[REG_R9],
+                    (uint64_t)raw[REG_R10], (uint64_t)raw[REG_R11],
+                    (uint64_t)raw[REG_R12], (uint64_t)raw[REG_R13],
+                    (uint64_t)raw[REG_R14], (uint64_t)raw[REG_R15],
+                    (uint64_t)raw[REG_RIP]);
+        }
+        snapshot_regs(raw, &g_loop_trace_prev_state);
+        g_loop_trace_has_prev = 1;
+        g_loop_trace_prev_rip = (uintptr_t)raw[REG_RIP];
+        ++g_loop_trace_steps;
+        if (g_loop_trace_steps >= g_loop_trace_limit ||
+            !g_loop_trace_prev_rip ||
+            g_loop_trace_prev_rip < g_image_base ||
+            g_loop_trace_prev_rip >= g_image_end) {
+            loop_trace_stop(raw, g_loop_trace_steps >= g_loop_trace_limit
+                                    ? "limit" : "left_image");
+            return;
+        }
+        raw[REG_EFL] |= (greg_t)0x100;
+        return;
+    }
     if (trap_code == TRAP_TRACE && g_single_step_after_active) {
         GPR_SNAPSHOT current;
         snapshot_regs(raw, &current);
@@ -9690,14 +13407,40 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
             const uint64_t pin = g_rdtsc_pin_value;
             raw[REG_RAX] = (greg_t)(uint32_t)pin;
             raw[REG_RDX] = (greg_t)(uint32_t)(pin >> 32);
-            current.gpr[REG_RAX] = (uint64_t)(uint32_t)pin;
-            current.gpr[REG_RDX] = (uint64_t)(uint32_t)(pin >> 32);
+            current.gpr[0] = (uint64_t)(uint32_t)pin;   /* RAX */
+            current.gpr[2] = (uint64_t)(uint32_t)(pin >> 32); /* RDX */
             ++g_rdtsc_pin_hits;
             if (g_rdtsc_pin_hits <= 8)
                 fprintf(stderr, "[RDTSC_PIN] at_rip=0x%016" PRIXPTR
                                 " value=0x%016" PRIX64 " hit=%llu\n",
                         g_prev_rip, pin,
                         (unsigned long long)g_rdtsc_pin_hits);
+        }
+    }
+    if (g_prev_rip && g_prev_rip >= g_image_base &&
+        g_prev_rip + 2 <= g_image_end) {
+        const uint8_t* retired = (const uint8_t*)g_prev_rip;
+        if (retired[0] == 0x0F && retired[1] == 0xA2) {
+            /* gpr[] uses x86 encoding order: 0=RAX, 1=RCX, 2=RDX, 3=RBX. */
+            ULONG leaf = (ULONG)g_prev_regs.gpr[0];
+            ULONG subleaf = (ULONG)g_prev_regs.gpr[1];
+            ULONG out[4] = {0, 0, 0, 0};
+            lwk_cpuid_raptorlake(leaf, subleaf, out);
+            raw[REG_RAX] = (greg_t)out[0];
+            raw[REG_RBX] = (greg_t)out[1];
+            raw[REG_RCX] = (greg_t)out[2];
+            raw[REG_RDX] = (greg_t)out[3];
+            current.gpr[0] = out[0]; /* RAX */
+            current.gpr[3] = out[1]; /* RBX */
+            current.gpr[1] = out[2]; /* RCX */
+            current.gpr[2] = out[3]; /* RDX */
+            ++g_cpuid_emu_count;
+            if (g_cpuid_emu_count <= 16)
+                fprintf(stderr, "[CPUID_EMU] trace rip=0x%016" PRIXPTR
+                                " leaf=0x%08X sub=0x%08X -> eax=0x%08X"
+                                " ebx=0x%08X ecx=0x%08X edx=0x%08X\n",
+                        g_prev_rip, leaf, subleaf,
+                        out[0], out[1], out[2], out[3]);
         }
     }
     db_loop_log(&current);
@@ -9888,14 +13631,14 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                     " stack10=0x%016" PRIX64 " step=%" PRIu64 "\n",
                     current.rip, (uint64_t)current.rflags,
                     lwk_debug_flags_guest_visible(&g_debug_flags),
-                    (uint64_t)current.gpr[REG_RCX],
-                    (uint64_t)current.gpr[REG_RDX],
-                    (uint64_t)current.gpr[REG_R9],
-                    (uint64_t)current.gpr[REG_R15],
-                    (uint64_t)current.gpr[REG_RSP],
-                    load_memory_value((uintptr_t)current.gpr[REG_RSP], 8),
-                    load_memory_value((uintptr_t)current.gpr[REG_RSP] + 8, 8),
-                    load_memory_value((uintptr_t)current.gpr[REG_RSP] + 0x10, 8),
+                    (uint64_t)current.gpr[1],  /* RCX */
+                    (uint64_t)current.gpr[2],  /* RDX */
+                    (uint64_t)current.gpr[9],  /* R9 */
+                    (uint64_t)current.gpr[15], /* R15 */
+                    (uint64_t)current.gpr[4],  /* RSP */
+                    load_memory_value((uintptr_t)current.gpr[4], 8),
+                    load_memory_value((uintptr_t)current.gpr[4] + 8, 8),
+                    load_memory_value((uintptr_t)current.gpr[4] + 0x10, 8),
                     g_p33_step);
         }
     }
@@ -10450,8 +14193,37 @@ static void trap_handler(int signal_number, siginfo_t* info, void* context_ptr) 
     STEP_PROFILE_MARK(STEP_PROFILE_STEP_BOOKKEEPING);
 }
 
+static int emulate_rdtsc_pin(ucontext_t* ctx) {
+    if (!ctx || !g_rdtsc_pin_enabled) return 0;
+    greg_t* regs = ctx->uc_mcontext.gregs;
+    if (regs[REG_TRAPNO] != 13) return 0;
+    uintptr_t rip = (uintptr_t)regs[REG_RIP];
+    int guest_rip = (rip >= g_image_base && rip < g_image_end) ||
+        (g_host_image_base && rip >= g_host_image_base &&
+         rip < g_host_image_base + (g_image_end - g_image_base));
+    if (!guest_rip) return 0;
+    const uint8_t* code = (const uint8_t*)rip;
+    size_t length = 0;
+    if (code[0] == 0x0F && code[1] == 0x31) length = 2;
+    else if (code[0] == 0x0F && code[1] == 0x01 && code[2] == 0xF9) length = 3;
+    else return 0;
+    uint64_t pin = g_rdtsc_pin_value;
+    regs[REG_RAX] = (greg_t)(uint32_t)pin;
+    regs[REG_RDX] = (greg_t)(uint32_t)(pin >> 32);
+    if (length == 3) regs[REG_RCX] = 0;
+    regs[REG_RIP] += (greg_t)length;
+    ++g_rdtsc_pin_hits;
+    if (g_rdtsc_pin_hits <= 8)
+        fprintf(stderr, "[RDTSC_PIN] at_rip=0x%016" PRIXPTR
+                        " value=0x%016" PRIX64 " hit=%llu source=native\n",
+                rip, pin, (unsigned long long)g_rdtsc_pin_hits);
+    return 1;
+}
+
 static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) {
+    check_last_binding_host_leak("segv");
     ucontext_t* ctx = (ucontext_t*)context_ptr;
+    if (ctx && emulate_rdtsc_pin(ctx)) return;
     if (ctx) g_debug_flags_audit_rip = (uint64_t)(uintptr_t)ctx->uc_mcontext.gregs[REG_RIP];
     if (getenv("LWK_PUSHFQ_FAULT_TRACE") && ctx) {
         uintptr_t fr = (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP];
@@ -10474,7 +14246,8 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
     int events_stopped = trace_events_budget_reached();
     if (ctx && !events_stopped) {
         greg_t* regs = ctx->uc_mcontext.gregs;
-        fprintf(stderr,
+        if (fault_entry_log_enabled())
+            fprintf(stderr,
                 "[FAULT_ENTRY] signal=%d si_addr=%p rip=0x%016" PRIXPTR
                 " trapno=%lld err=0x%016" PRIXPTR
                 " handler_active=%d trace_active=%d single_step_disabled=%d\n",
@@ -10598,6 +14371,16 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         }
     }
     if (g_segv_handler_active) {
+        if (ctx)
+            fprintf(stderr,
+                    "[RECURSIVE_FAULT] signal=%d rip=0x%016" PRIXPTR
+                    " si_addr=%p trapno=%lld err=0x%llX step=%" PRIu64 "\n",
+                    signal_number,
+                    (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP],
+                    info ? info->si_addr : NULL,
+                    (long long)ctx->uc_mcontext.gregs[REG_TRAPNO],
+                    (unsigned long long)ctx->uc_mcontext.gregs[REG_ERR],
+                    g_p33_step);
         siglongjmp(g_crash_jump, 1);
     }
     g_segv_handler_active = 1;
@@ -10610,9 +14393,11 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
     greg_t raw_error = ctx ? ctx->uc_mcontext.gregs[REG_ERR] : 0;
     if (ctx && (trapno != 14 || !info || info->si_addr == NULL)) {
         fprintf(stderr,
-                "[HOST_FAULT] trapno=%lld err=0x%llX si_code=%d si_addr=%p\n",
+                "[HOST_FAULT] trapno=%lld err=0x%llX si_code=%d si_addr=%p"
+                " rip=0x%016" PRIXPTR " step=%" PRIu64 "\n",
                 (long long)trapno, (unsigned long long)raw_error,
-                info ? info->si_code : 0, info ? info->si_addr : NULL);
+                info ? info->si_code : 0, info ? info->si_addr : NULL,
+                (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP], g_p33_step);
     }
 
     LWK_HANDLER_DIAGNOSTIC handler_diag;
@@ -10741,8 +14526,67 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
         memcpy(&stack_word, (const void*)(uintptr_t)rsp, sizeof(stack_word));
         fprintf(stderr, "[GUEST_API_FAULT] guest_va=0x%lX\n",
                 (unsigned long)(uintptr_t)info->si_addr);
+        if (getenv("LWK_API_RET_LOG") && g_last_binding_guest_va)
+            fprintf(stderr, "[API_RET] guest_va=0x%016" PRIX64
+                    " rax=0x%016" PRIX64 "\n",
+                    g_last_binding_guest_va, g_last_binding_rax);
         void* host_target = lwk_import_host_target((uintptr_t)info->si_addr);
         int host_binding = host_target != NULL;
+        {
+            const char* loop_trace = getenv("LWK_LOOP_TRACE");
+            if (loop_trace && *loop_trace &&
+                ((uintptr_t)info->si_addr ==
+                     g_nt_kernel_guest_base + UINT64_C(0x219460) ||
+                 (host_target &&
+                  (uintptr_t)host_target ==
+                      (uintptr_t)&MmGetPhysicalAddress))) {
+                if (!g_loop_trace_path) {
+                    const char* path = strchr(loop_trace, ':');
+                    g_loop_trace_path = path ? path + 1 : "/tmp/opencode/lwk-loop.rvas";
+                    if (path) {
+                        const uint64_t limit = strtoull(loop_trace, NULL, 0);
+                        if (limit) g_loop_trace_limit = limit;
+                    }
+                    g_loop_trace_enabled = 1;
+                }
+                if (g_loop_trace_active && !g_loop_trace_done) {
+                    fprintf(g_loop_trace_fp ? g_loop_trace_fp : stderr,
+                            "%llX STOP_API rcx=%016" PRIX64 "\n",
+                            (unsigned long long)(g_loop_trace_prev_rip - g_image_base),
+                            (uint64_t)regs[REG_RCX]);
+                    loop_trace_stop(regs, "next_mmpa");
+                } else if (g_loop_trace_enabled && !g_loop_trace_done &&
+                           !g_loop_trace_active &&
+                           ((regs[REG_RCX] >> 39) & 0x1FF) == 493) {
+                    uintptr_t ret_addr = (uintptr_t)stack_word;
+                    if (ret_addr < g_image_base || ret_addr >= g_image_end)
+                        ret_addr = g_image_base + UINT64_C(0x2E8618);
+                    g_single_step_after_bp.address = ret_addr;
+                    install_breakpoint(&g_single_step_after_bp,
+                                       g_single_step_after_bp.address);
+                    fprintf(stderr, "[LOOP_TRACE_ARM] ret=0x%016" PRIXPTR
+                                    " path=%s limit=%" PRIu64 "\n",
+                            (uintptr_t)g_single_step_after_bp.address,
+                            g_loop_trace_path, g_loop_trace_limit);
+                }
+            }
+            const char* arm = getenv("LWK_ARM_MMPA_BP");
+            if (arm && *arm && !g_single_step_after_bp.installed &&
+                (uintptr_t)info->si_addr ==
+                    g_nt_kernel_guest_base + UINT64_C(0x219460)) {
+                g_single_step_after_bp.address = g_image_base + UINT64_C(0x2E8618);
+                install_breakpoint(&g_single_step_after_bp,
+                                   g_single_step_after_bp.address);
+                fprintf(stderr, "[MMPA_BP_ARM] ret=0x%016" PRIXPTR "\n",
+                        (uintptr_t)g_single_step_after_bp.address);
+            }
+            const char* ret_trace = getenv("LWK_API_RET_TRACE");
+            if (ret_trace && *ret_trace && (uintptr_t)info->si_addr ==
+                    g_nt_kernel_guest_base + UINT64_C(0x219460))
+                fprintf(stderr, "[API_RET_TRACE] guest_va=0x%lX prev_ret=0x%016" PRIX64 "\n",
+                        (unsigned long)(uintptr_t)info->si_addr,
+                        g_last_binding_rax);
+        }
         const char* target_kind = "stub";
         if (!host_target) {
             host_target = lwk_address_space_translate_exec(
@@ -10751,6 +14595,87 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
             if (host_target) lwk_address_space_record_code_dispatch(1);
         }
         if (host_target) {
+            if (g_late_bp_after_free_rip && !g_late_bp_after_free_armed &&
+                (uintptr_t)host_target == (uintptr_t)&ExFreePoolWithTag &&
+                (uint64_t)regs[REG_RCX] == g_late_bp_after_free_rcx) {
+                g_late_bp_after_free_armed = 1;
+                g_single_step_after_bp.address = g_late_bp_after_free_rip;
+                install_breakpoint(&g_single_step_after_bp,
+                                   g_late_bp_after_free_rip);
+                fprintf(stderr,
+                        "[LATE_SWBP_ARMED] after_free=0x%016" PRIX64
+                        " rip=0x%016" PRIXPTR "\n",
+                        g_late_bp_after_free_rcx, g_late_bp_after_free_rip);
+            }
+#ifndef _WIN32
+            if ((uintptr_t)host_target == (uintptr_t)&DbgPrompt) {
+                LWK_GUEST_EXCEPTION exc = {
+                    LWK_EXCEPTION_BREAKPOINT, (uint64_t)(uintptr_t)info->si_addr,
+                    0, 0, 0, 0
+                };
+                LWK_AMD64_CONTEXT before, after;
+                uint64_t est = 0;
+                if (lwk_amd64_context_from_ucontext(ctx, &before) == 0) {
+                    before.rip = (uint64_t)(uintptr_t)info->si_addr;
+                    before.rflags &= ~(UINT64_C(0x100) | UINT64_C(0x10000));
+                    LWK_EXCEPTION_DISPATCH_RESULT dr =
+                        lwk_exception_dispatch(&exc, &before, &after, &est);
+                    fprintf(stderr,
+                            "[DBGPROMPT_EXCEPTION] guest_va=0x%016" PRIXPTR
+                            " dispatch=%d est=0x%016" PRIX64
+                            " after_rip=0x%016" PRIX64 " after_rsp=0x%016" PRIX64 "\n",
+                            (uintptr_t)info->si_addr, dr, est, after.rip, after.rsp);
+                    fprintf(stderr,
+                            "[DBGPROMPT_CTX] before_rip=0x%016" PRIX64
+                            " before_rsp=0x%016" PRIX64
+                            " after_rax=0x%016" PRIX64 " after_rbx=0x%016" PRIX64
+                            " after_rcx=0x%016" PRIX64 " after_rdx=0x%016" PRIX64
+                            " after_rsi=0x%016" PRIX64 " after_rdi=0x%016" PRIX64
+                            " after_rbp=0x%016" PRIX64 " after_r8=0x%016" PRIX64
+                            " after_r9=0x%016" PRIX64 " after_r10=0x%016" PRIX64
+                            " after_r11=0x%016" PRIX64 " after_r12=0x%016" PRIX64
+                            " after_r13=0x%016" PRIX64 " after_r14=0x%016" PRIX64
+                            " after_r15=0x%016" PRIX64 " after_rflags=0x%016" PRIX64 "\n",
+                            before.rip, before.rsp,
+                            after.rax, after.rbx, after.rcx, after.rdx,
+                            after.rsi, after.rdi, after.rbp, after.r8,
+                            after.r9, after.r10, after.r11, after.r12,
+                            after.r13, after.r14, after.r15, after.rflags);
+                    if (dr == LWK_EXCEPTION_DISPATCH_CONTINUE_EXECUTION) {
+                        const char* dbg_rax_env = getenv("LWK_DBGPROMPT_RAX");
+                        if (dbg_rax_env && *dbg_rax_env) {
+                            after.rax = strtoull(dbg_rax_env, NULL, 0);
+                            fprintf(stderr, "[DBGPROMPT_RAX_OVERRIDE] value=0x%016" PRIX64 "\n", after.rax);
+                        }
+                        if (getenv("LWK_DBGPROMPT_FIX_SLOTS")) {
+                            uintptr_t base = (uintptr_t)after.rsp;
+                            uint64_t one = 1;
+                            memcpy((void*)(base + 0x1f8), &one, 8);
+                            memcpy((void*)(base + 0x2c8), &one, 8);
+                            memcpy((void*)(base + 0x3b0), &one, 8);
+                            fprintf(stderr, "[DBGPROMPT_SLOTS_FIXED] rsp=0x%016" PRIXPTR "\n", base);
+                        }
+                        lwk_amd64_context_to_ucontext(&after, ctx);
+                        if (!g_single_step_disabled && g_trace_active && !g_trace_done) {
+                            ctx->uc_mcontext.gregs[REG_EFL] |= (greg_t)0x100;
+                            tracer_claim_tf();
+                        }
+                        g_segv_handler_active = 0;
+                        return;
+                    }
+                }
+            }
+#endif
+            ++g_guest_api_dispatch_count;
+            if (g_cpuid_deferred_after_stub > 0 &&
+                g_guest_api_dispatch_count >=
+                    (unsigned long)g_cpuid_deferred_after_stub &&
+                !g_cpuid_traps_installed) {
+                fprintf(stderr,
+                        "[CPUID_TRAP_DEFERRED] dispatch=%lu\n",
+                        g_guest_api_dispatch_count);
+                install_cpuid_ud2_patches();
+            }
             if ((uintptr_t)host_target == (uintptr_t)RtlPcToFileHeader)
                 fprintf(stderr,
                         "[GUEST_API_ABI] guest_rip=0x%016" PRIXPTR
@@ -10771,7 +14696,62 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                     target_kind, (unsigned long)(uintptr_t)info->si_addr, host_target);
             if (host_binding && g_stub_stack_trace)
                 stub_stack_capture((uint64_t)(uintptr_t)info->si_addr, rsp);
-            if (host_binding) {
+            int host_binding_tf_before =
+                (ctx->uc_mcontext.gregs[REG_EFL] & (greg_t)0x100) != 0;
+            int host_binding_uses_stack = 0;
+            if (host_binding && stack_word &&
+                g_host_binding_depth < HOST_BINDING_MAX_DEPTH &&
+                g_guest_stack.registered &&
+                rsp >= g_guest_stack.guest_base &&
+                rsp + 8 <= g_guest_stack.guest_base + g_guest_stack.size) {
+                unsigned depth = g_host_binding_depth;
+                HOST_BINDING_FRAME* frame = &g_host_binding_frames[depth];
+                uint8_t* seg = g_host_binding_stacks[depth];
+                uint64_t seg_end = (uint64_t)(uintptr_t)(seg + HOST_BINDING_STACK_SIZE);
+                uintptr_t host_rsp = (uintptr_t)(seg_end - HOST_BINDING_ARG_WINDOW - 8);
+                uint64_t stack_end = g_guest_stack.guest_base + g_guest_stack.size;
+                size_t copy_len = HOST_BINDING_ARG_WINDOW;
+                if ((uint64_t)rsp + 8 + copy_len > stack_end)
+                    copy_len = (size_t)(stack_end - ((uint64_t)rsp + 8));
+                memset((void*)(host_rsp + 8), 0, HOST_BINDING_ARG_WINDOW);
+                if (copy_len)
+                    memcpy((void*)(host_rsp + 8),
+                           (const void*)(uintptr_t)(rsp + 8), copy_len);
+                *(uint64_t*)host_rsp =
+                    (uint64_t)(uintptr_t)&lwk_host_binding_return_trampoline;
+                frame->guest_rsp_post = (uint64_t)(rsp + 8);
+                frame->rflags = (uint64_t)((uint64_t)regs[REG_EFL] &
+                                           ~UINT64_C(0x100));
+                frame->rcx = (uint64_t)regs[REG_RCX];
+                frame->rdx = (uint64_t)regs[REG_RDX];
+                frame->r8 = (uint64_t)regs[REG_R8];
+                frame->r9 = (uint64_t)regs[REG_R9];
+                frame->r10 = (uint64_t)regs[REG_R10];
+                frame->r11 = (uint64_t)regs[REG_R11];
+                frame->prev = (uint64_t)(uintptr_t)g_host_binding_top;
+                if (lwk_tsc_scope_enter(LWK_TSC_DOMAIN_HOST,
+                                        &frame->tsc_scope) < 0) {
+                    static const char message[] =
+                        "[RDTSC_HOST_SCOPE] failed to suspend guest TSC trap\n";
+                    ssize_t ignored = write(STDERR_FILENO, message,
+                                            sizeof(message) - 1);
+                    (void)ignored;
+                    _exit(127);
+                }
+                g_host_binding_top = frame;
+                g_host_binding_depth = depth + 1;
+                ctx->uc_mcontext.gregs[REG_RSP] = (greg_t)host_rsp;
+                host_binding_uses_stack = 1;
+                g_import_redirect.active = 0;
+                ++g_host_binding_trampoline_uses;
+                if (g_host_binding_trampoline_uses <= 4)
+                    fprintf(stderr, "[HOST_BINDING_TRAMPOLINE] guest_va=0x%lX"
+                                    " ret=0x%llx depth=%u host_rsp=0x%llx\n",
+                            (unsigned long)(uintptr_t)info->si_addr,
+                            (unsigned long long)stack_word,
+                            g_host_binding_depth,
+                            (unsigned long long)host_rsp);
+            } else if (host_binding) {
                 g_import_redirect.active = 1;
                 g_import_redirect.return_address = (uintptr_t)stack_word;
                 g_import_redirect.rcx = regs[REG_RCX];
@@ -10781,11 +14761,27 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                 g_import_redirect.r10 = regs[REG_R10];
                 g_import_redirect.r11 = regs[REG_R11];
             }
+            (void)host_binding_uses_stack;
+            if (host_binding && !host_binding_uses_stack &&
+                g_rdtsc_pin_enabled && g_single_step_disabled) {
+                static const char message[] =
+                    "[RDTSC_HOST_SCOPE] pinned host binding has no return trampoline\n";
+                ssize_t ignored = write(STDERR_FILENO, message,
+                                        sizeof(message) - 1);
+                (void)ignored;
+                _exit(127);
+            }
+            if (host_binding) {
+                g_last_binding_guest_va =
+                    (uint64_t)(uintptr_t)info->si_addr;
+                g_last_binding_rax = 0;
+                g_last_binding_rax_reported = 0;
+            }
             ctx->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)host_target;
             if (host_binding) {
                 /* Host bindings must run atomically with respect to the guest
                  * single-step tracer; otherwise TF traps inside libc. */
-                int tf_before = (ctx->uc_mcontext.gregs[REG_EFL] & (greg_t)0x100) != 0;
+                int tf_before = host_binding_tf_before;
                 ctx->uc_mcontext.gregs[REG_EFL] &= ~((greg_t)0x100);
                 fprintf(stderr,
                         "[GUEST_API_TRACE_MODE] guest_va=0x%016" PRIXPTR
@@ -10982,6 +14978,182 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                         (uint64_t)ctx->uc_mcontext.gregs[REG_RCX],
                         (uint64_t)ctx->uc_mcontext.gregs[REG_R8],
                         (uint64_t)ctx->uc_mcontext.gregs[REG_EFL]);
+            }
+            {
+                const char* spin_rva = getenv("LWK_SPIN_TRACE_RVA");
+                if (spin_rva && *spin_rva && g_image_base &&
+                    (uint64_t)(fault_rip - g_image_base) ==
+                        strtoull(spin_rva, NULL, 0)) {
+                    if (g_spin_trace_done && g_spin_trace_left > 0) {
+                        fprintf(stderr,
+                                "[SPIN_TRACE_REPEAT] rip=0x%016" PRIXPTR
+                                " remaining=%d resume=0x%016" PRIXPTR "\n",
+                                fault_rip, (int)g_spin_trace_left, resume_rip);
+                        g_spin_trace_left = 0;
+                        ctx->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x100;
+                    } else if (!g_spin_trace_done) {
+                        const char* steps = getenv("LWK_SPIN_TRACE_STEPS");
+                        int n = (steps && *steps) ? atoi(steps) : 200;
+                        if (n > 0) {
+                            g_spin_trace_left = n;
+                            g_spin_trace_done = 1;
+                            g_spin_trace_origin = fault_rip;
+                            ctx->uc_mcontext.gregs[REG_EFL] |= (greg_t)0x100;
+                            fprintf(stderr,
+                                    "[SPIN_TRACE_ARM] rip=0x%016" PRIXPTR
+                                    " steps=%d resume=0x%016" PRIXPTR "\n",
+                                    fault_rip, n, resume_rip);
+                            if (getenv("LWK_SPIN_DUMP")) {
+                                uint64_t obj_base =
+                                    (uint64_t)ctx->uc_mcontext.gregs[REG_RAX] -
+                                    0x68;
+                                void* obj_host = lwk_address_space_translate_read(
+                                    obj_base, 8);
+                                fprintf(stderr,
+                                        "[SPIN_OBJ] base=0x%016" PRIX64
+                                        " host=%p\n",
+                                        obj_base, obj_host);
+                                fprintf(stderr,
+                                        "[SPIN_REGS] rax=0x%016" PRIX64
+                                        " rbx=0x%016" PRIX64
+                                        " rcx=0x%016" PRIX64
+                                        " rdx=0x%016" PRIX64
+                                        " rsi=0x%016" PRIX64
+                                        " rdi=0x%016" PRIX64
+                                        " rbp=0x%016" PRIX64
+                                        " rsp=0x%016" PRIX64
+                                        " r8=0x%016" PRIX64
+                                        " r9=0x%016" PRIX64
+                                        " r10=0x%016" PRIX64
+                                        " r11=0x%016" PRIX64
+                                        " r12=0x%016" PRIX64
+                                        " r13=0x%016" PRIX64
+                                        " r14=0x%016" PRIX64
+                                        " r15=0x%016" PRIX64
+                                        " eflags=0x%016" PRIX64 "\n",
+                                        (uint64_t)ctx->uc_mcontext.gregs[REG_RAX],
+                                        (uint64_t)ctx->uc_mcontext.gregs[REG_RBX],
+                                        (uint64_t)ctx->uc_mcontext.gregs[REG_RCX],
+                                        (uint64_t)ctx->uc_mcontext.gregs[REG_RDX],
+                                        (uint64_t)ctx->uc_mcontext.gregs[REG_RSI],
+                                        (uint64_t)ctx->uc_mcontext.gregs[REG_RDI],
+                                        (uint64_t)ctx->uc_mcontext.gregs[REG_RBP],
+                                        (uint64_t)ctx->uc_mcontext.gregs[REG_RSP],
+                                        (uint64_t)ctx->uc_mcontext.gregs[REG_R8],
+                                        (uint64_t)ctx->uc_mcontext.gregs[REG_R9],
+                                        (uint64_t)ctx->uc_mcontext.gregs[REG_R10],
+                                        (uint64_t)ctx->uc_mcontext.gregs[REG_R11],
+                                        (uint64_t)ctx->uc_mcontext.gregs[REG_R12],
+                                        (uint64_t)ctx->uc_mcontext.gregs[REG_R13],
+                                        (uint64_t)ctx->uc_mcontext.gregs[REG_R14],
+                                        (uint64_t)ctx->uc_mcontext.gregs[REG_R15],
+                                        (uint64_t)ctx->uc_mcontext.gregs[REG_EFL]);
+                                {
+                                    uint64_t sp =
+                                        (uint64_t)ctx->uc_mcontext.gregs[REG_RSP];
+                                    for (unsigned off = 0; off <= 0x240; off += 8) {
+                                        void* h = lwk_address_space_translate_read(
+                                            sp + off, 8);
+                                        uint64_t v = 0;
+                                        if (h) memcpy(&v, h, 8);
+                                        fprintf(stderr,
+                                                "[SPIN_STACK_Q] rsp+0x%03X = "
+                                                "0x%016" PRIX64 "%s\n",
+                                                off, v, h ? "" : " (unmapped)");
+                                    }
+                                    for (unsigned off = 0x500; off <= 0x900; off += 8) {
+                                        void* h = lwk_address_space_translate_read(
+                                            sp + off, 8);
+                                        uint64_t v = 0;
+                                        if (h) memcpy(&v, h, 8);
+                                        if (h && (v || off >= 0x800))
+                                            fprintf(stderr,
+                                                    "[SPIN_STACK_Q] rsp+0x%03X = "
+                                                    "0x%016" PRIX64 "%s\n",
+                                                    off, v, h ? "" : " (unmapped)");
+                                    }
+                                }
+                                {
+                                    uint64_t buf = 0;
+                                    void* bh = lwk_address_space_translate_read(
+                                        obj_base, 8);
+                                    if (bh) memcpy(&buf, bh, 8);
+                                    fprintf(stderr,
+                                            "[SPIN_BUF] base=0x%016" PRIX64 "\n",
+                                            buf);
+                                    for (unsigned off = 0; off < 0x200; off += 8) {
+                                        void* h = lwk_address_space_translate_read(
+                                            buf + off, 8);
+                                        uint64_t v = 0;
+                                        if (h) memcpy(&v, h, 8);
+                                        fprintf(stderr,
+                                                "[SPIN_BUF_Q] +0x%03X = 0x%016"
+                                                PRIX64 "%s\n",
+                                                off, v, h ? "" : " (unmapped)");
+                                    }
+                                }
+                                for (unsigned off = 0; off < 0x150; off += 8) {
+                                    void* h = lwk_address_space_translate_read(
+                                        obj_base + off, 8);
+                                    uint64_t v = 0;
+                                    if (h) memcpy(&v, h, 8);
+                                    fprintf(stderr,
+                                            "[SPIN_OBJ_Q] +0x%03X = 0x%016"
+                                            PRIX64 "%s\n",
+                                            off, v, h ? "" : " (unmapped)");
+                                }
+                                uint64_t rsp_now =
+                                    (uint64_t)ctx->uc_mcontext.gregs[REG_RSP];
+                                fprintf(stderr,
+                                        "[SPIN_STACK] rsp=0x%016" PRIX64 "\n",
+                                        rsp_now);
+                                for (unsigned off = 0; off < 0x1200; off += 8) {
+                                    void* h = lwk_address_space_translate_read(
+                                        rsp_now + off, 8);
+                                    uint64_t v = 0;
+                                    if (h) memcpy(&v, h, 8);
+                                    if (h && g_image_base && v >= g_image_base &&
+                                        v < g_image_end) {
+                                        fprintf(stderr,
+                                                "[SPIN_SRVA] off=0x%04X "
+                                                "val=0x%016" PRIX64
+                                                " rva=0x%08" PRIX64 "\n",
+                                                off, v, v - g_image_base);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            {
+                const char* sched_rva = getenv("LWK_SCHEDULE_ON_FAULT_RVA");
+                if (sched_rva && *sched_rva && g_image_base && guest_instruction &&
+                    (uint64_t)(fault_rip - g_image_base) ==
+                        strtoull(sched_rva, NULL, 0) &&
+                    !lwk_scheduler_in_guest_thread()) {
+                    /* Run queued guest threads from a nested signal-safe
+                     * context: give nested faults their own altstack and clear
+                     * the reentrancy guard so a worker guest fault is emulated
+                     * normally rather than aborting the outer handler. */
+                    static unsigned char nested_altstack[1 << 20];
+                    stack_t old_ss, new_ss;
+                    memset(&new_ss, 0, sizeof(new_ss));
+                    new_ss.ss_sp = nested_altstack;
+                    new_ss.ss_size = sizeof(nested_altstack);
+                    new_ss.ss_flags = 0;
+                    int switched_altstack =
+                        sigaltstack(&new_ss, &old_ss) == 0;
+                    CRASH_RESULT saved_crash = g_crash;
+                    g_segv_handler_active = 0;
+                    lwk_scheduler_tick();
+                    g_segv_handler_active = 1;
+                    g_crash = saved_crash;
+                    if (switched_altstack) {
+                        stack_t discard;
+                        (void)sigaltstack(&old_ss, &discard);
+                    }
+                }
             }
             g_fault_tx_active = 0;
             g_segv_handler_active = 0;
@@ -11413,6 +15585,360 @@ static void driver_context_entry(void) {
     stack_write_trace_disable();
 }
 
+
+#ifdef LWK_HAVE_UNICORN
+#include <unicorn/unicorn.h>
+
+/* Import stubs are ms_abi host functions; up to four register arguments. */
+typedef uint64_t (__attribute__((ms_abi)) *LWK_MS_FN4)(uint64_t, uint64_t,
+                                                       uint64_t, uint64_t);
+
+/* Opt-in Unicorn CPU backend (LWK_CPU_BACKEND=unicorn).
+ *
+ * The native path runs the guest in-process with TF single-step and signals.
+ * This backend runs the same image and the same address-space contents inside
+ * Unicorn instead: every harness region is mapped into the engine with
+ * uc_mem_map_ptr (identity to its host backing), each instruction is offered to
+ * the existing RKTRACE/chunk emitter, and import bindings are dispatched as
+ * host calls that change only RAX (the Kernemul redirect convention).
+ *
+ * Native stays the default; this path exists so the comparison can run without
+ * single-step and to A/B the two execution models. */
+typedef struct _LWK_UC_RUN {
+    uc_engine* uc;
+    uint64_t gate;
+    uint64_t steps;
+    uint64_t import_calls;
+    uint64_t unmapped_faults;
+    int halt_reason; /* 1 gate, 2 step limit, 3 unmapped */
+} LWK_UC_RUN;
+
+static LWK_UC_RUN g_uc_run;
+
+static const int g_uc_reg_ids[16] = {
+    UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
+    UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
+    UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
+    UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15,
+};
+
+typedef struct _UC_RANGE {
+    uint64_t base;
+    uint64_t end;
+} UC_RANGE;
+
+#define UC_MAX_MAPPED 512
+static UC_RANGE g_uc_mapped[UC_MAX_MAPPED];
+static size_t g_uc_mapped_count;
+
+static void uc_read_snapshot(uc_engine* uc, GPR_SNAPSHOT* out) {
+    memset(out, 0, sizeof(*out));
+    for (unsigned i = 0; i < 16; ++i) {
+        uint64_t value = 0;
+        if (uc_reg_read(uc, g_uc_reg_ids[i], &value) == UC_ERR_OK)
+            out->gpr[i] = value;
+    }
+    uint64_t rip = 0;
+    uint64_t flags = 0;
+    (void)uc_reg_read(uc, UC_X86_REG_RIP, &rip);
+    (void)uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags);
+    out->rip = rip;
+    out->rflags = flags;
+}
+
+static void uc_range_add(uint64_t base, uint64_t end) {
+    if (g_uc_mapped_count < UC_MAX_MAPPED) {
+        g_uc_mapped[g_uc_mapped_count].base = base;
+        g_uc_mapped[g_uc_mapped_count].end = end;
+        ++g_uc_mapped_count;
+    }
+}
+
+typedef struct _UC_REGION {
+    uint64_t base;
+    uint64_t end;
+    void* host;
+    size_t size;
+} UC_REGION;
+
+static int uc_region_cmp(const void* a, const void* b) {
+    const UC_REGION* x = (const UC_REGION*)a;
+    const UC_REGION* y = (const UC_REGION*)b;
+    if (x->size < y->size) return -1;
+    if (x->size > y->size) return 1;
+    return x->base < y->base ? -1 : (x->base > y->base);
+}
+
+/* Map every page-aligned harness region smallest-first, splitting around
+ * islands already mapped (the GS/KPCR page can sit inside the pool arena). */
+static int uc_map_regions(uc_engine* uc) {
+    size_t count = lwk_address_space_region_count();
+    if (!count) return -1;
+    UC_REGION* regions = calloc(count, sizeof(UC_REGION));
+    if (!regions) return -1;
+    size_t used = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const LwkGuestRegion* r = lwk_address_space_region_at(i);
+        if (!r || !r->host_base || !r->size) continue;
+        if (r->size < 0x1000) continue; /* import stubs are host calls */
+        if ((r->guest_base & 0xFFFu) || (r->size & 0xFFFu)) continue;
+        regions[used].base = r->guest_base;
+        regions[used].end = r->guest_base + r->size;
+        regions[used].host = r->host_base;
+        regions[used].size = r->size;
+        ++used;
+    }
+    qsort(regions, used, sizeof(UC_REGION), uc_region_cmp);
+    int result = 0;
+    for (size_t i = 0; i < used && result == 0; ++i) {
+        uint64_t cursor = regions[i].base;
+        while (cursor < regions[i].end) {
+            uint64_t gap_end = regions[i].end;
+            for (size_t j = 0; j < g_uc_mapped_count; ++j) {
+                if (g_uc_mapped[j].base > cursor &&
+                    g_uc_mapped[j].base < gap_end)
+                    gap_end = g_uc_mapped[j].base;
+            }
+            if (gap_end > cursor) {
+                void* host = (uint8_t*)regions[i].host +
+                             (cursor - regions[i].base);
+                uc_err err = uc_mem_map_ptr(uc, cursor, gap_end - cursor,
+                                            UC_PROT_ALL, host);
+                if (err != UC_ERR_OK) {
+                    fprintf(stderr,
+                            "[UNICORN_MAP_FAIL] base=0x%016" PRIX64
+                            " size=0x%016" PRIX64 " err=%s\n",
+                            cursor, gap_end - cursor, uc_strerror(err));
+                    result = -1;
+                    break;
+                }
+                uc_range_add(cursor, gap_end);
+                cursor = gap_end;
+            }
+            for (size_t j = 0; j < g_uc_mapped_count; ++j)
+                if (g_uc_mapped[j].base <= cursor &&
+                    g_uc_mapped[j].end > cursor)
+                    cursor = g_uc_mapped[j].end;
+        }
+    }
+    free(regions);
+    return result;
+}
+
+static int uc_dispatch_import(uc_engine* uc, uint64_t address) {
+    void* host = lwk_import_host_target((uintptr_t)address);
+    if (!host) return 0;
+    uint64_t rcx = 0, rdx = 0, r8 = 0, r9 = 0;
+    (void)uc_reg_read(uc, UC_X86_REG_RCX, &rcx);
+    (void)uc_reg_read(uc, UC_X86_REG_RDX, &rdx);
+    (void)uc_reg_read(uc, UC_X86_REG_R8, &r8);
+    (void)uc_reg_read(uc, UC_X86_REG_R9, &r9);
+    uint64_t ret = ((LWK_MS_FN4)host)(rcx, rdx, r8, r9);
+    (void)uc_reg_write(uc, UC_X86_REG_RAX, &ret);
+    /* Kernemul redirect semantics: only RAX changes.  The other guest
+     * registers live in the engine and were never touched by the host call. */
+    uint64_t rsp = 0;
+    (void)uc_reg_read(uc, UC_X86_REG_RSP, &rsp);
+    uint64_t return_address = 0;
+    if (uc_mem_read(uc, rsp, &return_address, sizeof(return_address)) != UC_ERR_OK)
+        return 0;
+    (void)uc_reg_write(uc, UC_X86_REG_RIP, &return_address);
+    rsp += sizeof(return_address);
+    (void)uc_reg_write(uc, UC_X86_REG_RSP, &rsp);
+    ++g_uc_run.import_calls;
+    return 1;
+}
+
+static void uc_code_hook(uc_engine* uc, uint64_t address, uint32_t size,
+                         void* user) {
+    (void)size;
+    (void)user;
+    if (address == g_uc_run.gate) {
+        uint64_t status = 0;
+        (void)uc_reg_read(uc, UC_X86_REG_RAX, &status);
+        g_driver_status = (uint32_t)status;
+        g_uc_run.halt_reason = 1;
+        (void)uc_emu_stop(uc);
+        return;
+    }
+    if (uc_dispatch_import(uc, address)) return;
+    if (g_trace_max_steps && g_p33_step >= g_trace_max_steps) {
+        g_uc_run.halt_reason = 2;
+        (void)uc_emu_stop(uc);
+        return;
+    }
+    GPR_SNAPSHOT current;
+    uc_read_snapshot(uc, &current);
+    g_prev_rip = (uintptr_t)current.rip;
+    g_prev_regs = current;
+    rktrace_emit_pre(&current);
+    ++g_p33_step;
+    ++g_uc_run.steps;
+}
+
+/* Lazy regions: the pool arena is registered at its first allocation, so it
+ * does not exist when the engine maps the address space.  Materialize the page
+ * from the harness translators and let Unicorn retry the access. */
+static int uc_materialize_page(uc_engine* uc, uint64_t address) {
+    uint64_t page = address & ~UINT64_C(0xFFF);
+    void* host = lwk_address_space_translate_read(page, 1);
+    if (!host) host = lwk_address_space_translate_write(page, 1);
+    if (!host) {
+        void* pooled = pool_kernel_translate((void*)(uintptr_t)page);
+        if (pooled && pooled != (void*)(uintptr_t)page) host = pooled;
+    }
+    if (!host) return -1;
+    uc_err err = uc_mem_map_ptr(uc, page, 0x1000, UC_PROT_ALL, host);
+    return err == UC_ERR_OK ? 0 : -1;
+}
+
+static void uc_unmapped_hook(uc_engine* uc, uc_mem_type type, uint64_t address,
+                             int size, int64_t value, void* user) {
+    (void)type;
+    (void)value;
+    (void)user;
+    ++g_uc_run.unmapped_faults;
+    if (uc_materialize_page(uc, address) == 0) return;
+    if (g_uc_run.unmapped_faults <= 8)
+        fprintf(stderr, "[UNICORN_UNMAPPED] addr=0x%016" PRIX64
+                        " size=%d type=%d\n", address, size, (int)type);
+    g_uc_run.halt_reason = 3;
+    (void)uc_emu_stop(uc);
+}
+
+static void uc_rdtsc_hook(uc_engine* uc, void* user) {
+    (void)user;
+    if (!g_rdtsc_pin_enabled) return;
+    uint64_t eax = (uint32_t)g_rdtsc_pin_value;
+    uint64_t edx = (uint32_t)(g_rdtsc_pin_value >> 32);
+    (void)uc_reg_write(uc, UC_X86_REG_RAX, &eax);
+    (void)uc_reg_write(uc, UC_X86_REG_RDX, &edx);
+}
+
+static int call_driver_entry_unicorn(PDRIVER_INITIALIZE entry,
+                                     PDRIVER_OBJECT driver,
+                                     PUNICODE_STRING registry_path) {
+    memset(&g_uc_run, 0, sizeof(g_uc_run));
+    g_uc_mapped_count = 0;
+    /* The native path patches the image with INT3 breakpoints (trace start,
+     * candidates, sink).  Unicorn executes them as real instructions, so put
+     * every original byte back before the engine reads the image. */
+    restore_breakpoint(&g_start_bp);
+    restore_breakpoint(&g_candidate_bp);
+    restore_breakpoint(&g_sgm1_bp);
+    restore_breakpoint(&g_sink_bp);
+    restore_breakpoint(&g_single_step_after_bp);
+    for (unsigned i = 0; i < 4; ++i) restore_breakpoint(&g_host_swap_bp[i]);
+    if (lwk_guest_return_gate_create(&g_native_gate, UINT64_C(0x670000000000)) != 0) {
+        fprintf(stderr, "[UNICORN] return gate setup failed\n");
+        return -1;
+    }
+    g_uc_run.gate = g_native_gate.guest_base;
+    uint64_t initial_rsp = 0;
+    if (lwk_guest_stack_prepare_initial(&g_guest_stack, g_native_gate.guest_base,
+                                        &initial_rsp) != 0) {
+        fprintf(stderr, "[UNICORN] stack prepare failed\n");
+        lwk_guest_return_gate_destroy(&g_native_gate);
+        return -1;
+    }
+    uc_engine* uc = NULL;
+    uc_err err = uc_open(UC_ARCH_X86, UC_MODE_64, &uc);
+    if (err != UC_ERR_OK) {
+        fprintf(stderr, "[UNICORN_OPEN] %s\n", uc_strerror(err));
+        return -1;
+    }
+    g_uc_run.uc = uc;
+    if (uc_map_regions(uc) != 0) {
+        fprintf(stderr, "[UNICORN] address-space mapping failed\n");
+        uc_close(uc);
+        return -1;
+    }
+    /* Import code/data namespaces are host calls; give the fetcher zero pages
+     * so the code hook can dispatch before any real byte executes. */
+    static uint8_t import_zero[0x10000];
+    uint64_t import_base = UINT64_C(0xFFFFF8001F000000);
+    uint64_t data_base = UINT64_C(0xFFFFF8002F000000);
+    (void)uc_mem_map_ptr(uc, import_base, sizeof(import_zero), UC_PROT_ALL,
+                         import_zero);
+    (void)uc_mem_map_ptr(uc, data_base, sizeof(import_zero), UC_PROT_ALL,
+                         import_zero);
+
+    uint64_t value = (uint64_t)(uintptr_t)driver;
+    (void)uc_reg_write(uc, UC_X86_REG_RCX, &value);
+    value = (uint64_t)(uintptr_t)registry_path;
+    (void)uc_reg_write(uc, UC_X86_REG_RDX, &value);
+    value = 0;
+    (void)uc_reg_write(uc, UC_X86_REG_R8, &value);
+    (void)uc_reg_write(uc, UC_X86_REG_R9, &value);
+    (void)uc_reg_write(uc, UC_X86_REG_RAX, &value);
+    value = initial_rsp;
+    (void)uc_reg_write(uc, UC_X86_REG_RSP, &value);
+    value = UINT64_C(0x202);
+    (void)uc_reg_write(uc, UC_X86_REG_EFLAGS, &value);
+    if (g_gs_kpcr_guest) {
+        value = g_gs_kpcr_guest;
+        (void)uc_reg_write(uc, UC_X86_REG_GS_BASE, &value);
+    }
+    value = (uint64_t)(uintptr_t)entry;
+    (void)uc_reg_write(uc, UC_X86_REG_RIP, &value);
+
+    uc_hook code_hook = 0, unmapped_hook = 0, rdtsc_hook = 0;
+    (void)uc_hook_add(uc, &code_hook, UC_HOOK_CODE, (void*)uc_code_hook, NULL,
+                      1, 0);
+    (void)uc_hook_add(uc, &unmapped_hook,
+                      UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED,
+                      (void*)uc_unmapped_hook, NULL, 1, 0);
+    (void)uc_hook_add(uc, &rdtsc_hook, UC_HOOK_INSN, (void*)uc_rdtsc_hook, NULL,
+                      1, 0, UC_X86_INS_RDTSC);
+
+    g_trace_active = 1;
+    g_prev_rip = (uintptr_t)entry;
+    {
+        const LwkGuestRegion* er = lwk_address_space_lookup_guest((uint64_t)(uintptr_t)entry);
+        uint8_t probe[4] = {0};
+        (void)uc_mem_read(uc, (uint64_t)(uintptr_t)entry, probe, sizeof(probe));
+        fprintf(stderr, "[UNICORN_ENTRY] rip=0x%016" PRIXPTR
+                        " rsp=0x%016" PRIX64
+                        " region=%s guest=0x%016" PRIX64 " size=0x%zX"
+                        " host=%p bytes=%02X%02X%02X%02X"
+                        " mapped_regions=%zu\n",
+                (uintptr_t)entry, initial_rsp,
+                er ? "mapped" : "UNKNOWN",
+                er ? er->guest_base : 0, er ? er->size : 0,
+                er ? er->host_base : NULL,
+                probe[0], probe[1], probe[2], probe[3], g_uc_mapped_count);
+    }
+    unsigned long long begin = (unsigned long long)(uintptr_t)entry;
+    err = uc_emu_start(uc, (uint64_t)(uintptr_t)entry,
+                       g_native_gate.guest_base, 0, 0);
+    g_trace_active = 0;
+    fprintf(stderr,
+            "[UNICORN_EXIT] err=%s halt=%d steps=%llu imports=%llu"
+            " unmapped=%llu status=0x%08X\n",
+            uc_strerror(err), g_uc_run.halt_reason,
+            (unsigned long long)g_uc_run.steps,
+            (unsigned long long)g_uc_run.import_calls,
+            (unsigned long long)g_uc_run.unmapped_faults, g_driver_status);
+    (void)begin;
+    uc_close(uc);
+    g_uc_run.uc = NULL;
+    /* The Unicorn backend is a run-to-completion engine: flush the chunk
+     * stream and report the terminal now.  The native path's post-run audits
+     * walk the import provenance and are not meaningful for this engine. */
+    lwk_chunk_finish();
+    fprintf(stderr, "driver_status=0x%08X (unicorn)\n", g_driver_status);
+    fprintf(stderr, "crashed=0 steps_captured=%llu\n",
+            (unsigned long long)g_uc_run.steps);
+    fflush(stderr);
+    lwk_guest_return_gate_destroy(&g_native_gate);
+    lwk_guest_stack_destroy(&g_guest_stack);
+    g_driver_stack = NULL;
+    _exit(g_uc_run.halt_reason == 1 ? 0 : 3);
+    return 0;
+}
+#endif /* LWK_HAVE_UNICORN */
+
+
 static int call_driver_entry_on_clean_stack(PDRIVER_INITIALIZE entry,
                                             PDRIVER_OBJECT driver,
                                             PUNICODE_STRING registry_path) {
@@ -11460,8 +15986,30 @@ static int call_driver_entry_on_clean_stack(PDRIVER_INITIALIZE entry,
     g_driver_object = driver;
     g_registry_path = registry_path;
 
+    /* Opt-in Unicorn CPU backend; native remains the default. */
+    {
+        const char* cpu_backend = getenv("LWK_CPU_BACKEND");
+        if (cpu_backend && strcmp(cpu_backend, "unicorn") == 0) {
+#ifdef LWK_HAVE_UNICORN
+            return call_driver_entry_unicorn(entry, driver, registry_path);
+#else
+            fprintf(stderr, "[UNICORN] backend not built"
+                            " (configure with -DLWK_WITH_UNICORN=ON)\n");
+            lwk_guest_stack_destroy(&g_guest_stack);
+            g_driver_stack = NULL;
+            return -1;
+#endif
+        }
+    }
+
     const char* legacy_env = getenv("LWK_LEGACY_ENTRY");
     if (!legacy_env || atoi(legacy_env) == 0) {
+#ifndef _WIN32
+        if (g_single_step_disabled) {
+            install_cpuid_traps();
+            (void)install_cpuid_hwbp();
+        }
+#endif
         struct sigaction action;
         struct sigaction old_action;
         uint64_t initial_rsp = 0;
@@ -11519,9 +16067,22 @@ static int call_driver_entry_on_clean_stack(PDRIVER_INITIALIZE entry,
             LWK_DOMAIN_GUEST_NATIVE, (uint64_t)(uintptr_t)entry, 0,
             initial_rsp, g_native_context.owner_id,
             g_native_context.generation, "DriverEntry");
+        int arm_tsc_pin = g_rdtsc_pin_enabled && g_single_step_disabled;
+        if (arm_tsc_pin)
+            fprintf(stderr, "[RDTSC_PIN_NATIVE] arming source=PR_SET_TSC\n");
+        if (arm_tsc_pin && lwk_tsc_pin_arm() != 0) {
+            fprintf(stderr, "[RDTSC_PIN_NATIVE] prctl failed errno=%d\n",
+                    errno);
+            return -1;
+        }
         lwk_enter_guest_native(&g_native_context,
                                (LWK_NATIVE_ENTRY)(uintptr_t)entry,
                                initial_rsp, 0, 0);
+        if (lwk_tsc_pin_disarm() != 0) {
+            fprintf(stderr, "[RDTSC_PIN_NATIVE] failed to disarm after guest return"
+                            " errno=%d\n", errno);
+            return -1;
+        }
         g_native_frame->saved_host_rsp = g_native_context.host_rsp;
         if (lwk_native_frame_begin_resume(
                 &g_native_frames, g_native_context.owner_id,
@@ -11991,8 +16552,9 @@ static void print_gate_report(void) {
 
 static void print_state_watch_report(void) {
     fprintf(stderr, "\n=== DR0 STATE[0x140] WATCHPOINT ===\n");
-    fprintf(stderr, "ea=0x%016lX hits=%u\n",
-            (unsigned long)g_state_watch_ea, g_state_watch_hit_count);
+    fprintf(stderr, "ea=0x%016lX hits=%u host_ignored=%" PRIu64 "\n",
+            (unsigned long)g_state_watch_ea, g_state_watch_hit_count,
+            g_state_watch_host_hits);
     for (unsigned i = 0; i < g_state_watch_hit_count; ++i) {
         const WATCHPOINT_HIT* hit = &g_state_watch_hits[i];
         fprintf(stderr, "hit=%u step=%" PRIu64 " rip=image+0x%lX value=0x%016" PRIX64 "\n",
@@ -12294,6 +16856,8 @@ static void print_report(NTSTATUS status, int crashed) {
             g_sse_memory_emulations);
     fprintf(stderr, "[PRIV_REG_EMULATIONS] count=%" PRIu64 "\n",
             g_priv_reg_emulations);
+    fprintf(stderr, "[PRIV_FLAGS_EMULATIONS] count=%" PRIu64 "\n",
+            g_priv_flags_emulations);
     fprintf(stderr, "faults: kernel_va=%" PRIu64 " noncanonical=%" PRIu64 "\n",
             g_kernel_va_faults, g_noncanonical_faults);
     fprintf(stderr, "events: writes=%" PRIu64 " reg_changes=%" PRIu64
@@ -12716,7 +17280,7 @@ int main(void) {
     }
     log_set_level(LOG_LEVEL_INFO);
     fprintf(stderr, "=== Clean D449 last-writer harness ===\n");
-    fprintf(stderr, "target=%s\n", TARGET_DRIVER_PATH);
+    fprintf(stderr, "target=%s\n", harness_target_driver_path());
     fprintf(stderr, "manual semantic patches=0\n");
     fprintf(stderr, "absolute-reference scanners=0\n");
     fprintf(stderr, "KUSER byte rewriting=0\n");
@@ -12743,6 +17307,14 @@ int main(void) {
     const char* cookie_jcc_env = getenv("LWK_MUT_COOKIE_JCC");
     const char* jump_log_path = getenv("LWK_JUMP_LOG");
     const char* single_step_after_env = getenv("LWK_SINGLE_STEP_AFTER_RIP");
+    {
+        const char* late_rip = getenv("LWK_LATE_SWBP_RIP");
+        const char* late_rcx = getenv("LWK_LATE_SWBP_FREE_RCX");
+        if (late_rip && *late_rip)
+            g_late_bp_after_free_rip = (uintptr_t)strtoull(late_rip, NULL, 0);
+        if (late_rcx && *late_rcx)
+            g_late_bp_after_free_rcx = strtoull(late_rcx, NULL, 0);
+    }
     int trace_from_entry = trace_from_entry_env && trace_from_entry_env[0] != '\0';
     g_trace_raw = trace_raw_env && trace_raw_env[0] != '\0';
     g_rdtsc_pin_enabled = rdtsc_pin_env && rdtsc_pin_env[0] != '\0';
@@ -12958,7 +17530,7 @@ int main(void) {
                 import_base, import_data_base);
     }
 
-    image = pe_load(TARGET_DRIVER_PATH);
+    image = pe_load(harness_target_driver_path());
     if (!image.base_address) {
         fprintf(stderr, "pe_load failed\n");
         goto cleanup;
@@ -12995,6 +17567,22 @@ int main(void) {
             fprintf(stderr,
                     "[SINGLE_STEP_AFTER_SETUP] before_rip=0x%016" PRIXPTR
                     " mode=one_shot\n", g_single_step_after_bp.address);
+            {
+                const char* loop_trace_env = getenv("LWK_LOOP_TRACE");
+                if (loop_trace_env && *loop_trace_env) {
+                    const char* path = strchr(loop_trace_env, ':');
+                    g_loop_trace_path = path ? path + 1
+                                             : "/tmp/opencode/lwk-loop.rvas";
+                    if (path) {
+                        const uint64_t limit = strtoull(loop_trace_env, NULL, 0);
+                        if (limit) g_loop_trace_limit = limit;
+                    }
+                    g_loop_trace_enabled = 1;
+                    fprintf(stderr,
+                            "[LOOP_TRACE_ENABLED] path=%s limit=%" PRIu64 "\n",
+                            g_loop_trace_path, g_loop_trace_limit);
+                }
+            }
         } else {
             fprintf(stderr,
                     "[SINGLE_STEP_AFTER_SETUP] ignored_rip=0x%016" PRIXPTR
@@ -13005,7 +17593,7 @@ int main(void) {
     lwk_guest_module_registry_reset();
     if (nt_image_mode) {
         LWK_KERNEL_PROFILE kernel_profile;
-        LWK_PHYSICAL_RUN physical_run = {0x100, 0x1000, 0, 0};
+        LWK_PHYSICAL_RUN physical_run = {0x100000, 0x100000, 0, 0};
         LWK_KERNEL_SYMBOL_TABLE kernel_symbols;
         memset(&kernel_symbols, 0, sizeof(kernel_symbols));
         lwk_kernel_profile_reset();
@@ -13014,6 +17602,34 @@ int main(void) {
         if (lwk_kernel_profile_set_physical_memory(&physical_run, 1) != 0) {
             fprintf(stderr, "[KERNEL_BOOT_PHYSICAL_MEMORY] physical profile failed\n");
             goto cleanup;
+        }
+        lwk_page_table_reset();
+        if (lwk_page_table_configure_physical_memory(&physical_run, 1) != 0 ||
+            lwk_page_table_set_self_map_index(
+                LWK_PAGE_TABLE_SELF_MAP_DEFAULT_INDEX) != 0 ||
+            lwk_page_table_set_cr3(UINT64_C(0x100000000)) != 0) {
+            fprintf(stderr, "[PAGE_TABLE] configuration failed: %s\n",
+                    lwk_page_table_last_error());
+            goto cleanup;
+        }
+        {
+            uint64_t self_map_pa = 0;
+            uint64_t self_map_va = UINT64_C(0xFFFFF6FB7DBED000);
+            int self_map_ok = lwk_page_table_translate_current(
+                self_map_va, &self_map_pa) == 0 &&
+                self_map_pa == UINT64_C(0x100000000);
+            fprintf(stderr,
+                    "[PAGE_TABLE] cr3=0x%016" PRIX64
+                    " self_map_index=0x%X pte_base=0x%016" PRIX64
+                    " phys_runs=%u phys_pages=%llu"
+                    " self_map_pa=0x%016" PRIX64 " contract=%s\n",
+                    lwk_page_table_current_cr3(),
+                    lwk_page_table_self_map_index(),
+                    lwk_page_table_pte_base(),
+                    1u,
+                    (unsigned long long)physical_run.page_count,
+                    self_map_pa, self_map_ok ? "YES" : "NO");
+            if (!self_map_ok) goto cleanup;
         }
         const char* mm_rva_env = getenv("LWK_NT_MM_PHYSICAL_MEMORY_BLOCK_RVA");
         uint64_t mm_rva = mm_rva_env && *mm_rva_env
@@ -13076,7 +17692,6 @@ int main(void) {
                                         g_nt_kernel_guest_base,
                                         g_nt_kernel_guest_size);
     else if (kernel_image && kernel_image->base_address) {
-        (void)lwk_guest_module_register_image("vgk.sys", &image);
         /* The packer opens and reads its own image after the loader stage.
          * Serve those reads from the loaded image instead of an empty
          * in-memory file.  The backing is clamped to the first registered
@@ -13133,6 +17748,16 @@ int main(void) {
             (void)lwk_guest_module_bind_export("ntoskrnl.exe",
                                                "RtlPcToFileHeader",
                                                rtl_pc->Address);
+        /* Dynamically resolved by the driver from the ntoskrnl export table
+         * (not a static IAT import), so bind the export VA to the host stub. */
+        {
+            const IMPORT_REGISTRY_ENTRY* ke_event = import_registry_lookup(
+                "ntoskrnl.exe", "KeInitializeEvent");
+            if (ke_event)
+                (void)lwk_guest_module_bind_export("ntoskrnl.exe",
+                                                   "KeInitializeEvent",
+                                                   ke_event->Address);
+        }
         PE_IMPORT_AUDIT_REPORT image_audit;
         memset(&image_audit, 0, sizeof(image_audit));
         if (pe_resolve_imports_ex(&image, &image_audit, 0) != 0)
@@ -13155,8 +17780,187 @@ int main(void) {
                     lwk_guest_module_resolve_binding(rtl_guest), rtl_kind);
         }
     }
-    (void)lwk_guest_module_register("vgk.sys", image.guest_base,
-                                    image.image_size);
+    /* Windows boot loads these system modules before any third-party driver.
+     * They are visible to ZwQuerySystemInformation(SystemModuleInformationEx)
+     * and PsLoadedModuleList.  The driver resolves each module base and then
+     * validates/parses the PE image in place through RtlImageNtHeaderEx /
+     * RtlImageDirectoryEntryToDataEx, so the guest base needs the real image
+     * backing, not only a registry entry. */
+    if (kernel_image && kernel_image->base_address) {
+        static PE_IMAGE ci_image, cng_image;
+        const char* ci_candidates[] = {
+            getenv("LWK_CI_DLL_PATH"),
+            "data/modules/ci.dll",
+            "../kernemul/fs_x86_64/Windows/System32/ci.dll",
+            "/root/workplace/kernemul/fs_x86_64/Windows/System32/ci.dll",
+            "/tmp/opencode/kernemul/fs_x86_64/Windows/System32/ci.dll",
+            NULL
+        };
+        const char* cng_candidates[] = {
+            getenv("LWK_CNG_SYS_PATH"),
+            "data/modules/cng.sys",
+            "../kernemul/fs_x86_64/Windows/System32/drivers/cng.sys",
+            "/root/workplace/kernemul/fs_x86_64/Windows/System32/drivers/cng.sys",
+            "/tmp/opencode/kernemul/fs_x86_64/Windows/System32/drivers/cng.sys",
+            NULL
+        };
+        const char* ci_path = NULL;
+        const char* cng_path = NULL;
+        for (int i = 0; i < 5; ++i)
+            if (ci_candidates[i] && *ci_candidates[i] &&
+                access(ci_candidates[i], R_OK) == 0) {
+                ci_path = ci_candidates[i];
+                break;
+            }
+        for (int i = 0; i < 5; ++i)
+            if (cng_candidates[i] && *cng_candidates[i] &&
+                access(cng_candidates[i], R_OK) == 0) {
+                cng_path = cng_candidates[i];
+                break;
+            }
+        if (ci_path) {
+            ci_image = pe_load_at_guest_base(ci_path,
+                                             UINT64_C(0xFFFFF80020000000));
+            if (ci_image.base_address) {
+                if (!ci_image.fixed_base &&
+                    pe_apply_relocations(&ci_image) != 0)
+                    fprintf(stderr, "[SUPPORT_MODULE_RELOC] name=ci.dll status=failed\n");
+                (void)lwk_file_stub_register_image(
+                    "\\SystemRoot\\System32\\ci.dll",
+                    ci_image.host_backing, ci_image.image_size);
+                fprintf(stderr, "[SUPPORT_MODULE_IMAGE] name=ci.dll path=%s"
+                                " guest=0x%016" PRIX64 " size=0x%zX\n",
+                        ci_path, ci_image.guest_base, ci_image.image_size);
+            }
+        }
+        if (!ci_path) {
+            fprintf(stderr, "[SUPPORT_MODULE_IMAGE] name=ci.dll path=missing\n");
+        }
+        if (cng_path) {
+            cng_image = pe_load_at_guest_base(cng_path,
+                                              UINT64_C(0xFFFFF80021000000));
+            if (cng_image.base_address) {
+                if (!cng_image.fixed_base &&
+                    pe_apply_relocations(&cng_image) != 0)
+                    fprintf(stderr, "[SUPPORT_MODULE_RELOC] name=cng.sys status=failed\n");
+                (void)lwk_file_stub_register_image(
+                    "\\SystemRoot\\System32\\drivers\\cng.sys",
+                    cng_image.host_backing, cng_image.image_size);
+                fprintf(stderr, "[SUPPORT_MODULE_IMAGE] name=cng.sys path=%s"
+                                " guest=0x%016" PRIX64 " size=0x%zX\n",
+                        cng_path, cng_image.guest_base, cng_image.image_size);
+            }
+        }
+        if (!cng_path) {
+            fprintf(stderr, "[SUPPORT_MODULE_IMAGE] name=cng.sys path=missing\n");
+        }
+        /* The remaining modules Windows has in PsLoadedModuleList before a
+         * third-party driver runs.  Kernemul reports 12 modules in order:
+         * ntoskrnl, fltmgr, cng, ci, ndis, tbs, tdi, win32k, hal, kd,
+         * wdfldr, target.  The target enumerates them and validates opened
+         * files by path. */
+        static PE_IMAGE support_images[8];
+        lwk_register_host_system_image("\\SystemRoot\\System32\\ci.dll",
+                                       ci_candidates, 5);
+        lwk_register_host_system_image("\\SystemRoot\\System32\\drivers\\cng.sys",
+                                       cng_candidates, 5);
+        lwk_register_support_module(&support_images[0], "fltmgr.sys",
+            UINT64_C(0xFFFFF80022000000),
+            "\\SystemRoot\\System32\\drivers\\fltmgr.sys",
+            "drivers/fltmgr.sys", NULL);
+        if (cng_image.base_address) {
+            (void)lwk_guest_module_register_image("cng.sys", &cng_image);
+        } else {
+            (void)lwk_guest_module_register("cng.sys",
+                                            UINT64_C(0xFFFFF80021000000),
+                                            0xE9000);
+        }
+        if (ci_image.base_address) {
+            (void)lwk_guest_module_register_image("ci.dll", &ci_image);
+        } else {
+            (void)lwk_guest_module_register("ci.dll",
+                                            UINT64_C(0xFFFFF80020000000),
+                                            0xEC000);
+        }
+        lwk_register_support_module(&support_images[1], "ndis.sys",
+            UINT64_C(0xFFFFF80023000000),
+            "\\SystemRoot\\System32\\drivers\\ndis.sys",
+            "drivers/ndis.sys", NULL);
+        lwk_register_support_module(&support_images[2], "tbs.sys",
+            UINT64_C(0xFFFFF80025000000),
+            "\\SystemRoot\\System32\\drivers\\tbs.sys",
+            "drivers/tbs.sys", NULL);
+        lwk_register_support_module(&support_images[3], "tdi.sys",
+            UINT64_C(0xFFFFF80026000000),
+            "\\SystemRoot\\System32\\drivers\\tdi.sys",
+            "drivers/tdi.sys", NULL);
+        lwk_register_support_module(&support_images[4], "win32k.sys",
+            UINT64_C(0xFFFFF80027000000),
+            "\\SystemRoot\\System32\\win32k.sys",
+            "win32k.sys", NULL);
+        lwk_register_support_module(&support_images[5], "hal.dll",
+            UINT64_C(0xFFFFF80028000000),
+            "\\SystemRoot\\System32\\hal.dll",
+            "HAL.dll", "hal.dll");
+        lwk_register_support_module(&support_images[6], "kd.dll",
+            UINT64_C(0xFFFFF80029000000),
+            "\\SystemRoot\\System32\\kd.dll",
+            "kd.dll", NULL);
+        lwk_register_support_module(&support_images[7], "wdfldr.sys",
+            UINT64_C(0xFFFFF8002A000000),
+            "\\SystemRoot\\System32\\drivers\\wdfldr.sys",
+            "drivers/WdfLdr.sys", "drivers/wdfldr.sys");
+        /* System files the driver opens by DOS path during its integrity
+         * scan (\??\C:\\Windows\\System32\\...).  Supply the reference bytes. */
+        {
+            const char* const nt_system_candidates[] = {
+                getenv("LWK_NTOSKRNL_PATH"),
+                "../kernemul/run-lwkernel/fs_x86_64/Windows/System32/ntoskrnl.exe",
+                "/root/workplace/kernemul/run-lwkernel/fs_x86_64/Windows/System32/ntoskrnl.exe",
+                "../kernemul/fs_x86_64/Windows/System32/ntoskrnl.exe",
+                "/root/workplace/kernemul/fs_x86_64/Windows/System32/ntoskrnl.exe",
+                NULL
+            };
+            const char* const ntdll_candidates[] = {
+                "../kernemul/run-lwkernel/fs_x86_64/Windows/System32/ntdll.dll",
+                "/root/workplace/kernemul/run-lwkernel/fs_x86_64/Windows/System32/ntdll.dll",
+                "../kernemul/fs_x86_64/Windows/System32/ntdll.dll",
+                "/root/workplace/kernemul/fs_x86_64/Windows/System32/ntdll.dll",
+                NULL
+            };
+            const char* const win32k_candidates[] = {
+                "../kernemul/run-lwkernel/fs_x86_64/Windows/System32/win32k.sys",
+                "/root/workplace/kernemul/run-lwkernel/fs_x86_64/Windows/System32/win32k.sys",
+                "../kernemul/fs_x86_64/Windows/System32/win32k.sys",
+                "/root/workplace/kernemul/fs_x86_64/Windows/System32/win32k.sys",
+                NULL
+            };
+            lwk_register_host_system_image(
+                "\\SystemRoot\\System32\\ntoskrnl.exe",
+                nt_system_candidates,
+                sizeof(nt_system_candidates) / sizeof(nt_system_candidates[0]) - 1);
+            lwk_register_host_system_image(
+                "\\SystemRoot\\System32\\ntdll.dll",
+                ntdll_candidates,
+                sizeof(ntdll_candidates) / sizeof(ntdll_candidates[0]) - 1);
+            lwk_register_host_system_image(
+                "\\SystemRoot\\System32\\win32k.sys",
+                win32k_candidates,
+                sizeof(win32k_candidates) / sizeof(win32k_candidates[0]) - 1);
+        }
+        /* The target driver also resolves some exports dynamically from the
+         * PE export directory; bind every modeled export now that the module
+         * images are registered, in addition to the static IAT bindings. */
+        import_registry_bind_guest_exports("ntoskrnl.exe");
+        import_registry_bind_guest_exports("cng.sys");
+        import_registry_bind_guest_exports("ci.dll");
+        import_registry_bind_guest_exports("HAL.dll");
+    }
+    {
+        LWK_MODULE existing;
+        if (lwk_guest_module_find("vgk.sys", &existing) != 0)
+            (void)lwk_guest_module_register_image("vgk.sys", &image);
+    }
     uint64_t arena_lookup = lwk_guest_module_find_base(
         g_gs_kpcr_guest + LWK_DEFAULT_NT_KPCR_ARENA_PROBE_OFFSET);
     uint64_t guest_pc_lookup = lwk_guest_module_find_base(
@@ -13320,7 +18124,10 @@ int main(void) {
         install_breakpoint(&g_start_bp, g_trace_start_address);
     {
         const char* exec_probe = getenv("LWK_EXEC_PROBE_RIP");
-        if (exec_probe && *exec_probe)
+        const char* exec_probe_defer = getenv("LWK_EXEC_PROBE_DEFER");
+        int defer_probe = exec_probe_defer && *exec_probe_defer &&
+                          strcmp(exec_probe_defer, "0") != 0;
+        if (exec_probe && *exec_probe && !defer_probe)
             (void)install_exec_probe_list(exec_probe);
     }
     deep_search_setup();
@@ -13554,8 +18361,15 @@ int main(void) {
         fprintf(stderr, "[GS_CONFIG] base=0x%016" PRIXPTR
                         " backing=%p size=0x%zX variant=%s\n",
                 kpcr, g_gs_page, g_gs_map_size, gs_variant);
-        /* Keep the guest-visible KPCR IRQL byte synchronized with TLS. */
-        runtime_register_irql_guest_field((KIRQL*)((uint8_t*)kpcr + 0x24));
+        /* Keep the guest-visible KPCR IRQL byte synchronized with TLS.
+         * In _KPCR the Irql field is at +0x50; +0x24 is inside the
+         * CurrentPrcb pointer and must not be overwritten. */
+        runtime_register_irql_guest_field((KIRQL*)((uint8_t*)kpcr + 0x50));
+        if (g_gs_prcb) {
+            uint8_t* prcb = (uint8_t*)g_gs_prcb;
+            runtime_register_kprcb_number_guest_fields(
+                prcb + 0x4, (uint32_t*)(prcb + 0x24));
+        }
         log_gs_backing_snapshot("INIT");
         if (syscall(SYS_arch_prctl, ARCH_SET_GS, kpcr) != 0) {
             fprintf(stderr, "warning: ARCH_SET_GS failed (%s)\n",
@@ -13603,6 +18417,14 @@ int main(void) {
             (void)lwk_driver_entry_validate_module_list(&env_module_list,
                                                         &module_count);
             env_module_list_ready = 1;
+            if (lwk_driver_entry_publish_module_list(&env_module_list) == 0) {
+                fprintf(stderr, "[PS_LOADED_MODULE_LIST_PUBLISH] head=0x%016" PRIX64
+                                " modules=%zu nt_export=yes\n",
+                        env_module_list.head.guest_va, module_count);
+            } else {
+                fprintf(stderr, "[PS_LOADED_MODULE_LIST_PUBLISH] failed"
+                                " modules=%zu\n", module_count);
+            }
             fprintf(stderr, "[PS_LOADED_MODULE_LIST] head=0x%016" PRIX64
                             " modules=%zu links=bidirectional\n",
                     env_module_list.head.guest_va, module_count);
@@ -13615,7 +18437,7 @@ int main(void) {
         env_profile.version = LWK_KERNEL_PROFILE_VERSION;
         env_profile.load_mode = LWK_LOAD_MODE_ANALYSIS;
         env_profile.cpu.rip = image.guest_entry_point;
-        env_profile.cpu.cr[2] = 0x1000;
+        env_profile.cpu.cr[2] = 0x100000000;
         if (lwk_kernel_execution_context_build(&env_profile,
                                               &env_thread_context) == 0 &&
             NT_SUCCESS(lwk_kernel_execution_context_attach(
@@ -13646,16 +18468,46 @@ int main(void) {
         }
     }
 
+    {
+        const char* preseed_path = getenv("LWK_FS_PRESEED_PATH");
+        const char* preseed_src = getenv("LWK_FS_PRESEED_SOURCE");
+        if (preseed_path && *preseed_path) {
+            uint8_t* owned = NULL;
+            const uint8_t* data = NULL;
+            size_t psize = 0;
+            if (preseed_src && strncmp(preseed_src, "zeros:", 6) == 0) {
+                psize = (size_t)strtoull(preseed_src + 6, NULL, 0);
+                owned = (uint8_t*)calloc(1, psize ? psize : 1);
+                data = owned;
+            } else if (preseed_src && *preseed_src) {
+                owned = lwk_read_host_file_bytes(preseed_src, &psize);
+                data = owned;
+            }
+            NTSTATUS pst = STATUS_INVALID_PARAMETER;
+            if (data || psize == 0)
+                pst = lwk_fs_preseed_file_utf8(preseed_path,
+                                               data ? data : "", psize);
+            fprintf(stderr, "[FS_PRESEED] path=%s source=%s size=0x%zX status=0x%08X\n",
+                    preseed_path, preseed_src ? preseed_src : "(null)", psize,
+                    (unsigned)pst);
+            free(owned);
+        }
+    }
     if (sigsetjmp(g_crash_jump, 1) == 0) {
         log_mute(1);
-        exercise_target_guest_code_cpu();
-        exercise_target_guest_image_cpu(&image);
-        exercise_divergent_rip_relative_identity();
-        exercise_shared_image_alias_identity();
-        if (exercise_guest_pool_memory() != 0) {
-            log_mute(0);
-            fprintf(stderr, "guest pool read/write probe failed\n");
-            goto cleanup;
+        const char* skip_probes_env = getenv("LWK_SKIP_TARGET_FIDELITY_PROBES");
+        int skip_target_probes = skip_probes_env && *skip_probes_env &&
+                                 strcmp(skip_probes_env, "0") != 0;
+        if (!skip_target_probes) {
+            exercise_target_guest_code_cpu();
+            exercise_target_guest_image_cpu(&image);
+            exercise_divergent_rip_relative_identity();
+            exercise_shared_image_alias_identity();
+            if (exercise_guest_pool_memory() != 0) {
+                log_mute(0);
+                fprintf(stderr, "guest pool read/write probe failed\n");
+                goto cleanup;
+            }
         }
         if (lwk_address_mode_is_strict()) {
             LwkAddressSpaceMetrics probe_metrics;
@@ -13683,6 +18535,33 @@ int main(void) {
             goto cleanup;
         }
         status = g_driver_status;
+        run_post_driver_phase(g_driver_status);
+        {
+            const char* exec_probe = getenv("LWK_EXEC_PROBE_RIP");
+            const char* exec_probe_defer = getenv("LWK_EXEC_PROBE_DEFER");
+            int defer_probe = exec_probe_defer && *exec_probe_defer &&
+                              strcmp(exec_probe_defer, "0") != 0;
+            if (exec_probe && *exec_probe && defer_probe) {
+                release_cpuid_hwbp();
+                if (install_exec_probe_list(exec_probe) == 0)
+                    fprintf(stderr,
+                            "[EXEC_PROBE_DEFER] installed after DriverEntry\n");
+                else
+                    fprintf(stderr,
+                            "[EXEC_PROBE_DEFER] install failed\n");
+            }
+        }
+        {
+            const char* dump_devices =
+                getenv("LWK_POST_DRIVER_DUMP_DEVICE");
+            if (dump_devices && *dump_devices)
+                post_driver_log_device_namespace("after-driver");
+            post_driver_probe_device_ioctl();
+            post_driver_probe_lifecycle();
+#ifndef _WIN32
+            post_driver_ipc_server();
+#endif
+        }
         g_target_host_backing_leaks = g_host_backing_leaks_total;
         run_strict_unsupported_negative_test();
         if (lwk_address_mode_is_strict() && getenv("LWK_IMAGE_EXEC_ALIAS")) {
@@ -13722,6 +18601,30 @@ int main(void) {
         log_mute(0);
         crashed = 1;
         status = STATUS_ACCESS_VIOLATION;
+        if (g_loop_trace_active) loop_trace_stop(NULL, "crash");
+        fprintf(stderr,
+                "[CRASH_CONTEXT] signal=%d fault_address=0x%016" PRIXPTR
+                " error_code=0x%016" PRIXPTR
+                " rip=0x%016" PRIX64 " rsp=0x%016" PRIX64
+                " rflags=0x%016" PRIX64
+                " rax=0x%016" PRIX64 " rcx=0x%016" PRIX64
+                " rdx=0x%016" PRIX64 " r8=0x%016" PRIX64
+                " r9=0x%016" PRIX64 "\n",
+                g_crash.signal_number, g_crash.fault_address,
+                g_crash.error_code, g_crash.regs.rip,
+                g_crash.regs.gpr[4], g_crash.regs.rflags,
+                g_crash.regs.gpr[0], g_crash.regs.gpr[1],
+                g_crash.regs.gpr[2], g_crash.regs.gpr[8],
+                g_crash.regs.gpr[9]);
+    }
+    /* A fault can siglongjmp out of native guest execution without passing
+     * through the return gate.  Drop the thread-scoped trap before any report,
+     * logging, or cleanup code re-enters host libc/VDSO. */
+    if (lwk_tsc_pin_disarm() != 0) {
+        fprintf(stderr, "[RDTSC_PIN_NATIVE] failed to disarm after guest exit"
+                        " errno=%d\n", errno);
+        crashed = 1;
+        status = STATUS_ACCESS_VIOLATION;
     }
 
     if (getenv("LWK_DUMP_STUB_TRACE"))
@@ -13741,6 +18644,8 @@ int main(void) {
     int continuation_exit = print_continuation_contract();
     fprintf(stderr, "[STUB_CALL_COUNTS] total=%" PRIu64 " unique=%" PRIu64 "\n",
             runtime_trace_stub_call_count(), runtime_trace_stub_unique_count());
+    fprintf(stderr, "[HOST_BINDING_TRAMPOLINE_TOTAL] uses=%" PRIu64 "\n",
+            g_host_binding_trampoline_uses);
     if (g_stub_stack_trace) {
         stub_stack_diff_flush();
         fprintf(stderr, "[STUB_STACK_SUMMARY] captures=%" PRIu64
@@ -13750,9 +18655,10 @@ int main(void) {
     }
     if (g_hwwrite_ea)
         fprintf(stderr, "[HWWRITE_SUMMARY] ea=0x%016" PRIXPTR " armed=%d hits=%" PRIu64
-                        " logged=%" PRIu64 " decoded=%" PRIu64 " done=%d\n",
+                        " logged=%" PRIu64 " decoded=%" PRIu64
+                        " host_ignored=%" PRIu64 " done=%d\n",
                 g_hwwrite_ea, g_hwwrite_armed, g_hwwrite_hits, g_hwwrite_logged,
-                g_hwwrite_decoded,
+                g_hwwrite_decoded, g_hwwrite_host_hits,
                 g_hwwrite_done);
     {
         uint64_t unique = runtime_trace_stub_unique_count();

@@ -1,4 +1,5 @@
 #include "nt/cng_stubs.h"
+#include "nt/guest_ptr.h"
 #include "nt/runtime_trace.h"
 #include "nt/runtime_event_trace.h"
 #include "nt/stub_override.h"
@@ -7,7 +8,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <openssl/bn.h>
 #include <openssl/evp.h>
+#include <openssl/objects.h>
+#include <openssl/rsa.h>
 
 int g_lwk_cng_assume_valid_signature = 0;
 LWK_CNG_VERIFY_MODE g_lwk_cng_verify_mode = LWK_CNG_VERIFY_UNSUPPORTED;
@@ -24,7 +28,8 @@ typedef enum {
     LWK_CNG_ALG_SHA1,
     LWK_CNG_ALG_SHA256,
     LWK_CNG_ALG_SHA384,
-    LWK_CNG_ALG_SHA512
+    LWK_CNG_ALG_SHA512,
+    LWK_CNG_ALG_RSA
 } LWK_CNG_ALG_ID;
 
 typedef struct _LWK_CNG_ALG {
@@ -42,14 +47,78 @@ typedef struct _LWK_CNG_HASH {
     uint64_t TotalBytes;
 } LWK_CNG_HASH;
 
-static int u16eq_ascii(const uint16_t* s, const char* ascii) {
-    if (!s || !ascii) return 0;
-    while (*s && *ascii) {
-        if ((char)(*s) != *ascii) return 0;
-        s++;
-        ascii++;
+static int cng_guest_read(const void* guest, void* dst, size_t len) {
+    if (!len) return 1;
+    if (!guest || !dst) return 0;
+    uint64_t cur = (uint64_t)(uintptr_t)guest;
+    uint8_t* out = (uint8_t*)dst;
+    size_t remaining = len;
+    while (remaining) {
+        guest_ptr_result_t r = runtime_guest_to_host(cur, remaining, GUEST_ACCESS_READ);
+        if (!r.host_ptr) {
+            r = runtime_guest_to_host(cur, 1, GUEST_ACCESS_READ);
+            if (!r.host_ptr) return 0;
+        }
+        size_t chunk = r.available_bytes ? r.available_bytes : remaining;
+        if (chunk > remaining) chunk = remaining;
+        memcpy(out, r.host_ptr, chunk);
+        cur += chunk;
+        out += chunk;
+        remaining -= chunk;
     }
-    return *s == 0 && *ascii == 0;
+    return 1;
+}
+
+static int cng_guest_write(void* guest, const void* src, size_t len) {
+    if (!len) return 1;
+    if (!guest || !src) return 0;
+    uint64_t cur = (uint64_t)(uintptr_t)guest;
+    const uint8_t* in = (const uint8_t*)src;
+    size_t remaining = len;
+    while (remaining) {
+        guest_ptr_result_t r = runtime_guest_to_host(cur, remaining, GUEST_ACCESS_WRITE);
+        if (!r.host_ptr) {
+            r = runtime_guest_to_host(cur, 1, GUEST_ACCESS_WRITE);
+            if (!r.host_ptr) return 0;
+        }
+        size_t chunk = r.available_bytes ? r.available_bytes : remaining;
+        if (chunk > remaining) chunk = remaining;
+        memcpy(r.host_ptr, in, chunk);
+        cur += chunk;
+        in += chunk;
+        remaining -= chunk;
+    }
+    return 1;
+}
+
+static int cng_guest_wstring_ascii(const uint16_t* guest, char* out, size_t cap) {
+    if (!guest || !out || !cap) return 0;
+    for (size_t i = 0; i + 1 < cap; ++i) {
+        uint16_t ch = 0;
+        guest_ptr_result_t r = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)guest + i * sizeof(uint16_t),
+            sizeof(ch), GUEST_ACCESS_READ);
+        if (!r.host_ptr) {
+            out[i] = '\0';
+            return i != 0;
+        }
+        memcpy(&ch, r.host_ptr, sizeof(ch));
+        if (ch == 0) {
+            out[i] = '\0';
+            return 1;
+        }
+        out[i] = ch < 0x80 ? (char)ch : '?';
+    }
+    out[cap - 1] = '\0';
+    return 1;
+}
+
+static int u16eq_ascii(const uint16_t* s, const char* ascii) {
+    char text[64];
+    if (!s || !ascii ||
+        !cng_guest_wstring_ascii(s, text, sizeof(text)))
+        return 0;
+    return strcmp(text, ascii) == 0;
 }
 
 static LWK_CNG_ALG_ID alg_from_name(const uint16_t* name, ULONG* hash_len) {
@@ -57,6 +126,7 @@ static LWK_CNG_ALG_ID alg_from_name(const uint16_t* name, ULONG* hash_len) {
     if (u16eq_ascii(name, "SHA256")) { *hash_len = 32; return LWK_CNG_ALG_SHA256; }
     if (u16eq_ascii(name, "SHA384")) { *hash_len = 48; return LWK_CNG_ALG_SHA384; }
     if (u16eq_ascii(name, "SHA512")) { *hash_len = 64; return LWK_CNG_ALG_SHA512; }
+    if (u16eq_ascii(name, "RSA"))    { *hash_len = 0;  return LWK_CNG_ALG_RSA; }
     *hash_len = 32;
     return LWK_CNG_ALG_UNKNOWN;
 }
@@ -87,10 +157,16 @@ static void cng_init_verify_mode_from_environment(void) {
 static NTSTATUS write_ulong_property(
     unsigned char* out, ULONG out_len, ULONG* result, ULONG value)
 {
-    if (result) *result = sizeof(ULONG);
+    if (result) {
+        uint32_t length = sizeof(ULONG);
+        if (!cng_guest_write(result, &length, sizeof(length)))
+            return STATUS_INVALID_PARAMETER;
+    }
     if (!out || out_len < sizeof(ULONG))
         return STATUS_BUFFER_TOO_SMALL;
-    memcpy(out, &value, sizeof(value));
+    uint32_t stored = value;
+    if (!cng_guest_write(out, &stored, sizeof(stored)))
+        return STATUS_INVALID_PARAMETER;
     return STATUS_SUCCESS;
 }
 
@@ -138,7 +214,11 @@ NTSTATUS BCryptOpenAlgorithmProvider(
     alg->HashLength = hash_len;
     alg->ObjectLength = 128;
 
-    *phAlgorithm = alg;
+    BCRYPT_ALG_HANDLE handle = alg;
+    if (!cng_guest_write(phAlgorithm, &handle, sizeof(handle))) {
+        free(alg);
+        return STATUS_INVALID_PARAMETER;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -179,17 +259,10 @@ NTSTATUS BCryptGetProperty(
 
     if (!hObject || !pszProperty) return STATUS_INVALID_PARAMETER;
 
-    if (log_dev_enabled()) fprintf(stderr, "[BCryptGetProperty] hObject=%p prop='%c%c%c%c%c%c%c%c' cbOut=%lu\n",
-            hObject,
-            pszProperty[0] ? (char)pszProperty[0] : '?',
-            pszProperty[1] ? (char)pszProperty[1] : '?',
-            pszProperty[2] ? (char)pszProperty[2] : '?',
-            pszProperty[3] ? (char)pszProperty[3] : '?',
-            pszProperty[4] ? (char)pszProperty[4] : '?',
-            pszProperty[5] ? (char)pszProperty[5] : '?',
-            pszProperty[6] ? (char)pszProperty[6] : '?',
-            pszProperty[7] ? (char)pszProperty[7] : '?',
-            (unsigned long)cbOutput);
+    char property[64] = "?";
+    (void)cng_guest_wstring_ascii(pszProperty, property, sizeof(property));
+    if (log_dev_enabled()) fprintf(stderr, "[BCryptGetProperty] hObject=%p prop='%s' cbOut=%lu\n",
+            hObject, property, (unsigned long)cbOutput);
 
     uint32_t magic = *(uint32_t*)hObject;
     ULONG hash_len = 32;
@@ -213,7 +286,10 @@ NTSTATUS BCryptGetProperty(
         return write_ulong_property(pbOutput, cbOutput, pcbResult, hash_len);
 
     LOG_WARN("[CNG] unsupported property requested");
-    if (pcbResult) *pcbResult = 0;
+    if (pcbResult) {
+        uint32_t zero = 0;
+        (void)cng_guest_write(pcbResult, &zero, sizeof(zero));
+    }
     return STATUS_NOT_SUPPORTED;
 }
 
@@ -244,18 +320,29 @@ NTSTATUS BCryptCreateHash(
     LWK_CNG_HASH* hash = calloc(1, sizeof(*hash));
     if (!hash) return STATUS_INSUFFICIENT_RESOURCES;
 
+    const EVP_MD* md = cng_evp_md(alg->AlgId);
+    if (!md) {
+        free(hash);
+        return STATUS_NOT_SUPPORTED;
+    }
     hash->Magic = LWK_CNG_HASH_MAGIC;
     hash->AlgId = alg->AlgId;
     hash->HashLength = alg->HashLength;
     hash->Context = EVP_MD_CTX_new();
-    if (!hash->Context || EVP_DigestInit_ex(hash->Context, cng_evp_md(alg->AlgId), NULL) != 1) {
+    if (!hash->Context ||
+        EVP_DigestInit_ex(hash->Context, md, NULL) != 1) {
         EVP_MD_CTX_free(hash->Context);
         free(hash);
         return STATUS_NOT_SUPPORTED;
     }
     hash->TotalBytes = 0;
 
-    *phHash = hash;
+    BCRYPT_HASH_HANDLE handle = hash;
+    if (!cng_guest_write(phHash, &handle, sizeof(handle))) {
+        EVP_MD_CTX_free(hash->Context);
+        free(hash);
+        return STATUS_INVALID_PARAMETER;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -287,13 +374,34 @@ NTSTATUS BCryptHashData(
     }
 
     char hex_preview[129]; int ho = 0;
-    for (ULONG i = 0; i < cbInput && i < 64; i++)
-        ho += snprintf(hex_preview+ho, sizeof(hex_preview)-ho, "%02x", pbInput[i]);
+    unsigned char preview[64];
+    size_t preview_len = cbInput < sizeof(preview) ? cbInput : sizeof(preview);
+    if (preview_len && cng_guest_read(pbInput, preview, preview_len)) {
+        for (size_t i = 0; i < preview_len; i++)
+            ho += snprintf(hex_preview + ho, sizeof(hex_preview) - ho,
+                           "%02x", preview[i]);
+    }
+    hex_preview[ho] = '\0';
     if (log_dev_enabled()) fprintf(stderr, "[BCryptHashData] hHash=%p input=%p len=%lu hex=%s\n",
             hHash, pbInput, (unsigned long)cbInput, hex_preview);
 
-    if (EVP_DigestUpdate(hash->Context, pbInput, cbInput) != 1)
-        return STATUS_UNSUCCESSFUL;
+    uint64_t cur = (uint64_t)(uintptr_t)pbInput;
+    size_t remaining = cbInput;
+    while (remaining) {
+        guest_ptr_result_t r = runtime_guest_to_host(
+            cur, remaining, GUEST_ACCESS_READ);
+        if (!r.host_ptr) {
+            r = runtime_guest_to_host(cur, 1, GUEST_ACCESS_READ);
+            if (!r.host_ptr)
+                return STATUS_INVALID_PARAMETER;
+        }
+        size_t chunk = r.available_bytes ? r.available_bytes : remaining;
+        if (chunk > remaining) chunk = remaining;
+        if (EVP_DigestUpdate(hash->Context, r.host_ptr, chunk) != 1)
+            return STATUS_UNSUCCESSFUL;
+        cur += chunk;
+        remaining -= chunk;
+    }
     hash->TotalBytes += cbInput;
     return STATUS_SUCCESS;
 }
@@ -331,14 +439,19 @@ NTSTATUS BCryptFinishHash(
         return STATUS_BUFFER_TOO_SMALL;
     }
 
+    unsigned char digest[64];
+    if (hash->HashLength > sizeof(digest))
+        return STATUS_INVALID_PARAMETER;
     unsigned int digest_len = 0;
-    if (EVP_DigestFinal_ex(hash->Context, pbOutput, &digest_len) != 1 ||
+    if (EVP_DigestFinal_ex(hash->Context, digest, &digest_len) != 1 ||
         digest_len != hash->HashLength)
         return STATUS_UNSUCCESSFUL;
+    if (!cng_guest_write(pbOutput, digest, hash->HashLength))
+        return STATUS_INVALID_PARAMETER;
 
     char hex_out[129]; int ho2 = 0;
     for (ULONG i = 0; i < hash->HashLength && i < 64; i++)
-        ho2 += snprintf(hex_out+ho2, sizeof(hex_out)-ho2, "%02x", pbOutput[i]);
+        ho2 += snprintf(hex_out+ho2, sizeof(hex_out)-ho2, "%02x", digest[i]);
     if (log_dev_enabled()) fprintf(stderr, "[BCryptFinishHash] output hex (first %lu): %s\n",
             (unsigned long)hash->HashLength, hex_out);
 
@@ -365,13 +478,128 @@ NTSTATUS BCryptDestroyHash(
 }
 
 #define LWK_CNG_KEY_MAGIC 0x4B4E4743u
+#define LWK_CNG_RSA_KEY_BLOB_MAGIC 0x31415352u /* "RSA1" */
+#define LWK_CNG_BCRYPT_PAD_PKCS1 0x2u
+#define LWK_CNG_MAX_KEY_BLOB (1024u * 1024u)
 
 typedef struct _LWK_CNG_KEY {
     uint32_t Magic;
     int alg_present;
     int key_imported;
     uint64_t blob_size;
+    uint8_t* blob;
+    struct _LWK_CNG_KEY* next;
 } LWK_CNG_KEY;
+
+static LWK_CNG_KEY* g_cng_keys;
+
+static LWK_CNG_KEY* cng_find_key(BCRYPT_KEY_HANDLE handle) {
+    for (LWK_CNG_KEY* key = g_cng_keys; key; key = key->next)
+        if ((BCRYPT_KEY_HANDLE)key == handle)
+            return key;
+    return NULL;
+}
+
+static int cng_nid_from_hash_len(ULONG cbHash) {
+    switch (cbHash) {
+        case 20: return NID_sha1;
+        case 32: return NID_sha256;
+        case 48: return NID_sha384;
+        case 64: return NID_sha512;
+        default: return NID_undef;
+    }
+}
+
+static int cng_nid_from_padding(void* pPaddingInfo, ULONG dwFlags) {
+    if (!pPaddingInfo || !(dwFlags & LWK_CNG_BCRYPT_PAD_PKCS1))
+        return NID_undef;
+    uint64_t alg_id_ptr = 0;
+    if (!cng_guest_read(pPaddingInfo, &alg_id_ptr, sizeof(alg_id_ptr)) ||
+        !alg_id_ptr)
+        return NID_undef;
+    char alg_name[32];
+    if (!cng_guest_wstring_ascii(
+            (const uint16_t*)(uintptr_t)alg_id_ptr,
+            alg_name, sizeof(alg_name)))
+        return NID_undef;
+    if (strcmp(alg_name, "SHA1") == 0) return NID_sha1;
+    if (strcmp(alg_name, "SHA256") == 0) return NID_sha256;
+    if (strcmp(alg_name, "SHA384") == 0) return NID_sha384;
+    if (strcmp(alg_name, "SHA512") == 0) return NID_sha512;
+    return NID_undef;
+}
+
+static NTSTATUS cng_verify_rsa_pkcs1(
+    LWK_CNG_KEY* key,
+    void* pPaddingInfo,
+    unsigned char* pbHash,
+    ULONG cbHash,
+    unsigned char* pbSignature,
+    ULONG cbSignature,
+    ULONG dwFlags)
+{
+    if (!key || key->Magic != LWK_CNG_KEY_MAGIC ||
+        !key->blob || key->blob_size < 24)
+        return STATUS_NOT_SUPPORTED;
+    if (cbHash == 0 || cbHash > 64 || cbSignature == 0 ||
+        cbSignature > 1024)
+        return STATUS_INVALID_PARAMETER;
+
+    uint32_t magic = 0, bit_length = 0, cb_exp = 0, cb_modulus = 0;
+    memcpy(&magic, key->blob + 0, sizeof(magic));
+    memcpy(&bit_length, key->blob + 4, sizeof(bit_length));
+    memcpy(&cb_exp, key->blob + 8, sizeof(cb_exp));
+    memcpy(&cb_modulus, key->blob + 12, sizeof(cb_modulus));
+    if (magic != LWK_CNG_RSA_KEY_BLOB_MAGIC || cb_exp == 0 ||
+        cb_modulus == 0)
+        return STATUS_UNSUCCESSFUL;
+    uint64_t offset = 24;
+    if (offset + cb_exp > key->blob_size)
+        return STATUS_UNSUCCESSFUL;
+    const uint8_t* exp = key->blob + offset;
+    offset += cb_exp;
+    if (offset + cb_modulus > key->blob_size)
+        return STATUS_UNSUCCESSFUL;
+    const uint8_t* modulus = key->blob + offset;
+
+    int nid = cng_nid_from_padding(pPaddingInfo, dwFlags);
+    if (nid == NID_undef)
+        nid = cng_nid_from_hash_len(cbHash);
+    if (nid == NID_undef)
+        return STATUS_INVALID_PARAMETER;
+
+    uint8_t hash[64];
+    uint8_t signature[1024];
+    if (!cng_guest_read(pbHash, hash, cbHash) ||
+        !cng_guest_read(pbSignature, signature, cbSignature))
+        return STATUS_INVALID_PARAMETER;
+
+    RSA* rsa = RSA_new();
+    BIGNUM* e = BN_bin2bn(exp, (int)cb_exp, NULL);
+    BIGNUM* n = BN_bin2bn(modulus, (int)cb_modulus, NULL);
+    if (!rsa || !e || !n) {
+        if (n) BN_free(n);
+        if (e) BN_free(e);
+        if (rsa) RSA_free(rsa);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (RSA_set0_key(rsa, n, e, NULL) != 1) {
+        BN_free(n);
+        BN_free(e);
+        RSA_free(rsa);
+        return STATUS_UNSUCCESSFUL;
+    }
+    int ok = RSA_verify(nid, hash, (unsigned int)cbHash,
+                        signature, (unsigned int)cbSignature, rsa);
+    if (log_dev_enabled())
+        fprintf(stderr,
+                "[CNG] BCryptVerifySignature RSA bitlen=%u exp=%u mod=%u "
+                "nid=%d hash=%lu sig=%lu ok=%d\n",
+                bit_length, cb_exp, cb_modulus, nid,
+                (unsigned long)cbHash, (unsigned long)cbSignature, ok);
+    RSA_free(rsa);
+    return ok == 1 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
 
 __attribute__((ms_abi))
 NTSTATUS BCryptImportKeyPair(
@@ -390,11 +618,11 @@ NTSTATUS BCryptImportKeyPair(
         (uintptr_t)pszBlobType, (uintptr_t)cbInput,
         0, 0, NULL);
 
-    (void)hAlgorithm;
     (void)hImportKey;
     (void)dwFlags;
 
-    if (!phKey || !hAlgorithm || !pbInput || cbInput == 0 || !pszBlobType)
+    if (!phKey || !hAlgorithm || !pbInput || cbInput == 0 ||
+        !pszBlobType || cbInput > LWK_CNG_MAX_KEY_BLOB)
         return STATUS_INVALID_PARAMETER;
     LWK_CNG_ALG* alg = (LWK_CNG_ALG*)hAlgorithm;
     if (alg->Magic != LWK_CNG_ALG_MAGIC)
@@ -402,26 +630,37 @@ NTSTATUS BCryptImportKeyPair(
 
     LWK_CNG_KEY* key = calloc(1, sizeof(*key));
     if (!key) return STATUS_INSUFFICIENT_RESOURCES;
-
+    key->blob = (uint8_t*)malloc(cbInput);
+    if (!key->blob) {
+        free(key);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (!cng_guest_read(pbInput, key->blob, cbInput)) {
+        free(key->blob);
+        free(key);
+        return STATUS_INVALID_PARAMETER;
+    }
     key->Magic = LWK_CNG_KEY_MAGIC;
     key->alg_present = 1;
     key->key_imported = 1;
     key->blob_size = cbInput;
 
     char blob_type_ascii[64] = "?";
-    if (pszBlobType) {
-        int bi = 0;
-        while (*pszBlobType && bi < 60) {
-            blob_type_ascii[bi++] = (char)*pszBlobType;
-            pszBlobType++;
-        }
-        blob_type_ascii[bi] = 0;
-    }
+    if (pszBlobType)
+        (void)cng_guest_wstring_ascii(pszBlobType, blob_type_ascii,
+                                      sizeof(blob_type_ascii));
 
     if (log_dev_enabled()) fprintf(stderr, "[BCryptImportKeyPair] alg=%p blobType=%s blobSize=%lu -> key=%p\n",
             hAlgorithm, blob_type_ascii, (unsigned long)cbInput, (void*)key);
 
-    *phKey = key;
+    BCRYPT_KEY_HANDLE handle = key;
+    if (!cng_guest_write(phKey, &handle, sizeof(handle))) {
+        free(key->blob);
+        free(key);
+        return STATUS_INVALID_PARAMETER;
+    }
+    key->next = g_cng_keys;
+    g_cng_keys = key;
     return STATUS_SUCCESS;
 }
 
@@ -442,10 +681,6 @@ NTSTATUS BCryptVerifySignature(
         (uintptr_t)cbHash, (uintptr_t)cbSignature,
         (uintptr_t)g_lwk_cng_verify_mode, 0, NULL);
 
-    (void)pPaddingInfo;
-    (void)pbSignature;
-    (void)dwFlags;
-
     cng_init_verify_mode_from_environment();
     NTSTATUS status;
     if (g_lwk_cng_assume_valid_signature) {
@@ -460,9 +695,17 @@ NTSTATUS BCryptVerifySignature(
     } else if (g_lwk_cng_verify_mode == LWK_CNG_VERIFY_CONFIGURED) {
         status = g_lwk_cng_verify_status;
     } else {
-        LOG_WARN("[CNG] BCryptVerifySignature: not supported"
-                 " (set LWK_CNG_ASSUME_VALID_SIGNATURE=1 to bypass)");
-        status = STATUS_NOT_SUPPORTED;
+        LWK_CNG_KEY* key = cng_find_key(hKey);
+        if (!key) {
+            if (log_dev_enabled())
+                fprintf(stderr,
+                        "[CNG] BCryptVerifySignature: unknown key handle %p\n",
+                        (void*)hKey);
+            status = STATUS_NOT_SUPPORTED;
+        } else {
+            status = cng_verify_rsa_pkcs1(key, pPaddingInfo, pbHash, cbHash,
+                                          pbSignature, cbSignature, dwFlags);
+        }
     }
     /* LWK_STUB_OVERRIDE=BCryptVerifySignature:<value> wins over the
      * per-stub LWK_CNG_* knobs above. */

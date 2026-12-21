@@ -12,6 +12,26 @@
 #include "runtime/host_stacks.h"
 #include "runtime/native_frames.h"
 
+typedef struct _LWK_DRIVER_RUNTIME_STAGES {
+    /* Each stage is independent; *_Valid=0 means the stage did not run and
+     * must be reported as ABSENT rather than conflated with status zero. */
+    NTSTATUS EntryStatus;
+    int EntryStatusValid;
+    NTSTATUS LoadStatus;
+    int LoadStatusValid;
+    uint32_t PublishedDevices;
+    int PublishedDevicesValid;
+    int DeviceIoAvailable;
+    NTSTATUS OpenStatus;
+    int OpenStatusValid;
+    NTSTATUS DispatchStatus;
+    int DispatchStatusValid;
+    NTSTATUS CompletionStatus;
+    int CompletionStatusValid;
+    NTSTATUS ShutdownStatus;
+    int ShutdownStatusValid;
+} LWK_DRIVER_RUNTIME_STAGES;
+
 typedef struct _DRIVER_RUNTIME {
     PE_IMAGE Image;
     DRIVER_OBJECT DriverObject;
@@ -28,6 +48,7 @@ typedef struct _DRIVER_RUNTIME {
     LWK_KERNEL_EXECUTION_CONTEXT KernelExecutionContext;
     PDEVICE_OBJECT DeviceObject;
     int Loaded;
+    LWK_DRIVER_RUNTIME_STAGES Stages;
     LWK_GUEST_STACK NativeGuestStack;
     LWK_GUEST_RETURN_GATE NativeReturnGate;
     LWK_NATIVE_CONTEXT NativeContext;
@@ -50,6 +71,15 @@ NTSTATUS driver_runtime_device_io_control(
     ULONG OutputBufferLength,
     ULONG* BytesReturned
 );
+
+/* Dispatch IRP_MJ_CREATE / IRP_MJ_CLOSE to the runtime's device handler.
+ * DevicePath may be NULL to use the single loaded device, or a named path
+ * resolvable through the device/symbolic-link namespace. */
+NTSTATUS driver_runtime_device_open(DRIVER_RUNTIME* Runtime,
+                                    const char* DevicePath);
+NTSTATUS driver_runtime_device_close(DRIVER_RUNTIME* Runtime,
+                                     const char* DevicePath);
+NTSTATUS driver_runtime_shutdown(DRIVER_RUNTIME* Runtime);
 
 void driver_runtime_unload(DRIVER_RUNTIME* Runtime);
 

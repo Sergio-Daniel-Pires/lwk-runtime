@@ -41,6 +41,9 @@ NTSTATUS dispatch_register(PDRIVER_OBJECT DriverObject,
  */
 PDRIVER_DISPATCH dispatch_lookup(PDRIVER_OBJECT DriverObject, int MajorFunction);
 
+/** True when a handler address resolves to modeled guest image code. */
+int dispatch_handler_is_guest(PDRIVER_DISPATCH Handler);
+
 /**
  * @brief Dispatch an IRP to the appropriate handler
  * 

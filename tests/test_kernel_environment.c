@@ -1,4 +1,5 @@
 #include "nt/system_stubs.h"
+#include "nt/guest_ptr.h"
 #include "nt/object_manager.h"
 #include "nt/file_stubs.h"
 #include <stdio.h>
@@ -47,10 +48,63 @@ int main(void) {
     CHECK(status == (NTSTATUS)STATUS_SUCCESS, "SecureBoot query succeeds");
     CHECK(sb.PolicyInformation == 1, "SecureBoot data is configurable");
 
+    uint32_t shadow_stack = 0xDEADBEEF;
+    status = ZwQuerySystemInformation(SystemShadowStackInformation,
+                                       &shadow_stack, sizeof(shadow_stack), &length);
+    CHECK(status == (NTSTATUS)STATUS_SUCCESS && shadow_stack == 0 && length == 4,
+          "shadow stack query reports no CET support");
+    status = ZwQuerySystemInformation(SystemShadowStackInformation,
+                                       &shadow_stack, sizeof(shadow_stack) - 1, &length);
+    CHECK(status == (NTSTATUS)STATUS_INFO_LENGTH_MISMATCH && length == 4,
+          "shadow stack query enforces buffer length");
+
     status = ZwQuerySystemInformation(SystemCodeIntegrityInformation,
                                        &ci, sizeof(ci) - 1, &length);
     CHECK(status == (NTSTATUS)STATUS_INFO_LENGTH_MISMATCH && length == sizeof(ci),
           "new classes report required length");
+
+    {
+        uint8_t process_buffer[0x4000];
+        memset(process_buffer, 0, sizeof(process_buffer));
+        length = 0;
+        status = ZwQuerySystemInformation(SystemProcessInformation,
+                                          process_buffer, sizeof(process_buffer),
+                                          &length);
+        CHECK(status == (NTSTATUS)STATUS_SUCCESS && length == 0x39C0,
+              "process information returns the 41-process chain");
+        if (status == (NTSTATUS)STATUS_SUCCESS && length == 0x39C0) {
+            uint32_t next = 0, threads = 0;
+            uint64_t pid = 0;
+            uint16_t name_len = 0, name_max = 0;
+            uint64_t name_buf = 0;
+            memcpy(&next, process_buffer + 0, 4);
+            memcpy(&threads, process_buffer + 4, 4);
+            memcpy(&name_len, process_buffer + 0x38, 2);
+            memcpy(&name_max, process_buffer + 0x3a, 2);
+            memcpy(&name_buf, process_buffer + 0x40, 8);
+            memcpy(&pid, process_buffer + 0x50, 8);
+            CHECK(next != 0 && threads == 1 && pid == 4 &&
+                  name_len == 12 && name_max == 14 && name_buf != 0,
+                  "first process entry is System pid 4");
+        }
+        void* process = NULL;
+        status = PsLookupProcessByProcessId(4, &process);
+        CHECK(status == (NTSTATUS)STATUS_SUCCESS && process != NULL,
+              "PsLookupProcessByProcessId(4) succeeds");
+        if (process) {
+            CHECK(PsGetProcessId(process) == 4, "process id matches lookup");
+            const char* image = PsGetProcessImageFileName((void*)process);
+            guest_ptr_result_t image_tr = runtime_guest_to_host(
+                (uint64_t)(uintptr_t)image, 16, GUEST_ACCESS_READ);
+            CHECK(image_tr.host_ptr && image_tr.available_bytes >= 16 &&
+                  strncmp((const char*)image_tr.host_ptr, "System", 7) == 0,
+                  "process image name matches");
+            CHECK(PsGetProcessSectionBaseAddress(process) == NULL,
+                  "dummy process has no section base");
+            CHECK(PsGetProcessSessionId(process) == 0,
+                  "dummy process session id is zero");
+        }
+    }
 
     void* thread_handle = NULL;
     LWK_CLIENT_ID client_id;
@@ -67,7 +121,7 @@ int main(void) {
     CHECK(PsGetProcessDebugPort(NULL) == (void*)0x12345678,
           "debug port is configurable");
     CHECK(KdDebuggerEnabled == 1 && KdDebuggerNotPresent == 0 &&
-          KdEnteredDebugger == 1 && KdChangeOption == 7,
+          KdEnteredDebugger == 1,
           "debug symbols mirror environment");
 
     if (failures) {

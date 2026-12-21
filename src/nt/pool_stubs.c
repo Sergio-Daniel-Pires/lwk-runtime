@@ -6,6 +6,7 @@
 #include "nt/calling_convention_firewall.h"
 #include "nt/object_manager.h"
 #include "trace/trace_dfg.h"
+#include "runtime/scheduler.h"
 #include "driver/log.h"
 #include <stdlib.h>
 #include <string.h>
@@ -20,7 +21,7 @@ int g_dfg_enabled = 0;
 
 #define KERNEL_POOL_DEFAULT_BASE UINT64_C(0x700000000000)
 #define KERNEL_POOL_DEFAULT_HEADER_SIZE UINT64_C(0x10000)
-#define KERNEL_POOL_DEFAULT_SIZE (64u * 1024u * 1024u)
+#define KERNEL_POOL_DEFAULT_SIZE (0x1C000000u) /* 448 MiB; driver allocates two ~128 MiB buffers */
 
 static uint64_t g_pool_base = KERNEL_POOL_DEFAULT_BASE;
 static uint64_t g_pool_header_size = KERNEL_POOL_DEFAULT_HEADER_SIZE;
@@ -55,7 +56,11 @@ static void* g_pool_ptr      = NULL; // points to base of pool memory (guest VA 
 static int   g_pool_inited   = 0;
 
 // Allocation metadata for diagnostics
-#define POOL_MAX_ALLOCS 512
+/* The target driver keeps >512 kernel allocations live at once while it
+ * builds its module/export tables (observed peak 516 guest allocations plus
+ * host-side stub allocations); 512 exhausted the metadata table and made
+ * ExAllocatePoolWithTag return NULL, surfacing as STATUS_NO_MEMORY. */
+#define POOL_MAX_ALLOCS 4096
 static struct {
     uint64_t guest;
     size_t   requested_size;
@@ -125,8 +130,15 @@ static void kernel_pool_init(void) {
 
     // Native preserves identity mapping; fidelity modes must exercise the
     // guest-to-backing fault path instead of making guest VAs directly valid.
+    // LWK_POOL_DIRECT_MAP=1 opts into identity mapping explicitly for large
+    // native-execution workloads (e.g. obfuscated drivers) without changing
+    // the default fidelity behavior.
+    int direct_map = lwk_address_mode() == LWK_ADDRESS_MODE_NATIVE;
+    const char* direct_env = getenv("LWK_POOL_DIRECT_MAP");
+    if (direct_env && *direct_env && strcmp(direct_env, "0") != 0)
+        direct_map = 1;
     void* mapped = NULL;
-    if (lwk_address_mode() == LWK_ADDRESS_MODE_NATIVE) {
+    if (direct_map) {
         mapped = lwk_vm_map((void*)(uintptr_t)g_pool_base, total_size,
                             LWK_VM_PROT_RW,
                             LWK_VM_MAP_PRIVATE | LWK_VM_MAP_ANON | LWK_VM_MAP_FIXED_NOREPLACE);
@@ -230,14 +242,28 @@ size_t g_failsink_pool_size = 0;
 uint64_t g_failsink_pool_tag = 0;
 void* g_failsink_pool_caller = NULL;
 
+static void* pool_diag_return(int enabled, SIZE_T size, ULONG tag,
+                              void* result, const char* reason) {
+    if (enabled)
+        fprintf(stderr, "[POOL_CALL_EXIT] size=%zu tag=0x%08lX result=%p reason=%s\n",
+                size, (unsigned long)tag, result, reason);
+    return result;
+}
+
 __attribute__((ms_abi))
 void* ExAllocatePoolWithTag(int PoolType, SIZE_T NumberOfBytes, ULONG Tag) {
+    const char* diag_env = getenv("LWK_POOL_CALL_DIAG");
+    int diag = diag_env && *diag_env && strcmp(diag_env, "0") != 0;
+    if (diag)
+        fprintf(stderr, "[POOL_CALL_ENTER] size=%zu tag=0x%08lX type=0x%X\n",
+                NumberOfBytes, (unsigned long)Tag, (unsigned)PoolType);
     (void)PoolType;
+    lwk_scheduler_tick();
     TRACE_STUB_ENTER(STUB_EXALLOC, (uint64_t)NumberOfBytes, (uint64_t)Tag);
 
     if (NumberOfBytes == 0) {
         TRACE_STUB_EXIT(STUB_EXALLOC, 0);
-        return NULL;
+        return pool_diag_return(diag, NumberOfBytes, Tag, NULL, "zero_size");
     }
 
     // Legacy mode: use host heap calloc (set LWK_POOL_LEGACY_HOST_ADDR=1)
@@ -245,7 +271,7 @@ void* ExAllocatePoolWithTag(int PoolType, SIZE_T NumberOfBytes, ULONG Tag) {
     if (legacy_env && atoi(legacy_env) && !lwk_address_mode_is_strict()) {
         void* p = calloc(1, NumberOfBytes);
         if (!p) {
-            return NULL;
+            return pool_diag_return(diag, NumberOfBytes, Tag, NULL, "host_alloc");
         }
         char txt[96];
         snprintf(txt, sizeof(txt), "guest=HOST_HEAP host=%p size=%zu tag=0x%08lX",
@@ -254,21 +280,21 @@ void* ExAllocatePoolWithTag(int PoolType, SIZE_T NumberOfBytes, ULONG Tag) {
             (uintptr_t)NumberOfBytes, (uintptr_t)Tag, 0, 0, (uintptr_t)p, 0, txt);
         TRACE_POOL_ALLOC(p, NumberOfBytes, Tag, __builtin_return_address(0));
         TRACE_STUB_EXIT(STUB_EXALLOC, (uint64_t)(uintptr_t)p);
-        return p;
+        return pool_diag_return(diag, NumberOfBytes, Tag, p, "host");
     }
 
     // Default: allocate from kernel pool (mapped or fallback)
     if (!pool_metadata_available()) {
         LOG_ERROR("[KERNEL_POOL] allocation metadata exhausted");
         TRACE_STUB_EXIT(STUB_EXALLOC, 0);
-        return NULL;
+        return pool_diag_return(diag, NumberOfBytes, Tag, NULL, "metadata");
     }
     size_t rounded_size = 0;
     uint64_t previous_next = 0;
     void* kaddr = kernel_pool_alloc(NumberOfBytes, &rounded_size, &previous_next);
     if (!kaddr) {
         TRACE_STUB_EXIT(STUB_EXALLOC, 0);
-        return NULL;
+        return pool_diag_return(diag, NumberOfBytes, Tag, NULL, "pool_alloc");
     }
 
     uint64_t guest = (uint64_t)(uintptr_t)kaddr;
@@ -283,14 +309,14 @@ void* ExAllocatePoolWithTag(int PoolType, SIZE_T NumberOfBytes, ULONG Tag) {
         LOG_ERROR("[KERNEL_POOL] guest region registration failed guest=0x%lx size=%zu",
                   (unsigned long)guest, NumberOfBytes);
         TRACE_STUB_EXIT(STUB_EXALLOC, 0);
-        return NULL;
+        return pool_diag_return(diag, NumberOfBytes, Tag, NULL, "region");
     }
     if (!pool_track_alloc(guest, NumberOfBytes, rounded_size, (uint64_t)Tag, PoolType)) {
         (void)lwk_address_space_unregister(guest);
         g_pool_next = previous_next;
         LOG_ERROR("[KERNEL_POOL] allocation metadata exhausted after registration");
         TRACE_STUB_EXIT(STUB_EXALLOC, 0);
-        return NULL;
+        return pool_diag_return(diag, NumberOfBytes, Tag, NULL, "tracking");
     }
     (void)lwk_address_space_record_producer(
         guest, host, NumberOfBytes, LWK_REGION_POOL, "ExAllocatePoolWithTag");
@@ -317,7 +343,7 @@ void* ExAllocatePoolWithTag(int PoolType, SIZE_T NumberOfBytes, ULONG Tag) {
              (unsigned long)guest, host, g_pool_mapped);
 
     TRACE_STUB_EXIT(STUB_EXALLOC, (uint64_t)(uintptr_t)kaddr);
-    return kaddr;
+    return pool_diag_return(diag, NumberOfBytes, Tag, kaddr, "pool");
 }
 
 __attribute__((ms_abi))

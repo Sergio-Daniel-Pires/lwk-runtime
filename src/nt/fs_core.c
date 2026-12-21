@@ -280,6 +280,51 @@ NTSTATUS lwk_fs_register_image_utf8(const char* path, const void* data,
     return status;
 }
 
+NTSTATUS lwk_fs_preseed_file_utf8(const char* path, const void* data,
+                                  size_t size) {
+    if (!path || !*path) return STATUS_INVALID_PARAMETER;
+    lwk_fs_init();
+    LWK_NT_PATH parsed;
+    NTSTATUS status = lwk_nt_path_from_utf8(path, &parsed);
+    if (!NT_SUCCESS(status)) return status;
+    LWK_RESOLVED_PATH resolved;
+    status = lwk_nt_path_resolve(&parsed, NULL, 0, &resolved);
+    lwk_nt_path_free(&parsed);
+    if (!NT_SUCCESS(status)) return status;
+    LWK_FS_NODE* node = (LWK_FS_NODE*)lwk_fs_find_path(
+        resolved.units, resolved.chars, 1);
+    memory_store* store = NULL;
+    if (node) {
+        if (node->ops != &g_memory_ops) {
+            lwk_nt_resolved_free(&resolved);
+            return STATUS_OBJECT_NAME_COLLISION;
+        }
+        store = (memory_store*)node->backend;
+    } else {
+        store = (memory_store*)calloc(1, sizeof(*store));
+        if (!store) {
+            lwk_nt_resolved_free(&resolved);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        node = node_create(resolved.units, resolved.chars, 0,
+                           &g_memory_ops, store);
+        if (!node) {
+            free(store);
+            lwk_nt_resolved_free(&resolved);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    lwk_nt_resolved_free(&resolved);
+    node->read_only = 0;
+    if (size && data) {
+        size_t actual = 0;
+        status = memory_write_at(store, 0, data, size, &actual);
+        if (!NT_SUCCESS(status) || actual != size)
+            return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    return STATUS_SUCCESS;
+}
+
 uint64_t lwk_fs_image_size_utf8(const char* path) {
     LWK_NT_PATH parsed;
     if (!NT_SUCCESS(lwk_nt_path_from_utf8(path, &parsed))) return 0;
@@ -294,6 +339,28 @@ uint64_t lwk_fs_image_size_utf8(const char* path) {
     }
     lwk_nt_path_free(&parsed);
     return size;
+}
+
+NTSTATUS lwk_fs_set_signature_valid_utf8(const char* path, int valid) {
+    if (!path || !*path) return STATUS_INVALID_PARAMETER;
+    LWK_NT_PATH parsed;
+    NTSTATUS status = lwk_nt_path_from_utf8(path, &parsed);
+    if (!NT_SUCCESS(status)) return status;
+    LWK_RESOLVED_PATH resolved;
+    status = lwk_nt_path_resolve(&parsed, NULL, 0, &resolved);
+    lwk_nt_path_free(&parsed);
+    if (!NT_SUCCESS(status)) return status;
+    LWK_FS_NODE* node = (LWK_FS_NODE*)lwk_fs_find_path(
+        resolved.units, resolved.chars, 1);
+    lwk_nt_resolved_free(&resolved);
+    if (!node) return STATUS_OBJECT_NAME_NOT_FOUND;
+    node->signature_valid = valid != 0;
+    return STATUS_SUCCESS;
+}
+
+int lwk_fs_object_signature_valid(const void* object) {
+    LWK_FILE_OPEN* open = lwk_fs_open_from_object((void*)object);
+    return open && open->node && open->node->signature_valid;
 }
 
 static uint32_t expand_access(uint32_t desired) {
@@ -429,6 +496,13 @@ NTSTATUS lwk_fs_open(const LWK_FS_OPEN_REQUEST* request,
         return failure;
     }
     if (!create && !exists) {
+        if (getenv("LWK_FS_PATH_TRACE")) {
+            char utf8[512];
+            if (lwk_nt_path_to_utf8(request->path->units, request->path->chars,
+                                    utf8, sizeof(utf8)) >= 0)
+                fprintf(stderr, "[FS_PATH_NOT_FOUND] path=\"%s\" chars=%zu\n",
+                        utf8, request->path->chars);
+        }
         snprintf(detail, sizeof(detail), "detail=not_found path_chars=%zu",
                  request->path->chars);
         lwk_fs_trace(LWK_FS_TRACE_PATH, "open", detail);
@@ -720,15 +794,25 @@ void* lwk_fs_reference_object(void* object) {
     return (void*)(uintptr_t)open->guest_object_va;
 }
 
-void lwk_fs_dereference_object(void* object) {
+LWK_FILE_OPEN* lwk_fs_open_from_object(void* object) {
     uint64_t guest = (uint64_t)(uintptr_t)object;
-    if (!guest) return;
+    if (!guest) return NULL;
     for (LWK_FS_NODE* node = g_nodes; node; node = node->next) {
         for (LWK_FILE_OPEN* open = node->opens; open; open = open->next_open) {
-            if (open->guest_object_va == guest) {
-                lwk_fs_release(open);
-                return;
-            }
+            if (open->guest_object_va == guest) return open;
         }
     }
+    return NULL;
+}
+
+void lwk_fs_dereference_object(void* object) {
+    LWK_FILE_OPEN* open = lwk_fs_open_from_object(object);
+    if (open) lwk_fs_release(open);
+}
+
+NTSTATUS lwk_fs_query_object(void* object, uint32_t information_class,
+                             void* buffer, size_t capacity, size_t* written) {
+    LWK_FILE_OPEN* open = lwk_fs_open_from_object(object);
+    if (!open) return STATUS_INVALID_HANDLE;
+    return lwk_fs_query(open, information_class, buffer, capacity, written);
 }

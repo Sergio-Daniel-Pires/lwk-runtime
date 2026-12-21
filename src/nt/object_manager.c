@@ -37,6 +37,29 @@ void* lwk_object_table_create_handle(void* object, uint32_t object_type, uint64_
     return NULL;
 }
 
+NTSTATUS lwk_object_table_reference_by_handle_any(uint64_t handle, void** out_object,
+                                                  uint32_t* out_type) {
+    if (!handle || !out_object) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    for (int i = 0; i < LWK_MAX_HANDLES; i++) {
+        if (g_handle_table[i].InUse && g_handle_table[i].HandleValue == handle) {
+            *out_object = g_handle_table[i].Object;
+            if (out_type) *out_type = g_handle_table[i].ObjectType;
+
+            LOG_INFO("[LWK_OBJECT] reference handle 0x%lx -> object %p (type=%u)",
+                     (unsigned long)handle, g_handle_table[i].Object,
+                     g_handle_table[i].ObjectType);
+
+            return STATUS_SUCCESS;
+        }
+    }
+
+    LOG_WARN("[LWK_OBJECT] handle 0x%lx not in table", (unsigned long)handle);
+    return STATUS_INVALID_HANDLE;
+}
+
 NTSTATUS lwk_object_table_reference_by_handle(uint64_t handle, uint32_t expected_type, void** out_object) {
     if (!handle || !out_object) {
         return STATUS_INVALID_PARAMETER;
@@ -113,6 +136,8 @@ const char* lwk_object_manager_describe_pointer(const void* ptr) {
             switch (g_handle_table[i].ObjectType) {
                 case LWK_OBJECT_TYPE_FILE: return "FILE_OBJECT (active handle)";
                 case LWK_OBJECT_TYPE_THREAD: return "THREAD_OBJECT (active handle)";
+                case LWK_OBJECT_TYPE_SECTION: return "SECTION_OBJECT (active handle)";
+                case LWK_OBJECT_TYPE_DEVICE: return "DEVICE_OBJECT (active handle)";
                 default: return "OBJECT (active handle, unknown type)";
             }
         }

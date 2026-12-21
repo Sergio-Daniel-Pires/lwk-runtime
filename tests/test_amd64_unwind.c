@@ -135,13 +135,13 @@ int main(void) {
     };
     LWK_GUEST_EXCEPTION exception = { LWK_EXCEPTION_DB, 0x70001010, 0, 0, 0, 0 };
     LWK_AMD64_CONTEXT live = in;
-    assert(lwk_c_specific_handler_dispatch(&handler_f, &in, &in, in.rsp,
+    assert(lwk_c_specific_handler_dispatch(&handler_f, &in, &in, &in, in.rsp,
                                            &exception, &live) == LWK_C_HANDLER_CONTINUE_EXECUTION);
 
     /* The same guest code path returning one means ContinueSearch. */
     *(uint8_t*)((uint8_t*)executable_page + 0x301) = 1;
     live = in;
-    assert(lwk_c_specific_handler_dispatch(&handler_f, &in, &in, in.rsp,
+    assert(lwk_c_specific_handler_dispatch(&handler_f, &in, &in, &in, in.rsp,
                                            &exception, &live) == LWK_C_HANDLER_CONTINUE_SEARCH);
 
     /* The same gate is reached through the real frame walker. */
@@ -149,7 +149,7 @@ int main(void) {
     memcpy(page + 0x20, dispatch_pdata, sizeof(dispatch_pdata));
     memcpy((uint8_t*)executable_page + 0x20, dispatch_pdata, sizeof(dispatch_pdata));
     memcpy(page + 0x180, (uint8_t*)executable_page + 0x180, 4);
-    *(uint8_t*)((uint8_t*)executable_page + 0x180) = 1; /* EHANDLER, no unwind codes */
+    *(uint8_t*)((uint8_t*)executable_page + 0x180) = 0x09; /* version 1, EHANDLER, no unwind codes */
     *(uint8_t*)((uint8_t*)executable_page + 0x181) = 0;
     *(uint8_t*)((uint8_t*)executable_page + 0x182) = 0;
     *(uint8_t*)((uint8_t*)executable_page + 0x183) = 0;
@@ -174,5 +174,58 @@ int main(void) {
 #else
     assert(VirtualFree(executable_page, 0, MEM_RELEASE) != 0);
 #endif
+    /* Invalid header exception directory: recover the valid table from a
+     * non-executable section instead of using the corrupt header directory. */
+    {
+        static uint8_t recovered_page[0x2000];
+        memset(recovered_page, 0, sizeof(recovered_page));
+        DOS_HEADER* rdos = (DOS_HEADER*)recovered_page;
+        NT_HEADERS64* rnt = (NT_HEADERS64*)(recovered_page + 0x40);
+        rdos->e_magic = IMAGE_DOS_SIGNATURE;
+        rdos->e_lfanew = 0x40;
+        rnt->Signature = IMAGE_NT_SIGNATURE;
+        rnt->FileHeader.NumberOfSections = 1;
+        rnt->FileHeader.SizeOfOptionalHeader = sizeof(OPTIONAL_HEADER64);
+        rnt->OptionalHeader.NumberOfRvaAndSizes = 16;
+        rnt->OptionalHeader.DataDirectory[3].VirtualAddress = 0x20;
+        rnt->OptionalHeader.DataDirectory[3].Size = 12;
+        uint32_t invalid_entry[3] = {0, 0x100, 0};
+        memcpy(recovered_page + 0x20, invalid_entry, sizeof(invalid_entry));
+        SECTION_HEADER* rs = (SECTION_HEADER*)((uint8_t*)rnt +
+            sizeof(uint32_t) + sizeof(FILE_HEADER) +
+            rnt->FileHeader.SizeOfOptionalHeader);
+        rs->VirtualAddress = 0x1000;
+        rs->VirtualSize = 0x1000;
+        rs->SizeOfRawData = 0x1000;
+        rs->Characteristics = 0x40000040u; /* read/initialized-data, no exec */
+        uint32_t recovered_table[2 * 3] = {
+            0x1200, 0x1300, 0x1050,
+            0x1400, 0x1500, 0x1060,
+        };
+        memcpy(recovered_page + 0x1100, recovered_table,
+               sizeof(recovered_table));
+        uint8_t unwind_a[4] = {1, 0, 0, 0};
+        memcpy(recovered_page + 0x1050, unwind_a, sizeof(unwind_a));
+        memcpy(recovered_page + 0x1060, unwind_a, sizeof(unwind_a));
+
+        PE_IMAGE rimage = {0};
+        rimage.base_address = recovered_page;
+        rimage.host_backing = recovered_page;
+        rimage.guest_base = UINT64_C(0x70002000);
+        rimage.image_size = sizeof(recovered_page);
+        lwk_guest_module_registry_reset();
+        assert(lwk_guest_module_register_image("recovered", &rimage) == 0);
+        uint32_t resolved_rva = 0, resolved_size = 0;
+        assert(pe_resolve_exception_directory(&rimage, &resolved_rva,
+                                              &resolved_size) == 0);
+        assert(resolved_rva == 0x1100 && resolved_size == 24);
+        LWK_RUNTIME_FUNCTION recovered;
+        assert(lwk_amd64_lookup_function_entry(
+            UINT64_C(0x70002000) + 0x1250, &recovered) == LWK_UNWIND_OK);
+        assert(recovered.begin_address == 0x1200 &&
+               recovered.end_address == 0x1300 &&
+               recovered.unwind_info_address == 0x1050);
+    }
+
     puts("test_amd64_unwind: passed"); return 0;
 }

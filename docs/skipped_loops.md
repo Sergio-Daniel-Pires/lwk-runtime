@@ -1,5 +1,532 @@
 # Skipped loops / regioes ignoradas via `LWK_TRACE_IGNORE_PAIRS`
 
+## v1.19: ciclo observado no fim do RKTRACE de 40M (2026-12-20)
+
+`OBSERVAÇÃO` — em `out/v119_40m_nopin_20261220.rktrace` (SHA do
+driver `17c3d7e4…`), sem pins ou ignore-pairs, o limite de **40.000.000
+eventos** foi atingido com `step=39.921.186` em `0x147D37F52`; depois o
+processo continuou nativo até o timeout de 1h (`process_exit=124`). O arquivo
+contém 39.998.464 registros de blocos completos; seq e step são métricas
+distintas.
+
+Nos últimos 12.000 registros, todos os **11.072** RIPs comparáveis são iguais
+ao RIP **928 registros** adiante. Na janela final de 200.000 registros, o
+gadget `0x1470A5EF5` aparece 430 vezes, com intervalos alternando 255 e 673
+registros; callsites `0x147D383F8` e `0x1489F6A4D` aparecem 215 vezes cada.
+Estes `FF /2` são CALLs, não back-edges. Último registro completo observado:
+seq `39.998.463`, RIP `0x147D380BC`. O Deep Search anterior associou esses
+callsites ao frame d477; a repetição do RKTRACE não demonstra, por si só, a
+causa do ciclo nem comprova onde a execução nativa ficou após TF-off.
+
+`OBSERVAÇÃO` — a topologia do último milhão de registros está em
+`out/v119_40m_tail_topology/tail.flow.txt`: 11 arestas de controle únicas,
+cada uma observada 1.078 vezes; os dois saltos indiretos atravessam
+`0x147D386CF -> 0x1471CA9FA -> 0x1489F6890` e
+`0x1489F6B78 -> 0x147D37984`. No primeiro trecho observado,
+`0x147D383FF: cmp rax,rcx` compara `RAX=0x80480` (525.440) com
+`RCX=0x7751` (30.545); uma volta depois `RCX=0x7752`. No outro trecho,
+`0x1489F6A55` grava DWORD zero em `[r8+r9*4]` e `0x1489F6A5D` incrementa
+`r9`; o estado PRE observado no primeiro store mostra `R8=0x700000017B60` e
+`R9=0x7751`. Na última ocorrência do mesmo callsite na janela, o índice já é
+`0x7B86` (31.622). O valor `0x80480 * 4 = 0x201200` coincide numericamente
+com o valor visto na chamada de alocação anterior, mas a proveniência e a
+condição real de saída ainda não foram provadas. Se o limite realmente for
+`0x80480` e a dinâmica de 928 registros/volta permanecer, seriam cerca de
+458 milhões de registros restantes a partir de `0x7B86`; é **estimativa
+condicional**, não previsão de término.
+
+`OBSERVAÇÃO` — o collapse completo em chunks terminou (`process_exit=0`):
+`out/v119_40m_full_topology/full.chunks.txt` registra 446.291 eventos de
+controle em 3 chunks. O CALL do d477 `0x1470960A1 -> 0x1470A41A7` aparece
+no seq 10.210.958; restam 29.787.505 registros completos até o fim da captura
+(74,472% de 39.998.464). Não há transferência para o endereço de retorno
+`0x1470960A6` nos eventos do collapse. **Limite:** a pilha é reiniciada nos
+limites de chunks; o intervalo após o CALL não prova sozinho a permanência no
+frame em presença de transferências não convencionais.
+
+No mesmo collapse, `0x147D383F8 -> 0x1470A5EF5` aparece 31.623 vezes, de
+seq 10.652.469 a 39.997.685, com 31.622 intervalos consecutivos de exatamente
+928 registros: 29.345.216 registros (73,366% da captura) entre a primeira e
+a última ocorrência. Este é custo do **ciclo completo**, não de cada gadget.
+Os artefatos `loop_overlaps_119.json` e `entries_lowering_119.txt` reduzem
+parcialmente a entrada d477 (`0x1470A41A7 -> 0x1470A41A8 ->
+0x1470B4D1E`) e o wrapper seguinte; não constituem prova semântica do corpo
+inteiro e da condição de saída.
+
+`OBSERVAÇÃO` — o Deep Search anterior de 600M
+(`/tmp/opencode/deep119_full.log`) descobriu primeiro os callsites da primeira
+fase (`0x147D383F8`: 525.441 visitas; `0x1489F6A4D`: 525.440) e depois
+`0x147D195D0`/`0x148AF12AB` (205.384/205.383 visitas), ainda sob d477.
+Dump estático da segunda região mostra `0x147D195D7: cmp rdx,0x48042`,
+`0x148AF12B6: mov dword [r14+r9*4],0`, `0x148AF12BE: inc r9`.
+Isso indica outra fase com store/contador e limite comparado de 294.978;
+a semântica integral do seletor de saída da segunda fase não está provada.
+
+`FATO` — o helper de v1.19 `0x1470150E0` é `mov eax,0x201200; ret`, e o
+CALL do trace `0x147095E4D -> 0x1470150E0` o executa antes do CALL d477.
+O primeiro limite observado `0x80480` em DWORDs corresponde a `0x201200`
+bytes. A soma de ambos os limites estáticos em DWORDs é `0x321308` bytes, e
+o pedido observado de pool é `0x321E68`; relação causal exata e significados
+dos `0xB60` bytes restantes ainda requerem prova.
+
+`OBSERVAÇÃO` — no RKTRACE v1.19 existente, seq 10.210.477,
+`0x14795D256: lea rax,[r11+0x120c68]` produz `0x321E68`, com
+`R11=0x201200`. O valor passa por slots da pilha e em seq 10.210.941
+`0x1471AFFF0: mov rdx,[rsp+0x160]` carrega `0x321E68`; o CALL
+`0x147096042` usa esse RDX. O helper anterior retorna `0x201200`, mas a
+proveniência até R11 foi depois resolvida automaticamente como abaixo; a
+constante adicional `0x120C68` está na instrução e não prova, por si só, a
+razão da diferença em relação à v1.18.
+
+`OBSERVAÇÃO` — a proveniência automática limitada a 20.002 registros
+(`out/v119_size_20k_sem/r11_origin.chain.txt`, consulta em seq 10.210.446)
+identifica a origem do `R11=0x201200` em
+`0x1470150E0: mov eax,0x201200`, seq 10.207.111, passando por leituras e
+escritas de slots até `0x14795D19C: mov r11,[rsp+rdx+0x1e8]`.
+O relatório registra `budget_status=COMPLETE`, sem fronteira de orçamento;
+houve instruções não decodificadas em outros pontos da janela, portanto é
+evidência da cadeia observada, não prova de todos os caminhos possíveis. No
+caminho observado as duas parcelas da soma são constantes embutidas no guest.
+
+`OBSERVAÇÃO` — a captura v1.18
+`out/v118_groundtruth_700m_20261220.rktrace`, seq 22.382.506–22.382.544,
+mostra `0x142D68257: mov edx,0x150`, seguido de `mov ecx,0x200` e
+`mov r8d,0x62757453`; EDX é salvo e recarregado da pilha antes do CALL
+`0x142D4B479`, que chega com RDX=0x150. Portanto, ambos os valores de tamanho
+são preparados pelo código guest antes do stub, e não escolhidos pelo
+`ExAllocatePoolWithTag`: `src/nt/pool_stubs.c` recebe `NumberOfBytes` e
+usa-o na alocação/registro. Não está provado que os dois pedidos representem
+o mesmo objeto ou que as diferenças de tamanho não tenham causas anteriores.
+
+Nos logs comparáveis com perfil determinístico
+`/tmp/opencode/deep118_determ_regs40m.log` e
+`/tmp/opencode/deep119_determ_regs15m.log`, os últimos dispatches antes
+dos pontos em questão incluem `RtlPcToFileHeader`, seguidos de três
+`ExAllocatePoolWithTag`: tamanhos v1.18 `0x6100,0x1000,0x150`; v1.19
+`0x6148,0x1000,0x321E68`. A sequência não prova equivalência dos objetos.
+`GUEST_API_DISPATCH_AFTER` não é evidência do valor retornado pelo stub.
+
+`OBSERVAÇÃO` — em `/tmp/opencode/deep119_determ_regs15m.log`, após o guard de
+15M e já com `domain=HOST tf=OFF`, a alocação `0x676C6F8` é seguida de
+acessos guest ao KUSER e do dispatch para `RtlDuplicateUnicodeString`
+(linhas 192.482–192.493; identidade do stub na tabela IAT, linha 97).
+Logo, nesse run híbrido específico a chamada foi ultrapassada, embora o
+valor retornado pela alocação não esteja demonstrado. Isso não prova que o
+run nativo sem pins interrompido também a tenha ultrapassado.
+O run diagnóstico nativo de 3600s
+`out/v119_native_api_ret_20261220.log` foi interrompido a pedido para adotar
+limite de 5 minutos. Foram iniciados runs nativos comparáveis de ambas as
+versões, sem pins, com `LWK_NO_SINGLE_STEP=1`, `LWK_API_RET_LOG=1`,
+probes auxiliares omitidos e timeout de 300s:
+`out/v118_native_5m_20261220.log` e `out/v119_native_5m_20261220.log`.
+São concorrentes entre si e com uma captura opt-in, uma limitação para
+comparar tempos. O `[API_RET]` é impresso na próxima falha de API, não
+imediatamente ao retornar: se não houver outra chamada, a ausência da linha
+não distingue retenção no stub de execução guest sem chamadas. Resultados
+pendentes.
+
+`DIAGNÓSTICO` — `LWK_POOL_CALL_DIAG=1` habilita linhas diretas
+`[POOL_CALL_ENTER]` e `[POOL_CALL_EXIT]` em `ExAllocatePoolWithTag`; desativado
+por default. A linha EXIT ocorre imediatamente antes do retorno do stub e
+inclui tamanho, tag, ponteiro e motivo. Ela comprova que o stub alcançou
+esse ponto, não necessariamente que o guest retomou. Build dos targets
+`test_pool_stubs` e `test_target_driver_entry_experimental` passou;
+`test_pool_stubs` passou sem diagnóstico (0 linhas) e com diagnóstico
+(1.204 entradas / 1.204 saídas), ver
+`out/pool_call_diag_{off,on}_20261220.log`. Run v1.19 nativo de 5 minutos
+com diagnóstico, sem pins nem single-step, iniciado em
+`out/v119_native_pool_diag_5m_20261220.log`. Razão do novo run: distinguir
+alocador ainda em execução de código posterior; o modo opt-in altera a
+instrumentação/log, não o tamanho solicitado. Resultado pendente.
+
+`OBSERVAÇÃO` (2026-12-20) — o run de 5 min com `LWK_POOL_CALL_DIAG=1`
+terminou por timeout (`process_exit=124`) e registrou
+`[POOL_CALL_EXIT] size=108447480 tag=0x62757453 result=0x7000008a9780
+reason=pool` para a chamada `0x676C6F8` (~103,4 MiB): o stub de alocação
+retornou. Depois dessa linha não houve nova chamada de API até o timeout.
+Portanto, o tempo restante foi gasto em execução guest posterior sem
+chamadas de API (não dentro do stub do pool). A duração exata do intervalo
+entre o retorno e o timeout não foi medida neste run; um run nativo com
+timestamp por linha (`out/v119_native_pool_time_5m_20261220.log`,
+`timeout 300`, mesmo `LWK_POOL_CALL_DIAG=1`) foi iniciado para medi-la.
+Em 25 s de sonda nativa apenas as três primeiras alocações (`0x6148`,
+`0x1000`, `0x321E68`) e a de `0x1A4A00` (~13 s) apareceram.
+
+`OBSERVAÇÃO` — o run com timestamp terminou sem `process_exit` no arquivo
+(o wrapper externo recebeu SIGTERM antes do `echo`), mas registrou a linha
+do tempo em segundos epoch. Linha do tempo observada (Δ a partir da 1ª
+alocação, `0x62757453`, `PoolType=0x200`):
+
+| Δ(s) | evento |
+|---:|---|
+| 0 | `0x6148`; `0x1000`; `0x321E68` (3,28 MiB) |
+| 13 | `0x1A4A00` (1,72 MiB) |
+| 63 | `0x1000`; `0xA930`; `0x3E5C`; `0x41A8`; `0x3400`; `0x15800` |
+| 68 | `0x39F880` (3,80 MiB) |
+| +179 / +180 | ENTER e EXIT de `0x676C6F8` (108.447.480 B ≈ 103,4 MiB) → retorno `0x7000008A9780` |
+| +180..~+300 | nenhuma linha; sem `DriverEntry` |
+
+Ou seja: o stub de 103,4 MiB levou ~1 s e retornou em ~180 s; os ~120 s
+restantes antes do corte de 5 min não tiveram nenhuma chamada de API nem
+retorno de `DriverEntry`. Os ~111 s entre `0x39F880` e `0x676C6F8` são tempo
+em código guest (processando os buffers pequenos) antes de pedir o grande.
+Hipótese (não provada): a v1.19 percorre os ~103 MiB num laço lento de
+memória, que a ~0,5–1 MiB/s (a mesma ordem do intervalo 3,8 MiB→111 s) levaria
+dezenas de minutos; não há evidência de crash nem de loop infinito.
+No run v1.18 equivalente de 5 min, `DriverEntry` retornou dentro do limite.
+
+`OBSERVAÇÃO` (2026-12-20) — no log nativo de 5 min da v1.18
+(`out/v118_native_5m_20261220.log`), `ExAllocatePoolWithTag` foi chamado
+2004 vezes (filtro por `guest_rip=0xFFFFF80010C1D360`); os pedidos >= 1 MiB
+foram `0x200000` (3x), `0x8001438` e `0x8001400` (~128 MiB cada), `0x5b8d80`,
+`0x600000` e `0xd46d80` (~13,3 MiB), em callsites diferentes dos da v1.19.
+O run v1.18 terminou com `driver_status=0` e `crashed=0`.
+
+`OBSERVAÇÃO` — a primeira tentativa de interromper o run de 3600s com Ctrl-C
+não encerrou o processo; identificado mais tarde e encerrado diretamente pelo
+operador da sessão. Houve concorrência desse processo adicional até então.
+No snapshot do run nativo v1.19 de 5 minutos, o `[API_RET]` anterior à chamada
+de `0x1A4A00` mostra que a alocação `0x321E68` retornou
+`0x700000017150`, seguida por outras alocações; a última chamada observada
+pede `0x676C6F8` e não há retorno registrado até o snapshot. Não se pode
+distinguir dentro do stub de processamento guest posterior apenas pelo log.
+
+`OBSERVAÇÃO` — comparação automática de linhas de dispatch, com nomes
+identificados por `host_target` na tabela IAT de cada log:
+`out/v118_v119_stub_compare_determ_20261220.txt`. Nos dois runs, os quatro
+primeiros dispatches são `RtlPcToFileHeader` e três alocações; tamanhos
+v1.18 `0x6100,0x1000,0x150`, v1.19 `0x6148,0x1000,0x321E68`. No run v1.19
+de 15M, após o guard aparecem novas alocações, seguidas de inicialização e
+`PsCreateSystemThread`, antes do retorno de DriverEntry. No v1.18 de 40M
+o registro correspondente depois da terceira alocação é
+`RtlDuplicateUnicodeString`. Contagens de linhas de dispatch (v1.18 2601,
+v1.19 2885) não equivalem a `STUB_CALL_COUNTS` (34 e 32): são fontes com
+cobertura diferente e chamadas não identificadas por IAT não têm nome
+provado. O guard do run v1.19 também altera o regime de instrumentação.
+
+`OBSERVAÇÃO` — o guard de Deep Search não é necessariamente o fim do processo:
+no run determinístico de 15M
+`/tmp/opencode/deep119_determ_regs15m.log`, após `[DEEP_GUARD]` há outros
+dispatches e `[NATIVE_DRIVER_ENTRY] gate_seen=1 gate_error=0 status=0`, com
+`crashed=0`. O run anterior de 600M `/tmp/opencode/deep119_full.log` também
+registra retorno após o guard, com `status=0xC0000022` e `crashed=0`. São
+observações de runs distintos: não demonstram por que diferem nem que o run
+nativo interrompido tenha terminado.
+
+`OBSERVAÇÃO` — comparação de acessos imediatamente após as alocações:
+`out/v118_v119_alloc_use_200k.txt` e
+`out/v118_v119_header_use_20261220.txt`. Na captura v1.18
+`out/v118_groundtruth_700m_20261220.rktrace`, o objeto retornado em seq
+22.382.545 é `0x700000017140`, tamanho `0x150`. O código zera os primeiros
+`0x80` bytes em DWORDs, escreve o próprio ponteiro nos offsets `+0` e `+8`,
+aponta `+0x50` para `objeto+0x80` e zera a área indicada.
+Na captura v1.19 `out/v119_40m_nopin_20261220.rktrace`, o objeto é
+`0x700000017150`, tamanho `0x321E68`; também zera os primeiros DWORDs,
+escreve o próprio ponteiro nos offsets `+0` e `+8`, aponta `+0x50` para
+`objeto+0xB0` e zera a área indicada. Isso evidencia padrões de inicialização
+e campos semelhantes, não identidade integral das estruturas.
+
+No mesmo trace v1.19, seq 10.651.778,
+`0x147D3C606: mov [rdx],r8` escreve `objeto+0xA10` no campo `objeto+0x90`.
+O loop grande carrega esse ponteiro e zera `0x80480` DWORDs, equivalentes a
+`0x201200` bytes. A aritmética
+`0xA10 + 0x201200 + 0x120108 + 0x150 = 0x321E68` é exata, onde
+`0x120108=0x48042*4` é o tamanho correspondente ao limite comparado da
+segunda fase. `HIPÓTESE`: as duas regiões grandes e a cauda de `0x150`
+podem compor o layout; não há ainda evidência de que o segundo array comece
+imediatamente após o primeiro, nem que a cauda seja um objeto independente.
+
+`OBSERVAÇÃO` — a varredura de registradores e RIPs nos traces existentes
+contou a zeragem da área apontada por `+0x50`: na v1.18
+`0x142CFA90B` ocorreu 30 vezes, com índice `RAX=0..29`, nos registros
+22.498.673..22.501.515; a área começa em `objeto+0x80`. Na v1.19
+`0x1471DD086` ocorreu 36 vezes, com `R14=0..35`, nos registros
+10.245.319..10.272.304; a área começa em `objeto+0xB0`. As janelas
+verificadas abrangem respectivamente 300.000 e 441.514 registros após o
+retorno da alocação. São contagens por RIP e índice observado, não prova
+isolada de que esse RIP nunca seja usado mais tarde.
+
+Na v1.18 `objeto+0xA0` está dentro da primeira dessas áreas (`+0x80` mais
+oito DWORDs); foi observado como destino de zero em seq 22.499.457. Não é
+evidência de um campo ponteiro equivalente. Na v1.19 a instrução estática
+`0x148AF12AF` carrega `r14=[rdi+0xA0]`, e `0x148AF12B6` grava zero em
+`[r14+r9*4]`. O Deep Search identifica o callsite imediatamente anterior
+205.383 vezes, mas não captura o valor de RDI nesse ponto. A captura de 40M
+termina na primeira fase, antes das chamadas da segunda; não demonstra que
+RDI seja o ponteiro do objeto nem fornece o writer do campo `+0xA0`. Até o
+início do loop grande, a janela analisada mostra no campo `objeto+0xA0`
+apenas o DWORD zero da limpeza inicial, não um writer de ponteiro de 8 bytes.
+
+`OBSERVAÇÃO` — a varredura automática das primeiras 441.514 instruções após
+cada alocação produziu `out/v118_object_header_writes_441k_20261220.txt`,
+`out/v119_object_header_writes_441k_20261220.txt` e
+`out/v118_v119_second_small_region_20261220.txt`. Em ambos os objetos, os
+campos `+0x18` e `+0x20` recebem respectivamente `0xFFFFF80010000000` e
+`0xFFFFF80010000128`; ambos os campos `+0x50` e `+0x60` apontam para regiões
+internas consecutivas. Na v1.18: `+0x50 -> +0x80`, 30 DWORDs, e
+`+0x60 -> +0xF8`, 22 DWORDs, terminando exatamente em `+0x150`. Na v1.19:
+`+0x50 -> +0xB0`, 36 DWORDs, e `+0x60 -> +0x140`, 418 DWORDs, terminando
+exatamente em `+0x7C8`. Escritas adicionais v1.19 observadas:
+`+0x78 -> +0x7C8`, `+0x80 -> +0x7D8` e `+0x90 -> +0xA10`.
+As contagens são de RIPs de store específicos dentro da janela, não prova
+da finalidade dos arrays nem de sua equivalência semântica integral. Esses
+campos e fronteiras sustentam a hipótese de layout expandido no código do
+driver, independentemente do tamanho solicitado ao stub.
+
+`OBSERVAÇÃO` — a captura solicitada v1.19 de 700M/2h foi inicialmente
+interrompida antes do DriverEntry: `out/v119_groundtruth_700m_20261220.log`
+registra execução do probe de fidelidade em `0x142CBE181`, acesso inválido
+em `0x142CBE295`, `crashed=1`, `steps_captured=0`, `process_exit=4`; o
+RKTRACE correspondente tem apenas o cabeçalho. O probe assume um RET da
+imagem v1.18 (`tests/test_target_driver_entry_experimental.c`), premissa que
+não vale para a v1.19. Nova captura iniciada em
+`out/v119_groundtruth_700m_noprobes_20261220.rktrace`, com
+`LWK_SKIP_TARGET_FIDELITY_PROBES=1`, `LWK_TRACE_FROM_ENTRY=1`,
+`LWK_TRACE_MAX_STEPS=700000000` e timeout de 7200s; essa opção suprime os
+probes de pré-execução e não é uma mutação do guest. Resultado pendente.
+
+`OBSERVAÇÃO` (verificação de inventário em 2026-12-20) — não existem hoje
+`out/v119_groundtruth_700m_noprobes_20261220.log` nem o `.rktrace`
+correspondente em `out/` ou `/tmp/opencode`, e não há fd aberto de arquivo
+deletado. O único registro dessa tentativa é o snapshot em
+`out/v118_v119_full_log_compare_20261220.json` (14:52): v1.19
+97.804.945 bytes / 618.630 linhas, `TF_POPFQ_PRE=269.205`,
+`VIRTUALIZE=79.002`, `HOST_FAULT_CONTEXT=678`, `GUEST_API_FAULT=4`, ainda em
+andamento; não há topologia nem captura utilizável da v1.19 a 700M. A única
+captura de 700M íntegra é a v1.18 (`out/v118_groundtruth_700m_20261220.*`),
+também terminada por timeout (`process_exit=124`, `p33_step=647.736.509`):
+sem terminal e sem collapse/topologia gerados. A topologia v1.19 existente é
+da captura de 40M (`out/v119_40m_full_topology`, `out/v119_40m_tail_topology`)
+e as árvores `out/deep-tree-*` vêm dos logs de Deep Search de 2026-12-19, não
+das capturas de 700M. O último trecho da captura v1.18 fica após o dispatch
+`ExAllocatePoolWithTag 0x9830` (`0x1400E0F55`, p33_step=507.721.338) num ciclo
+de `HOST_FAULT_CONTEXT` entre `0x1407D2DCE` (`.text`) e `0x1429E6C4E`
+(`.grfn1`), 718/716 ocorrências até o timeout.
+
+`FATO` — o `0xC0000005` desse run v1.19 não é do driver nem do single-step: é
+do probe `exercise_target_guest_image_cpu()` chamando `image_base+0x2CBE181`
+como RET (`v1.18`: `.riot1` `c3 ret`; `v1.19`: `.grfn1` código ofuscado
+`mov [rsp+0x408],ecx; imul ...`), resultando em SIGSEGV em `0x142CBE295`,
+`fault=0xFFFF900029FE75F8`. O probe roda antes do DriverEntry e é controlado
+somente por `LWK_SKIP_TARGET_FIDELITY_PROBES=1`, independente de
+`LWK_NO_SINGLE_STEP`. Nos runs nativos v1.19 existentes com probe pulado
+(`out/v119_native_5m_20261220.log`, `out/v119_native_pool_diag_5m_20261220.log`,
+`out/v119_native_pool_time_5m_20261220.log`, `out/v119_current_native_threads64_20261220.log`)
+não há `driver_status=0xC0000005` nem `crashed=1`; eles passam pelo DriverEntry
+e pelas alocações até `0x676C6F8`, terminando por timeout/interrupção
+(`process_exit=124/130`).
+
+`OBSERVAÇÃO` — comparação integral dos logs das capturas de 700M, por snapshot
+de tamanho fixo, `out/v118_v119_full_log_compare_20261220.json`: v1.18
+89.271.547 bytes / 406.419 linhas, terminada por timeout; v1.19
+97.804.945 bytes / 618.630 linhas, ainda em andamento no snapshot. As primeiras
+falhas de VA de kernel registradas após o probe inicial de v1.18 têm sequência
+comum de endereços: `FFFFF78000000320`, `FFFFF78000000004`,
+`FFFFF80000000858`, `FFFFF8001034E0E0`, `FFFFF80010000000`,
+`FFFFF8001000003C`, `FFFFF80010000128`; RIPs e steps são diferentes.
+O marcador `KERNEL_VA_FAULT` é limitado às primeiras 16 ocorrências pelo
+harness e não representa o total. Ambos os snapshots têm 16 linhas desse
+marcador; a v1.18 inclui um probe que a v1.19 pulou.
+
+O log v1.18 também mostra 16 linhas `NONCANONICAL_FAULT` (marcador limitado
+às primeiras 16, primeira em step 307.915.832), 24 `HOST_FAULT` (23 com
+trapno=13/err=0 e uma com err=0x102), uma `POPFQ_ORACLE_FAULT` e exceções
+`DBGPROMPT_EXCEPTION` e `MSR_EXCEPTION`. Essas linhas aparecem mais tarde
+na execução v1.18; não aparecem no snapshot parcial v1.19 e não provam uma
+diferença no ponto equivalente. `HOST_FAULT_CONTEXT` aparece 57.669 versus
+678 vezes, mas várias linhas descrevem um mesmo fault, não são contagens de
+falhas independentes. As linhas `TF_POPFQ_PRE` aparecem 133.779 versus
+269.205 vezes; não há conclusão causal da diferença em execuções com durações
+e pontos diferentes.
+
+`FATO LIMITADO` — busca literal nos PEs encontrou as quatro sequências de
+bytes (`43 c7 04 88 00 00 00 00`,
+`43 c7 04 8e 00 00 00 00`, `48 81 fa 42 80 04 00`,
+`b8 00 12 20 00 c3`) uma vez cada na v1.19 e zero na v1.18.
+Isso não exclui implementação equivalente com outros registradores ou
+instruções; a busca ampla de `c7 04 <sib> 00 00 00 00` acha 44 candidatos
+na v1.18 sem provar instrução válida ou execução. O snapshot comparável da
+v1.18 observa a alocação `0x150`, contra `0x321E68` na v1.19, mas a causa
+da diferença e a equivalência funcional das rotas permanecem abertas.
+
+### Reconstrução do laço table-driven e comparação v1.18 × v1.19 (2026-12-20)
+
+`FATO` — a tabela de registros da v1.19 está em `.riot0` (RVA `0x6EEC034`). O
+ponteiro de registro `P_i = 0x140000000 + 0x6EEC038 + i*0x80` aponta para o
+campo `size`; o `start_rva` fica em `[P_i-4]` (dwords). São 13 registros não
+nulos (`i=0..12`); o primeiro par após o registro 12 é `(0,0)` em
+`P_13=0x146EEC6B8` (região `0x6EEC6B0..0x6EEC6EB` em zero). A partir de
+`0x146EEC6EC` há pares de 8 bytes `(0x01C18240,0x40)`, `(0x01C18280,0x40)`,
+... que não seguem o formato de registro de `0x80` (não são registros 13+ da
+tabela). A leitura observada no consumer é coerente com esse layout:
+`0x792B18F mov r8d,[r11+rax]` com `R11=-4` lê `start_rva` em `[P_i-4]` e
+`0x792B193 mov eax,[rax]` lê `size` em `[P_i]`.
+
+| i | `P_i` | `start_rva` | `size` | pool observado (dispatch) |
+|---:|---|---:|---:|---|
+| 0 | `0x146EEC038` | `0x1000` | `0x1A4A00` | `0x1A4A00` (#5) |
+| 1 | `0x146EEC0B8` | `0x1A6000` | `0x1000` | `0x1000` (#6) |
+| 2 | `0x146EEC138` | `0x1A7040` | `0x1C0` | — (`<=0xEE0`) |
+| 3 | `0x146EEC1B8` | `0x1A85D0` | `0xA930` | `0xA930` (#7) |
+| 4 | `0x146EEC238` | `0x1B3048` | `0xEC` | — |
+| 5 | `0x146EEC2B8` | `0x1B3378` | `0x28` | — |
+| 6 | `0x146EEC338` | `0x1B33A4` | `0x3E5C` | `0x3E5C` (#8) |
+| 7 | `0x146EEC3B8` | `0x1B8000` | `0x250` | — |
+| 8 | `0x146EEC438` | `0x1B8258` | `0x41A8` | `0x41A8` (#9) |
+| 9 | `0x146EEC4B8` | `0x1F3000` | `0x3400` | `0x3400` (#10) |
+| 10 | `0x146EEC538` | `0x200000` | `0x15800` | `0x15800` (#11) |
+| 11 | `0x146EEC5B8` | `0x21D000` | `0x39F880` | `0x39F880` (#12) |
+| 12 | `0x146EEC638` | `0x5BC908` | `0x676C6F8` | `0x676C6F8` (#13) |
+
+Somas: os 13 tamanhos somam `0x6CDD3D0` (114.152.400 B); os 9 elegíveis
+(`>0xEE0`) somam `0x6CDCEAC` (114.151.084 B); os 4 pequenos somam `0x524`
+(`0x1C0+0xEC+0x28+0x250`). O registro 11 termina em
+`0x21D000+0x39F880=0x5BC880`, deixando gap `0x88` até `0x5BC908`; o registro
+12 termina em `0x5BC908+0x676C6F8=0x6D29000`, início de `.riot0`. O valor
+`0x676C6F8` (~103,4 MiB) é, portanto, table-driven: é o campo `size` do 13º
+registro, não um literal do stub.
+
+`FATO` — avanço do ponteiro e chamada do próximo registro, nos traces
+existentes:
+
+- `/tmp/opencode/v119_after_103m_loop.txt`: `0x71D1B91 imul edx,ecx,0x1c439f80`
+  produz `RDX=0x80`; `0x71D1BAF mov rax,[rsp+rbx+0x1b8]` carrega
+  `RAX=0x146EEC038`; `0x71D1BB7 add rax,rdx` → `RAX=0x146EEC0B8`;
+  `0x71D1BBA mov [rsp+0xf8],rax` guarda o ponteiro do registro seguinte.
+- `/tmp/opencode/v119_after_record1_decrypt_loop.txt`: `0x792B0BF
+  mov rax,[rsp+0x220]` carrega `0x146EEC0B8`; `0x792B18F`/`0x792B193` leem
+  `(0x1A6000,0x1000)`; `0x792B195..0x792B1A3` gravam ambos em slots;
+  `0x792B1AD jmp rcx` → `0x7928C8D`; `0x79291B5 mov rdx,[rsp+0x150]` carrega
+  `RDX=0x1000`; `0x79291BD call [rsp+0x168]` → `0x70188F6`;
+  `0x7018919 cmp rdx,0xee0` / `0x7018920 ja 0x701895C` aplica o filtro;
+  `0x7018B4B..0x7018B6E` fixa `ECX=0x200`, `R8D=0x62757453` e `jmp rax` →
+  `0xFFFFF80010C1D360` (stub de `ExAllocatePoolWithTag`).
+
+`FATO` — o handler de decrypt (`0x71D1DE6` em `.grfn1`) chama
+`0x7006ECD` (`.riot1`) por `0x71D1DDF call [rsp+0xe8]`, com
+`r8=[rsp+0x140]` (fonte na imagem), `r9=[rsp+0x138]` (size),
+`rdx=[rsp+0x150]` (buffer) e `rcx=[rsp+0x148]`; `0x7006ECD..0x7006EF5` é um
+laço byte a byte (`0x7006ECD xor eax,eax; cmp r9,rax; je saída; 0x7006ED4
+mov r10b,[r8+rax]; ...`). No trace de 30k passos o laço de decrypt do primeiro
+registro (`0x1A4A00`) consome o restante da janela.
+
+`OBSERVAÇÃO` — a iteração não tem back-edge único: o encadeamento observado
+após o decrypt é `0x71D1F68 jmp rax` → `0x71CB3DC` →
+`0x8B12BF0`/`0x8B1390B` (dispatcher em `.riot1`) → `0x792B0BA` → `0x7928C8D`
+→ `0x79291BD` → `0x70188F6` → stub; no retorno (`0x79291C4`), segue
+`0x79293B8` → `0x71DB60D` → `0x71D19A7` → `0x71D1D38..0x71D1DDF` → decrypt
+`0x7006ECD` do registro seguinte. Os blocos `0x792B0BA..0x792B1AD` e
+`0x7928C8D..0x79291BD` não têm `cmp`/`jcc` linear (o desvio é
+calculado/ofuscado), de modo que a condição de término não aparece como salto
+condicional direto. `HIPÓTESE` — a parada natural é o registro 13 nulo
+`(0,0)`; o run nativo de 5 min não a observa porque fica no decrypt byte a
+byte do registro 12 (`0x676C6F8` bytes); o término do laço e o pós-registro 12
+não estão em nenhum trace existente.
+
+`FATO` — comparação v1.18 × v1.19 nos logs determinísticos
+(`out/v118_v119_stub_compare_determ_20261220.txt`, dispatches mapeados por
+IAT):
+
+| # | v1.18 | v1.19 |
+|---:|---|---|
+| 1 | `RtlPcToFileHeader` | `RtlPcToFileHeader` |
+| 2 | `ExAllocatePoolWithTag 0x6100` | `ExAllocatePoolWithTag 0x6148` |
+| 3 | `ExAllocatePoolWithTag 0x1000` | `ExAllocatePoolWithTag 0x1000` |
+| 4 | `ExAllocatePoolWithTag 0x150` | `ExAllocatePoolWithTag 0x321E68` |
+| 5 | `RtlDuplicateUnicodeString` | `ExAllocatePoolWithTag 0x1A4A00` (reg. 0) |
+| 6 | `ExSystemTimeToLocalTime` | `ExAllocatePoolWithTag 0x1000` (reg. 1) |
+| 7 | `RtlTimeToTimeFields` | `ExAllocatePoolWithTag 0xA930` (reg. 3) |
+| 8 | `vswprintf_s` | `ExAllocatePoolWithTag 0x3E5C` (reg. 6) |
+| 9 | `ExAllocatePoolWithTag 0x4A` | `ExAllocatePoolWithTag 0x41A8` (reg. 8) |
+| 10 | `ExAllocatePoolWithTag 0x98` | `ExAllocatePoolWithTag 0x3400` (reg. 9) |
+| 11 | `swprintf_s` | `ExAllocatePoolWithTag 0x15800` (reg. 10) |
+| 12 | `ExFreePoolWithTag` | `ExAllocatePoolWithTag 0x39F880` (reg. 11) |
+| 13 | `RtlInitUnicodeString` | `ExAllocatePoolWithTag 0x676C6F8` (reg. 12) |
+| 14 | `IoCreateFileEx` | `RtlDuplicateUnicodeString` |
+
+O primeiro ponto de divergência de tamanho é o dispatch #2 (`0x6100` ×
+`0x6148`), já preparado pelo guest antes do stub; a divergência de fluxo
+significativa é no #5: a v1.18 segue para `RtlDuplicateUnicodeString`, enquanto
+a v1.19 inicia a sequência table-driven dos 13 registros (com 4 pequenos
+filtrados por `<=0xEE0`: `0x1C0,0xEC,0x28,0x250`). No mesmo log v1.19, depois
+de `0x676C6F8`, aparecem `RtlDuplicateUnicodeString` (#14),
+`PsCreateSystemThread` (#94) e `MmGetSystemRoutineAddress` (#97); no log v1.18
+esses dois últimos não constam. Os últimos dispatches mapeados são
+`ExFreePoolWithTag` em ambos (#2601 na v1.18; #2885 na v1.19); essas listas são
+apenas os dispatches com nome resolvido por IAT (nome `unknown@…` para as
+entradas não identificadas), não equivalem a `STUB_CALL_COUNTS` e não provam
+parada nesse ponto.
+
+### Divergência v1.18 × v1.19 e causas ambientais (2026-12-20)
+
+`FATO` — a primeira diferença observável entre os dois PEs nos logs
+determinísticos (`out/v118_v119_stub_compare_determ_20261220.txt`, ambiente
+TSC/KUSER/pool controlado) é no argumento do 2º dispatch:
+`ExAllocatePoolWithTag(0x6100)` na v1.18 contra
+`ExAllocatePoolWithTag(0x6148)` na v1.19. O #3 é `0x1000` em ambos; no #4 a
+v1.18 pede `0x150` e a v1.19 pede `0x321E68`. No #5 a v1.18 segue para
+`RtlDuplicateUnicodeString`; a v1.19 entra na tabela `.riot0` (`0x1A4A00`,
+...) antes de voltar ao mesmo fluxo (#14 `RtlDuplicateUnicodeString`).
+
+`FATO` — no alinhamento das árvores Deep Search
+(`out/deep-tree-compare-118-119/summary.txt`,
+`offender_breakdown.txt`, `tail_chains.txt`), a topologia normalizada coincide
+até o corredor; o último ponto equivalente é v1.18 d468
+(`0x142C9C5BF`) × v1.19 d469 (`0x146FD6E40`). K1/K2/K3 são os três
+`ExAllocatePoolWithTag`; na v1.19 há 3 frames extras antes de K2 (wrapper VM
+`0x14707235E`, `0x1470B4D1E`, `0x147018811`) e K3 tem `RDX=0x321E68` contra
+`0x150`. O snapshot ambiental comparável
+(`environment_snapshot_compare.txt`) mostra os mesmos valores de
+KUSER+0x4 (`0x0FA00000`), KUSER+0x320 (0), lock array GS
+(`0xFFFFF80010FCA5C0`), pool base (`0x7000000010000`) e RDTSC pin; só RSP
+difere em `0x30` (frames extras). Ou seja, no ponto alinhado não há input
+ambiental divergente: a rota nova vem do código/estrutura da build v1.19.
+
+`FATO` — causa ambiental que impedia o v1.19 de completar no modo nativo
+híbrido: sem `LWK_POOL_DIRECT_MAP=1`, o pool é backing separado e cada acesso
+guest ao pool vira fault; o estágio table-driven da v1.19 decripta
+`0x6CDCEAC` bytes (~114MB) para buffers de pool, incluindo o registro 12
+`0x676C6F8` (108.447.480 B). O run nativo de 5min chegou a `0x676C6F8` em
+~180s, o stub retornou em ~180s e não houve mais API até o timeout; o
+DeepSearch determinístico de 15M só completou depois de desligar TF no guard.
+Com `LWK_POOL_DIRECT_MAP=1` (opção explícita do runtime desde `d778c4a` para
+workloads nativos grandes/ofuscados; `/proc/<pid>/maps` mostra o pool em
+`700000000000-70001c010000 rw-p`), o run nativo sem pins de TSC/kernel
+(`GS_VARIANT=windows_minimal LWK_TARGET_DRIVER_PATH=.../target_driver_newest.sys
+LWK_SKIP_TARGET_FIDELITY_PROBES=1 LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image
+LWK_NO_SINGLE_STEP=1 LWK_NO_FAULT_ENTRY_LOG=1 LWK_POOL_DIRECT_MAP=1
+timeout 300 ./build-opt/test_target_driver_entry_experimental`) terminou
+`exit=4` (gate legado de milestones) com:
+`[NATIVE_DRIVER_ENTRY] entry=0x14705A47C ... gate_seen=1 gate_error=0 status=0x00000000`,
+`driver_status=0x00000000 (STATUS_SUCCESS)`, `crashed=0`,
+`STUB_CALL_COUNTS total=32 unique=15`, `D449 reached=NO` e
+`environment_milestones=FAIL strict=YES`;
+artefato `out/v119_native_directmap_20261220.log`.
+`HOST_LEAK_AUDIT` topo `modeled_regions=3 leaks=0`;
+`HOST_LEAK_AUDIT_STACK leaks=9 source=stub_frames` é a contagem
+determinística de frames host de stubs (mesma família do `leaks=22` do
+DeepSearch; não é o audit de regiões modeladas).
+
+`CORREÇÃO` — o probe `exercise_target_guest_image_cpu()` em
+`tests/test_target_driver_entry_experimental.c` foi endurecido: verifica o
+primeiro byte em `lwk_address_space_translate_exec(guest_base+0x2CBE181,1)` e
+só chama o endereço se for `0xC3` (`ret`). v1.18 continua executando o probe
+como antes (`out/v118_probe_guard_check_20261220.log`: `returned=1`); v1.19
+pula com `[TARGET_GUEST_IMAGE_CPU_SKIP] ... first_byte=0x89
+expected_ret=0xC3` (`out/v119_probe_guard_check_20261220.log`) em vez de
+SIGSEGV/C0000005 em `0x142CBE295` antes do DriverEntry.
+
+`VALIDAÇÃO` — o run nativo refeito **sem**
+`LWK_SKIP_TARGET_FIDELITY_PROBES` e sem pins de TSC/determinismo
+(`GS_VARIANT=windows_minimal LWK_TARGET_DRIVER_PATH=.../target_driver_newest.sys
+LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image LWK_NO_SINGLE_STEP=1
+LWK_NO_FAULT_ENTRY_LOG=1 LWK_POOL_DIRECT_MAP=1`) registrou
+`out/v119_native_directmap_noprobe_flag_20261220.log`:
+`[TARGET_GUEST_IMAGE_CPU_SKIP] ... first_byte=0x89 expected_ret=0xC3`,
+`[NATIVE_DRIVER_ENTRY] entry=0x14705A47C ... gate_seen=1 gate_error=0 status=0x00000000`,
+`driver_status=0x00000000 (STATUS_SUCCESS)`, `crashed=0`,
+`STUB_CALL_COUNTS total=32 unique=15`, `exit=4` (gate legado de milestones).
+
 Este documento descreve os loops que **removemos do trace** com
 `LWK_TRACE_IGNORE_PAIRS`, o pseudo-bloco (ou descricao de alto nivel) de cada
 um, e responde diretamente: **da para pular ou nao?**

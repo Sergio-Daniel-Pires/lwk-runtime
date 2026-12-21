@@ -24,6 +24,88 @@ Sem driver, trace novo, Triton, solver ou scanner global. A RKTRACE existente
 IR global. Os limites foram 1.024 instruções, 20.000 nós, 512 MiB e 30 s; maior
 lowering medido: 220 nós, 0,125 s (processo abaixo de 512 MiB).
 
+## Atualização 2026-12-10 — começo inteiro até big_block_obf_1
+
+15 blocos (24.588 B), 5.894 insns, 12.540 nós, apenas 3 `UNRESOLVED` (todas no
+hidden jump `0x142D30ECD`: `cbw`, `cwde`, `cmc`). O big obf de 12.222 B baixa
+com zero `UNRESOLVED`. Tabela em `docs/d449_investigation.md §25`.
+
+## Atualização 2026-12-10 — R14 do gate resolvido
+
+`trace_provenance --backward` em `0x142E7D621` resolve `R14` em 29 nós
+(`COMPLETE`, `cap_hit=0`): `imul` de dois `imul` com `movabs` e um `not/and/not`
+sobre `[rsp+0x6b0]`, `[rsp+0x750]` e `[rsp+0x758]`. O `[rsp+0x750]` é o mesmo
+EA gravado por `0x142D444C1`, então AL e BL compartilham o slot de retorno do
+helper. Detalhe em `docs/d449_investigation.md §24`.
+
+## Atualização 2026-12-10 — cauda do R8 em forma fechada
+
+Bloco `0x142E7EF92..0x142E7EFB0` (5 insns, 26 nós, 0 `UNRESOLVED`):
+`R8 = 0xDC5738802E42BD99*r9 + rcx + rax (mod 2^64)`; o trace em 0x142E7EFA6
+grava `0x864DAB8CD1EBE168`, igual ao avaliado. Detalhe em
+`docs/d449_investigation.md §23`.
+
+## Atualização 2026-12-10 — gate do SGM#1 em forma fechada
+
+Bloco `0x142E7D5F2..0x142E7D659` (20 insns, 69 nós, 0 `UNRESOLVED`) baixa para:
+
+```c
+selector = (DL && !BL) ? 0x1CBC2A5D * (uint32)r9 : 0xED166D16 * (uint32)r9;
+```
+
+`selector_proof.py` avalia os dois ramos com o `r9d` do trace e confirma o valor
+gravado (`0xDEDD9`). Detalhe em `docs/d449_investigation.md §22`.
+
+## Atualização 2026-12-10 — dependência do R8/gate do SGM
+
+`sgm_dependency.py` cruza a dependência estática do store da cauda
+(`0x142E7EFA6`, `[rsp+0x280]`) com o gate `bt r15, 0x36` (bit 54). Depois de
+corrigir `producer_ids` (os termos afins estavam só em metadata), a base
+estrutural é a mesma dos dois lados:
+
+| conjunto | membros |
+|---|---|
+| shared | `frame_input_+0x28`, `+0xc8`, `+0xd0`, `+0x1c0` |
+| tail_only | `mem_input_2097` (leitura não resolvida) |
+| gate_only | `mem_input_439` (leitura não resolvida) |
+
+`--assert-contract` falha se a interseção deixar de ser exatamente esses 4
+slots. Detalhe e limites em `docs/d449_investigation.md §20`.
+
+## Atualização 2026-12-10 — SGM#1/#2 sem instruções opacas
+
+Probe linear com `lwk-tools/engineering/sgm_probe.py`:
+
+| bloco | bytes | instruções | nós IR | UNRESOLVED |
+|---|---:|---:|---:|---:|
+| SGM#1 `0x142E7CE6F` | 2048 | 443 | 1194 | **0** |
+| SGM#2 `0x142E81102` | 1024 | 183 | 363 | **0** |
+
+SGM#2 tinha só um `nop` não modelado; `NOP` agora é lowering válido. Isso é
+recoverabilidade instrução-a-instrução, não prova de CFG/saída. Artefatos:
+`out/engineering/sgm_probe_142e7ce6f.json` e `sgm_probe_142e81102.json`.
+
+## Atualização 2026-12-09 — carry/rotate lowering
+
+`lower_rows()` passou a representar **RCL, RCR, SBB e ADC** como operações
+estruturadas (com o nó de FLAGS como carry-in), em vez de `UNRESOLVED`.
+Efeito medido nos blocos `.grfn1` já recuperados:
+
+| bloco | instruções | `UNRESOLVED` | ops estruturadas |
+|---|---:|---:|---|
+| B1 | 35 | **0** | RCL 1, RCR 1, SBB 1 |
+| B2 | 63 | **0** | RCL 2, RCR 1 |
+
+Artefato: `out/engineering/grfn1_carry_rotate.json`.  Em seguida, o CF foi
+projetado: B1 tem **3 nós de CF** e B2 **5** (`SBB_CF_PREDICATE` e
+`BIT_TEST_PREDICATE` para RCL/RCR de contagem constante), com
+`out/engineering/grfn1_cf_projection.json`.  Em seguida, **ZF/SF/PF** também
+foram projetados (`ZERO_TEST_PREDICATE`, `SIGN_TEST_PREDICATE`,
+`PARITY_LOW8_PREDICATE`) para os 3/4 nós `FLAGS_CARRY` de B1/B2
+(`out/engineering/grfn1_flags_projection.json`, `check_flags_rest.py` OK).
+Restam OF/AF explícitos como unknown; B1 segue `AMBIGUOUS_CFG` por
+limites/overlap e B2 `PARTIAL` para o restante do estado.
+
 ## Resultados por caso
 
 | Caso | Instruções loweradas/decodificadas | Blocos | Inputs externos | Outputs recuperados | Predicados | Targets | Status |

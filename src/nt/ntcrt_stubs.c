@@ -1,7 +1,9 @@
 #include "nt/ntcrt_stubs.h"
+#include "nt/amd64_unwind.h"
 #include "nt/kuser_shared_data.h"
 #include "nt/pointer_provenance.h"
 #include "nt/runtime_event_trace.h"
+#include "nt/runtime_trace.h"
 #include "nt/guest_ptr.h"
 #include "runtime/address_space.h"
 #include "nt/trace_ring.h"
@@ -11,8 +13,10 @@
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <stdio.h>
 #include "trace/trace_dfg.h"
 #include <stdarg.h>
+#include <inttypes.h>
 
 extern int g_dfg_enabled;
 extern void* pool_kernel_translate(void* addr);
@@ -44,6 +48,10 @@ extern void* pool_kernel_translate(void* addr);
 static inline const char* safe_str_ptr(const char* p) {
     if (!p) return NULL;
     uint64_t gp = (uint64_t)(uintptr_t)p;
+    const char* text = NULL;
+    size_t bytes = 0;
+    if (runtime_guest_string_span(gp, &text, &bytes) == 0 && text)
+        return text;
     guest_ptr_result_t gr = runtime_guest_to_host(gp, GUEST_STRING_MAX_BOUND, GUEST_ACCESS_STRING);
     if (gr.host_ptr && gr.exact) {
         if (gr.region == GUEST_REGION_STACK) {
@@ -71,6 +79,10 @@ static inline const char* safe_str_ptr(const char* p) {
 static inline const uint16_t* safe_wstr_ptr(const uint16_t* p) {
     if (!p) return NULL;
     uint64_t gp = (uint64_t)(uintptr_t)p;
+    const uint16_t* units = NULL;
+    size_t chars = 0;
+    if (runtime_guest_wstring_span(gp, &units, &chars) == 0 && units)
+        return units;
     guest_ptr_result_t gr = runtime_guest_to_host(gp, GUEST_STRING_MAX_BOUND, GUEST_ACCESS_WSTRING);
     if (gr.host_ptr && gr.exact) {
         return (const uint16_t*)gr.host_ptr;
@@ -278,22 +290,36 @@ static int char_vformat_minimal(char* b, size_t sz, const char* f, ms_va_list a)
     while (*f && p + 1 < sz) {
         if (*f != '%') { if (char_putc(b, sz, &p, *f++) != 0) return -1; continue; }
         f++;
-        int zp = 0, w = 0, ll = 0, l = 0, h = 0;
+        int zp = 0, w = 0, ll = 0, h = 0;
         if (*f == '0') { zp = 1; f++; }
         while (*f >= '0' && *f <= '9') { w = w * 10 + (*f - '0'); f++; }
-        if (*f == 'l') { l = 1; f++; if (*f == 'l') { ll = 1; l = 0; f++; } }
+        if (*f == 'l') { f++; if (*f == 'l') { ll = 1; f++; } }
+        else if (*f == 'I') {
+            f++;
+            if (*f == '6' && f[1] == '4') { ll = 1; f += 2; }
+            else if (*f == '3' && f[1] == '2') { f += 2; }
+            else { ll = 1; }  // bare %I == size_t (64-bit on x64)
+        }
         if (*f == 'h') { h = 1; f++; }
         char s = *f++;
         if (s == '%') { char_putc(b, sz, &p, '%'); continue; }
         if (s == 's') { char_put_str(b, sz, &p, __builtin_va_arg(a, const char*)); continue; }
         if (s == 'p') { char_put_uint(b, sz, &p, (uintptr_t)__builtin_va_arg(a, void*), 16, 0, 0, 0); continue; }
         if (s == 'c') { char_putc(b, sz, &p, (char)__builtin_va_arg(a, int)); continue; }
-        unsigned long long v = h ? (unsigned short)__builtin_va_arg(a, unsigned)
-                              : ll ? __builtin_va_arg(a, unsigned long long)
-                              : l  ? __builtin_va_arg(a, unsigned long)
-                              :       __builtin_va_arg(a, unsigned);
-        if (s == 'd' || s == 'i') char_put_int(b, sz, &p, (long long)v, w, zp);
-        else char_put_uint(b, sz, &p, v, s == 'x' || s == 'X' ? 16 : 10, w, zp, s == 'X');
+        /* Windows LLP64: %lu/%ld/%lx are 32-bit, %llu/%I64u are 64-bit. */
+        unsigned long long v;
+        if (h)       v = (unsigned int)__builtin_va_arg(a, unsigned int) & 0xFFFFu;
+        else if (ll) v = __builtin_va_arg(a, unsigned long long);
+        else         v = (unsigned int)__builtin_va_arg(a, unsigned int);
+        if (s == 'd' || s == 'i') {
+            long long sv;
+            if (ll)      sv = (long long)v;
+            else if (h)  sv = (long long)(int16_t)(uint16_t)v;
+            else         sv = (long long)(int32_t)(uint32_t)v;
+            char_put_int(b, sz, &p, sv, w, zp);
+        } else {
+            char_put_uint(b, sz, &p, v, s == 'x' || s == 'X' ? 16 : 10, w, zp, s == 'X');
+        }
     }
     b[p] = 0; return (int)p;
 }
@@ -414,8 +440,13 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
         while (format[i] >= '0' && format[i] <= '9') { width = width * 10 + (format[i] - '0'); i++; }
         if (format[i] == 'h') { length_h = 1; i++; }
         else if (format[i] == 'l') { i++; if (format[i] == 'l') { length_ll = 1; i++; } else { length_l = 1; } }
-        // Windows %I64 / %I32 length modifiers
-        else if (format[i] == 'I') { i++; if (format[i] == '6' && format[i+1] == '4') { length_ll = 1; i += 2; } else if (format[i] == '3' && format[i+1] == '2') { length_l = 1; i += 2; } }
+        // Windows %I / %I64 / %I32 length modifiers (%I == size_t)
+        else if (format[i] == 'I') {
+            i++;
+            if (format[i] == '6' && format[i+1] == '4') { length_ll = 1; i += 2; }
+            else if (format[i] == '3' && format[i+1] == '2') { length_l = 1; i += 2; }
+            else { length_ll = 1; }
+        }
 
         uint16_t spec = format[i];
         if (spec == 0) break;
@@ -423,14 +454,20 @@ static int w16_vformat_minimal(WCHAR16* buffer, size_t sizeOfBuffer,
 
         switch (spec) {
             case 'u': case 'd': case 'i': case 'x': case 'X': {
+                /* Windows LLP64: long (%lu/%ld/%lx) is 32-bit; long long and
+                 * bare %I size_t are 64-bit. */
                 unsigned long long v;
-                if (length_h)      v = (unsigned long long)(unsigned short)__builtin_va_arg(args, unsigned int);
+                if (length_h)       v = (unsigned int)__builtin_va_arg(args, unsigned int) & 0xFFFFu;
                 else if (length_ll) v = __builtin_va_arg(args, unsigned long long);
-                else if (length_l)  v = __builtin_va_arg(args, unsigned long);
-                else                v = __builtin_va_arg(args, unsigned int);
+                else if (length_l)  v = (unsigned int)__builtin_va_arg(args, unsigned int);
+                else                v = (unsigned int)__builtin_va_arg(args, unsigned int);
 
                 if (spec == 'd' || spec == 'i') {
-                    if (w16_put_int(buffer, sizeOfBuffer, &pos, (long long)v, width, zero_pad) != 0)
+                    long long sv;
+                    if (length_ll)      sv = (long long)v;
+                    else if (length_h)  sv = (long long)(int16_t)(uint16_t)v;
+                    else                sv = (long long)(int32_t)(uint32_t)v;
+                    if (w16_put_int(buffer, sizeOfBuffer, &pos, sv, width, zero_pad) != 0)
                         return -1;
                 } else {
                     int base = (spec == 'x' || spec == 'X') ? 16 : 10;
@@ -564,9 +601,38 @@ int vswprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, m
 
     char fmt_preview[256];
     w16_format_preview(format, fmt_preview, sizeof(fmt_preview));
+    if (getenv("LWK_DUMP_SWPRINTF")) {
+        write(STDERR_FILENO, "[SWPRINTF_FMT] ", 15);
+        write(STDERR_FILENO, fmt_preview, strnlen(fmt_preview, sizeof(fmt_preview)));
+        write(STDERR_FILENO, "\n", 1);
+        const uint64_t* raw = (const uint64_t*)(uintptr_t)args;
+        for (int ri = 0; ri < 6; ++ri) {
+            char buf[64];
+            int n = snprintf(buf, sizeof(buf), "  [SWPRINTF_RAW] arg%d=0x%016" PRIx64 "\n",
+                             ri, raw ? raw[ri] : 0);
+            write(STDERR_FILENO, buf, (size_t)n);
+        }
+    }
 
     int ret = w16_vformat_minimal((WCHAR16*)buffer, sizeOfBuffer, (const WCHAR16*)format, args);
     if (ret < 0 && buffer && sizeOfBuffer) buffer[0] = 0;
+    if (getenv("LWK_DUMP_SWPRINTF") && ret > 0 && buffer) {
+        guest_ptr_result_t r = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)buffer, (size_t)(ret + 1) * 2,
+            GUEST_ACCESS_READ);
+        if (r.host_ptr && r.exact) {
+            char msgbuf[512]; int mpos = 0;
+            for (int wi = 0; wi < ret && wi < 256 && mpos < 500; wi++) {
+                uint16_t wc = ((const uint16_t*)r.host_ptr)[wi];
+                if (wc == 0) break;
+                msgbuf[mpos++] = (wc < 128) ? (char)wc : '?';
+            }
+            msgbuf[mpos] = 0;
+            write(STDERR_FILENO, "[SWPRINTF_V] ", 13);
+            write(STDERR_FILENO, msgbuf, (size_t)mpos);
+            write(STDERR_FILENO, "\n", 1);
+        }
+    }
     TRACE_STUB_EXIT(STUB_VSWPRINTF_S, ret);
     return ret;
 }
@@ -583,6 +649,11 @@ int swprintf_s(uint16_t* buffer, size_t sizeOfBuffer, const uint16_t* format, ..
 
     char fmt_preview[256];
     w16_format_preview(format, fmt_preview, sizeof(fmt_preview));
+    if (getenv("LWK_DUMP_SWPRINTF")) {
+        write(STDERR_FILENO, "[SWPRINTF_S_FMT] ", 17);
+        write(STDERR_FILENO, fmt_preview, strnlen(fmt_preview, sizeof(fmt_preview)));
+        write(STDERR_FILENO, "\n", 1);
+    }
 
     // Clamp garbage sizes: w16_vformat_minimal will crash with 14EB sizes
     if (sizeOfBuffer > 0x100000) {
@@ -694,6 +765,23 @@ int _vsnwprintf(uint16_t* buffer, size_t count, const uint16_t* format, ms_va_li
     int ret = w16_vformat_minimal((WCHAR16*)buffer, count, (const WCHAR16*)format, args);
 
     if (ret >= 0 && (size_t)ret >= count) return -1;
+    if (getenv("LWK_DUMP_SWPRINTF") && ret > 0 && buffer) {
+        guest_ptr_result_t r = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)buffer, (size_t)(ret + 1) * 2,
+            GUEST_ACCESS_READ);
+        if (r.host_ptr && r.exact) {
+            char msgbuf[512]; int mpos = 0;
+            for (int wi = 0; wi < ret && wi < 256 && mpos < 500; wi++) {
+                uint16_t wc = ((const uint16_t*)r.host_ptr)[wi];
+                if (wc == 0) break;
+                msgbuf[mpos++] = (wc < 128) ? (char)wc : '?';
+            }
+            msgbuf[mpos] = 0;
+            write(STDERR_FILENO, "[VSNWPRINTF_V] ", 15);
+            write(STDERR_FILENO, msgbuf, (size_t)mpos);
+            write(STDERR_FILENO, "\n", 1);
+        }
+    }
     return ret;
 }
 #endif
@@ -805,8 +893,57 @@ int runtime_strcmp(const char* a, const char* b) {
 
     runtime_trace_event("strcmp", (uintptr_t)ha, (uintptr_t)hb, 0, 0, 0, 0, NULL);
     int ret = runtime_strcmp_safe(ha, hb);
+    static int trace_strcmp = -1;
+    if (trace_strcmp < 0)
+        trace_strcmp = getenv("LWK_STRCMP_TRACE") != NULL;
+    if (trace_strcmp)
+        fprintf(stderr, "[STRCMP_TRACE] a=\"%s\" b=\"%s\" ret=%d\n",
+                ha, hb, ret);
     TRACE_STUB_EXIT(STUB_STRCMP, (uint64_t)ret);
     return ret;
+}
+
+__attribute__((ms_abi))
+int runtime_stricmp(const char* a, const char* b) {
+    TRACE_STUB_ENTER(STUB_STRCMP, (uint64_t)(uintptr_t)a, (uint64_t)(uintptr_t)b);
+    const char* ha = (const char*)safe_str_ptr(a);
+    const char* hb = (const char*)safe_str_ptr(b);
+    if (!ha || !hb) {
+        TRACE_STUB_EXIT(STUB_STRCMP, 1);
+        return 1;
+    }
+    unsigned char ca, cb;
+    do {
+        ca = (unsigned char)*ha++;
+        cb = (unsigned char)*hb++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+    } while (ca && ca == cb);
+    int ret = (int)ca - (int)cb;
+    TRACE_STUB_EXIT(STUB_STRCMP, (uint64_t)ret);
+    return ret;
+}
+
+__attribute__((ms_abi))
+SIZE_T runtime_RtlCompareMemory(const void* a, const void* b, SIZE_T length) {
+    runtime_trace_stub_call("RtlCompareMemory");
+    if (!length || !a || !b) return 0;
+    guest_ptr_result_t ta = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)a, (size_t)length, GUEST_ACCESS_READ);
+    guest_ptr_result_t tb = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)b, (size_t)length, GUEST_ACCESS_READ);
+    if (!ta.host_ptr || !tb.host_ptr || ta.available_bytes < length ||
+        tb.available_bytes < length)
+        return 0;
+    const unsigned char* pa = (const unsigned char*)ta.host_ptr;
+    const unsigned char* pb = (const unsigned char*)tb.host_ptr;
+    SIZE_T i = 0;
+    while (i < length && pa[i] == pb[i]) ++i;
+    return i;
+}
+
+__attribute__((ms_abi))
+void lwk_stub_chkstk(void) {
 }
 
 __attribute__((ms_abi))
@@ -912,3 +1049,101 @@ NTSTATUS RtlMultiByteToUnicodeN(void* UnicodeString, ULONG MaxBytesInUnicodeStri
     if (BytesInUnicodeString) *BytesInUnicodeString = 0;
     return STATUS_SUCCESS;
 }
+
+#ifndef _WIN32
+static int32_t lwk_qsort_compare_guest(void* comparator, uint64_t base,
+                                       uint64_t width, size_t a, size_t b) {
+    if (!comparator || width == 0) return 0;
+    LWK_GUEST_CALL call = {
+        .entry = (uint64_t)(uintptr_t)comparator,
+        .rcx = base + (uint64_t)a * width,
+        .rdx = base + (uint64_t)b * width,
+    };
+    if (lwk_guest_call_msabi(&call) != 0) return 0;
+    return (int32_t)(uint32_t)call.result_rax;
+}
+
+__attribute__((ms_abi))
+void lwk_stub_qsort(void* Base, uint64_t NumOfElements,
+                    uint64_t SizeOfElements, void* PtFuncCompare) {
+    runtime_trace_stub_call("qsort");
+    if (!Base || !PtFuncCompare || SizeOfElements == 0 || NumOfElements < 2)
+        return;
+    if (NumOfElements > SIZE_MAX / SizeOfElements) return;
+    size_t total = (size_t)(NumOfElements * SizeOfElements);
+    guest_ptr_result_t mapping = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)Base, total, GUEST_ACCESS_WRITE);
+    if (!mapping.host_ptr || mapping.available_bytes < total) return;
+    uint8_t* elements = (uint8_t*)malloc(total);
+    size_t* order = (size_t*)malloc((size_t)NumOfElements * sizeof(size_t));
+    size_t* temp = (size_t*)malloc((size_t)NumOfElements * sizeof(size_t));
+    if (!elements || !order || !temp) {
+        free(elements); free(order); free(temp);
+        return;
+    }
+    memcpy(elements, mapping.host_ptr, total);
+    size_t count = (size_t)NumOfElements;
+    for (size_t i = 0; i < count; ++i) order[i] = i;
+    /* Stable bottom-up merge sort; the comparator is guest code. */
+    for (size_t width = 1; width < count; width <<= 1) {
+        for (size_t left = 0; left < count; left += 2 * width) {
+            size_t mid = left + width;
+            size_t right = mid + width;
+            if (mid > count) mid = count;
+            if (right > count) right = count;
+            size_t i = left, j = mid, k = left;
+            while (i < mid && j < right) {
+                int32_t cmp = lwk_qsort_compare_guest(
+                    PtFuncCompare, (uint64_t)(uintptr_t)Base,
+                    SizeOfElements, order[i], order[j]);
+                if (cmp <= 0) temp[k++] = order[i++];
+                else temp[k++] = order[j++];
+            }
+            while (i < mid) temp[k++] = order[i++];
+            while (j < right) temp[k++] = order[j++];
+        }
+        for (size_t i = 0; i < count; ++i) order[i] = temp[i];
+    }
+    uint8_t* sorted = (uint8_t*)malloc(total);
+    if (!sorted) {
+        free(elements); free(order); free(temp);
+        return;
+    }
+    for (size_t i = 0; i < count; ++i)
+        memcpy(sorted + i * (size_t)SizeOfElements,
+               elements + order[i] * (size_t)SizeOfElements,
+               (size_t)SizeOfElements);
+    memcpy(mapping.host_ptr, sorted, total);
+    fprintf(stderr, "[QSORT] base=0x%016" PRIx64 " count=%" PRIu64
+                    " width=%" PRIu64 " comparator=0x%016" PRIx64 "\n",
+            (uint64_t)(uintptr_t)Base, NumOfElements, SizeOfElements,
+            (uint64_t)(uintptr_t)PtFuncCompare);
+    free(sorted);
+    free(elements); free(order); free(temp);
+}
+
+__attribute__((ms_abi))
+void* lwk_stub_bsearch(const void* Key, const void* Base,
+                       uint64_t NumOfElements, uint64_t SizeOfElements,
+                       void* PtFuncCompare) {
+    runtime_trace_stub_call("bsearch");
+    if (!Key || !Base || !PtFuncCompare || SizeOfElements == 0 ||
+        NumOfElements == 0)
+        return NULL;
+    uint64_t low = 0, high = NumOfElements;
+    while (low < high) {
+        uint64_t mid = low + (high - low) / 2;
+        uint64_t at = (uint64_t)(uintptr_t)Base + mid * SizeOfElements;
+        LWK_GUEST_CALL call = {
+            .entry = (uint64_t)(uintptr_t)PtFuncCompare,
+            .rcx = (uint64_t)(uintptr_t)Key,
+            .rdx = at,
+        };
+        if (lwk_guest_call_msabi(&call) != 0) return NULL;
+        int32_t cmp = (int32_t)(uint32_t)call.result_rax;
+        if (cmp == 0) return (void*)(uintptr_t)at;
+        if (cmp < 0) high = mid; else low = mid + 1;
+    }
+    return NULL;
+}
+#endif

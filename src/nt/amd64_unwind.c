@@ -5,6 +5,7 @@
 #include "pe/pe_loader.h"
 #include "driver/log.h"
 #include "runtime/address_space.h"
+#include "runtime/tsc_control.h"
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +62,15 @@ int lwk_guest_read(uint64_t address, void* out, size_t size) {
         const PE_IMAGE* image = m.image;
         if (!image->host_backing || address - m.guest_base >= image->image_size) return STATUS_ACCESS_VIOLATION;
         memcpy(out, (const uint8_t*)image->host_backing + (address - m.guest_base), size);
+        return STATUS_SUCCESS;
+    }
+    /* Kernel stacks and other dynamic guest regions are authoritative in the
+     * address-space registry even when they are not mirrored into the modeled
+     * page-provider cache (thread stacks are one example).  Unwind and
+     * exception dispatch must be able to read them. */
+    const void* mapped = lwk_address_space_translate_read(address, size);
+    if (mapped) {
+        memcpy(out, mapped, size);
         return STATUS_SUCCESS;
     }
     return STATUS_ACCESS_VIOLATION;
@@ -122,6 +132,32 @@ typedef uint64_t (*LWK_MS_CALL)(uint64_t, uint64_t, uint64_t, uint64_t)
 #endif
     ;
 
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_WIN32)
+__attribute__((naked))
+static uint64_t lwk_msabi_call_on_stack(void* fn, uint64_t guest_rsp,
+                                        uint64_t a1, uint64_t a2,
+                                        uint64_t a3, uint64_t a4) {
+    /* System V entry: rdi=fn, rsi=guest_rsp, rdx=a1, rcx=a2, r8=a3, r9=a4.
+     * Convert the first four arguments to the Windows x64 ABI and run the
+     * guest call on the supplied guest stack, restoring the host stack
+     * through rbp afterwards. */
+    __asm__ volatile(
+        "pushq %%rbp\n\t"
+        "movq %%rsp, %%rbp\n\t"
+        "movq %%rdi, %%r10\n\t"
+        "movq %%rdx, %%rax\n\t"
+        "movq %%rcx, %%rdx\n\t"
+        "movq %%rax, %%rcx\n\t"
+        "movq %%rsi, %%rsp\n\t"
+        "call *%%r10\n\t"
+        "movq %%rbp, %%rsp\n\t"
+        "popq %%rbp\n\t"
+        "retq\n\t"
+        : : : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11",
+            "memory", "cc");
+}
+#endif
+
 int lwk_guest_call_msabi(LWK_GUEST_CALL* call) {
     if (!call) return -1;
     uint8_t opcode[3] = {0};
@@ -146,12 +182,27 @@ int lwk_guest_call_msabi(LWK_GUEST_CALL* call) {
     void* host_pc = NULL;
     if (lwk_exec_translate(call->entry, &host_pc, NULL) != 0 || !host_pc)
         return -1;
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_WIN32)
+    if (call->rsp) {
+        LWK_TSC_SCOPE tsc_scope;
+        if (lwk_tsc_scope_enter(LWK_TSC_DOMAIN_GUEST, &tsc_scope) < 0)
+            return -1;
+        call->result_rax = lwk_msabi_call_on_stack(
+            host_pc, call->rsp, call->rcx, call->rdx, call->r8, call->r9);
+        if (lwk_tsc_scope_leave(&tsc_scope) != 0) return -1;
+        call->return_gate = 0;
+        return 0;
+    }
+#endif
     LWK_MS_CALL fn;
     memcpy(&fn, &host_pc, sizeof(fn));
     /* The compiler creates the Microsoft shadow space on the host stack. */
     if (getenv("LWK_STEP_HOST_CALLOUTS") &&
         strcmp(getenv("LWK_STEP_HOST_CALLOUTS"), "0") == 0) {
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(_WIN32)
+        LWK_TSC_SCOPE tsc_scope;
+        if (lwk_tsc_scope_enter(LWK_TSC_DOMAIN_GUEST, &tsc_scope) < 0)
+            return -1;
         uint64_t saved_flags;
         uint64_t atomic_flags;
         __asm__ volatile("pushfq\n\tpopq %0" : "=r"(saved_flags)
@@ -162,25 +213,62 @@ int lwk_guest_call_msabi(LWK_GUEST_CALL* call) {
         call->result_rax = fn(call->rcx, call->rdx, call->r8, call->r9);
         __asm__ volatile("pushq %0\n\tpopfq" : : "r"(saved_flags)
                          : "cc", "memory");
+        if (lwk_tsc_scope_leave(&tsc_scope) != 0) return -1;
 #else
         call->result_rax = fn(call->rcx, call->rdx, call->r8, call->r9);
 #endif
     } else {
+        LWK_TSC_SCOPE tsc_scope;
+        if (lwk_tsc_scope_enter(LWK_TSC_DOMAIN_GUEST, &tsc_scope) < 0)
+            return -1;
         call->result_rax = fn(call->rcx, call->rdx, call->r8, call->r9);
+        if (lwk_tsc_scope_leave(&tsc_scope) != 0) return -1;
     }
     call->return_gate = 0;
     return 0;
 }
 
-static int image_directory(const PE_IMAGE* image, unsigned index, uint32_t* rva, uint32_t* size) {
-    if (!image || !image->base_address || image->image_size < sizeof(DOS_HEADER)) return -1;
-    const DOS_HEADER* dos = (const DOS_HEADER*)image->base_address;
-    if (dos->e_lfanew < 0 || (uint64_t)dos->e_lfanew + sizeof(NT_HEADERS64) > image->image_size) return -1;
-    const NT_HEADERS64* nt = (const NT_HEADERS64*)((const uint8_t*)image->base_address + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE || index >= 16 || nt->OptionalHeader.NumberOfRvaAndSizes <= index) return -1;
-    *rva = nt->OptionalHeader.DataDirectory[index].VirtualAddress;
-    *size = nt->OptionalHeader.DataDirectory[index].Size;
-    return *rva && *size ? 0 : -1;
+/* Resolve the effective handler metadata for an UNWIND_INFO.  A fragment
+ * with UNW_FLAG_CHAININFO (bit 2) is a secondary descriptor: its own codes
+ * apply to the fragment, while the exception/unwind handler flags and the
+ * HandlerData pointer live in the chained (primary) descriptor, exactly as
+ * RtlVirtualUnwind resolves them.  The current fragment lookup only saw the
+ * secondary flags (0x4), so handlers on chained primary entries were lost. */
+static LWK_UNWIND_RESULT resolve_unwind_handler(uint64_t module_base,
+                                                uint32_t unwind_rva,
+                                                LWK_RUNTIME_FUNCTION* out,
+                                                unsigned depth) {
+    if (depth > 32) return LWK_UNWIND_LOOP;
+    uint8_t header[4];
+    if (!NT_SUCCESS(lwk_guest_read(module_base + unwind_rva, header, sizeof(header))))
+        return LWK_UNWIND_BAD_INFO;
+    unsigned flags = header[0] >> 3;
+    unsigned count = header[2];
+    uint64_t info = module_base + unwind_rva;
+    uint64_t field = info + 4 + (((uint64_t)count + 1) & ~1u) * 2;
+    if (flags & 4u) {
+        uint8_t raw[12];
+        if (!NT_SUCCESS(lwk_guest_read(field, raw, sizeof(raw))))
+            return LWK_UNWIND_BAD_INFO;
+        uint32_t chain_unwind = 0;
+        memcpy(&chain_unwind, raw + 8, 4);
+        return resolve_unwind_handler(module_base, chain_unwind, out, depth + 1);
+    }
+    out->unwind_flags = (uint8_t)flags;
+    out->handler_guest_va = 0;
+    out->handler_data_guest_va = 0;
+    out->handler_field_guest_va = 0;
+    out->handler_rva = 0;
+    out->handler_slots = 0;
+    if (!(flags & 3u)) return LWK_UNWIND_OK;
+    uint32_t handler_rva = 0;
+    if (!lwk_guest_read_u32(field, &handler_rva)) return LWK_UNWIND_BAD_INFO;
+    out->handler_guest_va = module_base + handler_rva;
+    out->handler_data_guest_va = field + 4;
+    out->handler_field_guest_va = field;
+    out->handler_rva = handler_rva;
+    out->handler_slots = (uint8_t)count;
+    return LWK_UNWIND_OK;
 }
 
 LWK_UNWIND_RESULT lwk_amd64_lookup_function_entry(uint64_t pc, LWK_RUNTIME_FUNCTION* out) {
@@ -191,7 +279,7 @@ LWK_UNWIND_RESULT lwk_amd64_lookup_function_entry(uint64_t pc, LWK_RUNTIME_FUNCT
         uint32_t rva, size;
         if (lwk_guest_module_get(n, &m) != 0 || !m.image ||
             pc < m.guest_base || pc - m.guest_base >= m.guest_size ||
-            image_directory(m.image, 3, &rva, &size) != 0) continue;
+            pe_resolve_exception_directory(m.image, &rva, &size) != 0) continue;
         uint64_t count = size / 12, low = 0, high = count;
         uint64_t rel = pc - m.guest_base;
         /* IMAGE_RUNTIME_FUNCTION entries are sorted by BeginAddress. */
@@ -213,23 +301,11 @@ LWK_UNWIND_RESULT lwk_amd64_lookup_function_entry(uint64_t pc, LWK_RUNTIME_FUNCT
             } else {
                 out->begin_address = begin; out->end_address = end;
                 out->unwind_info_address = unwind; out->module_base = m.guest_base;
-                if (!NT_SUCCESS(lwk_guest_read(m.guest_base + unwind, &out->unwind_flags, 1)))
-                    return LWK_UNWIND_BAD_INFO;
-                if (out->unwind_flags & 3u) {
-                    uint8_t header[4];
-                    uint32_t handler_rva;
-                    uint64_t info = m.guest_base + unwind;
-                    uint64_t aligned;
-                    if (!NT_SUCCESS(lwk_guest_read(info, header, sizeof(header))))
-                        return LWK_UNWIND_BAD_INFO;
-                    aligned = info + 4 + (((uint64_t)header[2] + 1) & ~1u) * 2;
-                    if (!lwk_guest_read_u32(aligned, &handler_rva))
-                        return LWK_UNWIND_BAD_INFO;
-                    out->handler_guest_va = m.guest_base + handler_rva;
-                    out->handler_data_guest_va = aligned + 4;
-                    out->handler_field_guest_va = aligned;
-                    out->handler_rva = handler_rva;
-                    out->handler_slots = header[2];
+                out->runtime_function_guest_va = at;
+                {
+                    LWK_UNWIND_RESULT hr = resolve_unwind_handler(
+                        m.guest_base, unwind, out, 0);
+                    if (hr != LWK_UNWIND_OK) return hr;
                 }
                 return LWK_UNWIND_OK;
             }
@@ -338,8 +414,12 @@ static LWK_UNWIND_RESULT unwind_one(const LWK_RUNTIME_FUNCTION* f, uint64_t pc,
     uint8_t head[4];
     if (!NT_SUCCESS(lwk_guest_read(info, head, sizeof(head)))) return LWK_UNWIND_BAD_INFO;
     unsigned version = head[0] & 7, flags = head[0] >> 3, count = head[2], fp = head[3] & 0xf;
+    unsigned frame_offset = head[3] >> 4;
     if (version == 0 || count > 255) return LWK_UNWIND_BAD_INFO;
-    if (version != 1) return LWK_UNWIND_UNSUPPORTED;
+    /* Windows 8.1+ / Windows 11 use version 2/3 unwind info. Version 2 adds
+     * UWOP_EPILOG (opcode 6) metadata entries, which are informational for
+     * normal unwinding; the prologue unwind operations remain the same. */
+    if (version > 3) return LWK_UNWIND_UNSUPPORTED;
     uint64_t rel = pc >= f->module_base ? pc - f->module_base : 0;
     uint32_t code_offset = rel >= f->begin_address ?
         (uint32_t)(rel - f->begin_address) : 0;
@@ -355,6 +435,16 @@ static LWK_UNWIND_RESULT unwind_one(const LWK_RUNTIME_FUNCTION* f, uint64_t pc,
         if (epilog == LWK_EPILOG_RECOGNIZED_UNSUPPORTED)
             return LWK_UNWIND_UNSUPPORTED;
     }
+    /* EstablisherFrame is the RSP value of this frame after its prologue
+     * (or the frame-register derived RSP), before the unwind codes restore
+     * the caller frame.  Microsoft RtlVirtualUnwind and Kernemul both define
+     * it this way; handlers use it as the frame base for GS cookies/locals. */
+    if (fp && code_offset > head[1]) {
+        uint64_t* base = NULL;
+        if (reg_get(c, fp, &base) == 0 && base)
+            c->rsp = *base - (uint64_t)frame_offset * 16;
+    }
+    if (frame) *frame = c->rsp;
     unsigned limit = code_offset;
     uint8_t codes[256 * 2];
     if (count && !NT_SUCCESS(lwk_guest_read(info + 4, codes, count * 2))) return LWK_UNWIND_BAD_INFO;
@@ -397,7 +487,8 @@ static LWK_UNWIND_RESULT unwind_one(const LWK_RUNTIME_FUNCTION* f, uint64_t pc,
             if (!add_ok(c->rsp, amount, &c->rsp)) return LWK_UNWIND_BAD_INFO;
             break;
         case 2: amount = (uint64_t)oi * 8 + 8; if (!add_ok(c->rsp, amount, &c->rsp)) return LWK_UNWIND_BAD_INFO; break;
-        case 3: if (fp) { uint64_t* base; if (reg_get(c, fp, &base) != 0) return LWK_UNWIND_BAD_INFO; c->rsp = *base - (uint64_t)oi * 16; } break;
+        case 3: /* SET_FPREG: frame register was already applied above. */
+            break;
         case 4: case 5: { uint64_t* dst; uint32_t disp = op == 4 ? decoded->operand * 8 : decoded->operand;
              if (reg_get(c, oi, &dst) != 0 || !NT_SUCCESS(lwk_guest_read(c->rsp + disp, dst, 8))) return LWK_UNWIND_STACK_READ;
             break; }
@@ -410,6 +501,7 @@ static LWK_UNWIND_RESULT unwind_one(const LWK_RUNTIME_FUNCTION* f, uint64_t pc,
         }
         case 10: if (!add_ok(c->rsp, oi ? 48 : 40, &c->rsp)) return LWK_UNWIND_BAD_INFO; break;
         case 6:
+            if (version >= 2) break; /* UWOP_EPILOG metadata: not a prolog op */
             LOG_WARN("AMD64 unwind rejects opcode=6 info=%u", oi);
             return LWK_UNWIND_UNSUPPORTED;
         case 11:
@@ -424,9 +516,12 @@ static LWK_UNWIND_RESULT unwind_one(const LWK_RUNTIME_FUNCTION* f, uint64_t pc,
         LWK_RUNTIME_FUNCTION chain; uint64_t at = info + 4 + ((count + 1) & ~1u) * 2;
         if (!NT_SUCCESS(lwk_guest_read(at, &chain, 12))) return LWK_UNWIND_BAD_INFO;
         chain.module_base = f->module_base;
-        return unwind_one(&chain, pc, c, frame, depth + 1);
+        /* Preserve EstablisherFrame from the original fragment context: the
+         * chained primary descriptor only supplies shared codes/handler
+         * metadata; it must not overwrite the frame pointer reported to the
+         * exception handler. */
+        return unwind_one(&chain, pc, c, NULL, depth + 1);
     }
-    if (frame) *frame = c->rsp;
     return pop64(c, &c->rip);
 }
 

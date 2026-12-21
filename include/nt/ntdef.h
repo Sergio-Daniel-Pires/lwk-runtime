@@ -48,11 +48,13 @@ typedef uint64_t SIZE_T;
 // ============================================
 #define NTSTATUS_VALUE(v) ((NTSTATUS)(int32_t)(UINT32_C(v)))
 #define STATUS_SUCCESS                  NTSTATUS_VALUE(0x00000000)
+#define STATUS_PENDING                  NTSTATUS_VALUE(0x00000103)
 #define STATUS_NOT_IMPLEMENTED          NTSTATUS_VALUE(0xC0000002)
 #define STATUS_INVALID_PARAMETER        NTSTATUS_VALUE(0xC000000D)
 #define STATUS_INSUFFICIENT_RESOURCES   NTSTATUS_VALUE(0xC000009A)
 #define STATUS_OBJECT_NAME_NOT_FOUND    NTSTATUS_VALUE(0xC0000034)
 #define STATUS_PROCEDURE_NOT_FOUND      NTSTATUS_VALUE(0xC000007A)
+#define STATUS_INVALID_IMAGE_HASH       NTSTATUS_VALUE(0xC0000428)
 #define STATUS_INVALID_DEVICE_REQUEST   NTSTATUS_VALUE(0xC0000010)
 #define STATUS_BUFFER_TOO_SMALL          NTSTATUS_VALUE(0xC0000023)
 #define STATUS_ACCESS_VIOLATION          NTSTATUS_VALUE(0xC0000005)
@@ -61,6 +63,7 @@ typedef uint64_t SIZE_T;
 #define STATUS_INVALID_INFO_CLASS        NTSTATUS_VALUE(0xC0000003)
 #define STATUS_UNSUCCESSFUL              NTSTATUS_VALUE(0xC0000001)
 #define STATUS_INVALID_HANDLE            NTSTATUS_VALUE(0xC0000008)
+#define STATUS_INVALID_CID               NTSTATUS_VALUE(0xC000000B)
 #define STATUS_NOT_SUPPORTED             NTSTATUS_VALUE(0xC00000BB)
 #define STATUS_OBJECT_TYPE_MISMATCH      NTSTATUS_VALUE(0xC0000024)
 
@@ -272,6 +275,18 @@ typedef struct _DRIVER_OBJECT DRIVER_OBJECT, *PDRIVER_OBJECT;
 typedef NTSTATUS (__attribute__((ms_abi)) *PDRIVER_INITIALIZE)(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath);
 typedef void (__attribute__((ms_abi)) *PDRIVER_STARTIO)(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 typedef void (__attribute__((ms_abi)) *PDRIVER_UNLOAD)(PDRIVER_OBJECT DriverObject);
+
+#ifndef _WIN32
+typedef char CHAR;
+typedef struct _ANSI_STRING {
+    USHORT Length;
+    USHORT MaximumLength;
+    CHAR* Buffer;
+} ANSI_STRING, *PANSI_STRING, STRING, *PSTRING;
+_Static_assert(sizeof(ANSI_STRING) == 0x10, "ANSI_STRING size mismatch");
+_Static_assert(offsetof(ANSI_STRING, Buffer) == 0x08,
+               "ANSI_STRING Buffer offset mismatch");
+#endif
 
 _Static_assert(sizeof(UNICODE_STRING) == 0x10, "UNICODE_STRING size mismatch");
 _Static_assert(offsetof(UNICODE_STRING, Buffer) == 0x08, "UNICODE_STRING Buffer offset mismatch");

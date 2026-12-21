@@ -22,6 +22,11 @@
   searches, or a filtered Python 3.10 query that prints only matching records.
 - Treat claims as proven facts, observations, or hypotheses; do not promote
   `OBSOLETE` or `INFERENCE` claims in `docs/d449_investigation.md`.
+- Disk hygiene: a killed run can keep writing to a *deleted* log, so `df` never
+  frees the space. Check `lsof +L1 | sort -k7 -rn | head` and kill the holders
+  before blaming the tree. Cap diagnostic logs (`| head`, `timeout`, redirect
+  to `out/`), and prune exploratory `out/<run>` dirs after the numbers are
+  recorded in `docs/`.
 - Run heavy commands in tmux **and** wait for completion from a background
   shell:
   `tmux new-session -d -s NAME "CMD; tmux wait-for -S NAME"`, then
@@ -29,12 +34,13 @@
   `tmux capture-pane -pt NAME` or `tmux attach -t NAME`, closes by default when
   the command exits, and the waiting shell returns a completion callback. Do
   not leave a detached tmux session without a waiter.
-- Always run the target both with single-step (`LWK_TRACE_FROM_ENTRY=1`) and
-  without (`LWK_NO_SINGLE_STEP=1`) to check for native-execution leaks. The
-  no-single-step run is the reference and must not fault; if it faults while
-  the single-stepped run completes, the harness is doing per-instruction work
-  that native execution does not reproduce. Bisect where single-step is
-  required with `lwk-tools/bisect_leak.sh` (see
+- Native execution (`LWK_NO_SINGLE_STEP=1`) is the canonical/reference mode for
+  functional runs; single-step (`LWK_TRACE_FROM_ENTRY=1`, without
+  `LWK_NO_SINGLE_STEP`) is opt-in diagnostic. When changing tracing, instruction
+  emulation, or fault handling, validate both: the native reference must not
+  fault; if it faults while single-step completes, the harness is doing
+  per-instruction work that native execution does not reproduce. Bisect where
+  single-step is required with `lwk-tools/bisect_leak.sh` (see
   `docs/leak_bisection_sop.md`). Note that `LWK_TRACE_IGNORE_PAIRS` only turns
   off TF over a region (it does not skip instructions) and `LWK_RKTRACE` only
   controls the capture file, so neither disables single-step.
@@ -56,8 +62,13 @@ PcValue belongs to the registered guest module
 RtlPcToFileHeader resolves through the normal module registry
 ```
 
-The current target result may remain `0xD4494E49`; record it as an observed
-terminal outcome while working on the specific environmental contract.
+Record every target result as an observed terminal outcome, not as a success
+criterion.  As of 2026-12-18 the modeled native target returns
+`driver_status=0x00000000 (STATUS_SUCCESS)` with `D449 reached=NO`; that is the
+return value of `DriverEntry` only (the 4 `PsCreateSystemThread` contexts are
+created/enqueued but not scheduled, and the harness stops at the return gate).
+Do not optimize for `STATUS_SUCCESS`; continue to fix environmental/model
+causes and see `docs/d449_investigation.md §35` for scope and limits.
 
 ## Non-Regression Contracts
 
@@ -72,15 +83,34 @@ Before changing continuation behavior, verify the guest stack is registered as
 `LWK_REGION_STACK`, `RtlPcToFileHeader` resolves normally, and the setup writer
 path is observable. See `archive/docs/continuation_context.md`.
 
-## Default Run
+## Default Run (canonical daily / functional, native, real TSC and clock)
 
 Use:
 
 ```text
 GS_VARIANT=windows_minimal \
 LWK_ADDRESS_MODE=hybrid \
-LWK_NT_MODE=image
+LWK_NT_MODE=image \
+LWK_NO_SINGLE_STEP=1 \
+./build-opt/test_target_driver_entry_experimental
 ```
+
+`LWK_NO_SINGLE_STEP=1` selects the canonical native execution path (TF/single-
+step off). Single-step is opt-in diagnostic: use `LWK_TRACE_FROM_ENTRY=1`
+**without** `LWK_NO_SINGLE_STEP` when a trace is required. The harness currently
+still starts in traced mode when neither variable is set; the intended cleanup
+is native default / single-step opt-in. The native path enables the directed
+fast loops for `0x9F800`/`0x9F961` and `0x8E435`; they reproduce the modeled
+memory semantics and are not status/route forcing.
+
+This run uses the real cached/downloaded `ntoskrnl.exe` and real host
+`RDTSC`/clock by default. Do **not** set `LWK_RDTSC_PIN`,
+`LWK_DETERMINISM_PROFILE`, or `LWK_DETERMINISM` for the daily functional run:
+those are comparison/reproducibility pins only (see "Canonical comparison run
+(pinned)" below and `docs/determinism_notes.md §3.1`).
+`LWK_NO_FAULT_ENTRY_LOG=1` may be added when the per-fault `[FAULT_ENTRY]` log
+would be noisy; it is a presence flag that suppresses only that log line
+(any value, including `0`, disables it) and has no semantic effect.
 
 The default investigation uses the real cached/downloaded `ntoskrnl.exe`,
 functional guest `#DB` return, and TF-hidden `PUSHFQ` virtualization.
@@ -94,9 +124,35 @@ requirements.
 Set either variable to `0` only for an explicit A/B comparison, and record both
 run parameters and artifacts.
 
+Current functional result (2026-12-18, `/tmp/opencode/real_default_native.log`):
+without `LWK_RDTSC_PIN`/`LWK_DETERMINISM*`/kernel-base pins, the native run
+reaches `[NATIVE_DRIVER_ENTRY] ... gate_seen=1 gate_error=0 status=0x00000000`,
+`driver_status=0x00000000 (STATUS_SUCCESS)`, `crashed=0`,
+`STUB_CALL_COUNTS total=345 unique=32`, and `D449 reached=NO`. The process
+`exit=4`/`environment_milestones=FAIL` is the legacy D449-path milestone gate,
+not the guest status. This is the `DriverEntry` return only, not post-load
+validation; see `docs/d449_investigation.md §35` for the thread/fast-path scope
+caveats.
+
 Use `LWK_MOCK_NTOSKRNL=1 LWK_NT_MODE=synthetic` only for an explicit A/B
 comparison against the synthetic model. Do not treat a synthetic run as the
 default image run.
+
+### Time/TSC and logging environment variables
+
+- `LWK_RDTSC_PIN=<value>` (comparison only): with `LWK_NO_SINGLE_STEP=1` arms
+  `PR_SET_TSC(PR_TSC_SIGSEGV)` and emulates `RDTSC`/`RDTSCP` to a fixed
+  `EDX:EAX` value; in TF mode rewrites the retired `RDTSC` result. Without it,
+  `RDTSC` reads the real host TSC. Match `KERNEMUL_RDTSC_VALUE` for LWK×KE.
+- `LWK_DETERMINISM_PROFILE=<json>` (comparison only): loads the deterministic
+  clock/KUSER/QPC/build/cookie/CPU profile (for example
+  `tests/profiles/determinism-ke.json`); the profile itself enables
+  determinism.
+- `LWK_DETERMINISM=1` (comparison fallback only): enables the internal default
+  determinism profile when no `LWK_DETERMINISM_PROFILE` is set; redundant when
+  a profile is loaded. Without either, stubs use the host clock/KUSER.
+- `LWK_NO_FAULT_ENTRY_LOG`: log-only presence flag; any non-NULL value
+  (including `0`) suppresses the `[FAULT_ENTRY]` line per fault.
 
 ## Canonical comparison run (pinned)
 
@@ -218,8 +274,11 @@ The canonical run is expected to emit these compact health signals:
 - `[STUB_CALL_COUNTS] total=<n> unique=<n>`, reporting all calls recorded by
   `runtime_trace_stub_call()` and the number of distinct stub names.
 - `driver_status=0x...`, `crashed=0`, and `steps_captured=...` as the terminal
-  execution result. `0xD4494E49` remains an observed result, not a success
-  criterion.
+  execution result. `0xD4494E49` was the historical observed result; as of
+  2026-12-18 the native target returns `driver_status=0x00000000
+  (STATUS_SUCCESS)` with `D449 reached=NO`. Neither value is a success
+  criterion; record the observed outcome and its scope (`DriverEntry` return,
+  not post-load threads).
 
 Per-step `[TF_DB_CLASSIFY]` and repeated `[GUEST_MEMORY_*]` diagnostics are
 suppressed by default. Set `LWK_VERBOSE_DIAGNOSTICS=1` for those logs while
@@ -257,9 +316,15 @@ to `710206` events; these are different counts.
 - `docs/d449_investigation.md`: D449 investigation, normative claims, route-gate gap and
   canonical value comparison.
 - `docs/trace_htrace_rktrace_comparison.md`: Windows/LWK trace alignment findings.
+- `docs/threads_investigation.md`: escopo dedicado às 4 system threads
+  pós-`DriverEntry` (instâncias, rotinas/blocos, scheduler, contratos de
+  contexto e lacunas de runtime pós-load).
 - `docs/named_blocks.md`: editable manual labels for the target trace.
 - `docs/c365_investigation.md §11.1`: SOP for REA/Ghidra mapping of frames into
   `docs/frame_full_analysis.md` (static frame findings, Evidence IDs).
+- `docs/deep_frame_search.md`: Deep Frame Search contract (`LWK_DEEPSEARCH=1`),
+  native RUN + HWBP wake / STEP at frame boundaries, and the
+  `lwk-tools/deep_search_report.py` frame-tree report.
 - `proxy.md`: short current-state index (status, canonical-doc map, reference
   runs/artifacts). The full chronological log lives in git and
   `/tmp/opencode/proxy-full-backup-*.md`.
@@ -267,6 +332,10 @@ to `710206` events; these are different counts.
 ## Tools
 
 - `lwk-tools/collapse_jumps_callstack.py`: `.trace64`, `.htrace`, `.rktrace` callstack reduction.
+- `lwk-tools/deep_search_report.py`: reconstruct the Deep Frame Search tree
+  (static frames, visits/returns/stepped counts, loops) from the `[DEEP_*]`
+  log emitted by the harness with `LWK_DEEPSEARCH=1`; online frame topology
+  without RKTRACE/collapse (see `docs/deep_frame_search.md`).
 - `lwk-tools/semantic_block_reducer.py`: semantic block reduction and MemorySSA.
 - `lwk-tools/trace_provenance.py`: register/memory provenance and
   reaching-writer explanations for `semantic_events.jsonl`; use
@@ -375,6 +444,9 @@ to `710206` events; these are different counts.
   recovery prototypes from `docs/c365_investigation.md §11.1` (Pass A boundary map;
   Pass B dispatch map: `jmp rel32` collapse, runtime `jmp reg` seeding, and
   anti-disassembly overlap markers such as the `EB FF` at `0x142CD1D41`).
+- `lwk-tools/griffin_chain.py`: bounded static CFG chain resolver for
+  `.grfn1`/VM wrappers (direct branches, `lea`/`mov` constant folding, call-tail
+  resolvers, observed `--dispatches`, explicit unresolved frontiers).
 - `archive/tools/compare_trace64_htrace.py`: legacy `.trace64` versus Windows HTRACE comparison.
 
 ## Concise Trace Investigation Workflow

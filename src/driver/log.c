@@ -20,6 +20,7 @@ void log_set_level(log_level_t level) {
 }
 
 void log_mute(int muted) {
+    if (muted && getenv("LWK_DRIVER_LOG_UNMUTE")) return;
     g_log_muted = muted;
 }
 

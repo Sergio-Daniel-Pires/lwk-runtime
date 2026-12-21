@@ -1,10 +1,13 @@
 #include "driver/dispatch.h"
+#include "driver/irp.h"
 #include "nt/ntdef.h"
 #include "pe/pe_loader.h"
 #include "nt/ioctl_decode.h"
 #include "nt/ntstatus_decode.h"
+#include "nt/guest_module_registry.h"
 #include "nt/guest_ptr.h"
 #include "nt/amd64_unwind.h"
+#include "runtime/guest_resources.h"
 #include "driver/log.h"
 #include <string.h>
 #include <stdlib.h>
@@ -96,6 +99,18 @@ PDRIVER_DISPATCH dispatch_lookup(PDRIVER_OBJECT DriverObject, int MajorFunction)
     return DriverObject->MajorFunction[MajorFunction];
 }
 
+int dispatch_handler_is_guest(PDRIVER_DISPATCH Handler) {
+    uint64_t address = (uint64_t)(uintptr_t)Handler;
+    if (!address) return 0;
+    if (address >= UINT64_C(0xFFFF900000000000)) return 1;
+    if (lwk_guest_module_find_base(address) != 0) {
+        void* translated = NULL;
+        if (lwk_exec_translate(address, &translated, NULL) == 0 && translated)
+            return 1;
+    }
+    return 0;
+}
+
 NTSTATUS dispatch_irp(PDRIVER_OBJECT DriverObject,
                      PDEVICE_OBJECT DeviceObject,
                      int MajorFunction,
@@ -113,70 +128,122 @@ NTSTATUS dispatch_irp(PDRIVER_OBJECT DriverObject,
         LOG_WARN("No handler registered for major function %d", MajorFunction);
 
         if (Irp) {
-            Irp->IoStatus.Status = STATUS_NOT_IMPLEMENTED;
-            Irp->IoStatus.Information = 0;
+            (void)irp_complete_ex(Irp, STATUS_NOT_IMPLEMENTED, 0);
         }
 
         return STATUS_NOT_IMPLEMENTED;
     }
 
-    if (Irp->Tail.Overlay.CurrentStackLocation) {
-        Irp->Tail.Overlay.CurrentStackLocation->DeviceObject = DeviceObject;
-        Irp->Tail.Overlay.CurrentStackLocation->FileObject = Irp->Tail.Overlay.OriginalFileObject;
-        Irp->Tail.Overlay.CurrentStackLocation->MajorFunction = (UCHAR)MajorFunction;
+    PIO_STACK_LOCATION stack = irp_get_current_stack_location(Irp);
+    if (stack) {
+        stack->DeviceObject = DeviceObject;
+        if (!stack->FileObject)
+            stack->FileObject = Irp->Tail.Overlay.OriginalFileObject;
+        stack->MajorFunction = (UCHAR)MajorFunction;
     }
 
-    PDRIVER_DISPATCH call_handler = handler;
-    if ((uint64_t)(uintptr_t)handler >= UINT64_C(0xFFFF900000000000)) {
+    if (irp_dispatch_begin(Irp) != STATUS_SUCCESS) {
+        LOG_ERROR("IRP %p cannot begin dispatch (request %llu)",
+                  Irp, (unsigned long long)irp_get_request_id(Irp));
+        Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+        Irp->IoStatus.Information = 0;
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+
+    uint64_t guest_irp = irp_get_guest_va(Irp);
+    uint64_t handled_irp = guest_irp ? guest_irp : (uint64_t)(uintptr_t)Irp;
+    int guest_handler = dispatch_handler_is_guest(handler);
+
+    if (guest_handler) {
+        /* Guest dispatch handlers expect their own kernel stack: they pass
+         * stack-local pointers to modeled APIs (FS/format/BCrypt helpers),
+         * which must translate guest VAs rather than host pointers.  Allocate
+         * a fresh registered guest stack for this dispatch and release it
+         * before returning on every path. */
+        LWK_GUEST_STACK guest_stack;
+        memset(&guest_stack, 0, sizeof(guest_stack));
+        if (lwk_guest_stack_create_owned(&guest_stack, UINT64_C(0x49525044),
+                                         0, 0x100000) != 0) {
+            LOG_ERROR("IRP %p guest dispatch stack allocation failed", Irp);
+            irp_dispatch_end(Irp);
+            if (!irp_is_completed(Irp)) {
+                Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
+                Irp->IoStatus.Information = 0;
+            }
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        uint64_t guest_rsp =
+            (guest_stack.guest_base + guest_stack.size - 0x200) &
+            ~UINT64_C(0xF);
+        if (lwk_guest_stack_preflight(&guest_stack, guest_rsp,
+                                      "DISPATCH_IRP") != 0) {
+            LOG_ERROR("IRP %p guest dispatch stack preflight failed", Irp);
+            (void)lwk_guest_stack_destroy(&guest_stack);
+            irp_dispatch_end(Irp);
+            if (!irp_is_completed(Irp)) {
+                Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
+                Irp->IoStatus.Information = 0;
+            }
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
         LWK_GUEST_CALL call = {
             .entry = (uint64_t)(uintptr_t)handler,
             .rcx = (uint64_t)(uintptr_t)DeviceObject,
-            .rdx = (uint64_t)(uintptr_t)Irp,
+            .rdx = handled_irp,
+            .rsp = guest_rsp,
         };
-        if (lwk_guest_call_msabi(&call) != 0) {
-            Irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
-            Irp->IoStatus.Information = 0;
+        int guest_rc = lwk_guest_call_msabi(&call);
+        (void)lwk_guest_stack_destroy(&guest_stack);
+        irp_dispatch_end(Irp);
+        if (guest_rc != 0) {
+            if (!irp_is_completed(Irp)) {
+                Irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+                Irp->IoStatus.Information = 0;
+            }
             return STATUS_NOT_SUPPORTED;
         }
         NTSTATUS status = (NTSTATUS)(uint32_t)call.result_rax;
-        Irp->IoStatus.Status = status;
+        if (!irp_is_completed(Irp)) {
+            Irp->IoStatus.Status = status;
+            Irp->IoStatus.Information = 0;
+        }
         return status;
     }
 
     LOG_INFO("Invoking driver dispatch: MajorFunction=%d Handler=%p", MajorFunction, handler);
     LOG_DEBUG("Calling handler %p for IRP %p", handler, Irp);
 
-    if (Irp->Tail.Overlay.CurrentStackLocation) {
-        Irp->Tail.Overlay.CurrentStackLocation->DeviceObject = DeviceObject;
-        Irp->Tail.Overlay.CurrentStackLocation->FileObject = Irp->Tail.Overlay.OriginalFileObject;
-        Irp->Tail.Overlay.CurrentStackLocation->MajorFunction = (UCHAR)MajorFunction;
-    }
-
     // Dump stack location for debugging
-    if (Irp->Tail.Overlay.CurrentStackLocation) {
-        PIO_STACK_LOCATION sp = Irp->Tail.Overlay.CurrentStackLocation;
-        if (getenv("LWK_DIAG")) printf("[DBG] CurrentStackLocation = %p\n", (void*)sp);
-        if (getenv("LWK_DIAG")) printf("[DBG]   MajorFunction    = %d\n", sp->MajorFunction);
-        if (getenv("LWK_DIAG")) printf("[DBG]   OutputBufferLen  = %u (0x%X)\n", sp->OutputBufferLength, sp->OutputBufferLength);
-        if (getenv("LWK_DIAG")) printf("[DBG]   InputBufferLen   = %u (0x%X)\n", sp->InputBufferLength, sp->InputBufferLength);
-        if (getenv("LWK_DIAG")) printf("[DBG]   IoControlCode    = 0x%08X\n", sp->IoControlCode);
+    if (stack) {
+        if (getenv("LWK_DIAG")) printf("[DBG] CurrentStackLocation = %p\n", (void*)stack);
+        if (getenv("LWK_DIAG")) printf("[DBG]   MajorFunction    = %d\n", stack->MajorFunction);
+        if (getenv("LWK_DIAG")) printf("[DBG]   OutputBufferLen  = %u (0x%X)\n", stack->OutputBufferLength, stack->OutputBufferLength);
+        if (getenv("LWK_DIAG")) printf("[DBG]   InputBufferLen   = %u (0x%X)\n", stack->InputBufferLength, stack->InputBufferLength);
+        if (getenv("LWK_DIAG")) printf("[DBG]   IoControlCode    = 0x%08X\n", stack->IoControlCode);
         if (getenv("LWK_DIAG")) printf("[DBG]   IOCTL Method     = %s (%lu)\n",
-               ioctl_method_to_string(IOCTL_METHOD(sp->IoControlCode)),
-               (unsigned long)IOCTL_METHOD(sp->IoControlCode));
+               ioctl_method_to_string(IOCTL_METHOD(stack->IoControlCode)),
+               (unsigned long)IOCTL_METHOD(stack->IoControlCode));
         if (getenv("LWK_DIAG")) printf("[DBG]   IOCTL Function   = 0x%03lX\n",
-               (unsigned long)IOCTL_FUNCTION(sp->IoControlCode));
+               (unsigned long)IOCTL_FUNCTION(stack->IoControlCode));
         if (getenv("LWK_DIAG")) printf("[DBG]   IOCTL DeviceType = 0x%04lX\n",
-               (unsigned long)IOCTL_DEVICE_TYPE(sp->IoControlCode));
+               (unsigned long)IOCTL_DEVICE_TYPE(stack->IoControlCode));
         if (getenv("LWK_DIAG")) printf("[DBG]   IOCTL Access     = %s (%lu)\n",
-               ioctl_access_to_string(IOCTL_ACCESS(sp->IoControlCode)),
-               (unsigned long)IOCTL_ACCESS(sp->IoControlCode));
-        if (getenv("LWK_DIAG")) printf("[DBG]   DeviceObject     = %p\n", (void*)sp->DeviceObject);
+               ioctl_access_to_string(IOCTL_ACCESS(stack->IoControlCode)),
+               (unsigned long)IOCTL_ACCESS(stack->IoControlCode));
+        if (getenv("LWK_DIAG")) printf("[DBG]   DeviceObject     = %p\n", (void*)stack->DeviceObject);
         if (getenv("LWK_DIAG")) printf("[DBG]   SystemBuffer     = %p\n", Irp->AssociatedIrp.SystemBuffer);
         if (getenv("LWK_DIAG")) printf("[DBG]   MdlAddress       = %p\n", Irp->MdlAddress);
         fflush(stdout);
     }
 
-    NTSTATUS status = call_handler(DeviceObject, Irp);
+    NTSTATUS status;
+    if (guest_irp) {
+        status = ((PDRIVER_DISPATCH)handler)(
+            DeviceObject, (PIRP)(uintptr_t)handled_irp);
+    } else {
+        status = handler(DeviceObject, Irp);
+    }
+    irp_dispatch_end(Irp);
 
     LOG_DEBUG("Handler returned status: 0x%08X (%s)", status, ntstatus_to_string(status));
     return status;

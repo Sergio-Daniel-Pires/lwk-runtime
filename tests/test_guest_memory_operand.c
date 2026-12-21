@@ -163,6 +163,22 @@ int main(void) {
            LWK_MEM_OPERAND_SIGN_EXTEND_32, LWK_MEM_OPERAND_ACCESS_READ, 4,
            0, UINT64_C(0x1400189A55));
 
+    /* SIB base=R12 with index=RAX: the "no index" test belongs to the index
+     * field, not the base field. */
+    init_regs(regs, 0, 0, 0, UINT64_C(0x6000007FD700), 5);
+    regs[12] = UINT64_C(0xFFFFF800019EA100);
+    const uint8_t sib_load[] = {0x41, 0x8B, 0x04, 0x84};
+    expect("mov eax,[r12+rax*4]", sib_load, regs, UINT64_C(0x140000000),
+           LWK_MEM_OPERAND_GPR, LWK_MEM_OPERAND_ACCESS_READ, 4, 0,
+           UINT64_C(0xFFFFF800019EA114));
+    init_regs(regs, 0, 0, 0, UINT64_C(0x6000007FD700), 5);
+    regs[12] = UINT64_C(0xFFFFF800019EA100);
+    const uint8_t sib_store[] = {0x41, 0xC7, 0x04, 0x84, 0, 0, 0, 0};
+    expect("mov dword [r12+rax*4],0", sib_store, regs,
+           UINT64_C(0x140000000), LWK_MEM_OPERAND_IMMEDIATE_STORE,
+           LWK_MEM_OPERAND_ACCESS_WRITE, 4, 0,
+           UINT64_C(0xFFFFF800019EA114));
+
     /* The same four encodings with a 72/92/128-byte copy length: the decoder
      * must not depend on the length; it only sees the effective address. */
     const size_t lengths[3] = {72, 92, 128};

@@ -81,13 +81,14 @@ typedef struct {
     uint64_t driver_object_guest_va;
 } LWK_DRIVER_ENTRY_OBJECTS;
 
-#define LWK_LOADED_MODULE_MAX 8u
+#define LWK_LOADED_MODULE_MAX 16u
 
 /* PsLoadedModuleList plus the KLDR_DATA_TABLE_ENTRY blocks reachable from it.
  * The head is a guest LIST_ENTRY; every entry is another module's
  * InLoadOrderLinks at offset 0 (Windows KLDR layout). */
 typedef struct {
     LWK_GUEST_OBJECT head;
+    LWK_GUEST_OBJECT allocated_head;
     LWK_GUEST_OBJECT blocks[LWK_LOADED_MODULE_MAX];
     size_t block_count;
     LWK_GUEST_OBJECT name_buffers[LWK_LOADED_MODULE_MAX * 2u];
@@ -115,6 +116,11 @@ int lwk_driver_entry_build_module_list(LWK_DRIVER_ENTRY_OBJECTS* objects,
                                        LWK_LOADED_MODULE_LIST* out);
 int lwk_driver_entry_validate_module_list(const LWK_LOADED_MODULE_LIST* list,
                                           size_t* count);
+/* Publish the built list head at ntoskrnl!PsLoadedModuleList's export
+ * address.  Windows exports PsLoadedModuleList as an inline LIST_ENTRY, not as
+ * a pointer to one, so drivers that resolve the export and walk Flink must see
+ * the list head at that exact VA. */
+int lwk_driver_entry_publish_module_list(LWK_LOADED_MODULE_LIST* list);
 void lwk_driver_entry_free_module_list(LWK_LOADED_MODULE_LIST* list);
 void lwk_driver_entry_stack_context_init(LWK_DRIVER_ENTRY_STACK_CONTEXT* out);
 void lwk_driver_entry_free_object(LWK_GUEST_OBJECT* object);

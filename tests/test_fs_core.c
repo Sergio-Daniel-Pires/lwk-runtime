@@ -287,6 +287,19 @@ int main(void) {
                      expected_chars * sizeof(uint16_t)) == 0,
               "file name text");
     }
+    {
+        void* guest_object = lwk_fs_reference_object(result.open);
+        uint8_t object_standard[24];
+        size_t object_written = 0;
+        CHECK(guest_object != NULL, "FS object reference exposes guest VA");
+        CHECK(lwk_fs_query_object(guest_object, LWK_FILE_STANDARD_INFORMATION,
+                                  object_standard, sizeof(object_standard),
+                                  &object_written) == STATUS_SUCCESS &&
+              object_written == sizeof(object_standard) &&
+              *(uint64_t*)(object_standard + 0x08) == 10,
+              "lwk_fs_query_object resolves the guest FILE_OBJECT");
+        lwk_fs_dereference_object(guest_object);
+    }
     uint8_t network[56];
     CHECK(lwk_fs_query(result.open, LWK_FILE_NETWORK_OPEN_INFORMATION, network,
                        sizeof(network), &written) == STATUS_SUCCESS,
