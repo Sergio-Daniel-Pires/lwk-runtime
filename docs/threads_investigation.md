@@ -1,5 +1,29 @@
 # Investigação das 4 system threads (pós-DriverEntry)
 
+## Atualização v1.19: modelo completo e 5 threads (2026-12-21)
+
+`FATO` — depois de implementar a PFN database sintética genérica
+(`MmPfnDatabase` em `0xFFFFFA8000000000`) e os contratos de pós-entrada da
+v1.19 (`MmAllocateIndependentPages*`, `MmSetPageProtection`,
+`SeRegisterImageVerificationCallback`, `PsAcquireProcessExitSynchronization`,
+`KeSetBasePriorityThread`), o caminho nativo de `target_driver_newest.sys`
+avança além do antigo bloqueio `E0000175`/`C0000365`. O run
+`out/v119_cleanh_20261221.log` registra `POST_DRIVER_PHASE_START status=0
+pending=5 threads=5`, `POST_DRIVER_ROUND index=0 ran=5 pending=5`, e lista os
+5 starts (`0x14018B4E8`, `0x1400BABA4`, `0x14017BA18`, `0x140009A94` duas
+vezes); o device `\Device\vgk_PLNOHACK` e o symlink `\??\vgk` existem após
+os rounds. A observação antiga de “uma system thread” abaixo refere-se ao
+caminho que parava antes desses modelos; não vale mais para o run atual.
+
+`VALIDAÇÃO` — IOCTL v1.19 `0x22C000` pelo servidor IPC do harness com
+`LWK_MODEL_PROCESS_OVERRIDE=vgc.exe`/`LWK_SYNTH_PROCESS_RIOT_HEADER=1`:
+OPEN `0`, IOCTL `0`, `info=493`; CLOSE `0xC0000002` (major 2 ausente).
+Wine 11.23 com `lwkdev` builtin + prefixo descartável de `S00`:
+`lwkdev_client.exe \\.\vgk 0x22C000 AAAAAAAA 493` → `ok=1 bytes=493`, bytes
+idênticos ao harness. Artefatos: `out/v119_ipc_probe_20261221.log`,
+`out/v119_wine_bridge_20261221.log`, `out/v119_wine_client_20261221.log`.
+Limite: `vgc.exe` real continua no erro 206 do serviço Vanguard.
+
 ## v1.19: um worker logger no DriverEntry (2026-12-20)
 
 `OBSERVAÇÃO` — com `LWK_SCHEDULE_SYSTEM_THREAD=1`,

@@ -2048,3 +2048,79 @@ tem um único callsite direto de `PsCreateSystemThread` (`.text 0x14017F123`
 via `0x14017F0C8`), e o contexto tem 0x20 slots; as 4 threads
 (Monitor/LBR/Scan×2) são do fluxo v1.18. Ver
 `docs/threads_investigation.md` (seção v1.19).
+
+
+## 84. v1.19: PFN database genérica, stubs de ambiente e validação IOCTL/Wine (2026-12-21)
+
+`FATO` — o alvo `data/drivers/target_driver_newest.sys` (v1.19 / Vanguard
+1.19.4.11, SHA-256 `17c3d7e4ee337864cedfc0766a15603456235dc51b5474889a9a1f575b78db4c`)
+passou a completar o `DriverEntry` e o pós-load sem falhas no caminho nativo:
+`[NATIVE_DRIVER_ENTRY] entry=0x140705A47C gate_seen=1 gate_error=0
+status=0x00000000`, `driver_status=0x00000000`, `crashed=0`,
+`STUB_CALL_COUNTS total=664 unique=50`, `D449 reached=NO`, `exit=4`
+(gate legado de milestones). Artefato:
+`out/v119_cleanh_20261221.log`. Flags:
+`GS_VARIANT=windows_minimal LWK_TARGET_DRIVER_PATH=$PWD/data/drivers/target_driver_newest.sys
+LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image LWK_NO_SINGLE_STEP=1
+LWK_NO_FAULT_ENTRY_LOG=1 LWK_POOL_DIRECT_MAP=1 LWK_SCHEDULE_SYSTEM_THREAD=1
+LWK_POST_DRIVER_ROUNDS=1 LWK_POST_DRIVER_DUMP_DEVICE=1
+./build-opt/test_target_driver_entry_experimental`.
+
+`CORREÇÃO` (modelos genéricos, sem patch hardcoded por RVA de alvo):
+- **PFN database sintética genérica** em `src/nt/page_table.c`: região
+  `0xFFFFFA8000000000` registrada no address space; cada frame mapeado recebe
+  `_MMPFN` em `pfn_db + pfn*0x30` com `PteAddress` (+0x08) e `PteFrame`
+  (+0x28) derivados da página pai/self-map, atualizada em `add_mapping` e
+  desmontada em reset/reconfigure. O bloco diagnóstico `LWK_PFN_DB_DIAG`
+  (4 entradas hardcoded no harness) foi removido; `test_page_table` ganhou
+  `test_pfn_database_entries` (PASS).
+- **Stubs ntoskrnl build 28000.3779** (RVAs confirmados pelo PDB
+  `out/postdriver_evidence/ntkrnlmp.pdb`, SHA compatível): `MmAllocateIndependentPages`
+  0xB3BA10, `MmAllocateIndependentPagesEx` 0xB3BA2C, `MmSetPageProtection`
+  0x5121A0, `MmFreeIndependentPages` 0x208EF0;
+  `SeRegisterImageVerificationCallback` 0x826110 e
+  `SeUnregisterImageVerificationCallback` 0x826190 (validações e alocação de
+  handle no address space); `PsAcquireProcessExitSynchronization` 0x957090 e
+  `PsReleaseProcessExitSynchronization` 0xA6AB50; `KeSetBasePriorityThread`
+  0x3ED5E0 com campos `KTHREAD.BasePriority/Saturation` e
+  `EPROCESS.BasePriority` inicializados como no kernel (8/0/8).
+  `lwk_address_space_set_permissions` permite o contrato de proteção das
+  páginas independentes.
+- O caminho de PFN DB resolve a leitura da entrada `_MMPFN` sem forçar status
+  nem rota; a regra continua sem pins de RDTSC/determinismo no run funcional.
+
+`VALIDAÇÃO` — `ctest --test-dir build-opt --output-on-failure --timeout 60`:
+**41/41 PASS**. Pós-load v1.19 no run nativo: `POST_DRIVER_PHASE_START ...
+pending=5 threads=5`, `POST_DRIVER_ROUND index=0 ran=5 pending=5`, device
+`\Device\vgk_PLNOHACK`, symlink `\??\vgk`, `MajorFunction[0]=0x14010F9AC`,
+`[0x0E]=0x14010DE0C`, `[0x10]=0x140132AB0`
+(`out/v119_cleanh_20261221.log`).
+
+IOCTL `0x22C000` no v1.19 via servidor IPC do harness:
+`LWK_POST_DRIVER_IPC_SOCKET=... LWK_POST_DRIVER_IPC_MAX_REQUESTS=3
+LWK_MODEL_PROCESS_OVERRIDE=vgc.exe LWK_SYNTH_PROCESS_RIOT_HEADER=1` →
+OPEN `0x00000000`; IOCTL `dispatch=0 io=0 info=493` bytes
+`0EEBB1E6CB17029F3DC0D041F11A1F32789E4FCFB2A35CCFE9AF34CF161D6BC9`
+(timestamp do run; header RDTSC+RC4 varia por execução); CLOSE `0xC0000002`
+(handler major 2 inexistente no alvo). Evidência:
+`out/v119_ipc_probe_20261221.log`, `out/v119_ipc_client_20261221.log`.
+
+Ponta a ponta Wine 11.23 → `lwkdev` → LWK v1.19: prefixo descartável clone
+btrfs de `S00`, `lwkdev.sys` builtin via `WINEDLLPATH`, serviço `lwkdev`
+RUNNING, cliente `lwkdev_client.exe \\.\vgk 0x22C000 AAAAAAAA 493`:
+`CreateFileA ok handle=0x3C`, `DeviceIoControl ok=1 err=0 bytes=493`,
+bytes `0EEBB1E6CB17029F3DC0D041F11A1F32789E4FCFB2A35CCFE9AF34CF161D6BC9`
+idênticos aos do harness; `driver_status=0`, `crashed=0`, `served=3`.
+Evidência: `out/v119_wine_bridge_20261221.log`,
+`out/v119_wine_client_20261221.log`. O prefixo descartável e o socket foram
+removidos após o teste; `S04`/`lwk-riot` permanecem intactos. Nota
+operacional: o container `lwk-wine-noble` acumulava zumbis de testes antigos
+(1731 zumbis, `docker` pids.max=2048) e foi reiniciado para liberar PIDs antes
+da validação; sem isso os forks Wine falham com `Cannot fork`/`Not enough
+memory`.
+
+`LIMITAÇÃO` — o `vgc.exe` real sob Wine continua preso no erro 206 (0xCE) do
+serviço Vanguard; os bytes deste fecho validam o device/IOCTL modelado e a
+ponte Wine↔LWK, não o handshake usermode completo do Vanguard. Os ZIPs
+devirtualizados em `out/be_careful/` foram apenas inspecionados estaticamente
+(leitura), sem execução de binários.

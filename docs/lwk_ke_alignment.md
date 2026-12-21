@@ -1879,3 +1879,39 @@ validação das threads pós-load.
 
 `CORREÇÃO` — o wait do thread 0 é `WaitType=1` = `WaitAny`, não `WAIT_ALL`;
 ver `docs/threads_investigation.md §2`.
+
+
+### 8.31 v1.19 synthetic PFN database and post-entry bindings (2026-12-21)
+
+`FATO` — the pending item in §8.22 for `MmPfnDatabase` is now implemented as a
+generic page-table model, not a target-specific table. `src/nt/page_table.c`
+registers `0xFFFFFA8000000000` in the address space and fills `_MMPFN`
+entries (`pfn*0x30`) for every mapped frame with `PteAddress` (+0x08) and
+`PteFrame` (+0x28) computed from the parent mapping/self-map; entries are
+refreshed whenever `frame_for_key` adds a mapping, and the region is torn down
+on reset/reconfigure. The temporary `LWK_PFN_DB_DIAG` block in the harness was
+removed. `test_page_table` now checks the data-page PTE entry, the root PML4
+self-map entry and `PteFrame` semantics.
+
+`CORREÇÃO` — post-entry kernel contracts used by v1.19 (`ntkrnlmp.pdb` build
+28000.3779 identities): independent-page helpers at RVAs `0xB3BA10`/
+`0xB3BA2C`/`0x5121A0`/`0x208EF0`, image-verification callback registration at
+`0x826110`/`0x826190`, process-exit synchronization at `0x957090`/`0xA6AB50`,
+and `KeSetBasePriorityThread` at `0x3ED5E0` (KTHREAD `+0x220/+0x233/+0x285`,
+EPROCESS `+0x90`, with 8/0/8 initial values). The independent-page allocator
+returns page-aligned writable guest pages and tracks protection changes on
+the address-space region.
+
+`VALIDAÇÃO` — native v1.19 (`target_driver_newest.sys`, SHA
+`17c3d7e4…db4c`, cached kernel `f231c783…`, `LWK_NT_MODE=image`,
+`LWK_NO_SINGLE_STEP=1`, `LWK_POOL_DIRECT_MAP=1`,
+`LWK_SCHEDULE_SYSTEM_THREAD=1`, `LWK_POST_DRIVER_ROUNDS=1`):
+`out/v119_cleanh_20261221.log` reports `gate_seen=1 gate_error=0 status=0`,
+`driver_status=0x00000000 (STATUS_SUCCESS)`, `crashed=0`,
+`STUB_CALL_COUNTS total=664 unique=50`, `D449 reached=NO`, `exit=4`; five
+pending threads run one round (`ran=5`), device `\Device\vgk_PLNOHACK` and
+symlink `\??\vgk` are present. IOCTL `0x22C000` and the Wine `lwkdev` bridge
+are validated in `proxy.md §84` (`out/v119_ipc_probe_20261221.log`,
+`out/v119_wine_bridge_20261221.log`, `out/v119_wine_client_20261221.log`).
+`ctest` 41/41 PASS, including the new PFN database assertion in
+`tests/test_page_table.c`.

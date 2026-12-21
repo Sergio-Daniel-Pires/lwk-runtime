@@ -180,6 +180,35 @@ static void test_page_table_writes_are_read_only_model(void) {
     assert(before == after);
 }
 
+static void test_pfn_database_entries(void) {
+    const uint64_t pfn_db_base = UINT64_C(0xFFFFFA8000000000);
+    uint64_t physical = 0;
+    assert(lwk_page_table_translate_current(
+        UINT64_C(0x140001234), &physical) == 0);
+    uint64_t pfn = physical >> 12;
+    const uint8_t* entry = (const uint8_t*)
+        lwk_address_space_translate_read(pfn_db_base + pfn * 0x30, 0x30);
+    assert(entry != NULL);
+    uint64_t pte_address = 0, pte_frame = 0;
+    memcpy(&pte_address, entry + 0x08, sizeof(pte_address));
+    memcpy(&pte_frame, entry + 0x28, sizeof(pte_frame));
+    assert(pte_address == lwk_page_table_pte_address(UINT64_C(0x140001000)));
+    assert(pte_frame != 0);
+    uint64_t pte_entry = 0;
+    assert(lwk_page_table_virtual_read(
+        CR3_VALUE, pte_address, &pte_entry, sizeof(pte_entry)) == 0);
+    assert(((pte_entry & ENTRY_FRAME_MASK) >> 12) == pfn);
+
+    uint64_t root_pfn = CR3_VALUE >> 12;
+    const uint8_t* root_entry = (const uint8_t*)
+        lwk_address_space_translate_read(pfn_db_base + root_pfn * 0x30, 0x30);
+    assert(root_entry != NULL);
+    memcpy(&pte_address, root_entry + 0x08, sizeof(pte_address));
+    memcpy(&pte_frame, root_entry + 0x28, sizeof(pte_frame));
+    assert(pte_address == SELF_MAP_ENTRY);
+    assert(pte_frame == root_pfn);
+}
+
 static void test_unmapped_addresses(void) {
     uint64_t physical = 0;
     assert(lwk_page_table_translate_current(
@@ -221,6 +250,7 @@ int main(void) {
     test_kernel_and_page_provider_translation();
     test_virtual_read_write_and_permissions();
     test_page_table_writes_are_read_only_model();
+    test_pfn_database_entries();
     test_unmapped_addresses();
     test_cr3_change_keeps_self_map_contract();
     puts("test_page_table: PASS");
