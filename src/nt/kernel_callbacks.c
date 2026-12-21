@@ -1,4 +1,6 @@
 #include "nt/kernel_callbacks.h"
+#include "driver/driver_entry_env.h"
+#include "runtime/address_space.h"
 #include "nt/amd64_unwind.h"
 #include "runtime/guest_resources.h"
 #include "nt/file_names.h"
@@ -173,6 +175,113 @@ NTSTATUS PsSetLoadImageNotifyRoutine(void* NotifyRoutine) {
 __attribute__((ms_abi))
 NTSTATUS PsRemoveLoadImageNotifyRoutine(void* NotifyRoutine) {
     return callback_remove(NotifyRoutine, 3);
+}
+
+/* SE_IMAGE_TYPE / SE_IMAGE_VERIFICATION_CALLBACK_TYPE contract from the real
+ * ntoskrnl implementation (build 28000.3779, RVA 0x826110): only
+ * (SeImageTypeDriver=1, Informational=0) and (SeImageTypeAll=4, Block=1) are
+ * accepted, Token must be NULL, and the callback object is a pool allocation
+ * returned through *CallbackHandle. */
+#define LWK_SE_IMAGE_CALLBACK_MAX 16
+typedef struct {
+    int in_use;
+    uint64_t guest_handle;
+    LWK_GUEST_OBJECT object;
+    void* function;
+    void* context;
+    uint32_t image_type;
+    uint32_t callback_type;
+} LWK_SE_IMAGE_CALLBACK;
+
+static LWK_SE_IMAGE_CALLBACK g_se_image_callbacks[LWK_SE_IMAGE_CALLBACK_MAX];
+
+__attribute__((ms_abi))
+NTSTATUS SeRegisterImageVerificationCallback(
+    uint32_t ImageType, uint32_t CallbackType, void* CallbackFunction,
+    void* CallbackContext, void* Token, void** CallbackHandle) {
+    runtime_trace_stub_call("SeRegisterImageVerificationCallback");
+    if (ImageType == 1u) {
+        if (CallbackType != 0u)
+            return NTSTATUS_VALUE(0xC00000F0); /* STATUS_INVALID_PARAMETER_2 */
+    } else if (ImageType == 4u) {
+        if (CallbackType != 1u)
+            return NTSTATUS_VALUE(0xC00000F0);
+    } else {
+        return NTSTATUS_VALUE(0xC00000EF); /* STATUS_INVALID_PARAMETER_1 */
+    }
+    if (Token != NULL)
+        return NTSTATUS_VALUE(0xC00000F3); /* STATUS_INVALID_PARAMETER_5 */
+    if (!CallbackHandle)
+        return NTSTATUS_VALUE(0xC00000F3);
+    uint64_t handle_va = (uint64_t)(uintptr_t)CallbackHandle;
+    guest_ptr_result_t out = runtime_guest_to_host(
+        handle_va, sizeof(void*), GUEST_ACCESS_WRITE);
+    if (!out.host_ptr || out.available_bytes < sizeof(void*))
+        return STATUS_ACCESS_VIOLATION;
+    LWK_SE_IMAGE_CALLBACK* slot = NULL;
+    for (size_t i = 0; i < LWK_SE_IMAGE_CALLBACK_MAX; ++i)
+        if (!g_se_image_callbacks[i].in_use) {
+            slot = &g_se_image_callbacks[i];
+            break;
+        }
+    if (!slot)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    /* _SEP_IMAGE_CALLBACK: LIST_ENTRY (0x10), image type, callback type,
+     * callback function, context. */
+    LWK_GUEST_OBJECT obj;
+    memset(&obj, 0, sizeof(obj));
+    if (lwk_guest_kernel_alloc(0x30, 0x10, "SeImageCallback", &obj) != 0)
+        return NTSTATUS_VALUE(0xC0000017); /* STATUS_NO_MEMORY */
+    uint8_t* rec = (uint8_t*)obj.host_ptr;
+    memset(rec, 0, 0x30);
+    memcpy(rec + 0x10, &ImageType, sizeof(ImageType));
+    memcpy(rec + 0x14, &CallbackType, sizeof(CallbackType));
+    uint64_t fn = (uint64_t)(uintptr_t)CallbackFunction;
+    uint64_t ctx = (uint64_t)(uintptr_t)CallbackContext;
+    memcpy(rec + 0x18, &fn, sizeof(fn));
+    memcpy(rec + 0x20, &ctx, sizeof(ctx));
+    uint64_t handle = obj.guest_va;
+    memcpy(out.host_ptr, &handle, sizeof(handle));
+    memset(slot, 0, sizeof(*slot));
+    slot->in_use = 1;
+    slot->guest_handle = handle;
+    slot->object = obj;
+    slot->function = CallbackFunction;
+    slot->context = CallbackContext;
+    slot->image_type = ImageType;
+    slot->callback_type = CallbackType;
+    const char* diag = getenv("LWK_CALLBACK_DIAG");
+    if (diag && *diag && strcmp(diag, "0") != 0)
+        fprintf(stderr,
+                "[SE_IMAGE_CALLBACK_REGISTER] type=%u cbtype=%u fn=0x%016" PRIX64
+                " ctx=0x%016" PRIX64 " out=0x%016" PRIX64
+                " handle=0x%016" PRIX64 "\n",
+                ImageType, CallbackType, fn, ctx, handle_va, handle);
+    runtime_trace_event("SeImageCallbackRegister", (uintptr_t)CallbackFunction,
+                        ImageType, (uintptr_t)CallbackContext, handle, 0,
+                        STATUS_SUCCESS, NULL);
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+void SeUnregisterImageVerificationCallback(void* CallbackHandle) {
+    runtime_trace_stub_call("SeUnregisterImageVerificationCallback");
+    uint64_t handle = (uint64_t)(uintptr_t)CallbackHandle;
+    if (!handle) return;
+    for (size_t i = 0; i < LWK_SE_IMAGE_CALLBACK_MAX; ++i) {
+        LWK_SE_IMAGE_CALLBACK* slot = &g_se_image_callbacks[i];
+        if (slot->in_use && slot->guest_handle == handle) {
+            LWK_GUEST_OBJECT obj = slot->object;
+            runtime_trace_event("SeImageCallbackUnregister",
+                                (uintptr_t)slot->function, slot->image_type,
+                                (uintptr_t)slot->context, handle, 0,
+                                STATUS_SUCCESS, NULL);
+            lwk_address_space_unregister(obj.guest_va);
+            free(obj.host_ptr);
+            memset(slot, 0, sizeof(*slot));
+            return;
+        }
+    }
 }
 
 __attribute__((ms_abi))

@@ -222,6 +222,18 @@ int lwk_address_space_unregister(uint64_t guest_base) {
     return -1;
 }
 
+int lwk_address_space_set_permissions(uint64_t guest_base, uint32_t permissions) {
+    for (size_t i = 0; i < g_region_count; ++i) {
+        if (g_regions[i].guest_base == guest_base) {
+            g_regions[i].permissions = permissions;
+            g_region_epoch++;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+
 int lwk_address_space_promote_image_write(uint64_t guest_address, size_t size) {
     if (!size) return -1;
     for (size_t i = 0; i < g_region_count; ++i) {

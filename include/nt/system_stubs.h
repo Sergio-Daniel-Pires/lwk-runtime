@@ -186,6 +186,8 @@ __attribute__((ms_abi)) void* PsGetProcessSectionBaseAddress(void* Process);
 __attribute__((ms_abi)) uint32_t PsGetProcessSessionId(void* Process);
 __attribute__((ms_abi)) NTSTATUS PsGetProcessExitStatus(void* Process);
 __attribute__((ms_abi)) NTSTATUS PsGetThreadExitStatus(void* Thread);
+__attribute__((ms_abi)) NTSTATUS PsAcquireProcessExitSynchronization(void* Process);
+__attribute__((ms_abi)) void PsReleaseProcessExitSynchronization(void* Process);
 __attribute__((ms_abi)) NTSTATUS PsLookupProcessByProcessId(
     uint64_t ProcessId, void** ProcessOut);
 __attribute__((ms_abi)) NTSTATUS PsLookupThreadByThreadId(

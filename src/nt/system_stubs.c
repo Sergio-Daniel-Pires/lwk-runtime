@@ -103,6 +103,7 @@ static uint64_t lwk_model_process_eprocess(size_t index) {
         memcpy(host + LWK_CONTEXT_EPROCESS_IMAGE_FILE_NAME_OFFSET, name, len);
         memcpy(host + LWK_CONTEXT_EPROCESS_ACTIVE_THREADS_OFFSET,
                &active_threads, sizeof(active_threads));
+        host[0x90] = 8; /* EPROCESS.BasePriority */
     }
     return g_model_process_objects[index].guest_va;
 }
@@ -123,6 +124,8 @@ static uint64_t lwk_model_thread_ethread(uint64_t tid, uint64_t process_va) {
         g_model_thread_processes[i] = process_va;
         uint8_t* host = (uint8_t*)g_model_thread_objects[i].host_ptr;
         memcpy(host + 0x220, &process_va, sizeof(process_va));
+        host[0x233] = 8; /* KTHREAD.BasePriority */
+        host[0x285] = 0; /* KTHREAD.Saturation */
         uint64_t pid = 12;
         memcpy(host + 0x508, &pid, sizeof(pid));
         memcpy(host + 0x510, &tid, sizeof(tid));
@@ -871,7 +874,14 @@ NTSTATUS PsCreateSystemThread(
             memcpy((uint8_t*)thread->kthread_object.host_ptr +
                        LWK_CONTEXT_KTHREAD_PROCESS_OFFSET,
                    &process, sizeof(process));
+            memcpy((uint8_t*)thread->ethread_object.host_ptr +
+                       LWK_CONTEXT_KTHREAD_PROCESS_OFFSET,
+                   &process, sizeof(process));
         }
+        ((uint8_t*)thread->kthread_object.host_ptr)[0x233] = 8;
+        ((uint8_t*)thread->kthread_object.host_ptr)[0x285] = 0;
+        ((uint8_t*)thread->ethread_object.host_ptr)[0x233] = 8;
+        ((uint8_t*)thread->ethread_object.host_ptr)[0x285] = 0;
     }
 
     LWK_THREAD_RECORD thread_record = {
@@ -1277,6 +1287,38 @@ NTSTATUS PsGetThreadExitStatus(void* Thread) {
     if (!Thread) return STATUS_INVALID_PARAMETER;
     runtime_trace_stub_call("PsGetThreadExitStatus");
     return STATUS_PENDING;
+}
+
+__attribute__((ms_abi))
+NTSTATUS PsAcquireProcessExitSynchronization(void* Process) {
+    runtime_trace_stub_call("PsAcquireProcessExitSynchronization");
+    /* nt!PsAcquireProcessExitSynchronization calls
+     * ExAcquireRundownProtection(&Process->RundownProtect) at +0x1E8 and maps
+     * failure to STATUS_PROCESS_IS_TERMINATING. */
+    if (!Process) return STATUS_INVALID_PARAMETER;
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)Process + 0x1e8u, sizeof(uint64_t),
+        GUEST_ACCESS_READ);
+    const char* diag = getenv("LWK_CALLBACK_DIAG");
+    if (diag && *diag && strcmp(diag, "0") != 0)
+        fprintf(stderr,
+                "[PS_ACQUIRE_EXIT_SYNC] process=0x%016" PRIX64
+                " rundown_mapped=%d\n",
+                (uint64_t)(uintptr_t)Process, tr.host_ptr != NULL);
+    if (!tr.host_ptr || tr.available_bytes < sizeof(uint64_t))
+        return STATUS_INVALID_PARAMETER;
+    uint64_t rundown = 0;
+    memcpy(&rundown, tr.host_ptr, sizeof(rundown));
+    /* The modeled system process has no exit in progress: an initialized
+     * (zero) rundown block is acquirable, matching ExAcquireRundownProtection. */
+    (void)rundown;
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+void PsReleaseProcessExitSynchronization(void* Process) {
+    runtime_trace_stub_call("PsReleaseProcessExitSynchronization");
+    (void)Process;
 }
 
 __attribute__((ms_abi))

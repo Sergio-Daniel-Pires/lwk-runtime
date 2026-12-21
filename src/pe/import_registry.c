@@ -14,6 +14,7 @@
 #include "nt/ci_stubs.h"
 #include "nt/cpu_environment.h"
 #include "nt/kernel_callbacks.h"
+#include "nt/mm_independent.h"
 #include "driver/mdl.h"
 #include <string.h>
 #include <wchar.h>
@@ -76,6 +77,7 @@ extern void ExWaitForRundownProtectionReleaseCacheAware(void* RunRef);
 extern int DbgPrintEx(unsigned long ComponentId, unsigned long Level, const char* fmt, ...);
 extern unsigned long KeQueryActiveProcessorCountEx(unsigned short GroupNumber);
 extern long KeSetActualBasePriorityThread(void* Thread, long Priority);
+extern long KeSetBasePriorityThread(void* Thread, long Increment);
 extern int KeInitializeCrashDumpHeader(unsigned long DumpType, unsigned long Flags,
                                        void* Buffer, unsigned long BufferSize,
                                        unsigned long* BufferNeeded);
@@ -346,6 +348,7 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "ObReferenceObjectByPointer", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "PsGetCurrentThreadId", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "KeSetActualBasePriorityThread", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeSetBasePriorityThread", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "KeInitializeCrashDumpHeader", NULL, IMPORT_STUB_FUNCTION},
 
     {NULL, NULL, NULL, IMPORT_UNRESOLVED, IMPORT_SYMBOL_FUNCTION}
@@ -801,6 +804,8 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&PsGetCurrentThreadId);
         else if (strcmp(e->SymbolName, "KeSetActualBasePriorityThread") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeSetActualBasePriorityThread);
+        else if (strcmp(e->SymbolName, "KeSetBasePriorityThread") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeSetBasePriorityThread);
         else if (strcmp(e->SymbolName, "KeInitializeCrashDumpHeader") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeInitializeCrashDumpHeader);
     }
@@ -913,6 +918,33 @@ void import_registry_bind_guest_exports(const char* dll_name) {
                 (void)lwk_guest_module_bind_internal_rva(
                     "ntoskrnl.exe", "KdCopyDataBlock",
                     0x603EE4u, import_function_address((IMPORT_FUNCTION_POINTER)&lwk_stub_KdCopyDataBlock));
+                /* Undocumented independent-page helpers used by vgk v1.19.
+                 * RVAs from the matching ntkrnlmp.pdb for timestamp
+                 * 0xF9310087 (28000.3779). */
+                (void)lwk_guest_module_bind_internal_rva(
+                    "ntoskrnl.exe", "MmAllocateIndependentPages",
+                    0xB3BA10u, import_function_address((IMPORT_FUNCTION_POINTER)&MmAllocateIndependentPages));
+                (void)lwk_guest_module_bind_internal_rva(
+                    "ntoskrnl.exe", "MmAllocateIndependentPagesEx",
+                    0xB3BA2Cu, import_function_address((IMPORT_FUNCTION_POINTER)&MmAllocateIndependentPagesEx));
+                (void)lwk_guest_module_bind_internal_rva(
+                    "ntoskrnl.exe", "MmSetPageProtection",
+                    0x5121A0u, import_function_address((IMPORT_FUNCTION_POINTER)&MmSetPageProtection));
+                (void)lwk_guest_module_bind_internal_rva(
+                    "ntoskrnl.exe", "MmFreeIndependentPages",
+                    0x208EF0u, import_function_address((IMPORT_FUNCTION_POINTER)&MmFreeIndependentPages));
+                (void)lwk_guest_module_bind_internal_rva(
+                    "ntoskrnl.exe", "SeRegisterImageVerificationCallback",
+                    0x826110u, import_function_address((IMPORT_FUNCTION_POINTER)&SeRegisterImageVerificationCallback));
+                (void)lwk_guest_module_bind_internal_rva(
+                    "ntoskrnl.exe", "SeUnregisterImageVerificationCallback",
+                    0x826190u, import_function_address((IMPORT_FUNCTION_POINTER)&SeUnregisterImageVerificationCallback));
+                (void)lwk_guest_module_bind_internal_rva(
+                    "ntoskrnl.exe", "PsAcquireProcessExitSynchronization",
+                    0x957090u, import_function_address((IMPORT_FUNCTION_POINTER)&PsAcquireProcessExitSynchronization));
+                (void)lwk_guest_module_bind_internal_rva(
+                    "ntoskrnl.exe", "PsReleaseProcessExitSynchronization",
+                    0xA6AB50u, import_function_address((IMPORT_FUNCTION_POINTER)&PsReleaseProcessExitSynchronization));
             }
             /* Windows 10 19041.7940: public ntkrnlmp.pdb RSDS identity
              * 91D0DC35-E73A-CA63-040B-E3D2B7C9940A, age 1, resolves

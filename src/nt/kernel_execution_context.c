@@ -46,6 +46,13 @@ static void lwk_context_initialize_process_fields(LWK_KERNEL_EXECUTION_CONTEXT* 
         LWK_CONTEXT_KTHREAD_APC_STATE_PROCESS_OFFSET, c->eprocess_guest_va);
     lwk_context_write64(&c->kthread_object,
         LWK_CONTEXT_KTHREAD_PROCESS_OFFSET, c->eprocess_guest_va);
+    ((uint8_t*)c->eprocess_object.host_ptr)[0x90] = 8;
+    ((uint8_t*)c->kthread_object.host_ptr)[0x233] = 8;
+    ((uint8_t*)c->kthread_object.host_ptr)[0x285] = 0;
+    ((uint8_t*)c->ethread_object.host_ptr)[0x233] = 8;
+    ((uint8_t*)c->ethread_object.host_ptr)[0x285] = 0;
+    lwk_context_write64(&c->ethread_object,
+        LWK_CONTEXT_KTHREAD_PROCESS_OFFSET, c->eprocess_guest_va);
     /* Seed the ntoskrnl system-process export when the image is present. */
     uint64_t ps_initial = 0;
     if (lwk_guest_module_find_export("ntoskrnl.exe",
@@ -206,6 +213,14 @@ NTSTATUS lwk_kernel_execution_context_attach(
     c->rsp = c->stack_high - 0x80;
     c->external_processor = 1;
     lwk_context_write64(&c->kthread_object, LWK_CONTEXT_KTHREAD_PROCESS_OFFSET,
+                        c->eprocess_guest_va);
+    ((uint8_t*)c->eprocess_object.host_ptr)[0x90] = 8;
+    ((uint8_t*)c->kthread_object.host_ptr)[0x233] = 8;
+    ((uint8_t*)c->kthread_object.host_ptr)[0x285] = 0;
+    ((uint8_t*)c->ethread_object.host_ptr)[0x233] = 8;
+    ((uint8_t*)c->ethread_object.host_ptr)[0x285] = 0;
+    lwk_context_write64(&c->ethread_object,
+                        LWK_CONTEXT_KTHREAD_PROCESS_OFFSET,
                         c->eprocess_guest_va);
     /* Public x64 KTHREAD stack fields (offsets 0x28/0x30/0x38/0x58). */
     lwk_context_write64(&c->kthread_object, 0x28, c->stack_high);

@@ -48,6 +48,17 @@ static size_t g_mapping_capacity;
 static int g_table_write_logged;
 static const char* g_last_error = "";
 
+/* Synthetic nt!_MMPFN database (base exported as MmPfnDatabase).  Each mapped
+ * physical frame gets an entry with its PTE virtual address (+0x08) and
+ * parent page-table frame (+0x28), matching the modeled 4-level page tables. */
+#define LWK_PFN_DB_BASE UINT64_C(0xFFFFFA8000000000)
+#define LWK_PFN_ENTRY_SIZE UINT64_C(0x30)
+#define LWK_PFN_PTE_ADDRESS_OFFSET UINT64_C(0x08)
+#define LWK_PFN_PTE_FRAME_OFFSET UINT64_C(0x28)
+static uint8_t* g_pfn_db;
+static size_t g_pfn_db_size;
+static int g_pfn_db_registered;
+
 static uint64_t canonical_address(uint64_t address) {
     if (address & (UINT64_C(1) << 47))
         return address | UINT64_C(0xFFFF000000000000);
@@ -67,6 +78,119 @@ static uint64_t entry_span(uint8_t level) {
 
 static uint32_t index_at(uint64_t address, uint8_t level) {
     return (uint32_t)((address >> (12u + 9u * (level - 1u))) & UINT64_C(0x1FF));
+}
+
+static uint64_t mapping_virtual_base_for_frame(uint64_t frame);
+static lwk_pt_mapping_t* find_by_key(const lwk_pt_key_t* key);
+static lwk_pt_mapping_t* find_by_frame(uint64_t frame);
+
+static lwk_pt_mapping_t* find_parent_mapping(const lwk_pt_key_t* key) {
+    if (key->level == 4) return find_by_key(key);
+    if (key->level == 3) {
+        lwk_pt_key_t root = {
+            g_current_cr3 ? g_current_cr3 : key->directory, 0, 4
+        };
+        lwk_pt_mapping_t* parent = find_by_key(&root);
+        if (parent) return parent;
+        for (size_t i = 0; i < g_mapping_count; ++i)
+            if (g_mappings[i].key.level == 4 &&
+                g_mappings[i].key.address == 0)
+                return &g_mappings[i];
+        return NULL;
+    }
+    uint8_t align_level = (uint8_t)(key->level + 2);
+    uint64_t align = entry_span(align_level);
+    lwk_pt_key_t parent_key = *key;
+    parent_key.level = (uint8_t)(key->level + 1);
+    parent_key.address = key->address & ~(align - 1);
+    return find_by_key(&parent_key);
+}
+
+static void pfn_db_record_mapping(size_t index, const lwk_pt_key_t* key,
+                                  uint64_t frame) {
+    if (!g_pfn_db || !g_pfn_db_size || !frame) return;
+    if (frame > UINT64_MAX / LWK_PFN_ENTRY_SIZE) return;
+    uint64_t offset = frame * LWK_PFN_ENTRY_SIZE;
+    if (offset > g_pfn_db_size ||
+        g_pfn_db_size - (size_t)offset < LWK_PFN_ENTRY_SIZE)
+        return;
+    lwk_pt_mapping_t* parent = find_parent_mapping(key);
+    if (!parent) return;
+    uint64_t parent_frame = parent->frame;
+    uint64_t parent_base = mapping_virtual_base_for_frame(parent_frame);
+    if (!parent_base) return;
+    uint32_t pte_index = (key->level == 4)
+        ? g_self_map_index
+        : index_at(key->address, (uint8_t)(key->level + 1u));
+    uint64_t pte_address = parent_base + (uint64_t)pte_index * 8u;
+    uint8_t* entry = g_pfn_db + (size_t)offset;
+    memcpy(entry + LWK_PFN_PTE_ADDRESS_OFFSET, &pte_address,
+           sizeof(pte_address));
+    memcpy(entry + LWK_PFN_PTE_FRAME_OFFSET, &parent_frame,
+           sizeof(parent_frame));
+    (void)index;
+}
+
+static void pfn_db_teardown(void) {
+    if (g_pfn_db_registered) {
+        (void)lwk_address_space_unregister(LWK_PFN_DB_BASE);
+        g_pfn_db_registered = 0;
+    }
+    free(g_pfn_db);
+    g_pfn_db = NULL;
+    g_pfn_db_size = 0;
+}
+
+static int pfn_db_setup(void) {
+    uint64_t max_pfn = 0;
+    for (uint32_t i = 0; i < g_run_count; ++i) {
+        uint64_t end = g_runs[i].base_pfn + g_runs[i].page_count;
+        if (end > max_pfn) max_pfn = end;
+    }
+    if (!max_pfn || max_pfn > UINT64_MAX / LWK_PFN_ENTRY_SIZE) {
+        g_last_error = "invalid PFN database span";
+        return -1;
+    }
+    uint64_t bytes = max_pfn * LWK_PFN_ENTRY_SIZE;
+    if (bytes > SIZE_MAX) {
+        g_last_error = "PFN database span too large";
+        return -1;
+    }
+    uint64_t rounded = (bytes + 0xFFFu) & ~UINT64_C(0xFFF);
+    if (rounded > SIZE_MAX) {
+        g_last_error = "PFN database span too large";
+        return -1;
+    }
+    g_pfn_db = (uint8_t*)calloc(1, (size_t)rounded);
+    if (!g_pfn_db) {
+        g_last_error = "PFN database allocation failed";
+        return -1;
+    }
+    g_pfn_db_size = (size_t)rounded;
+    if (lwk_address_space_register(
+            LWK_PFN_DB_BASE, g_pfn_db, g_pfn_db_size,
+            LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
+            LWK_REGION_OBJECT, 0, NULL) != 0) {
+        free(g_pfn_db);
+        g_pfn_db = NULL;
+        g_pfn_db_size = 0;
+        g_last_error = "PFN database address-space registration failed";
+        return -1;
+    }
+    g_pfn_db_registered = 1;
+    (void)lwk_address_space_record_producer(
+        LWK_PFN_DB_BASE, g_pfn_db, g_pfn_db_size, LWK_REGION_OBJECT,
+        "nt!MmPfnDatabase");
+    return 0;
+}
+
+static uint64_t mapping_virtual_base_for_frame(uint64_t frame) {
+    lwk_pt_mapping_t* owner = find_by_frame(frame);
+    if (!owner) return 0;
+    uint64_t mapped = owner->key.address;
+    for (uint8_t level = 0; level < owner->key.level; ++level)
+        mapped = lwk_page_table_pte_address(mapped);
+    return mapped;
 }
 
 static int key_equal(const lwk_pt_key_t* a, const lwk_pt_key_t* b) {
@@ -123,6 +247,7 @@ static lwk_pt_mapping_t* add_mapping(const lwk_pt_key_t* key, uint64_t frame) {
     lwk_pt_mapping_t* slot = &g_mappings[g_mapping_count++];
     slot->key = *key;
     slot->frame = frame;
+    pfn_db_record_mapping(g_mapping_count - 1, key, frame);
     return slot;
 }
 
@@ -510,6 +635,7 @@ int lwk_page_table_virtual_for_physical(uint64_t physical, uint64_t* out) {
 }
 
 void lwk_page_table_reset(void) {
+    pfn_db_teardown();
     free(g_mappings);
     g_mappings = NULL;
     g_mapping_count = 0;
@@ -549,6 +675,7 @@ int lwk_page_table_configure_physical_memory(const LWK_PHYSICAL_RUN* runs,
         }
         total += runs[i].page_count;
     }
+    pfn_db_teardown();
     free(g_mappings);
     g_mappings = NULL;
     g_mapping_count = 0;
@@ -558,6 +685,8 @@ int lwk_page_table_configure_physical_memory(const LWK_PHYSICAL_RUN* runs,
     g_total_pages = total;
     g_current_cr3 = 0;
     g_last_error = "";
+    if (pfn_db_setup() != 0)
+        return -1;
     return 0;
 }
 

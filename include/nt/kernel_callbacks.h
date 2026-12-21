@@ -14,6 +14,11 @@ __attribute__((ms_abi)) NTSTATUS PsRemoveLoadImageNotifyRoutine(void* NotifyRout
 __attribute__((ms_abi)) NTSTATUS ObRegisterCallbacks(
     void* Registration, void** RegistrationHandle);
 __attribute__((ms_abi)) void ObUnRegisterCallbacks(void* RegistrationHandle);
+__attribute__((ms_abi)) NTSTATUS SeRegisterImageVerificationCallback(
+    uint32_t ImageType, uint32_t CallbackType, void* CallbackFunction,
+    void* CallbackContext, void* Token, void** CallbackHandle);
+__attribute__((ms_abi)) void SeUnregisterImageVerificationCallback(
+    void* CallbackHandle);
 __attribute__((ms_abi)) NTSTATUS CmRegisterCallbackEx(
     void* Function, void* Altitude, void* Driver, void* Context,
     void** Cookie, void* Reserved);

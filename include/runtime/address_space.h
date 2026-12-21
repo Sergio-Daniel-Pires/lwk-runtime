@@ -97,6 +97,7 @@ int lwk_address_space_register(uint64_t guest_base, void* host_base, size_t size
                                uint32_t permissions, LwkRegionClass region_class,
                                uint64_t owner_id, uint64_t* generation_out);
 int lwk_address_space_unregister(uint64_t guest_base);
+int lwk_address_space_set_permissions(uint64_t guest_base, uint32_t permissions);
 /* Adds write access to an existing IMAGE_DATA region without changing identity. */
 int lwk_address_space_promote_image_write(uint64_t guest_address, size_t size);
 int lwk_address_space_check_invariants(const char* phase);

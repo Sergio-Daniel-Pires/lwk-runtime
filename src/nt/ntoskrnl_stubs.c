@@ -25,6 +25,8 @@
 #include "nt/system_stubs.h"
 #include "nt/page_table.h"
 #include "nt/kuser_shared_data.h"
+#include "nt/mm_independent.h"
+#include "runtime/address_space.h"
 
 extern void lwk_test_rtlpc_milestone(uint64_t pc, uint64_t result)
     __attribute__((weak));
@@ -883,6 +885,78 @@ long KeSetActualBasePriorityThread(void* Thread, long Priority) {
 }
 
 __attribute__((ms_abi))
+long KeSetBasePriorityThread(void* Thread, long Increment) {
+    runtime_trace_stub_call("KeSetBasePriorityThread");
+    uint64_t thread_va = (uint64_t)(uintptr_t)Thread;
+    if (!thread_va) return 0;
+    uint64_t process_va = 0;
+    int8_t old_base = 8;
+    int8_t saturation = 0;
+    int8_t process_base = 8;
+    guest_ptr_result_t tr = runtime_guest_to_host(
+        thread_va + 0x220u, sizeof(process_va), GUEST_ACCESS_READ);
+    if (tr.host_ptr && tr.available_bytes >= sizeof(process_va))
+        memcpy(&process_va, tr.host_ptr, sizeof(process_va));
+    tr = runtime_guest_to_host(thread_va + 0x233u, sizeof(old_base),
+                               GUEST_ACCESS_READ);
+    if (tr.host_ptr && tr.available_bytes >= sizeof(old_base))
+        memcpy(&old_base, tr.host_ptr, sizeof(old_base));
+    tr = runtime_guest_to_host(thread_va + 0x285u, sizeof(saturation),
+                               GUEST_ACCESS_READ);
+    if (tr.host_ptr && tr.available_bytes >= sizeof(saturation))
+        memcpy(&saturation, tr.host_ptr, sizeof(saturation));
+    if (process_va) {
+        tr = runtime_guest_to_host(process_va + 0x90u, sizeof(process_base),
+                                   GUEST_ACCESS_READ);
+        if (tr.host_ptr && tr.available_bytes >= sizeof(process_base))
+            memcpy(&process_base, tr.host_ptr, sizeof(process_base));
+    }
+    /* nt!KeSetBasePriorityThread (build 28000.3779, RVA 0x3ED5E0):
+     * Thread->ApcState.Process at +0x220, Thread->BasePriority at +0x233,
+     * Thread->Saturation at +0x285, Process->BasePriority at +0x90. */
+    long old_increment = (long)old_base - (long)process_base;
+    if (saturation != 0) old_increment = 16L * (long)saturation;
+    int8_t new_saturation = 0;
+    long new_base;
+    if (Increment >= 16) {
+        new_saturation = 1;
+        new_base = (process_base >= 16) ? 31 : 15;
+    } else if (Increment <= -16) {
+        new_saturation = -1;
+        new_base = (process_base >= 16) ? 16 : 1;
+    } else {
+        new_base = (long)process_base + Increment;
+        if (process_base >= 16) {
+            if (new_base < 16) new_base = 16;
+            if (new_base > 31) new_base = 31;
+        } else {
+            if (new_base < 1) new_base = 1;
+            if (new_base > 15) new_base = 15;
+        }
+    }
+    int8_t new_base8 = (int8_t)new_base;
+    tr = runtime_guest_to_host(thread_va + 0x233u, sizeof(new_base8),
+                               GUEST_ACCESS_WRITE);
+    if (tr.host_ptr && tr.available_bytes >= sizeof(new_base8))
+        memcpy(tr.host_ptr, &new_base8, sizeof(new_base8));
+    tr = runtime_guest_to_host(thread_va + 0x285u, sizeof(new_saturation),
+                               GUEST_ACCESS_WRITE);
+    if (tr.host_ptr && tr.available_bytes >= sizeof(new_saturation))
+        memcpy(tr.host_ptr, &new_saturation, sizeof(new_saturation));
+    const char* diag = getenv("LWK_CALLBACK_DIAG");
+    if (diag && *diag && strcmp(diag, "0") != 0)
+        fprintf(stderr,
+                "[KE_SET_BASE_PRIORITY] thread=0x%016" PRIX64
+                " increment=%ld proc=0x%016" PRIX64
+                " proc_base=%d old_base=%d old_sat=%d new_base=%ld"
+                " new_sat=%d old_inc=%ld\n",
+                thread_va, Increment, process_va, (int)process_base,
+                (int)old_base, (int)saturation, new_base,
+                (int)new_saturation, old_increment);
+    return old_increment;
+}
+
+__attribute__((ms_abi))
 unsigned long KeQueryActiveProcessorCountEx(unsigned short GroupNumber) {
     runtime_trace_stub_call("KeQueryActiveProcessorCountEx");
     unsigned long result = (GroupNumber == 0xffffu || GroupNumber == 0)
@@ -1168,4 +1242,101 @@ uint32_t RtlRandomEx(uint32_t* Seed) {
     if (tw.host_ptr && tw.available_bytes >= sizeof(uint32_t))
         memcpy(tw.host_ptr, &value, sizeof(value));
     return value;
+}
+
+
+/* Undocumented independent-page allocator used by the target's later init
+ * phase.  The pages are page-aligned, writable kernel objects in the modeled
+ * high kernel arena; protections are tracked on the address-space region. */
+typedef struct {
+    uint64_t guest;
+    size_t size;
+    void* host;
+} LWK_INDEP_PAGE_ALLOC;
+static LWK_INDEP_PAGE_ALLOC g_indep_allocs[64];
+static unsigned g_indep_alloc_count;
+
+static LWK_INDEP_PAGE_ALLOC* indep_find(uint64_t guest) {
+    for (unsigned i = 0; i < g_indep_alloc_count; ++i)
+        if (g_indep_allocs[i].guest == guest) return &g_indep_allocs[i];
+    return NULL;
+}
+
+static uint32_t indep_permissions_for_protect(uint32_t protect) {
+    protect &= 0xffu;
+    switch (protect) {
+        case 0x10: return LWK_REGION_PERM_EXEC; /* PAGE_EXECUTE */
+        case 0x20: return LWK_REGION_PERM_READ | LWK_REGION_PERM_EXEC;
+        case 0x40: return LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE |
+                           LWK_REGION_PERM_EXEC;
+        case 0x80: return LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE | LWK_REGION_PERM_EXEC;
+        case 0x01: return LWK_REGION_PERM_READ;
+        case 0x02: return LWK_REGION_PERM_READ | LWK_REGION_PERM_EXEC;
+        case 0x04: return LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE;
+        default:   return LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE;
+    }
+}
+
+__attribute__((ms_abi))
+void* MmAllocateIndependentPagesEx(size_t NumberOfBytes, uint32_t Node,
+                                   uint32_t Flags, uint32_t Reserved) {
+    runtime_trace_stub_call("MmAllocateIndependentPagesEx");
+    (void)Node; (void)Flags; (void)Reserved;
+    if (!NumberOfBytes) return NULL;
+    if (NumberOfBytes > SIZE_MAX - 0xFFF) return NULL;
+    size_t rounded = (NumberOfBytes + 0xFFF) & ~(size_t)0xFFF;
+    LWK_GUEST_OBJECT obj;
+    if (lwk_guest_kernel_alloc_paged(rounded, 0xFFF + 1,
+                                     "MmAllocateIndependentPagesEx", &obj) != 0)
+        return NULL;
+    if (g_indep_alloc_count < sizeof(g_indep_allocs)/sizeof(g_indep_allocs[0])) {
+        g_indep_allocs[g_indep_alloc_count].guest = obj.guest_va;
+        g_indep_allocs[g_indep_alloc_count].size = rounded;
+        g_indep_allocs[g_indep_alloc_count].host = obj.host_ptr;
+        ++g_indep_alloc_count;
+    }
+    if (getenv("LWK_MM_INDEP_DIAG"))
+        fprintf(stderr, "[MM_INDEP_ALLOC] bytes=0x%zx rounded=0x%zx node=0x%x"
+                        " flags=0x%x guest=0x%016" PRIX64 "\n",
+                NumberOfBytes, rounded, Node, Flags, obj.guest_va);
+    return (void*)(uintptr_t)obj.guest_va;
+}
+
+__attribute__((ms_abi))
+void* MmAllocateIndependentPages(size_t NumberOfBytes, uint32_t Node) {
+    runtime_trace_stub_call("MmAllocateIndependentPages");
+    return MmAllocateIndependentPagesEx(NumberOfBytes, Node, 0, 0);
+}
+
+__attribute__((ms_abi))
+int MmSetPageProtection(void* VirtualAddress, size_t NumberOfBytes,
+                        uint32_t NewProtect) {
+    runtime_trace_stub_call("MmSetPageProtection");
+    uint64_t base = (uint64_t)(uintptr_t)VirtualAddress;
+    if (getenv("LWK_MM_INDEP_DIAG"))
+        fprintf(stderr, "[MM_INDEP_PROTECT] guest=0x%016" PRIX64
+                        " bytes=0x%zx protect=0x%x\n",
+                base, NumberOfBytes, NewProtect);
+    if (!base || !NumberOfBytes) return 0;
+    uint32_t perms = indep_permissions_for_protect(NewProtect);
+    if (lwk_address_space_set_permissions(base, perms) != 0)
+        return 0;
+    return 1;
+}
+
+__attribute__((ms_abi))
+void MmFreeIndependentPages(void* BaseAddress, size_t NumberOfBytes) {
+    runtime_trace_stub_call("MmFreeIndependentPages");
+    uint64_t base = (uint64_t)(uintptr_t)BaseAddress;
+    LWK_INDEP_PAGE_ALLOC* rec = indep_find(base);
+    if (!rec) return;
+    if (getenv("LWK_MM_INDEP_DIAG"))
+        fprintf(stderr, "[MM_INDEP_FREE] guest=0x%016" PRIX64 " bytes=0x%zx\n",
+                base, NumberOfBytes);
+    lwk_page_provider_unregister_range(rec->guest, rec->size);
+    lwk_address_space_unregister(rec->guest);
+    free(rec->host);
+    rec->guest = 0;
+    rec->size = 0;
+    rec->host = NULL;
 }
