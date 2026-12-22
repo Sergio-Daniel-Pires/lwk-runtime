@@ -1,0 +1,728 @@
+#!/usr/bin/env bash
+# LWK Valorant/Linux installer and launcher.
+#
+# User-facing entry points are driven by the Lutris YAML; the user never runs
+# this directly. Internal stages:
+#   prepare       -- create/validate the Wine prefix
+#   install-riot  -- download (or use staging cache of) official Riot setup and run it
+#   post-install  -- install local shims, registry contract and bridge
+#   health        -- run checks and print OK/WARN/FAIL lines
+#   ui            -- show the Health/progress GTK window (or text fallback)
+#   play          -- ensure host+Wine services and launch Riot Client
+#   stop          -- stop host daemon and Wine services
+#   logs          -- print diagnostic log paths
+#   stage-test    -- internal staging cache checks (not for users)
+set -uo pipefail
+
+SELF="$(readlink -f "$0")"
+ENGINE_ROOT="${LWK_ENGINE_ROOT:-$(cd "$(dirname "$SELF")/.." && pwd)}"
+CMD=""
+GAME_DIR="${LWK_GAME_DIR:-}"
+RIOT_LOCALE="${RIOT_LOCALE:-en_US}"
+RIOT_REGION="${RIOT_REGION:-BR}"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --game-dir) GAME_DIR="${2:-}"; shift 2 ;;
+        --locale) RIOT_LOCALE="${2:-}"; shift 2 ;;
+        --region) RIOT_REGION="${2:-}"; shift 2 ;;
+        -h|--help)
+            sed -n '2,15p' "$0"; exit 0 ;;
+        --*) echo "lwk-valorant: unknown option: $1" >&2; exit 2 ;;
+        *)
+            if [ -z "$CMD" ]; then CMD="$1"; else shift; fi
+            shift
+            ;;
+    esac
+done
+
+[ -n "$CMD" ] || { echo "lwk-valorant: missing command" >&2; exit 2; }
+[ -n "$GAME_DIR" ] || { echo "lwk-valorant: --game-dir required" >&2; exit 2; }
+
+PREFIX="${LWK_PREFIX:-$GAME_DIR/prefix}"
+DATA_DIR="$GAME_DIR/data"
+LOG_DIR="$GAME_DIR/logs"
+RUN_DIR="$GAME_DIR/run"
+CACHE_DIR="$GAME_DIR/cache"
+SOCKET="${LWK_IPC_SOCKET:-$RUN_DIR/lwk-vgk.sock}"
+PIDFILE="$RUN_DIR/lwk-runtime.pid"
+UNITFILE="$RUN_DIR/lwk-runtime.unit"
+HOST_LOG="$LOG_DIR/lwk-runtime.log"
+RIOT_INSTALLER_NAME="LeagueofLegendsInstaller_live.br.exe"
+RIOT_INSTALLER_URL="https://lol.secure.dyn.riotcdn.net/channels/public/x/installer/current/live.br.exe"
+VANGUARD_INSTALLER_VERSION="${LWK_VANGUARD_VERSION:-1.19.4.11}"
+VANGUARD_INSTALLER_NAME="vanguard-${VANGUARD_INSTALLER_VERSION}-setup.exe"
+VANGUARD_INSTALLER_URL="${LWK_VANGUARD_SETUP_URL:-https://riot-client.secure.dyn.riotcdn.net/channels/public/rccontent/vanguard/${VANGUARD_INSTALLER_VERSION}/setup.exe}"
+VGC_PATH="$PREFIX/drive_c/Program Files/Riot Vanguard/vgc.exe"
+VGK_PATH="$PREFIX/drive_c/Program Files/Riot Vanguard/vgk.sys"
+RIOT_CLIENT_PATH="$PREFIX/drive_c/Riot Games/Riot Client/RiotClientServices.exe"
+
+WINE="$ENGINE_ROOT/bin/wine"
+WINESERVER="$ENGINE_ROOT/bin/wineserver"
+LWK_RUNTIME="$ENGINE_ROOT/libexec/lwk-runtime"
+LWKDEVDIR="$ENGINE_ROOT/lib/lwk/wine"
+VGKDIR="$ENGINE_ROOT/lib/lwk/wine-vgk"
+SHIMDIR="$ENGINE_ROOT/lib/lwk/shims"
+CLIENT_EXE="$ENGINE_ROOT/lib/lwk/lwkdev_client.exe"
+
+mkdir -p "$DATA_DIR" "$LOG_DIR" "$RUN_DIR" "$CACHE_DIR"
+export WINEPREFIX="$PREFIX"
+export WINEARCH=win64
+export DISPLAY="${DISPLAY:-:0}"
+export WINEDEBUG="${WINEDEBUG:--all}"
+export WINEDLLPATH="$LWKDEVDIR:$VGKDIR"
+export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-advapi32=n,b;vgk.sys=b;mscoree,mshtml=}"
+export LWK_IPC_SOCKET="$SOCKET"
+export LWK_DEVICE_NAME="${LWK_DEVICE_NAME:-\Device\vgk_PLNOHACK}"
+export LWK_LINK_NAME="${LWK_LINK_NAME:-\DosDevices\vgk}"
+export ELECTRON_DISABLE_SANDBOX=1
+export LWK_BIT24_CLEAR_MASK="${LWK_BIT24_CLEAR_MASK-0x01000000}"
+
+say() { printf '[%s] %s\n' "$1" "$2"; }
+fail() { say FAIL "$1"; exit 1; }
+
+wine_path_for() {
+    local path="$1"
+    printf 'Z:%s' "${path//\//\\}"
+}
+
+runtime_can_open_cpu_breakpoints() {
+    [ "$(id -u)" = "0" ] && return 0
+    local caps=""
+    if command -v getcap >/dev/null 2>&1; then
+        caps=$(getcap "$LWK_RUNTIME" 2>/dev/null || true)
+        case "$caps" in *cap_perfmon*) return 0 ;; esac
+    fi
+    local paranoid
+    paranoid=$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null || echo 4)
+    [ "${paranoid:-4}" -le 2 ] && return 0
+    return 1
+}
+
+ensure_perf_capability() {
+    runtime_can_open_cpu_breakpoints && return 0
+    if [ -n "${LWK_SKIP_CAP_PROMPT:-}" ]; then
+        say INFO "CAP_PERFMON: authorization prompt skipped in this test environment"
+        return 0
+    fi
+    if command -v pkexec >/dev/null 2>&1 && command -v setcap >/dev/null 2>&1; then
+        local setcap_bin
+        setcap_bin=$(command -v setcap)
+        say INFO "Authorizing LWK runtime CPU breakpoints (CAP_PERFMON via polkit)..."
+        if timeout 180 pkexec "$setcap_bin" cap_perfmon+ep "$LWK_RUNTIME" \
+                >> "$LOG_DIR/capability.log" 2>&1; then
+            if runtime_can_open_cpu_breakpoints; then
+                say OK "CAP_PERFMON permission applied to the LWK runtime"
+                return 0
+            fi
+        fi
+        say FAIL "could not apply CAP_PERFMON to the runtime (authorization canceled?)"
+        return 1
+    fi
+    say FAIL "runtime requires CAP_PERFMON for CPU breakpoints; pkexec/setcap missing"
+    return 1
+}
+
+check_engine() {
+    local missing=0
+    for f in "$WINE" "$WINESERVER" "$LWK_RUNTIME" "$CLIENT_EXE"; do
+        [ -x "$f" ] || { say FAIL "missing engine file: $f"; missing=1; }
+    done
+    for f in "$LWKDEVDIR/x86_64-windows/lwkdev.sys" "$LWKDEVDIR/x86_64-unix/lwkdev.so" \
+             "$VGKDIR/x86_64-windows/vgk.sys" "$VGKDIR/x86_64-unix/vgk.so" \
+             "$SHIMDIR/tbs.dll" "$SHIMDIR/spc_decode.dll" "$SHIMDIR/advapi32_proxy.dll"; do
+        [ -f "$f" ] || { say FAIL "missing engine component: $f"; missing=1; }
+    done
+    return "$missing"
+}
+
+validate_installer_file() {
+    local f="$1"
+    [ -f "$f" ] || { say FAIL "missing installer: $f"; return 1; }
+    local sz
+    sz=$(stat -c%s "$f" 2>/dev/null || echo 0)
+    if [ "$sz" -lt 1000000 ]; then
+        say FAIL "invalid/truncated installer (${sz} bytes): $f"
+        return 1
+    fi
+    local magic
+    magic=$(head -c 2 "$f" 2>/dev/null || true)
+    if [ "$magic" != "MZ" ]; then
+        say FAIL "installer is not a PE file (invalid magic): $f"
+        return 1
+    fi
+    if [ -n "${LWK_EXPECT_INSTALLER_SHA256:-}" ]; then
+        local got
+        got=$(sha256sum "$f" | awk '{print $1}')
+        if [ "$got" != "$LWK_EXPECT_INSTALLER_SHA256" ]; then
+            say FAIL "installer hash mismatch: $got"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+fetch_installer() {
+    local dst="$CACHE_DIR/$RIOT_INSTALLER_NAME"
+    if [ -n "${LWK_STAGING_DIR:-}" ]; then
+        local src="$LWK_STAGING_DIR/$RIOT_INSTALLER_NAME"
+        say INFO "staging mode: waiting for official installer at $src" >&2
+        if [ ! -e "$src" ]; then
+            say FAIL "staging mode without silent fallback: missing file $src" >&2
+            return 1
+        fi
+        if ! validate_installer_file "$src"; then
+            say FAIL "staging rejected; no network download will be attempted" >&2
+            return 1
+        fi
+        cp -f "$src" "$dst" || return 1
+        printf 'staging:%s\n' "$src" >> "$LOG_DIR/installer-source.log"
+        say OK "Riot setup obtained from staging ($(sha256sum "$dst" | awk '{print $1}'))" >&2
+    else
+        say INFO "Downloading official Riot Client/League installer..." >&2
+        if ! curl -fL --retry 3 --connect-timeout 20 -o "$dst.part" "$RIOT_INSTALLER_URL"; then
+            rm -f "$dst.part"
+            say FAIL "official installer download failed: $RIOT_INSTALLER_URL" >&2
+            return 1
+        fi
+        mv -f "$dst.part" "$dst" || return 1
+        if ! validate_installer_file "$dst"; then
+            return 1
+        fi
+        printf 'network:%s\n' "$RIOT_INSTALLER_URL" >> "$LOG_DIR/installer-source.log"
+        say OK "Riot setup downloaded ($(sha256sum "$dst" | awk '{print $1}'))" >&2
+    fi
+    printf '%s\n' "$dst"
+}
+
+fetch_vanguard_installer() {
+    local dst="$CACHE_DIR/$VANGUARD_INSTALLER_NAME"
+    if [ -n "${LWK_STAGING_DIR:-}" ]; then
+        local src="$LWK_STAGING_DIR/$VANGUARD_INSTALLER_NAME"
+        say INFO "staging mode: waiting for Vanguard setup at $src" >&2
+        if [ ! -e "$src" ]; then
+            say FAIL "staging mode without silent fallback: missing file $src" >&2
+            return 1
+        fi
+        if ! validate_installer_file "$src"; then
+            say FAIL "Vanguard staging rejected; no network download will be attempted" >&2
+            return 1
+        fi
+        cp -f "$src" "$dst" || return 1
+        printf 'staging:%s\n' "$src" >> "$LOG_DIR/installer-source.log"
+        say OK "Vanguard setup obtained from staging ($(sha256sum "$dst" | awk '{print $1}'))" >&2
+    else
+        say INFO "Downloading official Vanguard setup..." >&2
+        if ! curl -fL --retry 3 --connect-timeout 20 -o "$dst.part" "$VANGUARD_INSTALLER_URL"; then
+            rm -f "$dst.part"
+            say FAIL "official Vanguard setup download failed: $VANGUARD_INSTALLER_URL" >&2
+            return 1
+        fi
+        mv -f "$dst.part" "$dst" || return 1
+        if ! validate_installer_file "$dst"; then
+            return 1
+        fi
+        printf 'network:%s\n' "$VANGUARD_INSTALLER_URL" >> "$LOG_DIR/installer-source.log"
+        say OK "Vanguard setup downloaded ($(sha256sum "$dst" | awk '{print $1}'))" >&2
+    fi
+    printf '%s\n' "$dst"
+}
+
+cmd_prepare() {
+    check_engine || return 1
+    say OK "LWK engine ready (Wine 11.23 + native runtime)"
+    if [ ! -f "$PREFIX/system.reg" ]; then
+        say INFO "Creating isolated Wine prefix at $PREFIX"
+        mkdir -p "$PREFIX"
+        if ! timeout 180 env WINEDLLOVERRIDES=mscoree,mshtml= "$WINE" wineboot --init \
+                > "$LOG_DIR/prefix-init.log" 2>&1; then
+            say FAIL "wineboot --init failed (see $LOG_DIR/prefix-init.log)"
+            return 1
+        fi
+    fi
+    [ -f "$PREFIX/system.reg" ] || { say FAIL "invalid Wine prefix"; return 1; }
+    if [ ! -f "$PREFIX/drive_c/windows/syswow64/ntdll.dll" ]; then
+        say INFO "Updating Wine prefix to include 32-bit support (syswow64)..."
+        timeout 180 env WINEDLLOVERRIDES=mscoree,mshtml= "$WINE" wineboot --update \
+            > "$LOG_DIR/prefix-wow64.log" 2>&1 || true
+        timeout 20 "$WINESERVER" -k >/dev/null 2>&1 || true
+    fi
+    [ -f "$PREFIX/drive_c/windows/syswow64/ntdll.dll" ] || {
+        say FAIL "prefix lacks 32-bit support (syswow64/ntdll.dll missing); use engine 0.2.1 or create a new prefix"
+        return 1
+    }
+    say OK "Wine prefix ready (with 32-bit support)"
+    return 0
+}
+
+vanguard_installed() {
+    [ -f "$VGC_PATH" ] && [ -f "$VGK_PATH" ] || return 1
+    local vgc_sz vgk_sz
+    vgc_sz=$(stat -c '%s' "$VGC_PATH" 2>/dev/null || echo 0)
+    vgk_sz=$(stat -c '%s' "$VGK_PATH" 2>/dev/null || echo 0)
+    [ "$vgc_sz" -gt 10000000 ] && [ "$vgk_sz" -gt 10000000 ]
+}
+
+cmd_install_riot() {
+    mkdir -p "$PREFIX"
+    if vanguard_installed && [ -f "$RIOT_CLIENT_PATH" ]; then
+        say OK "Official Riot Client and Vanguard already present in prefix"
+        return 0
+    fi
+    if [ ! -f "$RIOT_CLIENT_PATH" ]; then
+        local installer
+        installer=$(fetch_installer) || return 1
+        say INFO "Running official Riot installer (Riot Client)"
+        local wininstaller
+        wininstaller=$(wine_path_for "$installer")
+        timeout 10800 "$WINE" "$wininstaller" \
+            --headless --install-flow --skip-to-install \
+            --locale="$RIOT_LOCALE" --region="$RIOT_REGION" \
+            --product-install-patchline=live --disable-elevation \
+            > "$LOG_DIR/riot-install.log" 2>&1
+        local rc=$?
+        timeout 20 "$WINESERVER" -k >/dev/null 2>&1 || true
+        if [ "$rc" -ne 0 ]; then
+            say FAIL "official installer returned $rc (see $LOG_DIR/riot-install.log)"
+            return 1
+        fi
+        for _ in $(seq 1 120); do
+            [ -f "$RIOT_CLIENT_PATH" ] && break
+            sleep 1
+        done
+        [ -f "$RIOT_CLIENT_PATH" ] || { say FAIL "Riot Client was not installed"; return 1; }
+    fi
+    if ! vanguard_installed; then
+        local vanguard_setup winvanguard rc
+        vanguard_setup=$(fetch_vanguard_installer) || return 1
+        winvanguard=$(wine_path_for "$vanguard_setup")
+        say INFO "Installing official Vanguard in the prefix (may take ~2 min)"
+        timeout 20 "$WINESERVER" -k >/dev/null 2>&1 || true
+        timeout 900 env -u WINEDLLPATH -u LWK_IPC_SOCKET \
+            WINEDLLOVERRIDES=mscoree,mshtml= WINEDEBUG=-all \
+            "$WINE" "$winvanguard" > "$LOG_DIR/vanguard-install.log" 2>&1
+        rc=$?
+        timeout 20 "$WINESERVER" -k >/dev/null 2>&1 || true
+        if ! vanguard_installed; then
+            say FAIL "Vanguard was not installed by the official setup (rc=$rc; see $LOG_DIR/vanguard-install.log)"
+            return 1
+        fi
+        say OK "Official Vanguard installed (rc=$rc)"
+    fi
+    say OK "Riot Client and Vanguard installed"
+    return 0
+}
+
+cmd_post_install() {
+    [ -f "$PREFIX/system.reg" ] || { say FAIL "Wine prefix missing"; return 1; }
+    [ -f "$RIOT_CLIENT_PATH" ] || { say FAIL "Riot Client missing from prefix"; return 1; }
+    [ -f "$VGC_PATH" ] && [ -f "$VGK_PATH" ] || { say FAIL "Vanguard missing from prefix"; return 1; }
+    check_engine || return 1
+    timeout 20 "$WINESERVER" -k >/dev/null 2>&1 || true
+    local sys32="$PREFIX/drive_c/windows/system32"
+    cp -f "$SHIMDIR/tbs.dll" "$sys32/tbs.dll" || return 1
+    cp -f "$SHIMDIR/spc_decode.dll" "$sys32/spc_decode.dll" || return 1
+    if [ -f "$sys32/advapi32.dll" ] && ! cmp -s "$sys32/advapi32.dll" "$SHIMDIR/advapi32_proxy.dll"; then
+        if [ ! -f "$sys32/advapi32.dll.builtinbak" ]; then
+            cp -f "$sys32/advapi32.dll" "$sys32/advapi32.dll.builtinbak" || return 1
+        fi
+        if [ ! -f "$sys32/advapi32_orig.dll" ]; then
+            cp -f "$sys32/advapi32.dll" "$sys32/advapi32_orig.dll" || return 1
+        fi
+    fi
+    cp -f "$SHIMDIR/advapi32_proxy.dll" "$sys32/advapi32.dll" || return 1
+    say OK "TBS/SPC/advapi32 shims installed in prefix"
+
+    {
+        timeout 60 env WINEDLLOVERRIDES=mscoree,mshtml= "$WINE" reg add \
+            'HKLM\Software\Microsoft\Cryptography\OID\EncodingType 1\CryptDllDecodeObjectEx\1.3.6.1.4.1.311.2.1.4' \
+            /v Dll /t REG_SZ /d 'C:\windows\system32\spc_decode.dll' /f
+        timeout 60 env WINEDLLOVERRIDES=mscoree,mshtml= "$WINE" reg add \
+            'HKLM\Software\Microsoft\Cryptography\OID\EncodingType 1\CryptDllDecodeObjectEx\1.3.6.1.4.1.311.2.1.4' \
+            /v FuncName /t REG_SZ /d 'SpcIndirectDataDecode' /f
+        timeout 60 env WINEDLLOVERRIDES=mscoree,mshtml= "$WINE" reg add \
+            'HKLM\System\ControlSet001\Control' /v ServicesPipeTimeout /t REG_DWORD /d 300000 /f
+        timeout 60 env WINEDLLOVERRIDES=mscoree,mshtml= "$WINE" reg add \
+            'HKLM\Software\vgk' /v Language /t REG_DWORD /d 0 /f
+        timeout 60 env WINEDLLOVERRIDES=mscoree,mshtml= "$WINE" reg add \
+            'HKLM\System\ControlSet001\Services\vgk' /v Group /t REG_SZ /d 'Base' /f
+        timeout 60 env WINEDLLOVERRIDES=mscoree,mshtml= "$WINE" reg add \
+            'HKLM\System\ControlSet001\Services\vgk' /v ErrorControl /t REG_DWORD /d 1 /f
+        timeout 60 env WINEDLLOVERRIDES=mscoree,mshtml= "$WINE" reg add \
+            'HKLM\System\ControlSet001\Services\vgk' /v Start /t REG_DWORD /d 1 /f
+        timeout 60 env WINEDLLOVERRIDES=mscoree,mshtml= "$WINE" reg add \
+            'HKLM\System\ControlSet001\Services\vgc' /v Start /t REG_DWORD /d 3 /f
+        timeout 60 env WINEDLLOVERRIDES=mscoree,mshtml= "$WINE" reg add \
+            'HKLM\System\ControlSet001\Services\vgc' /v ErrorControl /t REG_DWORD /d 0 /f
+    } > "$LOG_DIR/prefix-registry.log" 2>&1 || {
+        say FAIL "failed to write prefix registry (see $LOG_DIR/prefix-registry.log)"
+        return 1
+    }
+    timeout 20 "$WINESERVER" -k >/dev/null 2>&1 || true
+    if ! ensure_perf_capability; then
+        return 1
+    fi
+    say OK "vgc/vgk services and lwkdev bridge configured"
+    return 0
+}
+
+host_alive() {
+    if [ -f "$UNITFILE" ]; then
+        local unit
+        unit=$(cat "$UNITFILE" 2>/dev/null || true)
+        if [ -n "$unit" ] && command -v systemctl >/dev/null 2>&1 && \
+           systemctl --user is-active --quiet "$unit" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    local pid
+    pid=$(cat "$PIDFILE" 2>/dev/null || true)
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+stop_host() {
+    if [ -f "$UNITFILE" ]; then
+        local unit
+        unit=$(cat "$UNITFILE" 2>/dev/null || true)
+        if [ -n "$unit" ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl --user stop "$unit" >/dev/null 2>&1 || true
+        fi
+        rm -f "$UNITFILE"
+    fi
+    local pid
+    pid=$(cat "$PIDFILE" 2>/dev/null || true)
+    if [ -n "$pid" ]; then
+        kill "$pid" 2>/dev/null || true
+        for _ in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        kill -9 "$pid" 2>/dev/null || true
+    fi
+    rm -f "$PIDFILE" "$SOCKET"
+}
+
+start_host_background() {
+    if host_alive; then return 0; fi
+    rm -f "$PIDFILE" "$UNITFILE"
+    [ -f "$VGK_PATH" ] || { say FAIL "vgk.sys not found at $VGK_PATH"; return 1; }
+    rm -f "$SOCKET"
+    local hostenv=( "LWK_IPC_SOCKET=$SOCKET" )
+    if [ -n "$LWK_BIT24_CLEAR_MASK" ] && [ "$LWK_BIT24_CLEAR_MASK" != "0" ]; then
+        hostenv+=( "LWK_TEST_CLEAR_E1368_MASK=$LWK_BIT24_CLEAR_MASK" )
+    fi
+
+    # Prefer a transient user systemd unit so the daemon lives outside the
+    # Lutris installer/wrapper process tree and is reused by later launches.
+    if command -v systemd-run >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1; then
+        local unit="lwk-vgk-host-$(printf '%s' "$SOCKET" | cksum | awk '{print $1}').service"
+        local args=( --user --quiet --collect --unit="$unit" --property=KillMode=process --property=Restart=no
+            --property=StandardOutput=append:"$HOST_LOG"
+            --property=StandardError=append:"$HOST_LOG"
+            --setenv=HOME="$HOME"
+            --setenv=XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+            --setenv=LWK_IPC_SOCKET="$SOCKET" )
+        if [ -n "$LWK_BIT24_CLEAR_MASK" ] && [ "$LWK_BIT24_CLEAR_MASK" != "0" ]; then
+            args+=( --setenv=LWK_TEST_CLEAR_E1368_MASK="$LWK_BIT24_CLEAR_MASK" )
+        fi
+        if systemd-run "${args[@]}" "$LWK_RUNTIME" "$VGK_PATH" --ipc-socket "$SOCKET" \
+                >> "$LOG_DIR/host-launch.log" 2>&1; then
+            echo "$unit" > "$UNITFILE"
+            local pid
+            pid=$(systemctl --user show -p MainPID --value "$unit" 2>/dev/null || true)
+            if [ -n "$pid" ] && [ "$pid" != "0" ]; then echo "$pid" > "$PIDFILE"; fi
+            say INFO "Vanguard/LWK driver started in background (unit $unit)"
+            return 0
+        fi
+    fi
+
+    # Fallback for systems without a user systemd manager: the caller owns
+    # this temporary child and must stop it before returning to Lutris.
+    ( env "${hostenv[@]}" "$LWK_RUNTIME" "$VGK_PATH" --ipc-socket "$SOCKET" \
+        >> "$HOST_LOG" 2>&1 < /dev/null & echo $! > "$PIDFILE" )
+    say INFO "Vanguard/LWK driver started in background (pid $(cat "$PIDFILE" 2>/dev/null || echo '?'))"
+    return 0
+}
+
+wait_host_ready() {
+    local timeout="${1:-360}"
+    local pid deadline
+    pid=$(cat "$PIDFILE" 2>/dev/null || true)
+    deadline=$((SECONDS + timeout))
+    local last=0
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        if [ -S "$SOCKET" ] && grep -aq 'POST_DRIVER_IPC_LISTEN' "$HOST_LOG" 2>/dev/null; then
+            return 0
+        fi
+        if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+            say FAIL "LWK runtime exited before opening the socket (see $HOST_LOG)"
+            return 1
+        fi
+        if [ $((SECONDS - last)) -ge 20 ]; then
+            say INFO "Waiting for vgk.sys to initialize in LWK (~3-4 min on first run)..."
+            last=$SECONDS
+        fi
+        sleep 2
+    done
+    say FAIL "timed out waiting for LWK runtime to open $SOCKET"
+    return 1
+}
+
+wine_service_state() {
+    local name="$1"
+    timeout 12 "$WINE" sc query "$name" 2>/dev/null | awk '/STATE/{print ($3==4?"RUNNING":$3); exit}'
+}
+
+stop_wine_session() {
+    [ -n "$PREFIX" ] || return 0
+    if [ -x "$WINESERVER" ]; then
+        timeout 20 "$WINESERVER" -k >/dev/null 2>&1 || true
+    fi
+    local round d pid cmdline found
+    for round in 1 2 3 4 5; do
+        found=0
+        for d in /proc/[0-9]*; do
+            pid=${d##*/}
+            [ "$pid" = "$$" ] && continue
+            [ -r "$d/cmdline" ] || continue
+            cmdline=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null || true)
+            case "$cmdline" in
+                *wineserver*|*winedevice*|*services.exe*|*vgc.exe*|*vgtray*|*plugplay*|*explorer.exe*|*svchost.exe*|*RiotClient*|*start.exe*|*sc.exe*|*wineboot*)
+                    if [ -r "$d/environ" ] && tr '\0' '\n' < "$d/environ" 2>/dev/null | grep -qx "WINEPREFIX=$PREFIX"; then
+                        found=1
+                        if [ "$round" = 5 ]; then
+                            kill -KILL "$pid" 2>/dev/null || true
+                        fi
+                    fi
+                    ;;
+            esac
+        done
+        [ "$found" = 0 ] && return 0
+        sleep 1
+    done
+    return 0
+}
+
+start_wine_services() {
+    if [ ! -f "$PREFIX/system.reg" ]; then
+        say FAIL "Wine prefix missing"
+        return 1
+    fi
+    stop_wine_session
+    say INFO "Starting Wine services (vgk/vgc)..."
+    timeout 120 "$WINE" cmd /c ver >/dev/null 2>&1 || true
+    local i state
+    for i in $(seq 1 45); do
+        state=$(wine_service_state vgk || true)
+        [ "$state" = "RUNNING" ] && break
+        sleep 2
+    done
+    if [ "$(wine_service_state vgk || true)" != "RUNNING" ]; then
+        say FAIL "vgk service did not reach RUNNING"
+        return 1
+    fi
+    sleep 2
+    for i in 1 2 3; do
+        probe_bridge && break
+        sleep 2
+    done
+    if ! probe_bridge; then
+        say FAIL "LWK device did not respond before starting vgc"
+        return 1
+    fi
+    for i in 1 2 3 4 5 6; do
+        [ "$(wine_service_state vgc || true)" = "RUNNING" ] && break
+        say INFO "Starting vgc.exe (attempt $i)..."
+        timeout 120 "$WINE" sc start vgc >/dev/null 2>&1 || true
+        for state in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+            [ "$(wine_service_state vgc || true)" = "RUNNING" ] && break
+            sleep 2
+        done
+        sleep 2
+    done
+    local vgk vgc
+    vgk=$(wine_service_state vgk || true)
+    vgc=$(wine_service_state vgc || true)
+    if [ "$vgk" != "RUNNING" ] || [ "$vgc" != "RUNNING" ]; then
+        say FAIL "Wine services did not start (vgk=${vgk:-?} vgc=${vgc:-?})"
+        return 1
+    fi
+    return 0
+}
+
+probe_bridge() {
+    local probe i
+    for i in 1 2 3; do
+        probe=$(timeout 30 "$WINE" "$(wine_path_for "$CLIENT_EXE")" '\\.\vgk' 0x22C000 AAAAAAAA 493 2>&1 || true)
+        if printf '%s' "$probe" | grep -q 'DeviceIoControl(0x0022C000) ok=1'; then
+            return 0
+        fi
+        sleep 2
+    done
+    return 1
+}
+
+health_lines() {
+    local rc=0 owned=0 host_ok=0 engine_ver="?"
+    [ -f "$ENGINE_ROOT/version" ] && engine_ver=$(tr -d '\r\n' < "$ENGINE_ROOT/version")
+    say OK "Wine 11.23 + LWK engine $engine_ver ready"
+    if [ -f "$RIOT_CLIENT_PATH" ]; then
+        say OK "Riot Client installed"
+    else
+        say FAIL "Riot Client missing"; rc=1
+    fi
+    if [ -f "$VGC_PATH" ] && [ -f "$VGK_PATH" ]; then
+        say OK "Vanguard installed (vgc.exe/vgk.sys)"
+    else
+        say FAIL "Vanguard missing"; rc=1
+    fi
+    if [ -f "$RIOT_CLIENT_PATH" ] && [ -f "$VGC_PATH" ] && [ -f "$VGK_PATH" ]; then
+        if ! host_alive; then
+            start_host_background >/dev/null 2>&1 || true
+            owned=1
+        fi
+        if wait_host_ready 360; then
+            host_ok=1
+            say OK "vgk.sys driver ran in LWK (IPC active)"
+        else
+            say FAIL "vgk.sys driver did not open IPC in LWK"; rc=1
+        fi
+        if [ "$host_ok" = "1" ]; then
+            if probe_bridge; then
+                say OK "LWK <-> Wine bridge responding (IOCTL 0x22C000)"
+                if start_wine_services; then
+                    say OK "vgk and vgc services RUNNING"
+                else
+                    say FAIL "Wine services did not reach RUNNING"; rc=1
+                fi
+            else
+                say FAIL "LWK <-> Wine bridge did not respond to IOCTL 0x22C000"
+                rc=1
+            fi
+        fi
+    else
+        say NOT_CHECKED "Vanguard/bridge (install first)"
+        rc=1
+    fi
+    if [ "$owned" = "1" ] && [ ! -f "$UNITFILE" ]; then
+        stop_host >/dev/null 2>&1 || true
+    fi
+    stop_wine_session
+    say NOT_CHECKED "Riot login and online match (require account/user interaction)"
+    return "$rc"
+}
+
+cmd_health() {
+    mkdir -p "$LOG_DIR"
+    health_lines 2>&1 | tee "$LOG_DIR/health.log"
+    local rc=${PIPESTATUS[0]}
+    return "$rc"
+}
+
+cmd_play() {
+    [ -f "$RIOT_CLIENT_PATH" ] || { say FAIL "Riot Client missing; run the installation through Lutris"; return 1; }
+    local owned=0
+    if ! host_alive; then
+        start_host_background || return 1
+        owned=1
+    fi
+    if ! wait_host_ready 360; then
+        [ "$owned" = "1" ] && [ ! -f "$UNITFILE" ] && stop_host >/dev/null 2>&1 || true
+        return 1
+    fi
+    stop_wine_session
+    if ! probe_bridge; then
+        say FAIL "LWK <-> Wine bridge did not respond to IOCTL 0x22C000"
+        [ "$owned" = "1" ] && [ ! -f "$UNITFILE" ] && stop_host >/dev/null 2>&1 || true
+        return 1
+    fi
+    if ! start_wine_services; then
+        [ "$owned" = "1" ] && [ ! -f "$UNITFILE" ] && stop_host >/dev/null 2>&1 || true
+        return 1
+    fi
+    (
+        trap 'if [ "$owned" = "1" ] && [ ! -f "$UNITFILE" ]; then stop_host >/dev/null 2>&1 || true; fi; stop_wine_session' EXIT
+        "$WINE" 'C:\Riot Games\Riot Client\RiotClientServices.exe' \
+            --launch-product=league_of_legends \
+            --launch-patchline=live \
+            --locale="$RIOT_LOCALE" --region="$RIOT_REGION" "$@"
+    )
+}
+
+cmd_stop() {
+    stop_host >/dev/null 2>&1 || true
+    [ -x "$WINESERVER" ] && timeout 20 "$WINESERVER" -k >/dev/null 2>&1 || true
+    say OK "LWK runtime and Wine services stopped"
+}
+
+cmd_logs() {
+    printf 'Installer/runtime logs:\n'
+    printf '  %s\n' "$LOG_DIR/health.log" "$LOG_DIR/lwk-runtime.log" \
+        "$LOG_DIR/riot-install.log" "$LOG_DIR/vanguard-install.log" \
+        "$LOG_DIR/prefix-registry.log"
+    mkdir -p "$LOG_DIR"
+    local dst="$LOG_DIR/lwk-diagnostics.txt"
+    {
+        echo "lwk-valorant diagnostics $(date -Iseconds)"
+        echo "engine=$ENGINE_ROOT game=$GAME_DIR prefix=$PREFIX"
+        for f in health.log lwk-runtime.log prefix-init.log post-install.log \
+                 prefix-registry.log installer-source.log \
+                 riot-install.log vanguard-install.log; do
+            [ -f "$LOG_DIR/$f" ] && { echo "===== $f ====="; tail -n 120 "$LOG_DIR/$f"; }
+        done
+    } > "$dst"
+    printf 'Summary saved to: %s\n' "$dst"
+}
+
+cmd_stage_test() {
+    # Internal checks for HOW_TO_LUTRIS staging rules.
+    local tmp="$GAME_DIR"
+    mkdir -p "$tmp"
+    local src="$GAME_DIR/fake-setup.exe"
+    say INFO "stage-test: cache hit"
+    rm -rf "$tmp/stage-ok" "$tmp/stage-missing" "$tmp/stage-trunc" "$tmp/stage-invalid"
+    mkdir -p "$tmp/stage-ok" "$tmp/stage-trunc" "$tmp/stage-invalid"
+    cp -f "$src" "$tmp/stage-ok/$RIOT_INSTALLER_NAME" 2>/dev/null || return 1
+    LWK_STAGING_DIR="$tmp/stage-ok" fetch_installer >/dev/null || return 1
+    say INFO "stage-test: missing file"
+    if LWK_STAGING_DIR="$tmp/stage-missing" fetch_installer >/dev/null 2>&1; then
+        say FAIL "stage-test: missing should fail"; return 1
+    fi
+    say INFO "stage-test: truncated"
+    head -c 1024 "$src" > "$tmp/stage-trunc/$RIOT_INSTALLER_NAME" 2>/dev/null || true
+    if LWK_STAGING_DIR="$tmp/stage-trunc" fetch_installer >/dev/null 2>&1; then
+        say FAIL "stage-test: truncated should fail"; return 1
+    fi
+    say INFO "stage-test: invalid"
+    printf 'not a pe file\n' > "$tmp/stage-invalid/$RIOT_INSTALLER_NAME"
+    if LWK_STAGING_DIR="$tmp/stage-invalid" fetch_installer >/dev/null 2>&1; then
+        say FAIL "stage-test: invalid should fail"; return 1
+    fi
+    say INFO "stage-test: Vanguard staging"
+    rm -rf "$tmp/vg-ok" "$tmp/vg-missing" "$tmp/vg-trunc" "$tmp/vg-invalid"
+    mkdir -p "$tmp/vg-ok" "$tmp/vg-trunc" "$tmp/vg-invalid"
+    cp -f "$src" "$tmp/vg-ok/$VANGUARD_INSTALLER_NAME" 2>/dev/null || return 1
+    LWK_STAGING_DIR="$tmp/vg-ok" fetch_vanguard_installer >/dev/null || return 1
+    if LWK_STAGING_DIR="$tmp/vg-missing" fetch_vanguard_installer >/dev/null 2>&1; then
+        say FAIL "stage-test: missing Vanguard should fail"; return 1
+    fi
+    head -c 1024 "$src" > "$tmp/vg-trunc/$VANGUARD_INSTALLER_NAME" 2>/dev/null || true
+    if LWK_STAGING_DIR="$tmp/vg-trunc" fetch_vanguard_installer >/dev/null 2>&1; then
+        say FAIL "stage-test: truncated Vanguard should fail"; return 1
+    fi
+    printf 'not a pe file\n' > "$tmp/vg-invalid/$VANGUARD_INSTALLER_NAME"
+    if LWK_STAGING_DIR="$tmp/vg-invalid" fetch_vanguard_installer >/dev/null 2>&1; then
+        say FAIL "stage-test: invalid Vanguard should fail"; return 1
+    fi
+    say OK "stage-test passed"
+    return 0
+}
+
+case "$CMD" in
+    prepare) cmd_prepare ;;
+    install-riot) cmd_install_riot ;;
+    post-install) cmd_post_install ;;
+    health) cmd_health ;;
+    play) cmd_play ;;
+    stop) cmd_stop ;;
+    logs) cmd_logs ;;
+    stage-test) cmd_stage_test ;;
+    *) echo "lwk-valorant: unknown command: $CMD" >&2; exit 2 ;;
+esac
