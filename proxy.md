@@ -2367,3 +2367,18 @@ sob WARP.
 `FATO` — o repositório foi limpo: `lwk-tools` commitado (`e977003`), runtime
 normalizado commitado (`b405bfa`) e as remoções staged de docs internos +
 `proxy.md` + ponteiro do submódulo entram no commit de limpeza do repo.
+
+## Fechamento E2E 2026-12-22 (engine 0.2.1/Vanguard CDN)
+
+`FATO` — engine 0.2.1 (`sha256 786c0e2f...`, 385 MB) inclui Wine i386
+(syswow64 863 arquivos no prefixo limpo) e o `install-riot` instala o Riot
+Client oficial + setup oficial do Vanguard baixado da CDN da Riot; setup do
+Vanguard retornou rc=0 (`vgc.exe` 190M, `vgk.sys` 144M). Scripts E2E
+adicionados em `lwk-tools/lwkdev/lutris/e2e-test.sh` e
+`e2e-lutris-gui.sh`. `e2e-test.sh --with-play` passou (`E2E_SCRIPT_RC=0`,
+logs `/tmp/opencode/e2e-run1/e2e-logs/e2e.log`) incluindo Health e
+`vgc.exe`/`RiotClientServices.exe` no play. `e2e-lutris-gui.sh` passou
+(`GUI_E2E_RC=0`; Health 488s, Launch/RiotClient 91s, vgc RUNNING; imagens
+`750x516` em `/tmp/opencode/e2e-lutris-shots/`, docs/site atualizados com
+engine 0.2.1). Limitações mantidas: bit 24 no workaround interno, login e
+partida online NOT_CHECKED.
