@@ -242,7 +242,20 @@ fetch_vanguard_installer() {
 cmd_prepare() {
     check_engine || return 1
     say OK "LWK engine ready (Wine 11.23 + native runtime)"
-    if [ ! -f "$PREFIX/system.reg" ]; then
+    if [ ! -s "$PREFIX/system.reg" ]; then
+        if [ -e "$PREFIX" ]; then
+            local stale=0
+            if [ ! -d "$PREFIX" ]; then
+                stale=1
+            elif [ -n "$(find "$PREFIX" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
+                stale=1
+            fi
+            if [ "$stale" = "1" ]; then
+                say WARN "Removing incomplete Wine prefix at $PREFIX (system.reg missing)"
+                timeout 20 "$WINESERVER" -k >/dev/null 2>&1 || true
+                rm -rf "$PREFIX" || { say FAIL "could not remove incomplete prefix: $PREFIX"; return 1; }
+            fi
+        fi
         say INFO "Creating isolated Wine prefix at $PREFIX"
         mkdir -p "$PREFIX"
         timeout 180 env WINEDLLOVERRIDES=mscoree,mshtml= \
@@ -254,16 +267,28 @@ cmd_prepare() {
             tail -n 20 "$LOG_DIR/prefix-init.log" >&2 || true
             return 1
         fi
+    else
+        say INFO "Reusing existing Wine prefix at $PREFIX"
     fi
-    [ -f "$PREFIX/system.reg" ] || { say FAIL "invalid Wine prefix"; return 1; }
+    if [ ! -s "$PREFIX/system.reg" ]; then
+        say FAIL "invalid Wine prefix (missing system.reg in $PREFIX)"
+        tail -n 20 "$LOG_DIR/prefix-init.log" >&2 || true
+        return 1
+    fi
     if [ ! -f "$PREFIX/drive_c/windows/syswow64/ntdll.dll" ]; then
         say INFO "Updating Wine prefix to include 32-bit support (syswow64)..."
         timeout 180 env WINEDLLOVERRIDES=mscoree,mshtml= "$WINE" wineboot --update \
-            > "$LOG_DIR/prefix-wow64.log" 2>&1 || true
+            > "$LOG_DIR/prefix-wow64.log" 2>&1
+        local urc=$?
         timeout 20 "$WINESERVER" -k >/dev/null 2>&1 || true
+        if [ "$urc" -ne 0 ]; then
+            say WARN "wineboot --update returned $urc (see $LOG_DIR/prefix-wow64.log)"
+            tail -n 20 "$LOG_DIR/prefix-wow64.log" >&2 || true
+        fi
     fi
     [ -f "$PREFIX/drive_c/windows/syswow64/ntdll.dll" ] || {
-        say FAIL "prefix lacks 32-bit support (syswow64/ntdll.dll missing); use engine 0.2.1 or create a new prefix"
+        say FAIL "prefix lacks 32-bit support (syswow64/ntdll.dll missing); remove $PREFIX and retry"
+        tail -n 20 "$LOG_DIR/prefix-wow64.log" >&2 || true
         return 1
     }
     say OK "Wine prefix ready (with 32-bit support)"

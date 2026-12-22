@@ -1,7 +1,7 @@
 name: "League of Legends + Vanguard (LWK)"
-game_slug: "riot-games-lwk"
-version: "LWK 0.2.2 (Wine 11.23)"
-slug: "riot-games-lwk-0.2.2"
+game_slug: "riot-setup"
+version: "LWK 0.2.3 (Wine 11.23)"
+slug: "riot-setup-0.2.3"
 runner: "linux"
 description: >-
   Assisted Riot Client + Vanguard installer for Linux using prebuilt Wine 11.23
