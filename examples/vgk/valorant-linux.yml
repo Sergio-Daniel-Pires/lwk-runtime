@@ -23,6 +23,9 @@ script:
     args: "play --game-dir \"$GAMEDIR\""
     working_dir: "$GAMEDIR"
   installer:
+    - execute:
+        command: "/usr/bin/rm -rf \"$GAMEDIR/engine\""
+        description: "Cleaning previous LWK engine..."
     - extract:
         file: engine
         dst: "$GAMEDIR/engine"
