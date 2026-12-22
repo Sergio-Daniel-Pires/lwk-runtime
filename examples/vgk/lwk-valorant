@@ -42,6 +42,7 @@ done
 PREFIX="${LWK_PREFIX:-$GAME_DIR/prefix}"
 DATA_DIR="$GAME_DIR/data"
 LOG_DIR="$GAME_DIR/logs"
+LOG_FILE="$LOG_DIR/lwk-valorant.log"
 RUN_DIR="$GAME_DIR/run"
 CACHE_DIR="$GAME_DIR/cache"
 SOCKET="${LWK_IPC_SOCKET:-$RUN_DIR/lwk-vgk.sock}"
@@ -66,6 +67,11 @@ SHIMDIR="$ENGINE_ROOT/lib/lwk/shims"
 CLIENT_EXE="$ENGINE_ROOT/lib/lwk/lwkdev_client.exe"
 
 mkdir -p "$DATA_DIR" "$LOG_DIR" "$RUN_DIR" "$CACHE_DIR"
+if : >> "$LOG_FILE" 2>/dev/null; then
+    # Stream all installer/LWK output to a persistent file as well as stdout/journal.
+    exec > >(tee -a "$LOG_FILE") 2>&1
+    printf '\n===== %s lwk-valorant %s =====\n' "$(date -Iseconds 2>/dev/null || date)" "$CMD"
+fi
 export WINEPREFIX="$PREFIX"
 export WINEARCH=win64
 export DISPLAY="${DISPLAY:-:0}"
@@ -85,7 +91,8 @@ lwk_curl() {
     # Inside the Lutris Flatpak, LD_LIBRARY_PATH exposes an incompatible
     # libcurl to curl (error 4 / missing protocol support). Use the runtime's
     # libcurl directory explicitly for curl only.
-    if [ -e /.flatpak-info ] && [ -d /usr/lib/x86_64-linux-gnu ]; then
+    if { [ -e /.flatpak-info ] || [ -n "${FLATPAK_ID:-}" ] || [ -d /app ]; } && \
+       [ -d /usr/lib/x86_64-linux-gnu ]; then
         env LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu curl "$@"
     else
         curl "$@"
@@ -695,8 +702,8 @@ cmd_stop() {
 cmd_logs() {
     printf 'Installer/runtime logs:\n'
     printf '  %s\n' "$LOG_DIR/health.log" "$LOG_DIR/lwk-runtime.log" \
-        "$LOG_DIR/riot-install.log" "$LOG_DIR/vanguard-install.log" \
-        "$LOG_DIR/prefix-registry.log"
+        "$LOG_DIR/lwk-valorant.log" "$LOG_DIR/riot-install.log" \
+        "$LOG_DIR/vanguard-install.log" "$LOG_DIR/prefix-registry.log"
     mkdir -p "$LOG_DIR"
     local dst="$LOG_DIR/lwk-diagnostics.txt"
     {
