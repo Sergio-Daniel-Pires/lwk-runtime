@@ -1,0 +1,44 @@
+name: "League of Legends + Vanguard (LWK)"
+game_slug: "league-of-legends-lwk"
+version: "LWK 0.2.1 (Wine 11.23)"
+slug: "league-of-legends-lwk-0.2.1"
+runner: "linux"
+description: >-
+  Assisted Riot Client + Vanguard installer for Linux using prebuilt Wine 11.23
+  (with 32-bit support for the official Vanguard setup) and the LWK runtime.
+  The installer downloads the official Riot Client setup and the official
+  Vanguard setup from Riot's CDN, installs both in the prefix and configures
+  the LWK/Wine bridge; click Continue/Install through the Lutris screens.
+notes: >-
+  When finished, use the entry created in your Lutris library to open the Riot
+  Client. The installer's Health check shows Vanguard, services and the
+  LWK/Wine bridge; login, game installation and online matches depend on your
+  Riot account.
+credits: "LWK Runtime + WineHQ Staging 11.23"
+script:
+  files:
+    - engine: "https://lwk.regios.com.br/lwk/lwk-engine-0.2.1-x86_64.tar.xz"
+  game:
+    exe: "$GAMEDIR/engine/libexec/lwk-valorant"
+    args: "play --game-dir \"$GAMEDIR\""
+    working_dir: "$GAMEDIR"
+  installer:
+    - extract:
+        file: engine
+        dst: "$GAMEDIR/engine"
+    - execute:
+        file: "$GAMEDIR/engine/libexec/lwk-valorant"
+        args: "prepare --game-dir \"$GAMEDIR\""
+        description: "Preparing Wine 11.23 + LWK runtime..."
+    - execute:
+        file: "$GAMEDIR/engine/libexec/lwk-valorant"
+        args: "install-riot --game-dir \"$GAMEDIR\""
+        description: "Downloading/installing official Riot Client + Vanguard (Riot CDN)..."
+    - execute:
+        file: "$GAMEDIR/engine/libexec/lwk-valorant"
+        args: "post-install --game-dir \"$GAMEDIR\""
+        description: "Configuring Vanguard + LWK/Wine bridge..."
+    - execute:
+        file: "$GAMEDIR/engine/libexec/lwk-valorant"
+        args: "health --game-dir \"$GAMEDIR\""
+        description: "Health: checking Vanguard and Riot Client..."

@@ -13,6 +13,8 @@
 #include "trace/trace_dfg.h"
 #include "nt/backends/native_nt.h"
 #include <unistd.h>
+#include <dirent.h>
+#include <ctype.h>
 #include "nt/platform/platform.h"
 #include "runtime/address_space.h"
 #include <stdlib.h>
@@ -668,6 +670,372 @@ NTSTATUS ZwFlushBuffersFile(void* Handle, PIO_STATUS_BLOCK IoStatusBlock)
     }
     fs_publish_io_status(IoStatusBlock, status, 0);
     TRACE_STUB_EXIT(STUB_ZWCLOSE, status);
+    return status;
+}
+
+static void fs_ata_string(uint8_t* dst, size_t field_bytes, const char* text) {
+    size_t n = strlen(text);
+    if (n > field_bytes) n = field_bytes;
+    for (size_t i = 0; i < field_bytes; i += 2) {
+        uint8_t a = i < n ? (uint8_t)text[i] : (uint8_t)' ';
+        uint8_t b = i + 1 < n ? (uint8_t)text[i + 1] : (uint8_t)' ';
+        /* ATA IDENTIFY strings are words whose bytes are swapped in memory. */
+        dst[i] = b;
+        dst[i + 1] = a;
+    }
+}
+
+typedef struct fs_host_disk_info {
+    char name[32];
+    char vendor[64];
+    char product[64];
+    char revision[32];
+    char serial[128];
+    uint64_t sectors;
+    uint32_t bus_type;
+    int rotational;
+    int is_ata;
+} fs_host_disk_info;
+
+static void fs_trim_text(char* s) {
+    if (!s) return;
+    char* p = s;
+    while (*p && isspace((unsigned char)*p)) ++p;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+    size_t n = strlen(s);
+    while (n > 0 && isspace((unsigned char)s[n - 1])) s[--n] = '\0';
+}
+
+static int fs_read_text(const char* path, char* out, size_t out_size) {
+    if (!path || !out || out_size < 2) return 0;
+    out[0] = '\0';
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t n = fread(out, 1, out_size - 1, f);
+    fclose(f);
+    out[n] = '\0';
+    fs_trim_text(out);
+    return out[0] != '\0';
+}
+
+static int fs_read_vpd_text(const char* path, char* out, size_t out_size) {
+    if (!path || !out || out_size < 2) return 0;
+    out[0] = '\0';
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    unsigned char buf[256];
+    size_t n = fread(buf, 1, sizeof(buf), f);
+    fclose(f);
+    size_t best_off = 0, best_len = 0, cur_off = 0, cur_len = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (buf[i] >= 0x20 && buf[i] < 0x7F) {
+            if (!cur_len) cur_off = i;
+            ++cur_len;
+            if (cur_len > best_len) {
+                best_len = cur_len;
+                best_off = cur_off;
+            }
+        } else {
+            cur_len = 0;
+        }
+    }
+    if (best_len < 4) return 0;
+    if (best_len >= out_size) best_len = out_size - 1;
+    memcpy(out, buf + best_off, best_len);
+    out[best_len] = '\0';
+    fs_trim_text(out);
+    return out[0] != '\0';
+}
+
+static int fs_host_disk_name_cmp(const void* a, const void* b) {
+    return strcmp((const char*)a, (const char*)b);
+}
+
+static int fs_host_disk_names(char names[][32], int max) {
+    if (max <= 0) return 0;
+    DIR* dir = opendir("/sys/block");
+    if (!dir) return 0;
+    int count = 0;
+    struct dirent* ent;
+    while ((ent = readdir(dir)) != NULL && count < max) {
+        const char* name = ent->d_name;
+        if (!name || !*name || name[0] == '.') continue;
+        if (!strncmp(name, "loop", 4) || !strncmp(name, "ram", 3) ||
+            !strncmp(name, "zram", 4) || !strncmp(name, "dm-", 3) ||
+            !strncmp(name, "md", 2))
+            continue;
+        char path[256];
+        snprintf(path, sizeof(path), "/sys/block/%s/device", name);
+        if (access(path, F_OK) != 0) continue;
+        strncpy(names[count], name, 31);
+        names[count][31] = '\0';
+        ++count;
+    }
+    closedir(dir);
+    qsort(names, (size_t)count, 32, fs_host_disk_name_cmp);
+    return count;
+}
+
+int lwk_file_stub_host_disk_count(void) {
+    char names[32][32];
+    return fs_host_disk_names(names, 32);
+}
+
+static int fs_host_disk_load(int index, fs_host_disk_info* out) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    out->bus_type = 0x01; /* BusTypeScsi */
+    out->rotational = 1;
+    char names[32][32];
+    int count = fs_host_disk_names(names, 32);
+    if (count <= 0) {
+        snprintf(out->name, sizeof(out->name), "disk0");
+        snprintf(out->serial, sizeof(out->serial), "LKWDISK0");
+        return 0;
+    }
+    if (index < 0 || index >= count) index = 0;
+    snprintf(out->name, sizeof(out->name), "%s", names[index]);
+
+    char base[160];
+    char path[320];
+    char num[64];
+    snprintf(base, sizeof(base), "/sys/block/%s", out->name);
+    snprintf(path, sizeof(path), "%s/device/vendor", base);
+    (void)fs_read_text(path, out->vendor, sizeof(out->vendor));
+    snprintf(path, sizeof(path), "%s/device/model", base);
+    (void)fs_read_text(path, out->product, sizeof(out->product));
+    snprintf(path, sizeof(path), "%s/device/rev", base);
+    (void)fs_read_text(path, out->revision, sizeof(out->revision));
+    snprintf(path, sizeof(path), "%s/device/serial", base);
+    (void)fs_read_text(path, out->serial, sizeof(out->serial));
+    if (!out->serial[0]) {
+        snprintf(path, sizeof(path), "%s/device/vpd_pg83", base);
+        (void)fs_read_vpd_text(path, out->serial, sizeof(out->serial));
+    }
+    if (!out->serial[0]) {
+        snprintf(path, sizeof(path), "%s/device/wwid", base);
+        (void)fs_read_text(path, out->serial, sizeof(out->serial));
+    }
+    if (!out->serial[0])
+        snprintf(out->serial, sizeof(out->serial), "%s", out->name);
+
+    snprintf(path, sizeof(path), "%s/size", base);
+    if (fs_read_text(path, num, sizeof(num)))
+        out->sectors = strtoull(num, NULL, 10);
+    snprintf(path, sizeof(path), "%s/queue/rotational", base);
+    if (fs_read_text(path, num, sizeof(num)))
+        out->rotational = atoi(num);
+
+    char link[512];
+    ssize_t link_len = readlink(base, link, sizeof(link) - 1);
+    if (link_len > 0) link[link_len] = '\0';
+    else link[0] = '\0';
+    if (strstr(link, "nvme") || !strncmp(out->name, "nvme", 4))
+        out->bus_type = 0x11; /* BusTypeNvme */
+    else if (strstr(link, "usb"))
+        out->bus_type = 0x07; /* BusTypeUsb */
+    else if (strstr(link, "/ata") || strstr(link, "sata"))
+        out->bus_type = 0x0B; /* BusTypeSata */
+    else
+        out->bus_type = 0x01; /* BusTypeScsi */
+    out->is_ata = (out->bus_type == 0x03 || out->bus_type == 0x0B);
+    return 1;
+}
+
+static void fs_build_identify_data(uint8_t* out, size_t len,
+                                   const fs_host_disk_info* disk) {
+    if (!out || len < 512 || !disk) return;
+    memset(out, 0, 512);
+    uint16_t* w = (uint16_t*)out;
+    w[0] = 0x0040; /* fixed disk, LBA */
+    char model[64];
+    if (disk->vendor[0] && disk->product[0] &&
+        !strstr(disk->product, disk->vendor)) {
+        snprintf(model, sizeof(model), "%s %s", disk->vendor, disk->product);
+    } else {
+        snprintf(model, sizeof(model), "%s",
+                 disk->product[0] ? disk->product : disk->name);
+    }
+    fs_ata_string(out + 20, 20, disk->serial);
+    fs_ata_string(out + 46, 8, disk->revision);
+    fs_ata_string(out + 54, 40, model);
+    w[49] = 0x0F00; /* IORDY/LBA/DMA capabilities */
+    w[53] = 0x0007; /* words 54..58, 64..70, 88 valid */
+    const uint64_t sectors = disk->sectors;
+    w[60] = (uint16_t)(sectors & 0xFFFF);
+    w[61] = (uint16_t)((sectors >> 16) & 0xFFFF);
+    w[63] = 0x0407;
+    w[80] = 0x01F0; /* ATA8-ACS3 and older */
+    w[83] = 0x7400;
+    w[84] = 0x4023;
+    w[86] = 0x3400;
+    w[87] = 0x4023;
+    w[88] = 0x007F;
+    w[100] = (uint16_t)(sectors & 0xFFFF);
+    w[101] = (uint16_t)((sectors >> 16) & 0xFFFF);
+    w[102] = (uint16_t)((sectors >> 32) & 0xFFFF);
+    w[103] = (uint16_t)((sectors >> 48) & 0xFFFF);
+    w[169] = 0x0001; /* TRIM supported */
+    w[217] = disk->rotational == 0 ? 0x0001 : 0x0000;
+    w[219] = 0x0000;
+    w[222] = 0x0000;
+    uint32_t sum = 0;
+    for (int i = 0; i < 255; ++i) sum += w[i];
+    w[255] = (uint16_t)(0u - sum);
+}
+
+__attribute__((ms_abi))
+NTSTATUS ZwDeviceIoControlFile(void* FileHandle, void* Event,
+                               void* ApcRoutine, void* ApcContext,
+                               void* IoStatusBlock, ULONG IoControlCode,
+                               void* InputBuffer, ULONG InputBufferLength,
+                               void* OutputBuffer, ULONG OutputBufferLength)
+{
+    runtime_trace_stub_call("ZwDeviceIoControlFile");
+    (void)Event; (void)ApcRoutine; (void)ApcContext;
+    if (getenv("LWK_DEVICE_IOCTL_TRACE")) {
+        fprintf(stderr,
+                "[DEVICE_IOCTL_TRACE] handle=0x%016" PRIXPTR
+                " code=0x%08lX in=%p/%lu out=%p/%lu\n",
+                (uintptr_t)FileHandle, (unsigned long)IoControlCode,
+                InputBuffer, (unsigned long)InputBufferLength,
+                OutputBuffer, (unsigned long)OutputBufferLength);
+    }
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    uint64_t information = 0;
+
+    if (IoControlCode == 0x0004D02Cu && /* IOCTL_ATA_PASS_THROUGH */
+        InputBuffer && InputBufferLength >= 48 && OutputBuffer &&
+        OutputBufferLength >= 512) {
+        guest_ptr_result_t in = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)InputBuffer, 48, GUEST_ACCESS_READ);
+        uint8_t ata[48];
+        if (in.host_ptr && in.available_bytes >= 48) {
+            memcpy(ata, in.host_ptr, sizeof(ata));
+            uint32_t data_len = 0, data_off = 0;
+            memcpy(&data_len, ata + 8, 4);
+            memcpy(&data_off, ata + 20, 4);
+            fs_host_disk_info disk;
+            int have_disk = fs_host_disk_load(0, &disk);
+            if (getenv("LWK_DEVICE_IOCTL_TRACE")) {
+                fprintf(stderr,
+                        "[ATA_PASS_THROUGH_TRACE] flags=0x%04X data_len=%u"
+                        " data_off=%u current=%02X%02X%02X%02X%02X%02X%02X%02X"
+                        " host_disk=%s bus=0x%X is_ata=%d\n",
+                        (unsigned)ata[2] | ((unsigned)ata[3] << 8), data_len,
+                        data_off, ata[40], ata[41], ata[42], ata[43], ata[44],
+                        ata[45], ata[46], ata[47], disk.name, disk.bus_type,
+                        disk.is_ata);
+            }
+            if (!have_disk || !disk.is_ata) {
+                if (getenv("LWK_DEVICE_IOCTL_TRACE")) {
+                    fprintf(stderr,
+                            "[ATA_PASS_THROUGH_MODEL] host_disk=%s bus=0x%X"
+                            " is_ata=%d status=0xC000000D\n",
+                            disk.name, disk.bus_type, disk.is_ata);
+                }
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                uint8_t identify[512];
+                fs_build_identify_data(identify, sizeof(identify), &disk);
+                guest_ptr_result_t out = runtime_guest_to_host(
+                    (uint64_t)(uintptr_t)OutputBuffer, OutputBufferLength,
+                    GUEST_ACCESS_WRITE);
+                if (out.host_ptr && out.available_bytes >= 512) {
+                    memcpy(out.host_ptr, identify, 512);
+                    status = STATUS_SUCCESS;
+                    information = 512;
+                } else {
+                    status = STATUS_ACCESS_VIOLATION;
+                }
+            }
+        } else {
+            status = STATUS_ACCESS_VIOLATION;
+        }
+    } else if (IoControlCode == 0x002D1400u && /* IOCTL_STORAGE_QUERY_PROPERTY */
+               InputBuffer && InputBufferLength >= 12 && OutputBuffer &&
+               OutputBufferLength >= 8) {
+        guest_ptr_result_t in = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)InputBuffer, InputBufferLength, GUEST_ACCESS_READ);
+        if (!in.host_ptr || in.available_bytes < 12) {
+            status = STATUS_ACCESS_VIOLATION;
+        } else {
+            uint32_t property_id = 0, query_type = 0;
+            memcpy(&property_id, in.host_ptr, 4);
+            memcpy(&query_type, in.host_ptr + 4, 4);
+            if (getenv("LWK_DEVICE_IOCTL_TRACE")) {
+                fprintf(stderr,
+                        "[STORAGE_QUERY_TRACE] property=0x%lX type=0x%lX\n",
+                        (unsigned long)property_id, (unsigned long)query_type);
+            }
+            if (property_id == 0) { /* StorageDeviceProperty */
+                fs_host_disk_info disk;
+                (void)fs_host_disk_load(0, &disk);
+                uint8_t desc[512];
+                memset(desc, 0, sizeof(desc));
+                uint32_t size = 0;
+                size_t off = 40;
+                uint32_t vendor_off = (uint32_t)off;
+                strcpy((char*)desc + off, disk.vendor);
+                off += strlen(disk.vendor) + 1;
+                uint32_t product_off = (uint32_t)off;
+                strcpy((char*)desc + off, disk.product);
+                off += strlen(disk.product) + 1;
+                uint32_t revision_off = (uint32_t)off;
+                strcpy((char*)desc + off, disk.revision);
+                off += strlen(disk.revision) + 1;
+                uint32_t serial_off = (uint32_t)off;
+                strcpy((char*)desc + off, disk.serial);
+                off += strlen(disk.serial) + 1;
+                size = (uint32_t)off;
+                desc[8] = 7;   /* FILE_DEVICE_DISK */
+                desc[9] = 0;
+                desc[10] = 0;  /* RemovableMedia */
+                desc[11] = 1;  /* CommandQueueing */
+                memcpy(desc + 12, &vendor_off, 4);
+                memcpy(desc + 16, &product_off, 4);
+                memcpy(desc + 20, &revision_off, 4);
+                memcpy(desc + 24, &serial_off, 4);
+                uint32_t bus_type = disk.bus_type;
+                memcpy(desc + 28, &bus_type, 4);
+                uint32_t raw_len = 0;
+                memcpy(desc + 32, &raw_len, 4);
+                memcpy(desc + 4, &size, 4);
+                if (getenv("LWK_DEVICE_IOCTL_TRACE")) {
+                    fprintf(stderr,
+                            "[STORAGE_QUERY_MODEL] host_disk=%s vendor=\"%s\""
+                            " product=\"%s\" revision=\"%s\" serial=\"%s\""
+                            " bus=0x%X sectors=%llu size=%u\n",
+                            disk.name, disk.vendor, disk.product,
+                            disk.revision, disk.serial, disk.bus_type,
+                            (unsigned long long)disk.sectors, size);
+                }
+                guest_ptr_result_t out = runtime_guest_to_host(
+                    (uint64_t)(uintptr_t)OutputBuffer, OutputBufferLength,
+                    GUEST_ACCESS_WRITE);
+                if (!out.host_ptr || out.available_bytes < 8) {
+                    status = STATUS_ACCESS_VIOLATION;
+                } else {
+                    size_t copy = out.available_bytes < size
+                        ? out.available_bytes : size;
+                    if (copy > sizeof(desc)) copy = sizeof(desc);
+                    memcpy(out.host_ptr, desc, copy);
+                    if (OutputBufferLength >= size) {
+                        status = STATUS_SUCCESS;
+                        information = size;
+                    } else {
+                        /* The storage stack returns the header prefix with
+                         * success and the copied length for short queries. */
+                        status = STATUS_SUCCESS;
+                        information = copy;
+                    }
+                }
+            } else {
+                status = STATUS_INVALID_DEVICE_REQUEST;
+            }
+        }
+    }
+    fs_publish_io_status(IoStatusBlock, status, information);
     return status;
 }
 

@@ -1,5 +1,6 @@
 #include "nt/system_stubs.h"
 #include "pe/pe_format.h"
+#include "pe/pe_loader.h"
 #include "nt/guest_module_registry.h"
 #include "nt/amd64_unwind.h"
 #include "nt/determinism.h"
@@ -30,6 +31,7 @@ extern int g_dfg_enabled;
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <stdio.h>
 #include <inttypes.h>
@@ -70,6 +72,11 @@ static const char* lwk_model_process_name(size_t index) {
     const char* override = getenv("LWK_MODEL_PROCESS_OVERRIDE");
     if (override && *override && index == LWK_MODEL_PROCESS_COUNT - 1)
         return override;
+    /* Default Windows minimal workload models the Vanguard usermode client
+     * in the last process slot (PID 164); LWK_MODEL_PROCESS_OVERRIDE can
+     * replace it for other targets. */
+    if (index == LWK_MODEL_PROCESS_COUNT - 1)
+        return "vgc.exe";
     return g_model_process_names[index];
 }
 
@@ -536,6 +543,258 @@ static void fill_code_integrity_information(SYSTEM_CODEINTEGRITY_INFORMATION_LWK
     info->CodeIntegrityOptions = g_system_environment.CodeIntegrityOptions;
 }
 
+static void fill_boot_environment_information(
+    SYSTEM_BOOT_ENVIRONMENT_INFORMATION_LWK* info) {
+    memset(info, 0, sizeof(*info));
+    /* Deterministic boot identifier.  The kernel exposes this GUID from the
+     * loader block; its value is not a security check, only boot identity. */
+    static const uint8_t boot_id[16] = {
+        0x6c, 0x67, 0x76, 0x2d, 0x31, 0x31, 0x39, 0x34,
+        0x2d, 0x62, 0x6f, 0x6f, 0x74, 0x2d, 0x30, 0x01
+    };
+    memcpy(info->BootIdentifier, boot_id, sizeof(boot_id));
+    /* Windows 10/11 desktop installation: UEFI firmware, no boot-menu /
+     * debug / hiberboot boot flags.  Overridable for A/B profiles. */
+    info->FirmwareType = 2; /* FirmwareTypeUefi */
+    info->BootFlags = 0;
+    const char* value = getenv("LWK_FIRMWARE_TYPE");
+    if (value && *value) info->FirmwareType = (uint32_t)strtoul(value, NULL, 0);
+    value = getenv("LWK_BOOT_FLAGS");
+    if (value && *value) info->BootFlags = strtoull(value, NULL, 0);
+}
+
+/* Modeled raw SMBIOS table (provider 'RSMB'): RawSMBIOSData header plus
+ * DSP0134 structures for a desktop Z790/13th-gen Intel system.  The bytes are
+ * deterministic and contain no hypervisor/VM identifiers. */
+static uint8_t g_smbios_raw[2048];
+static size_t g_smbios_raw_len;
+static int g_smbios_built;
+
+static void smbios_put16(uint8_t* p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void smbios_put32(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF);
+    p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+static void smbios_put64(uint8_t* p, uint64_t v) {
+    for (unsigned i = 0; i < 8; ++i) p[i] = (uint8_t)(v >> (8 * i));
+}
+
+static size_t smbios_append_struct(uint8_t* out, size_t cap, size_t pos,
+                                   const uint8_t* fixed, size_t len,
+                                   const char* const* strings,
+                                   size_t nstrings) {
+    if (pos + len + 2 > cap) return pos;
+    memcpy(out + pos, fixed, len);
+    pos += len;
+    for (size_t i = 0; i < nstrings; ++i) {
+        size_t slen = strlen(strings[i]);
+        if (pos + slen + 1 > cap) return pos;
+        memcpy(out + pos, strings[i], slen);
+        pos += slen;
+        out[pos++] = 0;
+    }
+    out[pos++] = 0;
+    if (nstrings == 0) {
+        if (pos >= cap) return pos;
+        out[pos++] = 0;
+    }
+    return pos;
+}
+
+static void build_smbios_raw(void) {
+    if (g_smbios_built) return;
+    g_smbios_built = 1;
+    uint8_t* out = g_smbios_raw;
+    const size_t cap = sizeof(g_smbios_raw);
+    memset(out, 0, cap);
+    /* RawSMBIOSData: Used20CallingMethod, SMBIOS 3.3, DMI rev 0, Length. */
+    out[0] = 0; out[1] = 3; out[2] = 3; out[3] = 0;
+    size_t pos = 8;
+    uint8_t s[64];
+
+    /* Type 0 - BIOS Information. */
+    memset(s, 0, sizeof(s));
+    s[0] = 0; s[1] = 0x18; smbios_put16(s + 2, 0x0000);
+    s[4] = 1; s[5] = 2; smbios_put16(s + 6, 0xF000); s[8] = 3;
+    s[9] = 0xFF;
+    s[10] = 0x09;
+    s[11] = 0x04;
+    s[18] = 0; s[19] = 0; s[20] = 5; s[21] = 27; s[22] = 3; s[23] = 0;
+    {
+        static const char* const strs[] = {
+            "American Megatrends International, LLC.", "F.25", "09/22/2024"
+        };
+        pos = smbios_append_struct(out, cap, pos, s, 0x18, strs, 3);
+    }
+
+    /* Type 1 - System Information. */
+    memset(s, 0, sizeof(s));
+    s[0] = 1; s[1] = 0x1B; smbios_put16(s + 2, 0x0100);
+    s[4] = 1; s[5] = 2; s[6] = 3; s[7] = 4;
+    {
+        static const uint8_t uuid[16] = {
+            0x8f, 0x4a, 0x7c, 0x2b, 0x3e, 0x19, 0x4d, 0x6c,
+            0xa5, 0x72, 0x93, 0x0b, 0x64, 0x7e, 0xc1, 0x28
+        };
+        memcpy(s + 8, uuid, sizeof(uuid));
+    }
+    s[24] = 6; s[25] = 5; s[26] = 6;
+    {
+        static const char* const strs[] = {
+            "Micro-Star International Co., Ltd.", "MS-7D91", "1.0",
+            "MS7D9101234567", "Default string", "Z790"
+        };
+        pos = smbios_append_struct(out, cap, pos, s, 0x1B, strs, 6);
+    }
+
+    /* Type 2 - Baseboard Information. */
+    memset(s, 0, sizeof(s));
+    s[0] = 2; s[1] = 0x0F; smbios_put16(s + 2, 0x0200);
+    s[4] = 1; s[5] = 2; s[6] = 3; s[7] = 4; s[8] = 5;
+    s[9] = 0x09; s[10] = 6; smbios_put16(s + 11, 0x0300);
+    s[13] = 0x0A; s[14] = 0;
+    {
+        static const char* const strs[] = {
+            "Micro-Star International Co., Ltd.",
+            "MPG Z790 CARBON WIFI (MS-7D91)", "1.0",
+            "07D9101234567", "Default string", "Default string"
+        };
+        pos = smbios_append_struct(out, cap, pos, s, 0x0F, strs, 6);
+    }
+
+    /* Type 3 - System Enclosure / Chassis. */
+    memset(s, 0, sizeof(s));
+    s[0] = 3; s[1] = 0x15; smbios_put16(s + 2, 0x0300);
+    s[4] = 1; s[5] = 2; s[6] = 3; s[7] = 4;
+    s[8] = 3; s[9] = 3; s[10] = 3; s[11] = 3;
+    s[16] = 0; s[17] = 0; s[18] = 0; s[19] = 0; s[20] = 5;
+    {
+        static const char* const strs[] = {
+            "Micro-Star International Co., Ltd.", "1.0", "Default string",
+            "Default string", "Default string"
+        };
+        pos = smbios_append_struct(out, cap, pos, s, 0x15, strs, 5);
+    }
+
+    /* Type 4 - Processor Information (matches modeled Raptor Lake CPUID). */
+    memset(s, 0, sizeof(s));
+    s[0] = 4; s[1] = 0x30; smbios_put16(s + 2, 0x0400);
+    s[4] = 1; s[5] = 3; s[6] = 0xCD; s[7] = 2;
+    smbios_put32(s + 8, 0x000B0671u);
+    smbios_put32(s + 12, 0x078BFBFDu);
+    s[16] = 3; s[17] = 0x8C;
+    smbios_put16(s + 18, 100);
+    smbios_put16(s + 20, 5800);
+    smbios_put16(s + 22, 3000);
+    s[24] = 0x41; s[25] = 0x3B;
+    smbios_put16(s + 26, 0xFFFF);
+    smbios_put16(s + 28, 0xFFFF);
+    smbios_put16(s + 30, 0xFFFF);
+    s[32] = 4; s[33] = 5; s[34] = 6;
+    s[35] = 24; s[36] = 24; s[37] = 32;
+    smbios_put16(s + 38, 0x0004);
+    smbios_put16(s + 40, 0x00CD);
+    smbios_put16(s + 42, 24);
+    smbios_put16(s + 44, 24);
+    smbios_put16(s + 46, 32);
+    {
+        static const char* const strs[] = {
+            "LGA1700", "Intel(R) Corporation",
+            "13th Gen Intel(R) Core(TM) i9-13900K",
+            "To Be Filled By O.E.M.", "To Be Filled By O.E.M.",
+            "To Be Filled By O.E.M."
+        };
+        pos = smbios_append_struct(out, cap, pos, s, 0x30, strs, 6);
+    }
+
+    /* Type 16 - Physical Memory Array. */
+    memset(s, 0, sizeof(s));
+    s[0] = 16; s[1] = 0x17; smbios_put16(s + 2, 0x1000);
+    s[4] = 3; s[5] = 3; s[6] = 3;
+    smbios_put32(s + 7, 0x02000000u);
+    smbios_put16(s + 11, 0xFFFE);
+    smbios_put16(s + 13, 2);
+    pos = smbios_append_struct(out, cap, pos, s, 0x17, NULL, 0);
+
+    /* Type 17 - Memory Device x2. */
+    for (unsigned dimm = 0; dimm < 2; ++dimm) {
+        memset(s, 0, sizeof(s));
+        s[0] = 17; s[1] = 0x28; smbios_put16(s + 2, (uint16_t)(0x1100 + dimm));
+        smbios_put16(s + 4, 0x1000);
+        smbios_put16(s + 6, 0xFFFE);
+        smbios_put16(s + 8, 64);
+        smbios_put16(s + 10, 64);
+        smbios_put16(s + 12, 16384);
+        s[14] = 0x09; s[15] = 0;
+        s[16] = 1; s[17] = 2; s[18] = 0x22;
+        smbios_put16(s + 19, 0x0080);
+        smbios_put16(s + 21, 5600);
+        s[23] = 3; s[24] = 4; s[25] = 5; s[26] = 6; s[27] = 0x02;
+        smbios_put32(s + 28, 0);
+        smbios_put16(s + 32, 5600);
+        smbios_put16(s + 34, 1100);
+        smbios_put16(s + 36, 1100);
+        smbios_put16(s + 38, 1100);
+        const char* loc = dimm == 0 ? "DIMM_A1" : "DIMM_B1";
+        const char* bank = dimm == 0 ? "BANK 0" : "BANK 1";
+        const char* const strs[] = {
+            loc, bank, "Corsair", dimm == 0 ? "00000001" : "00000002",
+            "Default string", "CMK32GX5M2B5600C36"
+        };
+        pos = smbios_append_struct(out, cap, pos, s, 0x28, strs, 6);
+    }
+
+    /* Type 19 - Memory Array Mapped Address (32 GiB). */
+    memset(s, 0, sizeof(s));
+    s[0] = 19; s[1] = 0x1F; smbios_put16(s + 2, 0x1300);
+    smbios_put32(s + 4, 0);
+    smbios_put32(s + 8, 0x01FFFFFFu);
+    smbios_put16(s + 12, 0x1000);
+    s[14] = 2;
+    smbios_put64(s + 15, 0);
+    smbios_put64(s + 23, UINT64_C(0x7FFFFFFFF));
+    pos = smbios_append_struct(out, cap, pos, s, 0x1F, NULL, 0);
+
+    /* Type 32 - System Boot Information (boot status 0 = no errors). */
+    memset(s, 0, sizeof(s));
+    s[0] = 32; s[1] = 0x0B; smbios_put16(s + 2, 0x2000);
+    s[10] = 0;
+    pos = smbios_append_struct(out, cap, pos, s, 0x0B, NULL, 0);
+
+    /* Type 127 - End of Table. */
+    memset(s, 0, sizeof(s));
+    s[0] = 127; s[1] = 4; smbios_put16(s + 2, 0xFFFF);
+    pos = smbios_append_struct(out, cap, pos, s, 4, NULL, 0);
+
+    smbios_put32(out + 4, (uint32_t)(pos - 8));
+    g_smbios_raw_len = pos;
+}
+
+static void fill_code_integrity_policy_information(
+    SYSTEM_CODEINTEGRITY_POLICY_INFORMATION_LWK* info) {
+    memset(info, 0, sizeof(*info));
+    /* A normal non-SMode Windows session reports NoLockdown (bit 30) with
+     * no custom SiPolicy GUID and no HVCI.  Keep both fields overridable for
+     * A/B comparison against a hardened Windows profile. */
+    info->Options = 0x40000000u;
+    info->HVCIOptions = 0;
+    info->Version = 0;
+    memset(info->PolicyGuid, 0, sizeof(info->PolicyGuid));
+    const char* value = getenv("LWK_CI_POLICY_OPTIONS");
+    if (value && *value) info->Options = (ULONG)strtoul(value, NULL, 0);
+    value = getenv("LWK_CI_POLICY_HVCI");
+    if (value && *value) info->HVCIOptions = (ULONG)strtoul(value, NULL, 0);
+    value = getenv("LWK_CI_POLICY_VERSION");
+    if (value && *value) info->Version = strtoull(value, NULL, 0);
+}
+
 static void fill_kernel_va_shadow_information(
     SYSTEM_KERNEL_VA_SHADOW_INFORMATION_LWK* info) {
     memset(info, 0, sizeof(*info));
@@ -581,12 +840,14 @@ NTSTATUS ZwQuerySystemInformation(
         case SystemModuleInformation:      class_name = "SystemModuleInformation(11)"; break;
         case SystemModuleInformationEx:    class_name = "SystemModuleInformationEx(77)"; break;
         case SystemProcessInformation:     class_name = "SystemProcessInformation(5)"; break;
-        case SystemCodeIntegrityPolicyInformation: class_name = "SystemCodeIntegrityPolicyInformation(0x5A)"; break;
+        case SystemBootEnvironmentInformation: class_name = "SystemBootEnvironmentInformation(0x5A)"; break;
         case SystemCodeIntegrityInformation: class_name = "SystemCodeIntegrityInformation(0x67)"; break;
+        case SystemCodeIntegrityPolicyInformation: class_name = "SystemCodeIntegrityPolicyInformation(0xA4)"; break;
         case SystemSecureBootPolicyInformation: class_name = "SystemSecureBootPolicyInformation(0x8F)"; break;
         case SystemVsmProtectionInformation: class_name = "SystemVsmProtectionInformation(0xA9)"; break;
         case SystemShadowStackInformation: class_name = "SystemShadowStackInformation(0xB7)"; break;
         case SystemKernelVaShadowInformation: class_name = "SystemKernelVaShadowInformation(0xC4)"; break;
+        case 0x4C:                         class_name = "SystemFirmwareTableInformation(0x4C)"; break;
         default:                           class_name = "UNKNOWN"; break;
     }
 
@@ -596,6 +857,87 @@ NTSTATUS ZwQuerySystemInformation(
               class_name, caller);
     LOG_ERROR("  buffer=%p buffer_length=%lu ReturnLength=%p",
               SystemInformation, (unsigned long)SystemInformationLength, (void*)ReturnLength);
+
+    if (SystemInformationClass == 0x4C) {
+        enum {
+            FIRMWARE_TABLE_HEADER = 16,
+            FIRMWARE_ACTION_ENUMERATE = 0,
+            FIRMWARE_ACTION_GET = 1
+        };
+        if (!SystemInformation || SystemInformationLength < FIRMWARE_TABLE_HEADER) {
+            if (ReturnLength)
+                lwk_model_write_u32(ReturnLength, FIRMWARE_TABLE_HEADER);
+            LOG_ERROR("  status=STATUS_INFO_LENGTH_MISMATCH (need %d, got %lu)",
+                      FIRMWARE_TABLE_HEADER, (unsigned long)SystemInformationLength);
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        uint32_t fw[4] = {0, 0, 0, 0};
+        guest_ptr_result_t tr = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)SystemInformation, sizeof(fw), GUEST_ACCESS_READ);
+        if (tr.host_ptr && tr.available_bytes >= sizeof(fw))
+            memcpy(fw, tr.host_ptr, sizeof(fw));
+        uint32_t provider = fw[0], action = fw[1], table_id = fw[2];
+        LOG_ERROR("  fw provider=0x%08x action=%u table=0x%08x capacity=%u bytes=%02x%02x%02x%02x",
+                  provider, action, table_id, fw[3],
+                  ((uint8_t*)fw)[0], ((uint8_t*)fw)[1], ((uint8_t*)fw)[2],
+                  ((uint8_t*)fw)[3]);
+        uint8_t enum_buf[4] = {0, 0, 0, 0};
+        const uint8_t* body = NULL;
+        size_t body_len = 0;
+        int provider_known = 0;
+        int is_rsmb = (provider == 0x52534D42u || provider == 0x424D5352u);
+        if (is_rsmb) {
+            provider_known = 1;
+            build_smbios_raw();
+            if (action == FIRMWARE_ACTION_ENUMERATE) {
+                body = enum_buf;
+                body_len = sizeof(enum_buf);
+            } else if (action == FIRMWARE_ACTION_GET) {
+                if (table_id != 0) {
+                    if (ReturnLength) lwk_model_write_u32(ReturnLength, 0);
+                    LOG_ERROR("  status=STATUS_OBJECT_NAME_NOT_FOUND (rsmb table=%08x)",
+                              table_id);
+                    return STATUS_OBJECT_NAME_NOT_FOUND;
+                }
+                body = g_smbios_raw;
+                body_len = g_smbios_raw_len;
+            }
+        }
+        if (!provider_known) {
+            if (ReturnLength) lwk_model_write_u32(ReturnLength, 0);
+            LOG_ERROR("  status=STATUS_OBJECT_NAME_NOT_FOUND (provider %08x)", provider);
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+        if (action != FIRMWARE_ACTION_ENUMERATE &&
+            action != FIRMWARE_ACTION_GET) {
+            if (ReturnLength) lwk_model_write_u32(ReturnLength, 0);
+            LOG_ERROR("  status=STATUS_NOT_SUPPORTED (action %u)", action);
+            return STATUS_NOT_SUPPORTED;
+        }
+        uint32_t capacity = fw[3];
+        uint32_t extent = SystemInformationLength - FIRMWARE_TABLE_HEADER;
+        if (capacity > extent) capacity = extent;
+        uint32_t len32 = (uint32_t)body_len;
+        lwk_model_write_u32((uint8_t*)SystemInformation + 12, len32);
+        if (ReturnLength)
+            lwk_model_write_u32(ReturnLength,
+                                FIRMWARE_TABLE_HEADER + len32);
+        if (capacity < len32) {
+            LOG_ERROR("  status=STATUS_BUFFER_TOO_SMALL (need %u, got %u)",
+                      len32, capacity);
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        if (len32 &&
+            !lwk_model_write_guest(
+                (uint64_t)(uintptr_t)SystemInformation + FIRMWARE_TABLE_HEADER,
+                body, len32)) {
+            LOG_ERROR("  status=STATUS_ACCESS_VIOLATION (body write)");
+            return STATUS_ACCESS_VIOLATION;
+        }
+        LOG_ERROR("  status=STATUS_SUCCESS (body=%u return=%u)", len32,
+                  FIRMWARE_TABLE_HEADER + len32);
+        return STATUS_SUCCESS;
+    }
 
     ULONG RequiredLength = 0;
 
@@ -639,8 +981,14 @@ NTSTATUS ZwQuerySystemInformation(
             }
             break;
         }
+        case SystemBootEnvironmentInformation:
+            RequiredLength = sizeof(SYSTEM_BOOT_ENVIRONMENT_INFORMATION_LWK);
+            break;
         case SystemCodeIntegrityInformation:
             RequiredLength = sizeof(SYSTEM_CODEINTEGRITY_INFORMATION_LWK);
+            break;
+        case SystemCodeIntegrityPolicyInformation:
+            RequiredLength = sizeof(SYSTEM_CODEINTEGRITY_POLICY_INFORMATION_LWK);
             break;
         case SystemSecureBootPolicyInformation:
             RequiredLength = sizeof(SYSTEM_SECUREBOOT_POLICY_INFORMATION_LWK);
@@ -721,6 +1069,28 @@ NTSTATUS ZwQuerySystemInformation(
                     mod->ImageBase = (void*)(uintptr_t)module.guest_base;
                     mod->MappedBase = mod->ImageBase;
                     mod->ImageSize = (uint32_t)module.guest_size;
+                    /* SystemModuleInformationEx reports the image's
+                     * OptionalHeader.CheckSum and FileHeader.TimeDateStamp
+                     * from the mapped PE header, plus the preferred base
+                     * from the image (Win32_ModuleLoadTrace contract). */
+                    if (module.image && module.image->base_address &&
+                        module.image->image_size >= sizeof(DOS_HEADER)) {
+                        const uint8_t* base =
+                            (const uint8_t*)module.image->base_address;
+                        const DOS_HEADER* dos = (const DOS_HEADER*)base;
+                        if (dos->e_magic == 0x5A4D && dos->e_lfanew >= 0 &&
+                            (size_t)dos->e_lfanew <=
+                                module.image->image_size - sizeof(NT_HEADERS64)) {
+                            const NT_HEADERS64* nt =
+                                (const NT_HEADERS64*)(base + dos->e_lfanew);
+                            if (nt->Signature == 0x00004550) {
+                                entry->ImageChecksum = nt->OptionalHeader.CheckSum;
+                                entry->TimeDateStamp = nt->FileHeader.TimeDateStamp;
+                                entry->DefaultBase =
+                                    (void*)(uintptr_t)module.image->preferred_base;
+                            }
+                        }
+                    }
                     size_t name_len = strlen(module.name);
                     bool driver_image = name_len >= 4 &&
                         strcmp(module.name + name_len - 4, ".sys") == 0;
@@ -736,11 +1106,14 @@ NTSTATUS ZwQuerySystemInformation(
                     if (getenv("LWK_MODULE_INFO_DIAG")) {
                         fprintf(stderr,
                                 "[SYSINFO_MODULE] index=%zu name=%s base=0x%llX"
-                                " size=0x%llX load_order=%u path=\"%s\"\n",
+                                " size=0x%llX load_order=%u checksum=0x%08X"
+                                " timestamp=0x%08X default_base=%p path=\"%s\"\n",
                                 i, module.name,
                                 (unsigned long long)module.guest_base,
                                 (unsigned long long)module.guest_size,
-                                (unsigned)i, (char*)mod->FullPathName);
+                                (unsigned)i, entry->ImageChecksum,
+                                entry->TimeDateStamp, entry->DefaultBase,
+                                (char*)mod->FullPathName);
                     }
                 }
                 cursor += sizeof(*entry);
@@ -795,8 +1168,14 @@ NTSTATUS ZwQuerySystemInformation(
             LOG_ERROR("  dumped: process_info (%u processes)", LWK_MODEL_PROCESS_COUNT);
             break;
         }
+        case SystemBootEnvironmentInformation:
+            fill_boot_environment_information((SYSTEM_BOOT_ENVIRONMENT_INFORMATION_LWK*)SystemInformation);
+            break;
         case SystemCodeIntegrityInformation:
             fill_code_integrity_information((SYSTEM_CODEINTEGRITY_INFORMATION_LWK*)SystemInformation);
+            break;
+        case SystemCodeIntegrityPolicyInformation:
+            fill_code_integrity_policy_information((SYSTEM_CODEINTEGRITY_POLICY_INFORMATION_LWK*)SystemInformation);
             break;
         case SystemSecureBootPolicyInformation:
             fill_secureboot_policy_information((SYSTEM_SECUREBOOT_POLICY_INFORMATION_LWK*)SystemInformation);
@@ -1999,25 +2378,253 @@ void ObfReferenceObject(void* Object) {
     (void)Object;
 }
 
+static int lwk_read_firmware_name(void* VariableName, char* out,
+                                  size_t out_cap) {
+    if (!out || !out_cap) return -1;
+    out[0] = '\0';
+    if (!VariableName) return -1;
+    guest_ptr_result_t us_tr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)VariableName, sizeof(UNICODE_STRING),
+        GUEST_ACCESS_READ);
+    if (us_tr.host_ptr && us_tr.available_bytes >= sizeof(UNICODE_STRING)) {
+        UNICODE_STRING us;
+        memcpy(&us, us_tr.host_ptr, sizeof(us));
+        if (us.Length > 0 && us.Length <= 0x200 && (us.Length & 1u) == 0 &&
+            us.Buffer) {
+            guest_ptr_result_t b = runtime_guest_to_host(
+                (uint64_t)(uintptr_t)us.Buffer, us.Length, GUEST_ACCESS_READ);
+            if (b.host_ptr && b.available_bytes >= us.Length) {
+                const uint16_t* u = (const uint16_t*)b.host_ptr;
+                size_t chars = us.Length / 2;
+                size_t n = 0;
+                for (size_t i = 0; i < chars && n + 1 < out_cap; ++i)
+                    out[n++] = (u[i] >= 0x20 && u[i] < 0x7f)
+                        ? (char)u[i] : '?';
+                out[n] = '\0';
+                return 0;
+            }
+        }
+    }
+    /* Some modeled callers pass the raw wide string pointer directly. */
+    const uint16_t* u = (const uint16_t*)VariableName;
+    for (size_t i = 0; i + 1 < out_cap && i < 128; ++i) {
+        guest_ptr_result_t c = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)(u + i), 2, GUEST_ACCESS_READ);
+        if (!c.host_ptr || c.available_bytes < 2) break;
+        uint16_t ch;
+        memcpy(&ch, c.host_ptr, 2);
+        if (!ch) { out[i] = '\0'; return i ? 0 : -1; }
+        out[i] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
+        out[i + 1] = '\0';
+    }
+    return out[0] ? 0 : -1;
+}
+
+static int lwk_firmware_is_efi_global(const uint8_t guid[16]) {
+    static const uint8_t global[16] = {
+        0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11,
+        0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c
+    };
+    return memcmp(guid, global, 16) == 0;
+}
+
+static size_t lwk_build_windows_boot_option(uint8_t* out, size_t cap) {
+    static const char desc[] = "Windows Boot Manager";
+    static const char efi_path[] = "\\EFI\\Microsoft\\Boot\\bootmgfw.efi";
+    size_t desc_bytes = (strlen(desc) + 1) * 2;
+    size_t path_chars = strlen(efi_path) + 1;
+    size_t path_node_len = 4 + path_chars * 2;
+    size_t device_path_len = 42 + path_node_len + 4;
+    size_t total = 6 + desc_bytes + device_path_len;
+    if (!out || cap < total) return total;
+    memset(out, 0, total);
+    uint32_t attributes = 1; /* LOAD_OPTION_ACTIVE */
+    uint16_t path_len16 = (uint16_t)device_path_len;
+    memcpy(out, &attributes, 4);
+    memcpy(out + 4, &path_len16, 2);
+    uint16_t* d = (uint16_t*)(out + 6);
+    size_t dl = strlen(desc);
+    for (size_t i = 0; i <= dl; ++i) d[i] = (uint16_t)(uint8_t)desc[i];
+    uint8_t* p = out + 6 + desc_bytes;
+    /* Hard Drive media device path node. */
+    p[0] = 0x04; p[1] = 0x01;
+    p[2] = 42; p[3] = 0;
+    uint32_t part = 1;
+    uint64_t part_start = 0x800;
+    uint64_t part_size = 0x100000;
+    static const uint8_t part_guid[16] = {
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+        0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01
+    };
+    memcpy(p + 4, &part, 4);
+    memcpy(p + 8, &part_start, 8);
+    memcpy(p + 16, &part_size, 8);
+    memcpy(p + 24, part_guid, 16);
+    p[40] = 0; /* MBR type */
+    p[41] = 2; /* GPT signature type */
+    p += 42;
+    /* File Path media device path node. */
+    p[0] = 0x04; p[1] = 0x04;
+    p[2] = (uint8_t)path_node_len;
+    p[3] = (uint8_t)(path_node_len >> 8);
+    uint16_t* fp = (uint16_t*)(p + 4);
+    size_t fl = strlen(efi_path);
+    for (size_t i = 0; i <= fl; ++i) fp[i] = (uint16_t)(uint8_t)efi_path[i];
+    p += path_node_len;
+    /* End of device path. */
+    p[0] = 0x7f; p[1] = 0xff; p[2] = 4; p[3] = 0;
+    return total;
+}
+
 __attribute__((ms_abi))
 NTSTATUS ExGetFirmwareEnvironmentVariable(
     void* VariableName, void* VendorGuid, void* Buffer,
     ULONG* BufferSize, ULONG* Attributes)
 {
     runtime_trace_stub_call("ExGetFirmwareEnvironmentVariable");
-    (void)VendorGuid;
-    (void)Buffer;
-    (void)Attributes;
+    if (getenv("LWK_FIRMWARE_TRACE")) {
+        char name[256] = "";
+        if (VariableName) {
+            guest_ptr_result_t us_tr = runtime_guest_to_host(
+                (uint64_t)(uintptr_t)VariableName, sizeof(UNICODE_STRING),
+                GUEST_ACCESS_READ);
+            int got = 0;
+            if (us_tr.host_ptr && us_tr.available_bytes >= sizeof(UNICODE_STRING)) {
+                UNICODE_STRING us;
+                memcpy(&us, us_tr.host_ptr, sizeof(us));
+                if (us.Length > 0 && us.Length <= 0x200 &&
+                    (us.Length & 1u) == 0 && us.Buffer) {
+                    size_t chars = us.Length / 2;
+                    guest_ptr_result_t b = runtime_guest_to_host(
+                        (uint64_t)(uintptr_t)us.Buffer, us.Length,
+                        GUEST_ACCESS_READ);
+                    if (b.host_ptr && b.available_bytes >= us.Length) {
+                        const uint16_t* u = (const uint16_t*)b.host_ptr;
+                        size_t out = 0;
+                        for (size_t i = 0; i < chars && out + 1 < sizeof(name); ++i)
+                            name[out++] = (u[i] >= 0x20 && u[i] < 0x7f)
+                                ? (char)u[i] : '?';
+                        name[out] = 0;
+                        got = 1;
+                    }
+                }
+            }
+            if (!got) {
+                const uint16_t* u = (const uint16_t*)VariableName;
+                for (size_t i = 0; i < 64; ++i) {
+                    guest_ptr_result_t c = runtime_guest_to_host(
+                        (uint64_t)(uintptr_t)(u + i), 2, GUEST_ACCESS_READ);
+                    if (!c.host_ptr || c.available_bytes < 2) break;
+                    uint16_t ch;
+                    memcpy(&ch, c.host_ptr, 2);
+                    if (!ch) break;
+                    if (i + 1 < sizeof(name))
+                        name[i] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
+                    name[i + 1] = 0;
+                }
+            }
+        }
+        uint8_t guid[16] = {0};
+        if (VendorGuid) {
+            guest_ptr_result_t g = runtime_guest_to_host(
+                (uint64_t)(uintptr_t)VendorGuid, 16, GUEST_ACCESS_READ);
+            if (g.host_ptr && g.available_bytes >= 16)
+                memcpy(guid, g.host_ptr, 16);
+        }
+        uint32_t size_in = 0;
+        if (BufferSize) {
+            guest_ptr_result_t bs = runtime_guest_to_host(
+                (uint64_t)(uintptr_t)BufferSize, 4, GUEST_ACCESS_READ);
+            if (bs.host_ptr && bs.available_bytes >= 4)
+                memcpy(&size_in, bs.host_ptr, 4);
+        }
+        fprintf(stderr,
+                "[FIRMWARE_TRACE] name=\"%s\" guid=%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x"
+                " buffer=%p/%lu attrs=%p\n",
+                name,
+                (unsigned)(guid[0] | (guid[1] << 8) | (guid[2] << 16) |
+                           ((uint32_t)guid[3] << 24)),
+                (unsigned)(guid[4] | (guid[5] << 8)),
+                (unsigned)(guid[6] | (guid[7] << 8)),
+                guid[8], guid[9], guid[10], guid[11], guid[12], guid[13],
+                guid[14], guid[15], Buffer, (unsigned long)size_in,
+                (void*)Attributes);
+    }
+
+    char var_name[128];
+    uint8_t guid[16];
+    memset(guid, 0, sizeof(guid));
+    uint32_t size_in = 0;
+    if (VariableName)
+        (void)lwk_read_firmware_name(VariableName, var_name,
+                                     sizeof(var_name));
+    else
+        var_name[0] = '\0';
+    if (VendorGuid) {
+        guest_ptr_result_t g = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)VendorGuid, 16, GUEST_ACCESS_READ);
+        if (g.host_ptr && g.available_bytes >= 16)
+            memcpy(guid, g.host_ptr, 16);
+    }
+    if (BufferSize) {
+        guest_ptr_result_t bs = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)BufferSize, 4, GUEST_ACCESS_READ);
+        if (bs.host_ptr && bs.available_bytes >= 4)
+            memcpy(&size_in, bs.host_ptr, 4);
+    }
+
+    static const uint8_t boot_current_value[2] = { 0, 0 };
+    uint8_t boot_option[256];
+    size_t boot_option_len = lwk_build_windows_boot_option(
+        boot_option, sizeof(boot_option));
+    const uint8_t* data = NULL;
+    size_t data_len = 0;
+    int is_variable = 0;
+    if (lwk_firmware_is_efi_global(guid)) {
+        if (strcasecmp(var_name, "BootCurrent") == 0) {
+            is_variable = 1;
+            data = boot_current_value;
+            data_len = sizeof(boot_current_value);
+        } else if (strcasecmp(var_name, "Boot0000") == 0) {
+            is_variable = 1;
+            data = boot_option;
+            data_len = boot_option_len;
+        }
+    }
+
+    if (is_variable) {
+        if (BufferSize) {
+            guest_ptr_result_t bs = runtime_guest_to_host(
+                (uint64_t)(uintptr_t)BufferSize, 4, GUEST_ACCESS_WRITE);
+            uint32_t out_len = (uint32_t)data_len;
+            if (bs.host_ptr && bs.available_bytes >= 4)
+                memcpy(bs.host_ptr, &out_len, 4);
+        }
+        if (Attributes) {
+            guest_ptr_result_t at = runtime_guest_to_host(
+                (uint64_t)(uintptr_t)Attributes, 4, GUEST_ACCESS_WRITE);
+            uint32_t attrs = 7; /* NV | BS | RT */
+            if (at.host_ptr && at.available_bytes >= 4)
+                memcpy(at.host_ptr, &attrs, 4);
+        }
+        if (!Buffer || size_in < data_len)
+            return STATUS_BUFFER_TOO_SMALL;
+        guest_ptr_result_t bw = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)Buffer, data_len, GUEST_ACCESS_WRITE);
+        if (!bw.host_ptr || bw.available_bytes < data_len)
+            return STATUS_ACCESS_VIOLATION;
+        memcpy(bw.host_ptr, data, data_len);
+        return STATUS_SUCCESS;
+    }
+
     if (BufferSize) {
         uint32_t zero = 0;
         guest_ptr_result_t tr = runtime_guest_to_host(
             (uint64_t)(uintptr_t)BufferSize, sizeof(zero), GUEST_ACCESS_WRITE);
         if (tr.host_ptr && tr.available_bytes >= sizeof(zero))
             memcpy(tr.host_ptr, &zero, sizeof(zero));
-        else
-            *BufferSize = 0;
     }
-    return STATUS_NOT_IMPLEMENTED;
+    return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
 __attribute__((ms_abi))
@@ -3218,6 +3825,34 @@ void IoQueueWorkItem(void* IoWorkItem, void* WorkerRoutine, ULONG QueueType, voi
                 (uint64_t)(uintptr_t)WorkerRoutine,
                 (uint64_t)(uintptr_t)slot->DeviceObject,
                 (uint64_t)(uintptr_t)Context, (unsigned long)QueueType);
+}
+
+__attribute__((ms_abi))
+NTSTATUS KeExpandKernelStackAndCalloutEx(void* Callout, void* Parameter,
+                                         SIZE_T Size, unsigned char Wait,
+                                         void* Context) {
+    runtime_trace_stub_call("KeExpandKernelStackAndCalloutEx");
+    (void)Context;
+    if (!Callout) return STATUS_INVALID_PARAMETER;
+    LWK_GUEST_STACK stack;
+    memset(&stack, 0, sizeof(stack));
+    if (lwk_guest_stack_create_owned(&stack, UINT64_C(0x4B534341), 0,
+                                     0x100000) != 0)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    LWK_GUEST_CALL call;
+    memset(&call, 0, sizeof(call));
+    call.entry = (uint64_t)(uintptr_t)Callout;
+    call.rcx = (uint64_t)(uintptr_t)Parameter;
+    call.rsp = (stack.guest_base + stack.size - 0x200) & ~UINT64_C(0xF);
+    int rc = lwk_guest_call_msabi(&call);
+    lwk_guest_stack_destroy(&stack);
+    if (getenv("LWK_DIAG_RT"))
+        fprintf(stderr, "[EXPAND_STACK_CALLOUT] callout=0x%016" PRIX64
+                        " param=0x%016" PRIX64 " size=0x%zx wait=%u"
+                        " rc=%d\n",
+                (uint64_t)(uintptr_t)Callout, (uint64_t)(uintptr_t)Parameter,
+                (size_t)Size, (unsigned)Wait, rc);
+    return rc == 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
 
 __attribute__((ms_abi))

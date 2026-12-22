@@ -24,6 +24,7 @@ void lwk_cpu_environment_get(LWK_CPU_ENVIRONMENT* out);
 void lwk_cpu_environment_set(const LWK_CPU_ENVIRONMENT* value);
 void lwk_cpuid(ULONG leaf, ULONG subleaf, ULONG regs[4]);
 void lwk_cpuid_raptorlake(ULONG leaf, ULONG subleaf, ULONG regs[4]);
+void lwk_cpuid_host(ULONG leaf, ULONG subleaf, ULONG regs[4]);
 NTSTATUS lwk_read_msr(uint32_t msr, uint64_t* value);
 NTSTATUS lwk_write_msr(uint32_t msr, uint64_t value);
 

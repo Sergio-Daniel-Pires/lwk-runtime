@@ -33,6 +33,10 @@ __attribute__((ms_abi)) NTSTATUS ZwSetValueKey(
     void* Data,
     ULONG DataSize);
 
+__attribute__((ms_abi)) NTSTATUS ZwDeleteValueKey(
+    void* KeyHandle,
+    void* ValueName);
+
 NTSTATUS lwk_registry_handle_close(void* Handle);
 
 #endif

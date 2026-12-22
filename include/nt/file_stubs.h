@@ -15,6 +15,10 @@ __attribute__((ms_abi)) NTSTATUS ZwCreateFile(void** FileHandle, ULONG DesiredAc
     ULONG CreateOptions, void* EaBuffer, ULONG EaLength);
 __attribute__((ms_abi)) NTSTATUS ZwQueryInformationFile(void* FileHandle, void* IoStatusBlock, void* FileInformation, ULONG Length, ULONG FileInformationClass);
 __attribute__((ms_abi)) NTSTATUS ZwFlushBuffersFile(void* Handle, PIO_STATUS_BLOCK IoStatusBlock);
+__attribute__((ms_abi)) NTSTATUS ZwDeviceIoControlFile(
+    void* FileHandle, void* Event, void* ApcRoutine, void* ApcContext,
+    void* IoStatusBlock, ULONG IoControlCode, void* InputBuffer,
+    ULONG InputBufferLength, void* OutputBuffer, ULONG OutputBufferLength);
 __attribute__((ms_abi)) NTSTATUS ZwReadFile(void* Handle, void* Event, void* ApcRoutine,
                                              void* ApcContext, void* IoStatusBlock,
                                              void* Buffer, ULONG Length,
@@ -31,6 +35,7 @@ __attribute__((ms_abi)) NTSTATUS ZwWriteFile(void* Handle, void* Event, void* Ap
 int lwk_file_stub_register_image(const char* path, const void* data,
                                  size_t size);
 size_t lwk_file_stub_image_size(const char* path);
+int lwk_file_stub_host_disk_count(void);
 
 __attribute__((ms_abi)) NTSTATUS IoCreateFileEx(
     void** FileHandle,

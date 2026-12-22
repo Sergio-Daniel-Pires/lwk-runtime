@@ -88,6 +88,20 @@ extern void lwk_stub_ProbeForWrite(const void* Address, unsigned long long Lengt
 #include "nt/sync_stubs.h"
 extern int strcpy_s(char* dst, unsigned long long dst_size, const char* src);
 extern uint32_t RtlRandomEx(uint32_t* Seed);
+extern NTSTATUS RtlStringFromGUID(const void* Guid, void* GuidString);
+extern NTSTATUS FltRegisterFilter(void* DriverObject, void* Registration, void** RetFilter);
+extern NTSTATUS FltStartFiltering(void* Filter);
+extern void FltUnregisterFilter(void* Filter);
+extern NTSTATUS FltBuildDefaultSecurityDescriptor(void** SecurityDescriptor, ULONG Flags);
+extern void FltFreeSecurityDescriptor(void* SecurityDescriptor);
+extern NTSTATUS FltGetFileNameInformation(void* CallbackData, ULONG NameOptions, void** FileNameInformation);
+extern NTSTATUS FltParseFileNameInformation(void* FileNameInformation);
+extern void FltReleaseFileNameInformation(void* FileNameInformation);
+extern NTSTATUS FltQueryInformationFile(void* Instance, void* FileObject, void* IoStatusBlock, void* FileInformation, ULONG Length, ULONG FileInformationClass, ULONG* ReturnLength);
+extern NTSTATUS FltReadFile(void* Instance, void* FileObject, void* ByteOffset, ULONG Length, void* Buffer, ULONG Flags, ULONG* BytesRead, void* CallbackRoutine, void* CallbackContext);
+extern NTSTATUS FltCreateCommunicationPort(void* Filter, void** ServerPort, void* ObjectAttributes, void* PortName, void* ConnectNotify, void* DisconnectNotify, void* MessageNotify, LONG MaxConnections);
+extern void FltCloseCommunicationPort(void* ServerPort);
+extern void* FltGetRoutineAddress(const char* RoutineName, void* Filter);
 
 
 #define IMPORT_STUB_FUNCTION IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_FUNCTION
@@ -172,6 +186,8 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "ZwQueryValueKey", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ZwSetValueKey", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "NtSetValueKey", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ZwDeleteValueKey", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "NtDeleteValueKey", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ZwOpenFile", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "NtOpenFile", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ZwQueryInformationFile", NULL, IMPORT_STUB_FUNCTION},
@@ -182,6 +198,8 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "NtReadFile", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ZwWriteFile", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "NtWriteFile", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ZwDeviceIoControlFile", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "NtDeviceIoControlFile", NULL, IMPORT_STUB_FUNCTION},
 
     {"ntoskrnl.exe", "KeNumberProcessors", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
     {"ntoskrnl.exe", "MmHighestUserAddress", NULL, IMPORT_STUB_IMPLEMENTED, IMPORT_SYMBOL_DATA},
@@ -302,6 +320,7 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "NtOpenSection", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ZwMakeTemporaryObject", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "KeIpiGenericCall", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "KeExpandKernelStackAndCalloutEx", NULL, IMPORT_STUB_FUNCTION},
 
     {"ntoskrnl.exe", "RtlPcToFileHeader", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "KeInitializeGuardedMutex", NULL, IMPORT_STUB_FUNCTION},
@@ -322,6 +341,21 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "MmMapViewInSystemSpace", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "MmUnmapViewInSystemSpace", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "RtlRandomEx", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "RtlStringFromGUID", NULL, IMPORT_STUB_FUNCTION},
+
+    {"fltmgr.sys", "FltRegisterFilter", NULL, IMPORT_STUB_FUNCTION},
+    {"fltmgr.sys", "FltStartFiltering", NULL, IMPORT_STUB_FUNCTION},
+    {"fltmgr.sys", "FltUnregisterFilter", NULL, IMPORT_STUB_FUNCTION},
+    {"fltmgr.sys", "FltBuildDefaultSecurityDescriptor", NULL, IMPORT_STUB_FUNCTION},
+    {"fltmgr.sys", "FltFreeSecurityDescriptor", NULL, IMPORT_STUB_FUNCTION},
+    {"fltmgr.sys", "FltGetFileNameInformation", NULL, IMPORT_STUB_FUNCTION},
+    {"fltmgr.sys", "FltParseFileNameInformation", NULL, IMPORT_STUB_FUNCTION},
+    {"fltmgr.sys", "FltReleaseFileNameInformation", NULL, IMPORT_STUB_FUNCTION},
+    {"fltmgr.sys", "FltQueryInformationFile", NULL, IMPORT_STUB_FUNCTION},
+    {"fltmgr.sys", "FltReadFile", NULL, IMPORT_STUB_FUNCTION},
+    {"fltmgr.sys", "FltCreateCommunicationPort", NULL, IMPORT_STUB_FUNCTION},
+    {"fltmgr.sys", "FltCloseCommunicationPort", NULL, IMPORT_STUB_FUNCTION},
+    {"fltmgr.sys", "FltGetRoutineAddress", NULL, IMPORT_STUB_FUNCTION},
 
     {"ntoskrnl.exe", "ExAcquireRundownProtection", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ExReleaseRundownProtection", NULL, IMPORT_STUB_FUNCTION},
@@ -504,6 +538,9 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
         else if (strcmp(e->SymbolName, "ZwSetValueKey") == 0 ||
                  strcmp(e->SymbolName, "NtSetValueKey") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwSetValueKey);
+        else if (strcmp(e->SymbolName, "ZwDeleteValueKey") == 0 ||
+                 strcmp(e->SymbolName, "NtDeleteValueKey") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwDeleteValueKey);
         else if (strcmp(e->SymbolName, "ZwOpenFile") == 0 ||
                  strcmp(e->SymbolName, "NtOpenFile") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwOpenFile);
@@ -519,6 +556,9 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
         else if (strcmp(e->SymbolName, "ZwWriteFile") == 0 ||
                  strcmp(e->SymbolName, "NtWriteFile") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwWriteFile);
+        else if (strcmp(e->SymbolName, "ZwDeviceIoControlFile") == 0 ||
+                 strcmp(e->SymbolName, "NtDeviceIoControlFile") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwDeviceIoControlFile);
         else if (strcmp(e->SymbolName, "IoCreateFileEx") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&IoCreateFileEx);
         else if (strcmp(e->SymbolName, "ZwCreateFile") == 0 ||
@@ -716,6 +756,8 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwMakeTemporaryObject);
         else if (strcmp(e->SymbolName, "KeIpiGenericCall") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeIpiGenericCall);
+        else if (strcmp(e->SymbolName, "KeExpandKernelStackAndCalloutEx") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&KeExpandKernelStackAndCalloutEx);
         else if (strcmp(e->SymbolName, "RtlPcToFileHeader") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&RtlPcToFileHeader);
         else if (strcmp(e->SymbolName, "KeInitializeGuardedMutex") == 0)
@@ -754,6 +796,8 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&MmUnmapViewInSystemSpace);
         else if (strcmp(e->SymbolName, "RtlRandomEx") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&RtlRandomEx);
+        else if (strcmp(e->SymbolName, "RtlStringFromGUID") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&RtlStringFromGUID);
         else if (strcmp(e->SymbolName, "ExAcquireRundownProtection") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExAcquireRundownProtection);
         else if (strcmp(e->SymbolName, "ExReleaseRundownProtection") == 0)
@@ -842,6 +886,34 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&CiVerifyHashInCatalog);
         else if (strcmp(e->SymbolName, "CiValidateFileObject") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&CiValidateFileObject);
+    }
+    if (e->DllName && strcmp(e->DllName, "fltmgr.sys") == 0 && e->SymbolName) {
+        if (strcmp(e->SymbolName, "FltRegisterFilter") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&FltRegisterFilter);
+        else if (strcmp(e->SymbolName, "FltStartFiltering") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&FltStartFiltering);
+        else if (strcmp(e->SymbolName, "FltUnregisterFilter") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&FltUnregisterFilter);
+        else if (strcmp(e->SymbolName, "FltBuildDefaultSecurityDescriptor") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&FltBuildDefaultSecurityDescriptor);
+        else if (strcmp(e->SymbolName, "FltFreeSecurityDescriptor") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&FltFreeSecurityDescriptor);
+        else if (strcmp(e->SymbolName, "FltGetFileNameInformation") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&FltGetFileNameInformation);
+        else if (strcmp(e->SymbolName, "FltParseFileNameInformation") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&FltParseFileNameInformation);
+        else if (strcmp(e->SymbolName, "FltReleaseFileNameInformation") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&FltReleaseFileNameInformation);
+        else if (strcmp(e->SymbolName, "FltQueryInformationFile") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&FltQueryInformationFile);
+        else if (strcmp(e->SymbolName, "FltReadFile") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&FltReadFile);
+        else if (strcmp(e->SymbolName, "FltCreateCommunicationPort") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&FltCreateCommunicationPort);
+        else if (strcmp(e->SymbolName, "FltCloseCommunicationPort") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&FltCloseCommunicationPort);
+        else if (strcmp(e->SymbolName, "FltGetRoutineAddress") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&FltGetRoutineAddress);
     }
 }
 

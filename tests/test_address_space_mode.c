@@ -15,7 +15,7 @@ int main(void) {
         return 1;
     }
 
-    if (!expected && strcmp(actual, "native") != 0) {
+    if (!expected && strcmp(actual, "hybrid") != 0) {
         fprintf(stderr, "unexpected default address mode %s\n", actual);
         return 1;
     }

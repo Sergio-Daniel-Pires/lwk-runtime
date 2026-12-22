@@ -54,7 +54,8 @@ static int lwk_stub_write_bytes(uint64_t guest_va, const void* bytes, size_t siz
 #endif
 
 #ifndef _WIN32
-#define LWK_MODEL_REG_VALUE_MAX 128
+#define LWK_MODEL_REG_VALUE_MAX 256
+#define LWK_MODEL_REG_KEY_MAX 64
 typedef struct _LWK_MODEL_REG_VALUE {
     int InUse;
     char KeyPath[512];
@@ -63,7 +64,13 @@ typedef struct _LWK_MODEL_REG_VALUE {
     uint32_t DataLength;
     uint8_t Data[2048];
 } LWK_MODEL_REG_VALUE;
+typedef struct _LWK_MODEL_REG_KEY {
+    int InUse;
+    char Path[512];
+} LWK_MODEL_REG_KEY;
 static LWK_MODEL_REG_VALUE g_model_reg_values[LWK_MODEL_REG_VALUE_MAX];
+static LWK_MODEL_REG_KEY g_model_reg_keys[LWK_MODEL_REG_KEY_MAX];
+static int g_model_reg_seeded;
 
 static int registry_ascii_equal_ci(const char* a, const char* b) {
     if (!a || !b) return 0;
@@ -74,6 +81,11 @@ static int registry_ascii_equal_ci(const char* a, const char* b) {
         ++a; ++b;
     }
     return *a == 0 && *b == 0;
+}
+
+static int registry_trace_enabled(void) {
+    const char* v = getenv("LWK_REGISTRY_TRACE");
+    return v && *v && strcmp(v, "0") != 0;
 }
 
 static int registry_guest_read_unicode_string(const void* guest_us,
@@ -150,6 +162,171 @@ static int registry_guest_read_attributes(void* guest_oa, char* path,
     while (out_len && path[out_len - 1] == '/') --out_len;
     path[out_len] = '\0';
     return out_len ? 0 : -1;
+}
+
+static void registry_model_add_key(const char* path) {
+    if (!path || !*path) return;
+    for (size_t i = 0; i < LWK_MODEL_REG_KEY_MAX; ++i) {
+        if (g_model_reg_keys[i].InUse &&
+            registry_ascii_equal_ci(g_model_reg_keys[i].Path, path))
+            return;
+    }
+    for (size_t i = 0; i < LWK_MODEL_REG_KEY_MAX; ++i) {
+        if (!g_model_reg_keys[i].InUse) {
+            g_model_reg_keys[i].InUse = 1;
+            strncpy(g_model_reg_keys[i].Path, path,
+                    sizeof(g_model_reg_keys[i].Path) - 1);
+            g_model_reg_keys[i].Path[sizeof(g_model_reg_keys[i].Path) - 1] = '\0';
+            return;
+        }
+    }
+}
+
+static int registry_model_key_exists(const char* path) {
+    for (size_t i = 0; i < LWK_MODEL_REG_KEY_MAX; ++i) {
+        if (g_model_reg_keys[i].InUse &&
+            registry_ascii_equal_ci(g_model_reg_keys[i].Path, path))
+            return 1;
+    }
+    return 0;
+}
+
+static void registry_model_add_value_bytes(const char* key, const char* name,
+                                           uint32_t type, const void* data,
+                                           uint32_t data_len) {
+    if (!key || !*key || !name) return;
+    if (data_len > sizeof(((LWK_MODEL_REG_VALUE*)0)->Data)) return;
+    LWK_MODEL_REG_VALUE* slot = NULL;
+    for (size_t i = 0; i < LWK_MODEL_REG_VALUE_MAX; ++i) {
+        LWK_MODEL_REG_VALUE* v = &g_model_reg_values[i];
+        if (v->InUse && registry_ascii_equal_ci(v->KeyPath, key) &&
+            registry_ascii_equal_ci(v->ValueName, name)) {
+            slot = v;
+            break;
+        }
+        if (!v->InUse && !slot) slot = v;
+    }
+    if (!slot) return;
+    memset(slot, 0, sizeof(*slot));
+    slot->InUse = 1;
+    strncpy(slot->KeyPath, key, sizeof(slot->KeyPath) - 1);
+    strncpy(slot->ValueName, name, sizeof(slot->ValueName) - 1);
+    slot->Type = type;
+    slot->DataLength = data_len;
+    if (data_len && data) memcpy(slot->Data, data, data_len);
+}
+
+static void registry_model_add_value_dword(const char* key, const char* name,
+                                           uint32_t value) {
+    registry_model_add_value_bytes(key, name, 4 /* REG_DWORD */, &value, 4);
+}
+
+static void registry_model_add_value_sz(const char* key, const char* name,
+                                        const char* ascii) {
+    uint16_t utf16[256];
+    size_t chars = ascii ? strlen(ascii) : 0;
+    if (chars > 254) chars = 254;
+    for (size_t i = 0; i < chars; ++i) utf16[i] = (uint8_t)ascii[i];
+    utf16[chars] = 0;
+    registry_model_add_value_bytes(key, name, 1 /* REG_SZ */, utf16,
+                                   (uint32_t)((chars + 1) * sizeof(uint16_t)));
+}
+
+static void registry_model_seed(void) {
+    if (g_model_reg_seeded) return;
+    g_model_reg_seeded = 1;
+
+    static const char* const keys[] = {
+        "system/currentcontrolset/services/vgk",
+        "system/controlset001/services/vgk",
+        "system/currentcontrolset/services/vgc",
+        "system/controlset001/services/vgc",
+        "system/currentcontrolset/services/target_driver_orig",
+        "hardware/resourcemap/system resources/physical memory",
+        "software/microsoft/windows nt/currentversion",
+        NULL
+    };
+    for (size_t i = 0; keys[i]; ++i) registry_model_add_key(keys[i]);
+
+    static const char* const vgk_keys[] = {
+        "system/currentcontrolset/services/vgk",
+        "system/controlset001/services/vgk",
+        NULL
+    };
+    for (size_t i = 0; vgk_keys[i]; ++i) {
+        const char* key = vgk_keys[i];
+        registry_model_add_value_dword(key, "Type", 1);
+        registry_model_add_value_dword(key, "Start", 1);
+        registry_model_add_value_dword(key, "ErrorControl", 1);
+        registry_model_add_value_sz(key, "Group", "Base");
+        registry_model_add_value_sz(key, "DisplayName", "vgk");
+        registry_model_add_value_sz(key, "ImagePath",
+                                    "C:\\Program Files\\Riot Vanguard\\vgk.sys");
+        registry_model_add_value_sz(key, "ObjectName", "LocalSystem");
+    }
+    static const char* const vgc_keys[] = {
+        "system/currentcontrolset/services/vgc",
+        "system/controlset001/services/vgc",
+        NULL
+    };
+    for (size_t i = 0; vgc_keys[i]; ++i) {
+        const char* key = vgc_keys[i];
+        registry_model_add_value_dword(key, "Type", 0x10);
+        registry_model_add_value_dword(key, "Start", 2);
+        registry_model_add_value_dword(key, "ErrorControl", 1);
+        registry_model_add_value_sz(key, "DisplayName", "vgc");
+        registry_model_add_value_sz(key, "ImagePath",
+                                    "C:\\Program Files\\Riot Vanguard\\vgc.exe");
+        registry_model_add_value_sz(key, "ObjectName", "LocalSystem");
+    }
+    {
+        /* HARDWARE\ResourceMap\System Resources\Physical Memory\.Translated
+         * is a REG_RESOURCE_LIST (type 8).  It mirrors the modeled physical
+         * memory profile: one 4 GiB range at PFN 0x100000.  Split into two
+         * CmResourceTypeMemory descriptors so each Length fits the 32-bit
+         * CM_PARTIAL_RESOURCE_DESCRIPTOR.Memory.Length field. */
+        uint8_t resource_list[60];
+        memset(resource_list, 0, sizeof(resource_list));
+        uint8_t* p = resource_list;
+        uint32_t count = 1;
+        memcpy(p, &count, 4); p += 4;
+        uint32_t iface = 0, bus = 0;
+        memcpy(p, &iface, 4); p += 4;
+        memcpy(p, &bus, 4); p += 4;
+        uint16_t version = 1, revision = 1;
+        memcpy(p, &version, 2); p += 2;
+        memcpy(p, &revision, 2); p += 2;
+        uint32_t partial_count = 2;
+        memcpy(p, &partial_count, 4); p += 4;
+        const uint64_t starts[2] = { UINT64_C(0x100000000),
+                                     UINT64_C(0x180000000) };
+        for (int i = 0; i < 2; ++i) {
+            uint8_t type = 3; /* CmResourceTypeMemory */
+            uint8_t share = 0;
+            uint16_t flags = 0;
+            uint32_t len = 0x80000000u;
+            memcpy(p, &type, 1); p += 1;
+            memcpy(p, &share, 1); p += 1;
+            memcpy(p, &flags, 2); p += 2;
+            memcpy(p, &starts[i], 8); p += 8;
+            memcpy(p, &len, 4); p += 4;
+            p += 4; /* union padding */
+        }
+        registry_model_add_value_bytes(
+            "hardware/resourcemap/system resources/physical memory",
+            ".translated", 8 /* REG_RESOURCE_LIST */,
+            resource_list, (uint32_t)sizeof(resource_list));
+    }
+    const char* version_key = "software/microsoft/windows nt/currentversion";
+    registry_model_add_value_sz(version_key, "ProductName", "Windows 10 Pro");
+    registry_model_add_value_sz(version_key, "CurrentVersion", "6.3");
+    registry_model_add_value_sz(version_key, "CurrentBuildNumber", "19045");
+    registry_model_add_value_sz(version_key, "CurrentBuild", "19045");
+    registry_model_add_value_dword(version_key, "CurrentMajorVersionNumber", 10);
+    registry_model_add_value_dword(version_key, "CurrentMinorVersionNumber", 0);
+    registry_model_add_value_dword(version_key, "UBR", 0);
+    registry_model_add_value_sz(version_key, "EditionID", "Professional");
+    registry_model_add_value_sz(version_key, "InstallationType", "Client");
 }
 
 static uint64_t registry_model_store_handle(const char* path) {
@@ -412,11 +589,16 @@ NTSTATUS ZwOpenKey(void** KeyHandle, ULONG DesiredAccess, void* ObjectAttributes
     return STATUS_SUCCESS;
 #else
     (void)DesiredAccess;
+    registry_model_seed();
     char path[512];
     if (registry_guest_read_attributes(ObjectAttributes, path, sizeof(path)) != 0)
         return STATUS_INVALID_PARAMETER;
-    if (!registry_ascii_equal_ci(path,
-            "system/currentcontrolset/services/target_driver_orig")) {
+    int allowed = registry_model_key_exists(path);
+    if (registry_trace_enabled()) {
+        fprintf(stderr, "[REGISTRY_TRACE] op=open path=\"%s\" status=0x%08X\n",
+                path, allowed ? 0u : (uint32_t)STATUS_OBJECT_NAME_NOT_FOUND);
+    }
+    if (!allowed) {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
     uint64_t handle = registry_model_store_handle(path);
@@ -449,9 +631,11 @@ NTSTATUS ZwCreateKey(void** KeyHandle, ULONG DesiredAccess,
 #ifdef _WIN32
     return STATUS_NOT_IMPLEMENTED;
 #else
+    registry_model_seed();
     char path[512];
     if (registry_guest_read_attributes(ObjectAttributes, path, sizeof(path)) != 0)
         return STATUS_INVALID_PARAMETER;
+    registry_model_add_key(path);
     uint64_t handle = registry_model_store_handle(path);
     if (!handle) return STATUS_INSUFFICIENT_RESOURCES;
     guest_ptr_result_t out = runtime_guest_to_host(
@@ -518,6 +702,7 @@ NTSTATUS ZwQueryValueKey(void* KeyHandle,
     }
     return status;
 #else
+    registry_model_seed();
     LWK_REGISTRY_HANDLE_ENTRY* entry = registry_find_entry((uint64_t)(uintptr_t)KeyHandle);
     if (!entry || !entry->InUse) return STATUS_INVALID_HANDLE;
     char value_name[256] = "";
@@ -525,6 +710,11 @@ NTSTATUS ZwQueryValueKey(void* KeyHandle,
         registry_guest_read_unicode_string(ValueName, value_name,
                                            sizeof(value_name)) != 0)
         return STATUS_INVALID_PARAMETER;
+    if (registry_trace_enabled()) {
+        fprintf(stderr, "[REGISTRY_TRACE] op=query_value key=\"%s\" value=\"%s\" class=%lu length=%lu\n",
+                entry->DebugPath, value_name, (unsigned long)KeyValueInformationClass,
+                (unsigned long)Length);
+    }
     LWK_MODEL_REG_VALUE* found = NULL;
     for (size_t i = 0; i < LWK_MODEL_REG_VALUE_MAX; ++i) {
         LWK_MODEL_REG_VALUE* v = &g_model_reg_values[i];
@@ -535,6 +725,46 @@ NTSTATUS ZwQueryValueKey(void* KeyHandle,
         break;
     }
     if (!found) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (KeyValueInformationClass == 1 || KeyValueInformationClass == 4) {
+        /* KeyValueFullInformation: header + value name + aligned data. */
+        uint32_t name_bytes = (uint32_t)strlen(value_name) * 2u;
+        uint32_t data_offset = (20u + name_bytes + 7u) & ~7u;
+        uint32_t needed = data_offset + found->DataLength;
+        if (ResultLength) {
+            guest_ptr_result_t tr = runtime_guest_to_host(
+                (uint64_t)(uintptr_t)ResultLength, sizeof(ULONG), GUEST_ACCESS_WRITE);
+            if (tr.host_ptr && tr.available_bytes >= sizeof(ULONG)) {
+                uint32_t needed32 = needed;
+                memcpy(tr.host_ptr, &needed32, sizeof(needed32));
+            }
+        }
+        if (!KeyValueInformation || Length < needed) return STATUS_BUFFER_TOO_SMALL;
+        uint8_t header[20] = {0};
+        memcpy(header + 4, &found->Type, 4);
+        memcpy(header + 8, &data_offset, 4);
+        memcpy(header + 12, &found->DataLength, 4);
+        memcpy(header + 16, &name_bytes, 4);
+        uint64_t base = (uint64_t)(uintptr_t)KeyValueInformation;
+        if (!lwk_stub_write_bytes(base, header, sizeof(header)))
+            return STATUS_ACCESS_VIOLATION;
+        uint16_t name_utf16[128];
+        size_t name_chars = strlen(value_name);
+        if (name_chars > 127) name_chars = 127;
+        for (size_t i = 0; i < name_chars; ++i)
+            name_utf16[i] = (uint8_t)value_name[i];
+        if (name_chars &&
+            !lwk_stub_write_bytes(base + 20, name_utf16,
+                                  name_chars * sizeof(uint16_t)))
+            return STATUS_ACCESS_VIOLATION;
+        if (found->DataLength &&
+            !lwk_stub_write_bytes(base + data_offset, found->Data,
+                                  found->DataLength))
+            return STATUS_ACCESS_VIOLATION;
+        if (registry_trace_enabled())
+            fprintf(stderr, "[REGISTRY_TRACE] op=query_value_ok key=\"%s\" value=\"%s\" type=%u size=%u\n",
+                    entry->DebugPath, value_name, found->Type, found->DataLength);
+        return STATUS_SUCCESS;
+    }
     if (KeyValueInformationClass == 2 || KeyValueInformationClass == 3) {
         uint32_t needed = 12 + found->DataLength;
         if (ResultLength) {
@@ -594,6 +824,7 @@ NTSTATUS ZwSetValueKey(void* KeyHandle, void* ValueName, ULONG TitleIndex,
     (void)KeyHandle; (void)ValueName; (void)Type; (void)Data; (void)DataSize;
     return STATUS_NOT_IMPLEMENTED;
 #else
+    registry_model_seed();
     LWK_REGISTRY_HANDLE_ENTRY* entry = registry_find_entry((uint64_t)(uintptr_t)KeyHandle);
     if (!entry || !entry->InUse) return STATUS_INVALID_HANDLE;
     if (DataSize > sizeof(((LWK_MODEL_REG_VALUE*)0)->Data))
@@ -602,6 +833,11 @@ NTSTATUS ZwSetValueKey(void* KeyHandle, void* ValueName, ULONG TitleIndex,
     if (ValueName && registry_guest_read_unicode_string(
             ValueName, value_name, sizeof(value_name)) != 0)
         return STATUS_INVALID_PARAMETER;
+    if (registry_trace_enabled()) {
+        fprintf(stderr, "[REGISTRY_TRACE] op=set_value key=\"%s\" value=\"%s\" type=%lu size=%lu\n",
+                entry->DebugPath, value_name, (unsigned long)Type,
+                (unsigned long)DataSize);
+    }
     LWK_MODEL_REG_VALUE* slot = NULL;
     for (size_t i = 0; i < LWK_MODEL_REG_VALUE_MAX; ++i) {
         LWK_MODEL_REG_VALUE* v = &g_model_reg_values[i];
@@ -627,5 +863,36 @@ NTSTATUS ZwSetValueKey(void* KeyHandle, void* ValueName, ULONG TitleIndex,
         memcpy(slot->Data, tr.host_ptr, DataSize);
     }
     return STATUS_SUCCESS;
+#endif
+}
+
+__attribute__((ms_abi))
+NTSTATUS ZwDeleteValueKey(void* KeyHandle, void* ValueName) {
+    runtime_trace_stub_call("ZwDeleteValueKey");
+#ifdef _WIN32
+    (void)KeyHandle; (void)ValueName;
+    return STATUS_NOT_IMPLEMENTED;
+#else
+    registry_model_seed();
+    LWK_REGISTRY_HANDLE_ENTRY* entry = registry_find_entry(
+        (uint64_t)(uintptr_t)KeyHandle);
+    if (!entry || !entry->InUse) return STATUS_INVALID_HANDLE;
+    char value_name[256] = "";
+    if (ValueName && registry_guest_read_unicode_string(
+            ValueName, value_name, sizeof(value_name)) != 0)
+        return STATUS_INVALID_PARAMETER;
+    if (registry_trace_enabled()) {
+        fprintf(stderr, "[REGISTRY_TRACE] op=delete_value key=\"%s\" value=\"%s\"\n",
+                entry->DebugPath, value_name);
+    }
+    for (size_t i = 0; i < LWK_MODEL_REG_VALUE_MAX; ++i) {
+        LWK_MODEL_REG_VALUE* v = &g_model_reg_values[i];
+        if (v->InUse && registry_ascii_equal_ci(v->KeyPath, entry->DebugPath) &&
+            registry_ascii_equal_ci(v->ValueName, value_name)) {
+            memset(v, 0, sizeof(*v));
+            return STATUS_SUCCESS;
+        }
+    }
+    return STATUS_OBJECT_NAME_NOT_FOUND;
 #endif
 }

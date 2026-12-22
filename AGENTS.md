@@ -5,8 +5,9 @@
 - Use `/root/.pyenv/versions/3.10.14/bin/python3.10` for every Python command (this version has Triton installed).
 - Verify it first with `/root/.pyenv/versions/3.10.14/bin/python3.10 --version`.
 - Read the relevant current document in `docs/` before investigating.
-- Before running any Python tool, check `out/`, `proxy.md`, and the relevant
-  canonical document for an existing output with the same input/parameters.
+- Before running any Python tool, check `lwk-tools/out/`, `proxy.md`, and the
+  relevant canonical document for an existing output with the same
+  input/parameters.
   Reuse it instead of rerunning an expensive trace or analysis. Only rerun when
   the input, parameters, or implementation changed, and record the reason.
 - Keep the project tree clean: do not leave one-off scripts, generated traces,
@@ -25,8 +26,8 @@
 - Disk hygiene: a killed run can keep writing to a *deleted* log, so `df` never
   frees the space. Check `lsof +L1 | sort -k7 -rn | head` and kill the holders
   before blaming the tree. Cap diagnostic logs (`| head`, `timeout`, redirect
-  to `out/`), and prune exploratory `out/<run>` dirs after the numbers are
-  recorded in `docs/`.
+  to `lwk-tools/out/`), and prune exploratory `lwk-tools/out/<run>` dirs after
+  the numbers are recorded in `docs/`.
 - Run heavy commands in tmux **and** wait for completion from a background
   shell:
   `tmux new-session -d -s NAME "CMD; tmux wait-for -S NAME"`, then
@@ -162,9 +163,9 @@ different machine.
 
 ```text
 lwk-tools/run_pinned.sh pins                  # print the pin table
-lwk-tools/run_pinned.sh lwk out/<run> [steps] # LWK chunk emitter
-lwk-tools/run_pinned.sh ke  out/<run>         # Kernemul (full guest)
-lwk-tools/run_pinned.sh compare out/<a> out/<b>
+lwk-tools/run_pinned.sh lwk lwk-tools/out/<run> [steps] # LWK chunk emitter
+lwk-tools/run_pinned.sh ke  lwk-tools/out/<run>         # Kernemul (full guest)
+lwk-tools/run_pinned.sh compare lwk-tools/out/<a> lwk-tools/out/<b>
 ```
 
 The runner pins and checks:
@@ -455,8 +456,8 @@ Use this sequence for a concrete environmental/modeling question:
 
 1. Read `docs/project_findings.md`, `docs/d449_investigation.md`,
    `docs/trace_htrace_rktrace_comparison.md`, and `proxy.md` before changing
-   code. Check `out/` and `/tmp/opencode/` for an existing artifact with the
-   same input and parameters.
+   code. Check `lwk-tools/out/` and `/tmp/opencode/` for an existing artifact
+   with the same input and parameters.
 2. Verify Python before any Python command:
    ```text
    /root/.pyenv/versions/3.10.14/bin/python3.10 --version
@@ -490,7 +491,21 @@ Use this sequence for a concrete environmental/modeling question:
    counts, first-divergence RVAs, milestone values, and whether a claim is a
    fact, observation, or hypothesis.
 9. Keep generated traces, logs, semantic events, and provenance under `/tmp`
-   or `out/`; do not leave one-off files or tool variants in the project root.
+   or `lwk-tools/out/`; do not leave one-off files or tool variants in the
+   project root.
+
+### HW write-watch and short probe trace
+
+For state in a global/bitmask or a frame/stack slot, start with a hardware
+write-watch on the concrete address (`LWK_HWWRITE_EA`, deferred post-driver arm
+for thread stacks, CPUID HWBP-slot arbitration when `perf_event_open` returns
+`ENOSPC`) before launching a broad RKTRACE. Follow the writer chain with short
+probe-started traces (`LWK_EXEC_PROBE_RIP=...`,
+`LWK_EXEC_PROBE_START_TRACE=1`, small `LWK_TRACE_MAX_STEPS`) and decode the
+memory EAs with the same occurrence's registers. For `EXEC_PROBE_SET_REG`
+mutations at an API return, only treat the result as causal if the value is
+not a live variable spilled before the callout and restored after it; verify
+the spill/restore explicitly (see `docs/grfn1_investigation_sop.md §7.4`).
 
 ### tmux with completion callback
 

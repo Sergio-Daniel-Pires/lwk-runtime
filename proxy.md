@@ -2048,3 +2048,337 @@ tem um único callsite direto de `PsCreateSystemThread` (`.text 0x14017F123`
 via `0x14017F0C8`), e o contexto tem 0x20 slots; as 4 threads
 (Monitor/LBR/Scan×2) são do fluxo v1.18. Ver
 `docs/threads_investigation.md` (seção v1.19).
+
+
+## 84. v1.19: PFN database genérica, stubs de ambiente e validação IOCTL/Wine (2026-12-21)
+
+`FATO` — o alvo `data/drivers/target_driver_newest.sys` (v1.19 / Vanguard
+1.19.4.11, SHA-256 `17c3d7e4ee337864cedfc0766a15603456235dc51b5474889a9a1f575b78db4c`)
+passou a completar o `DriverEntry` e o pós-load sem falhas no caminho nativo:
+`[NATIVE_DRIVER_ENTRY] entry=0x140705A47C gate_seen=1 gate_error=0
+status=0x00000000`, `driver_status=0x00000000`, `crashed=0`,
+`STUB_CALL_COUNTS total=664 unique=50`, `D449 reached=NO`, `exit=4`
+(gate legado de milestones). Artefato:
+`out/v119_cleanh_20261221.log`. Flags:
+`GS_VARIANT=windows_minimal LWK_TARGET_DRIVER_PATH=$PWD/data/drivers/target_driver_newest.sys
+LWK_ADDRESS_MODE=hybrid LWK_NT_MODE=image LWK_NO_SINGLE_STEP=1
+LWK_NO_FAULT_ENTRY_LOG=1 LWK_POOL_DIRECT_MAP=1 LWK_SCHEDULE_SYSTEM_THREAD=1
+LWK_POST_DRIVER_ROUNDS=1 LWK_POST_DRIVER_DUMP_DEVICE=1
+./build-opt/test_target_driver_entry_experimental`.
+
+`CORREÇÃO` (modelos genéricos, sem patch hardcoded por RVA de alvo):
+- **PFN database sintética genérica** em `src/nt/page_table.c`: região
+  `0xFFFFFA8000000000` registrada no address space; cada frame mapeado recebe
+  `_MMPFN` em `pfn_db + pfn*0x30` com `PteAddress` (+0x08) e `PteFrame`
+  (+0x28) derivados da página pai/self-map, atualizada em `add_mapping` e
+  desmontada em reset/reconfigure. O bloco diagnóstico `LWK_PFN_DB_DIAG`
+  (4 entradas hardcoded no harness) foi removido; `test_page_table` ganhou
+  `test_pfn_database_entries` (PASS).
+- **Stubs ntoskrnl build 28000.3779** (RVAs confirmados pelo PDB
+  `out/postdriver_evidence/ntkrnlmp.pdb`, SHA compatível): `MmAllocateIndependentPages`
+  0xB3BA10, `MmAllocateIndependentPagesEx` 0xB3BA2C, `MmSetPageProtection`
+  0x5121A0, `MmFreeIndependentPages` 0x208EF0;
+  `SeRegisterImageVerificationCallback` 0x826110 e
+  `SeUnregisterImageVerificationCallback` 0x826190 (validações e alocação de
+  handle no address space); `PsAcquireProcessExitSynchronization` 0x957090 e
+  `PsReleaseProcessExitSynchronization` 0xA6AB50; `KeSetBasePriorityThread`
+  0x3ED5E0 com campos `KTHREAD.BasePriority/Saturation` e
+  `EPROCESS.BasePriority` inicializados como no kernel (8/0/8).
+  `lwk_address_space_set_permissions` permite o contrato de proteção das
+  páginas independentes.
+- O caminho de PFN DB resolve a leitura da entrada `_MMPFN` sem forçar status
+  nem rota; a regra continua sem pins de RDTSC/determinismo no run funcional.
+
+`VALIDAÇÃO` — `ctest --test-dir build-opt --output-on-failure --timeout 60`:
+**41/41 PASS**. Pós-load v1.19 no run nativo: `POST_DRIVER_PHASE_START ...
+pending=5 threads=5`, `POST_DRIVER_ROUND index=0 ran=5 pending=5`, device
+`\Device\vgk_PLNOHACK`, symlink `\??\vgk`, `MajorFunction[0]=0x14010F9AC`,
+`[0x0E]=0x14010DE0C`, `[0x10]=0x140132AB0`
+(`out/v119_cleanh_20261221.log`).
+
+IOCTL `0x22C000` no v1.19 via servidor IPC do harness:
+`LWK_POST_DRIVER_IPC_SOCKET=... LWK_POST_DRIVER_IPC_MAX_REQUESTS=3
+LWK_MODEL_PROCESS_OVERRIDE=vgc.exe LWK_SYNTH_PROCESS_RIOT_HEADER=1` →
+OPEN `0x00000000`; IOCTL `dispatch=0 io=0 info=493` bytes
+`0EEBB1E6CB17029F3DC0D041F11A1F32789E4FCFB2A35CCFE9AF34CF161D6BC9`
+(timestamp do run; header RDTSC+RC4 varia por execução); CLOSE `0xC0000002`
+(handler major 2 inexistente no alvo). Evidência:
+`out/v119_ipc_probe_20261221.log`, `out/v119_ipc_client_20261221.log`.
+
+Ponta a ponta Wine 11.23 → `lwkdev` → LWK v1.19: prefixo descartável clone
+btrfs de `S00`, `lwkdev.sys` builtin via `WINEDLLPATH`, serviço `lwkdev`
+RUNNING, cliente `lwkdev_client.exe \\.\vgk 0x22C000 AAAAAAAA 493`:
+`CreateFileA ok handle=0x3C`, `DeviceIoControl ok=1 err=0 bytes=493`,
+bytes `0EEBB1E6CB17029F3DC0D041F11A1F32789E4FCFB2A35CCFE9AF34CF161D6BC9`
+idênticos aos do harness; `driver_status=0`, `crashed=0`, `served=3`.
+Evidência: `out/v119_wine_bridge_20261221.log`,
+`out/v119_wine_client_20261221.log`. O prefixo descartável e o socket foram
+removidos após o teste; `S04`/`lwk-riot` permanecem intactos. Nota
+operacional: o container `lwk-wine-noble` acumulava zumbis de testes antigos
+(1731 zumbis, `docker` pids.max=2048) e foi reiniciado para liberar PIDs antes
+da validação; sem isso os forks Wine falham com `Cannot fork`/`Not enough
+memory`.
+
+`LIMITAÇÃO` — o `vgc.exe` real sob Wine continua preso no erro 206 (0xCE) do
+serviço Vanguard; os bytes deste fecho validam o device/IOCTL modelado e a
+ponte Wine↔LWK, não o handshake usermode completo do Vanguard. Os ZIPs
+devirtualizados em `out/be_careful/` foram apenas inspecionados estaticamente
+(leitura), sem execução de binários.
+
+## v1.19: bit 24 — cadeia da thread 3 e desofuscacao (2026-12-21)
+
+`FATO` — probes nativos (`out/v119_probe_caller.log`) em sequencia:
+`0x1405BD9F7` (`rax=0x1D72DD58`, `rcx=0x1401BCB90`, `rdi=0x140009A94`,
+`r14=3`) -> `0x1402784F1` -> `0x14187DD54` (`rax=0x14187DD54`,
+`rsp=0x6000015FFAE8`, `[rsp+0x220]=0x1405BD9FC`). A thread e a index 3
+(`start=0x140009A94`, `context=0x1401BCB90`).
+
+`FATO` — desofuscacao da entrada: `0x140009A94` -> `0x140231D8D` ->
+`0x140231E1B` (C: `tail_ret = sub_1405BD98E(in_rbx)`) -> `0x1405BD98E`
+(`rbx=rcx; jmp 0x1405BD9F7`) -> `0x1405BD9F7: call 0x14054E24B` ->
+`0x14054E24C: push rax; lea rax,[rip+0x2140B609];
+lea rax,[rax-0x216E136D]; jmp rax` -> alvo estatico `0x1402784F1`
+(VM entry `.grfn1`: `pushfq; lea rsp,[rsp-0x210]`). O probe completo
+`out/v119_probe_chain3.log` confirma em sequencia `0x1405BD9F7 ->
+0x1402784F1 -> 0x14187DD54 -> 0x142E0096E -> 0x142DD9111 -> 0x142DD9241`;
+`0x14187DC80` nao foi atingido (`out/v119_probe_chain2.log`), logo nao e o
+predecessor; `0x1405BD9FC` e o retorno empilhado (`jmp rax`), nao observado
+em execucao. O bloco
+`0x14187DD54` reproduz o inicio do C devirtualizado Tier2 de
+`sub_1405BD98E` (`g_dword_1401E1CC4/C8=0xa8dd9a92`, `r13=0`, `r15=1`,
+`frame+0x90=1` em `0x14187E1FF`); `auto_provenance` prova `frame+0x180`
+(propagado de `frame+0x90`) com root `CONST 0x1` (`out/auto/e1368_180/`).
+O C parcial (`status=partial`) mostra bits
+5/19/20 de E1368 (`0x20`/`0x80000`/`0x100000`), mas nao representa o ramo
+`a1 != 0` da thread 3 ate o bit 24; o bit 24 continua no bloco nativo
+`0x142DD9111`/`0x142DD9241` (`bts ... 0x18`), selecionado por
+`0x142E0096E` com `x=frame+0xE0=1` (`x%10 != 0`).
+
+`FATO` - origem de `frame+0xE0=1` fechada:
+`frame+0x90` (const 1) -> `frame+0x180` (`0x141860821`, root `CONST 0x1`)
+-> `frame+0x120` (probe `0x1418560A9`, `r8=0x180`; store `0x141856193`)
+-> `frame+0x140` (probe `0x141846DD0`, `rsi=0x120`; store `0x141846F0E`)
+-> `frame+0x150` (`0x141826D05..0x14182704A`) -> `frame+0xE0`
+(probe `0x144AA5264`, `r11=0x150`; store `0x144AA5467`) -> seletor
+`0x142E0096E` (`x=1`) -> bit 24. Em `0x142DD9241` o token ativo era
+`g_dword_1401E1CC4=0xCFF84CC6` e `E1368=0x8` antes do `bts`; o caminho
+executou checks anti-debug/anti-VM (`KdChangeOption`, `KUSER+0x2D4`,
+`rdmsr 0`/`0x4B564D00`, `KeQueryPerformanceCounter`, porta `0x455`). O C
+parcial sugere que o check de `msr 0x0` (`sub_14000278C` ->
+`0x1405B34BB`/`0x1405B35DA`) e a proxima prova causal. O v1.18 tem 4
+threads (index 3 = Scan `0x140005D04`, sem `0x140009A94`) e `0x1401E1368`
+em `.grfn1`; a cadeia acima e v1.19.
+
+`OBSERVACAO` — Deep Search agora filtra stubs host-bound
+(`df_is_host_bound_stub`) e o run `out/deep119d_postdriver.log` mostra o
+frame `sid=96 callsite=0x142DD923D entry=0x140244F8B return=0x142DD9241`
+(`0x140244F8B` = `push rbx; popfq; ret`); 122 nos, status 0, 198.996
+passos stepados, ainda `INCOMPLETE` por `nonreturned_frames`/`elided_subtrees`.
+
+`FATO` (2026-12-21) — o consumidor do estado do driver no `vgc` esta no IOCTL
+`0x22C00C`: limpar somente bit 24 (`LWK_TEST_CLEAR_E1368_MASK=0x01000000`)
+deixa `vgc` `RUNNING` (`out/v119_clear24_ipc.log`, log
+`vgc_2026-12-21_16-45-47.log` decriptado em
+`/tmp/opencode/vgc_clear24_dec.log`, com `58: 0` e sem `128: 0x1000000`).
+Dump completo dos IOCTLs (`LWK_DUMP_IOCTL_HEX=1`, `out/hex_normal.log` vs
+`out/hex_clear24.log`): `0x22C000` (493 B), `0x22C028` (16 B) e `0x22C034`
+(8 B) diferem somente nos bytes de timestamp/RDTSC (6 bytes baixos); o
+`0x22C00C` (12 B) difere tambem nos ultimos 4 bytes: `3D C0 D0 40`
+(little-endian `0x40D0C03D`) com `E1368=0x01000000` vs `3D C0 D0 41`
+(`0x41D0C03D`) com `E1368=0`; a diferenca e exatamente `0x01000000` (bit 24).
+Forcar o ultimo byte para `0x41` no run normal (`LWK_OVERRIDE_22C00C_LAST=0x41`,
+mantendo `E1368=0x01000000`) manteve `vgc` `STATE 4 RUNNING`
+(`out/hex_ov41_normal.log`, `[TEST_OVERRIDE_22C00C_LAST] before=0x40
+after=0x41`); e forcar `0x40` com bit 24 limpo
+(`out/hex_ov40_clear24.log`, `before=0x41 after=0x40`) voltou a
+`STOPPED/128`. O `vgc` le o bit 24 do estado retornado em `0x22C00C` e o
+trata como fatal/erro; nao se sabe ainda se o bit 24 e erro real ou se o
+worker/caminho de inicializacao deveria te-lo limpado antes.
+
+`FATO` (2026-12-21) — testes causais de ambiente nao mudaram o bit 24:
+`KdDebuggerEnabled=1`, `KdDebuggerNotPresent=0`, combo, `CPUID_STRIP_HV=0`,
+`MSR_P5_MC_ADDR_VALUE=0`, `PORT455_VALUE=0`, `CR4=0x1406F0/0x1506F0`,
+`DR7=0x400`, `QPC=0` e `QPC=0x100000000` mantiveram
+`E1368=0x01000000` (`out/causal_kd_enabled.log`,
+`out/causal_cpuid_hv0.log`, `out/causal_msr0_ok.log`,
+`out/causal3_port455_zero.log`, `out/causal3_cr4_smep.log`,
+`out/causal3_dr7_400.log`, `out/causal3_qpc_1e8.log`).
+`LWK_KDCHANGE_STATUS=0` e `LWK_MSR_KVM_WALL_CLOCK_VALUE=0` quebram o
+`DriverEntry` com `0xC0000022` (`out/causal_kdchange0.log`,
+`out/causal_kvmclock_ok.log`). `LWK_POST_DRIVER_ROUNDS=4` e `8` tambem
+mantiveram `E1368=0x01000000` (`out/rounds4.log`, `out/rounds8.log`), logo
+o bit 24 nao e apenas inicio transitorio de poucos rounds.
+
+`OBSERVACAO` — VGC devirt: `0x22C00C` e wrapper `sub_5651A8E4C`, chamado em
+`grfn_sub_564F3452F` (`vgc_devirt_only.c:157418`); esse caminho chama
+`0x22C014` via `sub_564EE48EB` e le campos PEB/TEB em `sub_5655C4E17`.
+`0x22C000` (493 B) e `sub_5655B050A`/`grfn_sub_565140D02`;
+`0x22C004`/`0x22C02C`/`0x22C030` sao `sub_564E37CFD`/`sub_564F2F616`/
+`sub_565152411`. O proximo passo e achar a condicao de alto nivel que
+seta bit 24 na thread index 3 (bloco VM `0x142DD9111`/`0x142DD9241`; C
+reconstruido nao tem `|= 0x1000000`) e comparar com um log real de Windows
+quando disponivel.
+
+## v1.19: stack Wine + LWK + Vanguard operacional (workaround temporário do bit 24)
+
+`FATO` (2026-12-21) — com o bit 24 limpo no host
+(`LWK_TEST_CLEAR_E1368_MASK=0x01000000`), o `vgc.exe` real no Wine chega a
+`STATE 4 RUNNING` e `SERVICE_EXIT_CODE 0`. O fluxo de IOCTLs no handler real
+do `vgk.sys` no LWK é `0x22C000` (493 B), `0x22C028` (16 B), `0x22C00C` (12 B,
+últimos 4 bytes `0x41D0C03D`) e `0x22C034` (8 B). Evidência de prefixo limpo
+clonado do `S04`: `out/v119_clean2_client.log`, `out/v119_clean2_harness.log`.
+O token proxy mínimo (só `GetTokenInformation` para `S-1-5-18`, sem `sleep`)
+também deixou o `vgc` `RUNNING` em `out/v119_clean3_client.log`.
+
+`FATO` (2026-12-21) — comparação boot vs manual no mesmo fluxo:
+`sc start vgc` manual chega a `STATE 4 RUNNING`; com `vgc Start=2` e o boot do
+Wine (`wine cmd /c ver` sem `sc start vgc`) o `vgc` também sobe sozinho e faz
+os IOCTLs (`out/v119_boot_client.log`, `out/v119_boot_harness.log`). Logo, com
+o workaround do bit 24, o `vgc` não está rejeitando o start fora do boot; os
+timeouts de `sc query` logo após o boot são do `services.exe` ocupado.
+
+`OBSERVAÇÃO` — infraestrutura operacional adicionada em
+`lwk-tools/lwkdev/` (`lwk-vgk-host.sh`, `lwk-vanguard.sh`,
+`lwk-vanguard.service`) e `lwk-tools/wine_bridge/advapi32_proxy.c` +
+`advapi32.def`; `lwk-wine-env.sh`/`lwk-env-start`/`lwk-wine` agora exportam
+`WINEDLLPATH`, `WINEDLLOVERRIDES` e variáveis `LWK_*` do bridge. O prefixo
+mantém o `vgk.sys` original e usa o alias builtin `vgk.sys=b` para carregar o
+`lwkdev` genérico no serviço `vgk`. Tutorial atualizado em
+`docs/valorant_linux_install.md`.
+
+`FATO` (2026-12-21) — fecho de engenharia do stack temporário:
+`lwk-vanguard.service` habilitado e validado em dois ciclos frios (container
+removido/re criado pelo `lwk-env-start` e `systemctl stop/start`), com `vgk` e
+`vgc` em `RUNNING` (`out/v119_systemd_retry.log`). `install.sh` executou o
+fluxo completo com `install_rc=0` (`out/v119_install_sh.log`). O Riot Client
+real abriu a UI em `:99`, reconheceu Vanguard 1.19.4.11 com dependency status
+0 e restartRequired=false (`out/v119_riot_test.log`, `out/v119_riot_ui.png`);
+o patchline `league_of_legends.live` ficou `NeedsRepair`/`launchable: 0` por
+`DependencyResourceMissing`, sem relacao com o serviço Vanguard. O tutorial
+`docs/valorant_linux_install.md` foi reescrito separando uso rápido (1 linha),
+instalação from-scratch comentada, troubleshooting e explicação técnica.
+
+## Atualização 2026-12-22: `0x22C1B8` validado após fix de `rep movsb`
+
+`FATO` — o `rep movsb` do handler `0x22C1B8` copiava `K[0]` repetido porque
+`restore_redirected_guest_registers()` no harness restaurava `RSI`/`RDI` sem
+o delta das string instructions. Corrigido em
+`tests/test_target_driver_entry_experimental.c`, o replay do payload original
+no host principal vivo (fixed binary) retorna `STATUS_SUCCESS`/`info=8`,
+output `466E16FD26A1039F`, e grava
+`[i] [100001B4]: 30 ; 3 ; 0x1` + `[!] [B00001B3]: 17` — os campos que faltavam
+e que a referência 1.19.4-11 mostra (`docs/vgc_log_fields.md` §5.6,
+`out/v119_c1b8_live_replay_success_20261222.log`,
+`out/v119_vgk_mainhost_post_22c1b8_success_20261222.txt`). O disparo real
+coincidiu com o launch de produto do Riot Client (~9 s após
+`product-launcher: Launch starting`), provável product spawner/`vgrl.dll`
+(`HIPÓTESE` de processo; correlação observada). Reiniciar o `vgc` depois do
+sucesso manteve o log em 9 registros parando em `90`; a fase pós-`90` do
+`vgc` e a sequência `vgk` que inclui `E0000055` seguem lacunas separadas.
+
+## Atualização 2026-12-22: modelo de disco por `/sys/block` promovido a default
+
+`FATO` — o modelo de disco do LWK agora deriva do Linux (`/sys/block`):
+neste host só há `sda` (`QEMU HARDDISK`, `2.5+`, `drive-scsi0`, bus SCSI
+`0x01`, 838860800 setores), então só `PhysicalDrive0` é registrado e os
+IOCTLs respondem de acordo com o barramento do host (ATA pass-through em
+disco SCSI → `STATUS_INVALID_PARAMETER 0xC000000D`; storage property com o
+descritor de 76 bytes do host). Sem nenhum toggle de força, o run
+`/tmp/opencode/hostdisk_default1.console` reproduziu a sequência exata da
+família `E` da referência `09-02-23` (`194/54/55/57/5A/195` com contagens
+`1/1/8/4/5/8`) e manteve `driver_status=0x00000000`, `pending=5 threads=5`,
+`crashed=0`; `B0000002` continua ausente e não pertence ao caminho de
+disco. Os toggles de força/override foram removidos
+(`docs/vgc_log_fields.md §5.8`, `out/v119_hostdisk_default_20261222.txt`).
+
+## Atualização 2026-12-22: runtime normalizado, Lutris público e archive 0.2.0
+
+`FATO` — o runtime default entrou em `build-opt/lwk-runtime` sem flags
+obrigatórias: `./build-opt/lwk-runtime <driver.sys> [--ipc-socket PATH]`
+(native por default, híbrido, imagem ntoskrnl em cache/download, profile
+`windows_minimal`, processo modelo `vgc.exe`, backing de imagem e pool
+direct-map; single-step é opt-in via `LWK_SINGLE_STEP=1`/`LWK_TRACE_FROM_ENTRY=1`,
+`LWK_NO_SINGLE_STEP=1` legado continua aceito). O run default sem env foi
+registrado em `/tmp/opencode/lwk_runtime_default_run2.log`:
+`driver_status=0x00000000`, `pending=5 threads=5`, `crashed=0`,
+`STUB_CALL_COUNTS total=803 unique=53`, `HOST_LEAK_AUDIT leaks=0`.
+
+`FATO` — fluxo público Lutris 0.2.0 publicado em
+`https://lwk.regios.com.br/lwk/valorant-linux.yml` (engine em
+`https://lwk.regios.com.br/lwk/lwk-engine-0.2.0-x86_64.tar.xz`), tutorial em
+`docs/valorant_linux_install.md` e
+`https://lwk.regios.com.br/docs/valorant_linux_install`. O YAML executa
+`prepare`, `install-riot`, `post-install` e `health`; o Launch roda `play`.
+Na primeira execução o Lutris pede autorização uma vez para
+`cap_perfmon+ep` no runtime extraído (CAP_PERFMON via `pkexec`), necessário
+para os breakpoints de CPU; o `vgc` oficial é iniciado sob demanda depois de
+`vgk` RUNNING, com até 6 tentativas nesta máquina sem GPU.
+
+`FATO` — teste Lutris headless (`test_lutris_valorant.sh`, Xvfb :98, usuário
+não-root `debugger`, `perf_event_paranoid=4`, prefixo S04 com Client/Vanguard
+oficiais, HOME descartável com cache de ntoskrnl copiado) terminou com
+`RESULT ok=1`: `Health` imprimiu `Driver vgk.sys rodou no LWK (IPC ativo)`,
+`Ponte LWK <-> Wine respondendo (IOCTL 0x22C000)` e
+`Serviços vgk e vgc RUNNING`; `Launch` abriu `RiotClientServices.exe` (UI em
+`/tmp/opencode/lutris-valorant-shots/06_riot_client.png`; na UI o Riot Client
+mostrou indisponibilidade do servidor de atualização / Cloudflare 403 no
+ambiente). Login e partida seguem `NOT_CHECKED`. A página pública passou em
+`lint.mjs` (`0 FAIL, 0 WARN`) e `inspect.mjs` (`0 FAIL`, 3 warnings de
+estilo). SHA-256 final do archive: `2e47a13da24575397ae6ac73830795da0e261d283f482377676960976f1b6632`.
+
+`FATO` — o teste de `install-riot` em prefixo vazio
+(`/tmp/opencode/lwk-clean-install/game/prefix`) encontrou e corrigiu um bug
+no launcher: `installer=$(fetch_installer)` capturava também as mensagens de
+`say` no stdout, então o `wine` tentava abrir um caminho multi-linha e saía
+53. O fix redireciona os `say` do `fetch_installer` para stderr. Após o fix,
+o setup oficial de 73 MB foi baixado e executado; o instalador parou na
+janela “Servidor de atualização indisponível” porque os endpoints da Riot
+(`sgp.pvp.net`) respondem Cloudflare 403 para este IP do laboratório
+(`/tmp/opencode/lwk-clean-install/game/logs/riot-install.log`). A instalação
+oficial em prefixo vazio ficou bloqueada por essa rede externa, não pelo
+script; `stage-test` continua passando.
+
+`DECISÃO` — o bit 24 foi retirado do escopo desta entrega a pedido do
+usuário (timebox de 30 min). O workaround interno
+`LWK_BIT24_CLEAR_MASK=0x01000000` (opt-out `0`) permanece. A tentativa
+estática sem RKTRACE está em `out/v119_bit24_static/` e mostrou a fronteira
+`JMP_UNRESOLVED` em `0x1466A361C`; o ZIP de devirt em `out/be_careful/`
+contém o C v1.19, mas sem a escrita do bit 24.
+
+## Atualização 2026-12-22: teste limpo com WARP netns e limpeza do repo
+
+`FATO` — com o `ip netns exec lwk-wine` (WARP nativo do laboratório, fora do
+tutorial público), o 403 da Cloudflare para o IP direto desapareceu e o
+instalador oficial da Riot instalou o Riot Client 144.0.0 em prefixo vazio
+(`/tmp/opencode/lwk-clean-install/game/prefix`). O pacote completo do fluxo
+Lutris (Health/Launch) foi validado no prefixo S04; a imagem pública da tela
+de login do Riot Client (`riot-client.png`) foi gerada no teste WARP e
+publicada, sem mencionar o workaround no tutorial.
+
+`OBSERVAÇÃO` — o `LeagueofLegendsInstaller_live.br.exe` com
+`--headless --install-flow --skip-to-install` instala somente o Riot Client;
+`--product-install-patchline=live` não dispara a instalação de League/Vanguard
+sem login/interação na UI do Riot Client. Logo o `install-riot` em prefixo
+vazio ainda falha na verificação de Vanguard; o fluxo ponta a ponta validado
+usa o prefixo S04. O instalador oficial via UI foi testado até a tela de
+seleção — o botão Instalar foi clicado — e o Riot Client abriu a tela de login
+sob WARP.
+
+`FATO` — o repositório foi limpo: `lwk-tools` commitado (`e977003`), runtime
+normalizado commitado (`b405bfa`) e as remoções staged de docs internos +
+`proxy.md` + ponteiro do submódulo entram no commit de limpeza do repo.
+
+## Fechamento E2E 2026-12-22 (engine 0.2.1/Vanguard CDN)
+
+`FATO` — engine 0.2.1 (`sha256 786c0e2f...`, 385 MB) inclui Wine i386
+(syswow64 863 arquivos no prefixo limpo) e o `install-riot` instala o Riot
+Client oficial + setup oficial do Vanguard baixado da CDN da Riot; setup do
+Vanguard retornou rc=0 (`vgc.exe` 190M, `vgk.sys` 144M). Scripts E2E
+adicionados em `lwk-tools/lwkdev/lutris/e2e-test.sh` e
+`e2e-lutris-gui.sh`. `e2e-test.sh --with-play` passou (`E2E_SCRIPT_RC=0`,
+logs `/tmp/opencode/e2e-run1/e2e-logs/e2e.log`) incluindo Health e
+`vgc.exe`/`RiotClientServices.exe` no play. `e2e-lutris-gui.sh` passou
+(`GUI_E2E_RC=0`; Health 488s, Launch/RiotClient 91s, vgc RUNNING; imagens
+`750x516` em `/tmp/opencode/e2e-lutris-shots/`, docs/site atualizados com
+engine 0.2.1). Limitações mantidas: bit 24 no workaround interno, login e
+partida online NOT_CHECKED.

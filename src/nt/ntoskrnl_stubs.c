@@ -1244,6 +1244,52 @@ uint32_t RtlRandomEx(uint32_t* Seed) {
     return value;
 }
 
+__attribute__((ms_abi))
+NTSTATUS RtlStringFromGUID(const void* Guid, void* GuidString) {
+    runtime_trace_stub_call("RtlStringFromGUID");
+    if (!Guid || !GuidString) return NTSTATUS_VALUE(0xC000000D);
+    guest_ptr_result_t gr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)Guid, 16, GUEST_ACCESS_READ);
+    if (!gr.host_ptr || gr.available_bytes < 16)
+        return NTSTATUS_VALUE(0xC0000005);
+    const uint8_t* g = (const uint8_t*)gr.host_ptr;
+    uint32_t d1 = (uint32_t)g[0] | ((uint32_t)g[1] << 8) |
+                  ((uint32_t)g[2] << 16) | ((uint32_t)g[3] << 24);
+    uint16_t d2 = (uint16_t)(g[4] | ((uint16_t)g[5] << 8));
+    uint16_t d3 = (uint16_t)(g[6] | ((uint16_t)g[7] << 8));
+    char ascii[40];
+    snprintf(ascii, sizeof(ascii),
+             "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+             d1, d2, d3, g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
+    size_t chars = strlen(ascii);
+    size_t bytes = (chars + 1) * sizeof(uint16_t);
+    uint16_t* guest_buffer = (uint16_t*)ExAllocatePoolWithTag(
+        0, bytes, UINT32_C(0x47545352)); /* 'RSTG' */
+    if (!guest_buffer) return NTSTATUS_VALUE(0xC0000017);
+    guest_ptr_result_t bw = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)guest_buffer, bytes, GUEST_ACCESS_WRITE);
+    if (!bw.host_ptr || bw.available_bytes < bytes) {
+        ExFreePoolWithTag(guest_buffer, 0);
+        return NTSTATUS_VALUE(0xC0000005);
+    }
+    uint16_t* dst = (uint16_t*)bw.host_ptr;
+    for (size_t i = 0; i < chars; ++i) dst[i] = (uint8_t)ascii[i];
+    dst[chars] = 0;
+    UNICODE_STRING out;
+    memset(&out, 0, sizeof(out));
+    out.Length = (USHORT)(chars * sizeof(uint16_t));
+    out.MaximumLength = (USHORT)bytes;
+    out.Buffer = guest_buffer;
+    guest_ptr_result_t sw = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)GuidString, sizeof(out), GUEST_ACCESS_WRITE);
+    if (!sw.host_ptr || sw.available_bytes < sizeof(out)) {
+        ExFreePoolWithTag(guest_buffer, 0);
+        return NTSTATUS_VALUE(0xC0000005);
+    }
+    memcpy(sw.host_ptr, &out, sizeof(out));
+    return STATUS_SUCCESS;
+}
+
 
 /* Undocumented independent-page allocator used by the target's later init
  * phase.  The pages are page-aligned, writable kernel objects in the modeled

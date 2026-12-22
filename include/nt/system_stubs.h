@@ -10,9 +10,10 @@
 #define SystemModuleInformation          11
 #define SystemModuleInformationEx        77
 #define SystemProcessInformation         5
-#define SystemCodeIntegrityPolicyInformation 0x5A
+#define SystemBootEnvironmentInformation 0x5A
 #define SystemCodeIntegrityInformation    0x67
 #define SystemSecureBootPolicyInformation 0x8F
+#define SystemCodeIntegrityPolicyInformation 0xA4
 #define SystemVsmProtectionInformation    0xA9
 #define SystemShadowStackInformation      0xB7
 #define SystemKernelVaShadowInformation   0xC4
@@ -21,6 +22,20 @@ typedef struct _SYSTEM_CODEINTEGRITY_INFORMATION_LWK {
     ULONG Length;
     ULONG CodeIntegrityOptions;
 } SYSTEM_CODEINTEGRITY_INFORMATION_LWK;
+
+typedef struct _SYSTEM_BOOT_ENVIRONMENT_INFORMATION_LWK {
+    uint8_t BootIdentifier[16];
+    uint32_t FirmwareType;
+    uint32_t Reserved;
+    uint64_t BootFlags;
+} SYSTEM_BOOT_ENVIRONMENT_INFORMATION_LWK;
+
+typedef struct _SYSTEM_CODEINTEGRITY_POLICY_INFORMATION_LWK {
+    ULONG Options;
+    ULONG HVCIOptions;
+    uint64_t Version;
+    uint8_t PolicyGuid[16];
+} SYSTEM_CODEINTEGRITY_POLICY_INFORMATION_LWK;
 
 typedef struct _SYSTEM_KERNEL_VA_SHADOW_INFORMATION_LWK {
     ULONG KvaShadowFlags;
@@ -264,5 +279,6 @@ __attribute__((ms_abi)) void IoInitializeWorkItem(void* DeviceObject, void* IoWo
 __attribute__((ms_abi)) void IoQueueWorkItem(void* IoWorkItem, void* WorkerRoutine, ULONG QueueType, void* Context);
 
 __attribute__((ms_abi)) uint64_t KeIpiGenericCall(void* BroadcastFunction, uint64_t Context);
+__attribute__((ms_abi)) NTSTATUS KeExpandKernelStackAndCalloutEx(void* Callout, void* Parameter, SIZE_T Size, unsigned char Wait, void* Context);
 
 #endif
