@@ -88,12 +88,12 @@ say() { printf '[%s] %s\n' "$1" "$2"; }
 fail() { say FAIL "$1"; exit 1; }
 
 lwk_curl() {
-    # Inside the Lutris Flatpak, LD_LIBRARY_PATH exposes an incompatible
-    # libcurl to curl (error 4 / missing protocol support). Use the runtime's
-    # libcurl directory explicitly for curl only.
-    if { [ -e /.flatpak-info ] || [ -n "${FLATPAK_ID:-}" ] || [ -d /app ]; } && \
-       [ -d /usr/lib/x86_64-linux-gnu ]; then
-        env LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu curl "$@"
+    # Inside the Lutris Flatpak, PATH includes the old Lutris network-tools
+    # curl (7.58) and LD_LIBRARY_PATH pulls in an incompatible libcurl. Use
+    # the Flatpak runtime's /usr/bin/curl without LD_LIBRARY_PATH.
+    if [ -x /usr/bin/curl ] && \
+       { [ -e /.flatpak-info ] || [ -n "${FLATPAK_ID:-}" ] || [ -d /app ]; }; then
+        /usr/bin/env -u LD_LIBRARY_PATH /usr/bin/curl "$@"
     else
         curl "$@"
     fi
