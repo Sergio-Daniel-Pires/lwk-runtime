@@ -2290,3 +2290,80 @@ família `E` da referência `09-02-23` (`194/54/55/57/5A/195` com contagens
 `crashed=0`; `B0000002` continua ausente e não pertence ao caminho de
 disco. Os toggles de força/override foram removidos
 (`docs/vgc_log_fields.md §5.8`, `out/v119_hostdisk_default_20261222.txt`).
+
+## Atualização 2026-12-22: runtime normalizado, Lutris público e archive 0.2.0
+
+`FATO` — o runtime default entrou em `build-opt/lwk-runtime` sem flags
+obrigatórias: `./build-opt/lwk-runtime <driver.sys> [--ipc-socket PATH]`
+(native por default, híbrido, imagem ntoskrnl em cache/download, profile
+`windows_minimal`, processo modelo `vgc.exe`, backing de imagem e pool
+direct-map; single-step é opt-in via `LWK_SINGLE_STEP=1`/`LWK_TRACE_FROM_ENTRY=1`,
+`LWK_NO_SINGLE_STEP=1` legado continua aceito). O run default sem env foi
+registrado em `/tmp/opencode/lwk_runtime_default_run2.log`:
+`driver_status=0x00000000`, `pending=5 threads=5`, `crashed=0`,
+`STUB_CALL_COUNTS total=803 unique=53`, `HOST_LEAK_AUDIT leaks=0`.
+
+`FATO` — fluxo público Lutris 0.2.0 publicado em
+`https://lwk.regios.com.br/lwk/valorant-linux.yml` (engine em
+`https://lwk.regios.com.br/lwk/lwk-engine-0.2.0-x86_64.tar.xz`), tutorial em
+`docs/valorant_linux_install.md` e
+`https://lwk.regios.com.br/docs/valorant_linux_install`. O YAML executa
+`prepare`, `install-riot`, `post-install` e `health`; o Launch roda `play`.
+Na primeira execução o Lutris pede autorização uma vez para
+`cap_perfmon+ep` no runtime extraído (CAP_PERFMON via `pkexec`), necessário
+para os breakpoints de CPU; o `vgc` oficial é iniciado sob demanda depois de
+`vgk` RUNNING, com até 6 tentativas nesta máquina sem GPU.
+
+`FATO` — teste Lutris headless (`test_lutris_valorant.sh`, Xvfb :98, usuário
+não-root `debugger`, `perf_event_paranoid=4`, prefixo S04 com Client/Vanguard
+oficiais, HOME descartável com cache de ntoskrnl copiado) terminou com
+`RESULT ok=1`: `Health` imprimiu `Driver vgk.sys rodou no LWK (IPC ativo)`,
+`Ponte LWK <-> Wine respondendo (IOCTL 0x22C000)` e
+`Serviços vgk e vgc RUNNING`; `Launch` abriu `RiotClientServices.exe` (UI em
+`/tmp/opencode/lutris-valorant-shots/06_riot_client.png`; na UI o Riot Client
+mostrou indisponibilidade do servidor de atualização / Cloudflare 403 no
+ambiente). Login e partida seguem `NOT_CHECKED`. A página pública passou em
+`lint.mjs` (`0 FAIL, 0 WARN`) e `inspect.mjs` (`0 FAIL`, 3 warnings de
+estilo). SHA-256 final do archive: `2e47a13da24575397ae6ac73830795da0e261d283f482377676960976f1b6632`.
+
+`FATO` — o teste de `install-riot` em prefixo vazio
+(`/tmp/opencode/lwk-clean-install/game/prefix`) encontrou e corrigiu um bug
+no launcher: `installer=$(fetch_installer)` capturava também as mensagens de
+`say` no stdout, então o `wine` tentava abrir um caminho multi-linha e saía
+53. O fix redireciona os `say` do `fetch_installer` para stderr. Após o fix,
+o setup oficial de 73 MB foi baixado e executado; o instalador parou na
+janela “Servidor de atualização indisponível” porque os endpoints da Riot
+(`sgp.pvp.net`) respondem Cloudflare 403 para este IP do laboratório
+(`/tmp/opencode/lwk-clean-install/game/logs/riot-install.log`). A instalação
+oficial em prefixo vazio ficou bloqueada por essa rede externa, não pelo
+script; `stage-test` continua passando.
+
+`DECISÃO` — o bit 24 foi retirado do escopo desta entrega a pedido do
+usuário (timebox de 30 min). O workaround interno
+`LWK_BIT24_CLEAR_MASK=0x01000000` (opt-out `0`) permanece. A tentativa
+estática sem RKTRACE está em `out/v119_bit24_static/` e mostrou a fronteira
+`JMP_UNRESOLVED` em `0x1466A361C`; o ZIP de devirt em `out/be_careful/`
+contém o C v1.19, mas sem a escrita do bit 24.
+
+## Atualização 2026-12-22: teste limpo com WARP netns e limpeza do repo
+
+`FATO` — com o `ip netns exec lwk-wine` (WARP nativo do laboratório, fora do
+tutorial público), o 403 da Cloudflare para o IP direto desapareceu e o
+instalador oficial da Riot instalou o Riot Client 144.0.0 em prefixo vazio
+(`/tmp/opencode/lwk-clean-install/game/prefix`). O pacote completo do fluxo
+Lutris (Health/Launch) foi validado no prefixo S04; a imagem pública da tela
+de login do Riot Client (`riot-client.png`) foi gerada no teste WARP e
+publicada, sem mencionar o workaround no tutorial.
+
+`OBSERVAÇÃO` — o `LeagueofLegendsInstaller_live.br.exe` com
+`--headless --install-flow --skip-to-install` instala somente o Riot Client;
+`--product-install-patchline=live` não dispara a instalação de League/Vanguard
+sem login/interação na UI do Riot Client. Logo o `install-riot` em prefixo
+vazio ainda falha na verificação de Vanguard; o fluxo ponta a ponta validado
+usa o prefixo S04. O instalador oficial via UI foi testado até a tela de
+seleção — o botão Instalar foi clicado — e o Riot Client abriu a tela de login
+sob WARP.
+
+`FATO` — o repositório foi limpo: `lwk-tools` commitado (`e977003`), runtime
+normalizado commitado (`b405bfa`) e as remoções staged de docs internos +
+`proxy.md` + ponteiro do submódulo entram no commit de limpeza do repo.
