@@ -81,6 +81,17 @@ export LWK_BIT24_CLEAR_MASK="${LWK_BIT24_CLEAR_MASK-0x01000000}"
 say() { printf '[%s] %s\n' "$1" "$2"; }
 fail() { say FAIL "$1"; exit 1; }
 
+lwk_curl() {
+    # Inside the Lutris Flatpak, LD_LIBRARY_PATH exposes an incompatible
+    # libcurl to curl (error 4 / missing protocol support). Use the runtime's
+    # libcurl directory explicitly for curl only.
+    if [ -e /.flatpak-info ] && [ -d /usr/lib/x86_64-linux-gnu ]; then
+        env LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu curl "$@"
+    else
+        curl "$@"
+    fi
+}
+
 wine_path_for() {
     local path="$1"
     printf 'Z:%s' "${path//\//\\}"
@@ -180,7 +191,7 @@ fetch_installer() {
         say OK "Riot setup obtained from staging ($(sha256sum "$dst" | awk '{print $1}'))" >&2
     else
         say INFO "Downloading official Riot Client/League installer..." >&2
-        if ! curl -fL --retry 3 --connect-timeout 20 -o "$dst.part" "$RIOT_INSTALLER_URL"; then
+        if ! lwk_curl -fL --retry 3 --connect-timeout 20 -o "$dst.part" "$RIOT_INSTALLER_URL"; then
             rm -f "$dst.part"
             say FAIL "official installer download failed: $RIOT_INSTALLER_URL" >&2
             return 1
@@ -213,7 +224,7 @@ fetch_vanguard_installer() {
         say OK "Vanguard setup obtained from staging ($(sha256sum "$dst" | awk '{print $1}'))" >&2
     else
         say INFO "Downloading official Vanguard setup..." >&2
-        if ! curl -fL --retry 3 --connect-timeout 20 -o "$dst.part" "$VANGUARD_INSTALLER_URL"; then
+        if ! lwk_curl -fL --retry 3 --connect-timeout 20 -o "$dst.part" "$VANGUARD_INSTALLER_URL"; then
             rm -f "$dst.part"
             say FAIL "official Vanguard setup download failed: $VANGUARD_INSTALLER_URL" >&2
             return 1
@@ -234,9 +245,13 @@ cmd_prepare() {
     if [ ! -f "$PREFIX/system.reg" ]; then
         say INFO "Creating isolated Wine prefix at $PREFIX"
         mkdir -p "$PREFIX"
-        if ! timeout 180 env WINEDLLOVERRIDES=mscoree,mshtml= "$WINE" wineboot --init \
-                > "$LOG_DIR/prefix-init.log" 2>&1; then
-            say FAIL "wineboot --init failed (see $LOG_DIR/prefix-init.log)"
+        timeout 180 env WINEDLLOVERRIDES=mscoree,mshtml= \
+            WINEDEBUG="${LWK_WINEBOOT_DEBUG:-fixme-all}" \
+            "$WINE" wineboot --init > "$LOG_DIR/prefix-init.log" 2>&1
+        local rc=$?
+        if [ "$rc" -ne 0 ]; then
+            say FAIL "wineboot --init failed (rc=$rc; see $LOG_DIR/prefix-init.log)"
+            tail -n 20 "$LOG_DIR/prefix-init.log" >&2 || true
             return 1
         fi
     fi
