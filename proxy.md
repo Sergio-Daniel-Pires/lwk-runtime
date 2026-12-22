@@ -2124,3 +2124,169 @@ serviço Vanguard; os bytes deste fecho validam o device/IOCTL modelado e a
 ponte Wine↔LWK, não o handshake usermode completo do Vanguard. Os ZIPs
 devirtualizados em `out/be_careful/` foram apenas inspecionados estaticamente
 (leitura), sem execução de binários.
+
+## v1.19: bit 24 — cadeia da thread 3 e desofuscacao (2026-12-21)
+
+`FATO` — probes nativos (`out/v119_probe_caller.log`) em sequencia:
+`0x1405BD9F7` (`rax=0x1D72DD58`, `rcx=0x1401BCB90`, `rdi=0x140009A94`,
+`r14=3`) -> `0x1402784F1` -> `0x14187DD54` (`rax=0x14187DD54`,
+`rsp=0x6000015FFAE8`, `[rsp+0x220]=0x1405BD9FC`). A thread e a index 3
+(`start=0x140009A94`, `context=0x1401BCB90`).
+
+`FATO` — desofuscacao da entrada: `0x140009A94` -> `0x140231D8D` ->
+`0x140231E1B` (C: `tail_ret = sub_1405BD98E(in_rbx)`) -> `0x1405BD98E`
+(`rbx=rcx; jmp 0x1405BD9F7`) -> `0x1405BD9F7: call 0x14054E24B` ->
+`0x14054E24C: push rax; lea rax,[rip+0x2140B609];
+lea rax,[rax-0x216E136D]; jmp rax` -> alvo estatico `0x1402784F1`
+(VM entry `.grfn1`: `pushfq; lea rsp,[rsp-0x210]`). O probe completo
+`out/v119_probe_chain3.log` confirma em sequencia `0x1405BD9F7 ->
+0x1402784F1 -> 0x14187DD54 -> 0x142E0096E -> 0x142DD9111 -> 0x142DD9241`;
+`0x14187DC80` nao foi atingido (`out/v119_probe_chain2.log`), logo nao e o
+predecessor; `0x1405BD9FC` e o retorno empilhado (`jmp rax`), nao observado
+em execucao. O bloco
+`0x14187DD54` reproduz o inicio do C devirtualizado Tier2 de
+`sub_1405BD98E` (`g_dword_1401E1CC4/C8=0xa8dd9a92`, `r13=0`, `r15=1`,
+`frame+0x90=1` em `0x14187E1FF`); `auto_provenance` prova `frame+0x180`
+(propagado de `frame+0x90`) com root `CONST 0x1` (`out/auto/e1368_180/`).
+O C parcial (`status=partial`) mostra bits
+5/19/20 de E1368 (`0x20`/`0x80000`/`0x100000`), mas nao representa o ramo
+`a1 != 0` da thread 3 ate o bit 24; o bit 24 continua no bloco nativo
+`0x142DD9111`/`0x142DD9241` (`bts ... 0x18`), selecionado por
+`0x142E0096E` com `x=frame+0xE0=1` (`x%10 != 0`).
+
+`FATO` - origem de `frame+0xE0=1` fechada:
+`frame+0x90` (const 1) -> `frame+0x180` (`0x141860821`, root `CONST 0x1`)
+-> `frame+0x120` (probe `0x1418560A9`, `r8=0x180`; store `0x141856193`)
+-> `frame+0x140` (probe `0x141846DD0`, `rsi=0x120`; store `0x141846F0E`)
+-> `frame+0x150` (`0x141826D05..0x14182704A`) -> `frame+0xE0`
+(probe `0x144AA5264`, `r11=0x150`; store `0x144AA5467`) -> seletor
+`0x142E0096E` (`x=1`) -> bit 24. Em `0x142DD9241` o token ativo era
+`g_dword_1401E1CC4=0xCFF84CC6` e `E1368=0x8` antes do `bts`; o caminho
+executou checks anti-debug/anti-VM (`KdChangeOption`, `KUSER+0x2D4`,
+`rdmsr 0`/`0x4B564D00`, `KeQueryPerformanceCounter`, porta `0x455`). O C
+parcial sugere que o check de `msr 0x0` (`sub_14000278C` ->
+`0x1405B34BB`/`0x1405B35DA`) e a proxima prova causal. O v1.18 tem 4
+threads (index 3 = Scan `0x140005D04`, sem `0x140009A94`) e `0x1401E1368`
+em `.grfn1`; a cadeia acima e v1.19.
+
+`OBSERVACAO` — Deep Search agora filtra stubs host-bound
+(`df_is_host_bound_stub`) e o run `out/deep119d_postdriver.log` mostra o
+frame `sid=96 callsite=0x142DD923D entry=0x140244F8B return=0x142DD9241`
+(`0x140244F8B` = `push rbx; popfq; ret`); 122 nos, status 0, 198.996
+passos stepados, ainda `INCOMPLETE` por `nonreturned_frames`/`elided_subtrees`.
+
+`FATO` (2026-12-21) — o consumidor do estado do driver no `vgc` esta no IOCTL
+`0x22C00C`: limpar somente bit 24 (`LWK_TEST_CLEAR_E1368_MASK=0x01000000`)
+deixa `vgc` `RUNNING` (`out/v119_clear24_ipc.log`, log
+`vgc_2026-12-21_16-45-47.log` decriptado em
+`/tmp/opencode/vgc_clear24_dec.log`, com `58: 0` e sem `128: 0x1000000`).
+Dump completo dos IOCTLs (`LWK_DUMP_IOCTL_HEX=1`, `out/hex_normal.log` vs
+`out/hex_clear24.log`): `0x22C000` (493 B), `0x22C028` (16 B) e `0x22C034`
+(8 B) diferem somente nos bytes de timestamp/RDTSC (6 bytes baixos); o
+`0x22C00C` (12 B) difere tambem nos ultimos 4 bytes: `3D C0 D0 40`
+(little-endian `0x40D0C03D`) com `E1368=0x01000000` vs `3D C0 D0 41`
+(`0x41D0C03D`) com `E1368=0`; a diferenca e exatamente `0x01000000` (bit 24).
+Forcar o ultimo byte para `0x41` no run normal (`LWK_OVERRIDE_22C00C_LAST=0x41`,
+mantendo `E1368=0x01000000`) manteve `vgc` `STATE 4 RUNNING`
+(`out/hex_ov41_normal.log`, `[TEST_OVERRIDE_22C00C_LAST] before=0x40
+after=0x41`); e forcar `0x40` com bit 24 limpo
+(`out/hex_ov40_clear24.log`, `before=0x41 after=0x40`) voltou a
+`STOPPED/128`. O `vgc` le o bit 24 do estado retornado em `0x22C00C` e o
+trata como fatal/erro; nao se sabe ainda se o bit 24 e erro real ou se o
+worker/caminho de inicializacao deveria te-lo limpado antes.
+
+`FATO` (2026-12-21) — testes causais de ambiente nao mudaram o bit 24:
+`KdDebuggerEnabled=1`, `KdDebuggerNotPresent=0`, combo, `CPUID_STRIP_HV=0`,
+`MSR_P5_MC_ADDR_VALUE=0`, `PORT455_VALUE=0`, `CR4=0x1406F0/0x1506F0`,
+`DR7=0x400`, `QPC=0` e `QPC=0x100000000` mantiveram
+`E1368=0x01000000` (`out/causal_kd_enabled.log`,
+`out/causal_cpuid_hv0.log`, `out/causal_msr0_ok.log`,
+`out/causal3_port455_zero.log`, `out/causal3_cr4_smep.log`,
+`out/causal3_dr7_400.log`, `out/causal3_qpc_1e8.log`).
+`LWK_KDCHANGE_STATUS=0` e `LWK_MSR_KVM_WALL_CLOCK_VALUE=0` quebram o
+`DriverEntry` com `0xC0000022` (`out/causal_kdchange0.log`,
+`out/causal_kvmclock_ok.log`). `LWK_POST_DRIVER_ROUNDS=4` e `8` tambem
+mantiveram `E1368=0x01000000` (`out/rounds4.log`, `out/rounds8.log`), logo
+o bit 24 nao e apenas inicio transitorio de poucos rounds.
+
+`OBSERVACAO` — VGC devirt: `0x22C00C` e wrapper `sub_5651A8E4C`, chamado em
+`grfn_sub_564F3452F` (`vgc_devirt_only.c:157418`); esse caminho chama
+`0x22C014` via `sub_564EE48EB` e le campos PEB/TEB em `sub_5655C4E17`.
+`0x22C000` (493 B) e `sub_5655B050A`/`grfn_sub_565140D02`;
+`0x22C004`/`0x22C02C`/`0x22C030` sao `sub_564E37CFD`/`sub_564F2F616`/
+`sub_565152411`. O proximo passo e achar a condicao de alto nivel que
+seta bit 24 na thread index 3 (bloco VM `0x142DD9111`/`0x142DD9241`; C
+reconstruido nao tem `|= 0x1000000`) e comparar com um log real de Windows
+quando disponivel.
+
+## v1.19: stack Wine + LWK + Vanguard operacional (workaround temporário do bit 24)
+
+`FATO` (2026-12-21) — com o bit 24 limpo no host
+(`LWK_TEST_CLEAR_E1368_MASK=0x01000000`), o `vgc.exe` real no Wine chega a
+`STATE 4 RUNNING` e `SERVICE_EXIT_CODE 0`. O fluxo de IOCTLs no handler real
+do `vgk.sys` no LWK é `0x22C000` (493 B), `0x22C028` (16 B), `0x22C00C` (12 B,
+últimos 4 bytes `0x41D0C03D`) e `0x22C034` (8 B). Evidência de prefixo limpo
+clonado do `S04`: `out/v119_clean2_client.log`, `out/v119_clean2_harness.log`.
+O token proxy mínimo (só `GetTokenInformation` para `S-1-5-18`, sem `sleep`)
+também deixou o `vgc` `RUNNING` em `out/v119_clean3_client.log`.
+
+`FATO` (2026-12-21) — comparação boot vs manual no mesmo fluxo:
+`sc start vgc` manual chega a `STATE 4 RUNNING`; com `vgc Start=2` e o boot do
+Wine (`wine cmd /c ver` sem `sc start vgc`) o `vgc` também sobe sozinho e faz
+os IOCTLs (`out/v119_boot_client.log`, `out/v119_boot_harness.log`). Logo, com
+o workaround do bit 24, o `vgc` não está rejeitando o start fora do boot; os
+timeouts de `sc query` logo após o boot são do `services.exe` ocupado.
+
+`OBSERVAÇÃO` — infraestrutura operacional adicionada em
+`lwk-tools/lwkdev/` (`lwk-vgk-host.sh`, `lwk-vanguard.sh`,
+`lwk-vanguard.service`) e `lwk-tools/wine_bridge/advapi32_proxy.c` +
+`advapi32.def`; `lwk-wine-env.sh`/`lwk-env-start`/`lwk-wine` agora exportam
+`WINEDLLPATH`, `WINEDLLOVERRIDES` e variáveis `LWK_*` do bridge. O prefixo
+mantém o `vgk.sys` original e usa o alias builtin `vgk.sys=b` para carregar o
+`lwkdev` genérico no serviço `vgk`. Tutorial atualizado em
+`docs/valorant_linux_install.md`.
+
+`FATO` (2026-12-21) — fecho de engenharia do stack temporário:
+`lwk-vanguard.service` habilitado e validado em dois ciclos frios (container
+removido/re criado pelo `lwk-env-start` e `systemctl stop/start`), com `vgk` e
+`vgc` em `RUNNING` (`out/v119_systemd_retry.log`). `install.sh` executou o
+fluxo completo com `install_rc=0` (`out/v119_install_sh.log`). O Riot Client
+real abriu a UI em `:99`, reconheceu Vanguard 1.19.4.11 com dependency status
+0 e restartRequired=false (`out/v119_riot_test.log`, `out/v119_riot_ui.png`);
+o patchline `league_of_legends.live` ficou `NeedsRepair`/`launchable: 0` por
+`DependencyResourceMissing`, sem relacao com o serviço Vanguard. O tutorial
+`docs/valorant_linux_install.md` foi reescrito separando uso rápido (1 linha),
+instalação from-scratch comentada, troubleshooting e explicação técnica.
+
+## Atualização 2026-12-22: `0x22C1B8` validado após fix de `rep movsb`
+
+`FATO` — o `rep movsb` do handler `0x22C1B8` copiava `K[0]` repetido porque
+`restore_redirected_guest_registers()` no harness restaurava `RSI`/`RDI` sem
+o delta das string instructions. Corrigido em
+`tests/test_target_driver_entry_experimental.c`, o replay do payload original
+no host principal vivo (fixed binary) retorna `STATUS_SUCCESS`/`info=8`,
+output `466E16FD26A1039F`, e grava
+`[i] [100001B4]: 30 ; 3 ; 0x1` + `[!] [B00001B3]: 17` — os campos que faltavam
+e que a referência 1.19.4-11 mostra (`docs/vgc_log_fields.md` §5.6,
+`out/v119_c1b8_live_replay_success_20261222.log`,
+`out/v119_vgk_mainhost_post_22c1b8_success_20261222.txt`). O disparo real
+coincidiu com o launch de produto do Riot Client (~9 s após
+`product-launcher: Launch starting`), provável product spawner/`vgrl.dll`
+(`HIPÓTESE` de processo; correlação observada). Reiniciar o `vgc` depois do
+sucesso manteve o log em 9 registros parando em `90`; a fase pós-`90` do
+`vgc` e a sequência `vgk` que inclui `E0000055` seguem lacunas separadas.
+
+## Atualização 2026-12-22: modelo de disco por `/sys/block` promovido a default
+
+`FATO` — o modelo de disco do LWK agora deriva do Linux (`/sys/block`):
+neste host só há `sda` (`QEMU HARDDISK`, `2.5+`, `drive-scsi0`, bus SCSI
+`0x01`, 838860800 setores), então só `PhysicalDrive0` é registrado e os
+IOCTLs respondem de acordo com o barramento do host (ATA pass-through em
+disco SCSI → `STATUS_INVALID_PARAMETER 0xC000000D`; storage property com o
+descritor de 76 bytes do host). Sem nenhum toggle de força, o run
+`/tmp/opencode/hostdisk_default1.console` reproduziu a sequência exata da
+família `E` da referência `09-02-23` (`194/54/55/57/5A/195` com contagens
+`1/1/8/4/5/8`) e manteve `driver_status=0x00000000`, `pending=5 threads=5`,
+`crashed=0`; `B0000002` continua ausente e não pertence ao caminho de
+disco. Os toggles de força/override foram removidos
+(`docs/vgc_log_fields.md §5.8`, `out/v119_hostdisk_default_20261222.txt`).

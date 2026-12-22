@@ -64,6 +64,20 @@ LARGE_INTEGER KeQueryPerformanceCounter(PLARGE_INTEGER PerformanceFrequency) {
     int64_t counter = (int64_t)ts.tv_sec * (int64_t)NS100_PER_SEC +
                       ts.tv_nsec / 100;
 
+    const char* qpc_base_env = getenv("LWK_QPC_COUNTER_VALUE");
+    const char* qpc_step_env = getenv("LWK_QPC_COUNTER_STEP");
+    int64_t qpc_override = 0;
+    if (qpc_base_env && *qpc_base_env) {
+        static uint64_t qpc_calls;
+        uint64_t qpc_base = strtoull(qpc_base_env, NULL, 0);
+        uint64_t qpc_step = (qpc_step_env && *qpc_step_env) ?
+            strtoull(qpc_step_env, NULL, 0) : 10000u;
+        uint64_t qpc = qpc_base + qpc_calls * qpc_step;
+        ++qpc_calls;
+        qpc_override = (int64_t)qpc;
+        counter = qpc_override;
+    }
+
     if (PerformanceFrequency) {
         PerformanceFrequency->QuadPart = (int64_t)NS100_PER_SEC;
     }

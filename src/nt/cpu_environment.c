@@ -2,6 +2,7 @@
 #include "nt/runtime_event_trace.h"
 #include <stdlib.h>
 #include <string.h>
+#include <cpuid.h>
 
 static int cpuid_strip_hypervisor(void) {
     const char* v = getenv("LWK_CPUID_STRIP_HV");
@@ -73,6 +74,7 @@ void lwk_cpuid(ULONG leaf, ULONG subleaf, ULONG regs[4]) {
 static int msr_implemented(uint32_t msr) {
     if (msr >= 0x40000000u && msr <= 0x400000FFu) return 1;
     if (msr == LWK_MSR_DEBUGCTL) return 1;
+    if (msr == 0x1C9u || msr == 0x1D9u || msr == 0x1DBu) return 1;
     if (msr == 0x17u || (msr >= 0x34u && msr <= 0x35u) ||
         msr == 0x3Bu || (msr >= 0x48u && msr <= 0x4Fu) ||
         msr == 0x8Bu || msr == 0xCEu || msr == 0xE2u ||
@@ -93,9 +95,25 @@ static int msr_implemented(uint32_t msr) {
     return 0;
 }
 
+void lwk_cpuid_host(ULONG leaf, ULONG subleaf, ULONG regs[4]) {
+    if (!regs) return;
+    unsigned int a = 0, b = 0, c = 0, d = 0;
+    __cpuid_count((unsigned int)leaf, (unsigned int)subleaf, a, b, c, d);
+    regs[0] = (ULONG)a; regs[1] = (ULONG)b;
+    regs[2] = (ULONG)c; regs[3] = (ULONG)d;
+    if (cpuid_strip_hypervisor()) regs[2] &= ~0x80000000u;
+}
+
 void lwk_cpuid_raptorlake(ULONG leaf, ULONG subleaf, ULONG regs[4]) {
     if (!regs) return;
     memset(regs, 0, sizeof(ULONG) * 4);
+    {
+        const char* hm = getenv("LWK_CPUID_HOST_MODEL");
+        if (hm && *hm && strcmp(hm, "0") != 0) {
+            lwk_cpuid_host(leaf, subleaf, regs);
+            return;
+        }
+    }
     (void)subleaf;
     switch (leaf) {
     case 0x0:
@@ -194,8 +212,28 @@ void lwk_cpuid_raptorlake(ULONG leaf, ULONG subleaf, ULONG regs[4]) {
     }
 }
 
+static int msr_env_value(uint32_t msr, uint64_t* value) {
+    const char* env = NULL;
+    switch (msr) {
+    case 0x0u:
+        env = getenv("LWK_MSR_P5_MC_ADDR_VALUE");
+        break;
+    case 0x4B564D00u:
+        env = getenv("LWK_MSR_KVM_WALL_CLOCK_VALUE");
+        break;
+    default:
+        return 0;
+    }
+    if (!env || !*env) return 0;
+    *value = strtoull(env, NULL, 0);
+    runtime_trace_event("RDMSR", msr, 0, 0, 0, (uintptr_t)*value,
+                        STATUS_SUCCESS, "env model");
+    return 1;
+}
+
 NTSTATUS lwk_read_msr(uint32_t msr, uint64_t* value) {
     if (!value) return STATUS_INVALID_PARAMETER;
+    if (msr_env_value(msr, value)) return STATUS_SUCCESS;
     switch (msr) {
         case LWK_MSR_DEBUGCTL: *value = g_cpu.DebugCtl; break;
         case LWK_MSR_STAR: *value = g_msr_star; break;

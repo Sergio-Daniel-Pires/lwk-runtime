@@ -198,7 +198,7 @@ int main(int argc, char **argv)
         driver_runtime_unload(&runtime);
         return 1;
     }
-    chmod(socket_path, 0666);
+    chmod(socket_path, 0600);
     if (listen(listen_fd, 8) < 0) {
         perror("listen");
         close(listen_fd);

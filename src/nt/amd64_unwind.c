@@ -10,8 +10,19 @@
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
+#include <signal.h>
 #include <ucontext.h>
 #endif
+
+static int host_executing_on_signal_stack(void) {
+#if defined(__linux__)
+    stack_t ss;
+    if (sigaltstack(NULL, &ss) != 0) return 0;
+    return (ss.ss_flags & SS_ONSTACK) != 0;
+#else
+    return 0;
+#endif
+}
 
 static int add_ok(uint64_t a, uint64_t b, uint64_t* out) {
     if (a > UINT64_MAX - b) return 0;
@@ -134,6 +145,49 @@ typedef uint64_t (*LWK_MS_CALL)(uint64_t, uint64_t, uint64_t, uint64_t)
 
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(_WIN32)
 __attribute__((naked))
+static void lwk_msabi_return_gate_entry(void) {
+    __asm__ volatile(
+        "movq %%rbp, %%rsp\n\t"
+        "popq %%rbp\n\t"
+        "retq\n\t"
+        : : : "memory", "cc");
+}
+
+__attribute__((naked))
+static uint64_t lwk_msabi_call_with_return_gate(void* fn, uint64_t guest_rsp,
+                                                uint64_t a1, uint64_t a2,
+                                                uint64_t a3, uint64_t a4,
+                                                uint64_t kernel_return_gate) {
+    /* SysV entry: rdi=fn, rsi=guest_rsp, rdx=a1, rcx=a2, r8=a3, r9=a4;
+     * kernel_return_gate is the 7th argument at 8(%rsp).  The return
+     * address left on the guest stack must identify the modeled kernel caller
+     * (inside ntoskrnl) rather than the host binding trampoline.  Returning to
+     * that gate faults and lwk_guest_call_return_gate_fault() redirects the
+     * thread to lwk_msabi_return_gate_entry(), which restores the host frame
+     * through rbp. */
+    __asm__ volatile(
+        "movq 8(%%rsp), %%r11\n\t"
+        "pushq %%rbp\n\t"
+        "movq %%rsp, %%rbp\n\t"
+        "movq %%rdi, %%r10\n\t"
+        "movq %%rdx, %%rax\n\t"
+        "movq %%rcx, %%rdx\n\t"
+        "movq %%rax, %%rcx\n\t"
+        "testq %%rsi, %%rsi\n\t"
+        "jz 2f\n\t"
+        "movq %%rsi, %%rsp\n\t"
+        "subq $8, %%rsp\n\t"
+        "jmp 3f\n\t"
+        "2:\n\t"
+        "leaq -0x108(%%rbp), %%rsp\n\t"
+        "3:\n\t"
+        "movq %%r11, (%%rsp)\n\t"
+        "jmp *%%r10\n\t"
+        : : : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11",
+            "memory", "cc");
+}
+
+__attribute__((naked))
 static uint64_t lwk_msabi_call_on_stack(void* fn, uint64_t guest_rsp,
                                         uint64_t a1, uint64_t a2,
                                         uint64_t a3, uint64_t a4) {
@@ -157,6 +211,98 @@ static uint64_t lwk_msabi_call_on_stack(void* fn, uint64_t guest_rsp,
             "memory", "cc");
 }
 #endif
+
+static int kernel_return_gate_rva(const PE_IMAGE* image, uint64_t* rva_out) {
+    if (!image || !rva_out || !image->base_address ||
+        image->image_size < sizeof(DOS_HEADER)) return -1;
+    const uint8_t* base = (const uint8_t*)image->base_address;
+    const DOS_HEADER* dos = (const DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 ||
+        (size_t)dos->e_lfanew > image->image_size - sizeof(NT_HEADERS64))
+        return -1;
+    const NT_HEADERS64* nt = (const NT_HEADERS64*)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return -1;
+    uint64_t limit = image->image_size;
+    if (nt->OptionalHeader.SizeOfImage < limit)
+        limit = nt->OptionalHeader.SizeOfImage;
+    const SECTION_HEADER* sections = (const SECTION_HEADER*)(
+        (const uint8_t*)nt + sizeof(uint32_t) + sizeof(FILE_HEADER) +
+        nt->FileHeader.SizeOfOptionalHeader);
+    if (getenv("LWK_RETURN_GATE_LOG")) {
+        static int cfgdump;
+        if (!cfgdump) {
+            cfgdump = 1;
+            fprintf(stderr, "[LWK_RETURN_GATE_SECS] base=%p e_lfanew=%d nsections=%u"
+                            " opt=%u sizeofimg=0x%X limit=0x%llX sec=%p\n",
+                    (void*)base, (int)dos->e_lfanew,
+                    (unsigned)nt->FileHeader.NumberOfSections,
+                    (unsigned)nt->FileHeader.SizeOfOptionalHeader,
+                    (unsigned)nt->OptionalHeader.SizeOfImage,
+                    (unsigned long long)limit, (void*)sections);
+            for (unsigned di = 0; di < nt->FileHeader.NumberOfSections && di < 8; ++di) {
+                const SECTION_HEADER* ds = &sections[di];
+                fprintf(stderr, "[LWK_RETURN_GATE_SEC] i=%u name=%.8s va=0x%X vs=0x%X rs=0x%X\n",
+                        di, ds->Name, (unsigned)ds->VirtualAddress,
+                        (unsigned)ds->VirtualSize, (unsigned)ds->SizeOfRawData);
+            }
+        }
+    }
+    /* Prefer a page-aligned, unbacked padding section (SizeOfRawData == 0).
+     * Such sections are part of the loaded image's SizeOfImage contract but
+     * carry no kernel code/data, so a synthetic return gate can live there
+     * without changing any image byte. */
+    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        const SECTION_HEADER* section = &sections[i];
+        if (section->SizeOfRawData != 0 || section->VirtualSize < 0x1000)
+            continue;
+        uint64_t rva = section->VirtualAddress;
+        if ((rva & 0xFFF) != 0 || rva > limit || limit - rva < 0x1000)
+            continue;
+        *rva_out = rva;
+        return 0;
+    }
+    /* Fallback: any page inside the executable image is still covered by the
+     * module range.  Use the final page so it is unlikely to alias a hot
+     * exported entry point. */
+    if (limit < 0x2000) return -1;
+    *rva_out = (limit - 0x1000) & ~UINT64_C(0xFFF);
+    return 0;
+}
+
+uint64_t lwk_kernel_return_gate_guest_va(void) {
+    LWK_MODULE nt;
+    if (lwk_guest_module_find("ntoskrnl.exe", &nt) != 0 || !nt.image ||
+        !nt.guest_base)
+        return 0;
+    uint64_t rva = 0;
+    if (kernel_return_gate_rva(nt.image, &rva) != 0) return 0;
+    if (getenv("LWK_RETURN_GATE_LOG")) {
+        static int logged;
+        if (!logged) {
+            logged = 1;
+            fprintf(stderr, "[LWK_RETURN_GATE_CFG] base=0x%llX guest=0x%016llX"
+                            " image_size=0x%zX rva=0x%llX host_base=%p\n",
+                    (unsigned long long)nt.guest_base,
+                    (unsigned long long)nt.guest_base,
+                    nt.image->image_size, (unsigned long long)rva,
+                    nt.image->base_address);
+        }
+    }
+    return nt.guest_base + rva;
+}
+
+int lwk_guest_call_return_gate_fault(uint64_t guest_rip, uintptr_t* host_rip) {
+    if (!guest_rip || !host_rip) return 0;
+    uint64_t gate = lwk_kernel_return_gate_guest_va();
+    if (!gate || guest_rip != gate) return 0;
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_WIN32)
+    *host_rip = (uintptr_t)lwk_msabi_return_gate_entry;
+    return 1;
+#else
+    (void)host_rip;
+    return 0;
+#endif
+}
 
 int lwk_guest_call_msabi(LWK_GUEST_CALL* call) {
     if (!call) return -1;
@@ -183,6 +329,26 @@ int lwk_guest_call_msabi(LWK_GUEST_CALL* call) {
     if (lwk_exec_translate(call->entry, &host_pc, NULL) != 0 || !host_pc)
         return -1;
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(_WIN32)
+    /* A fault-based return gate needs a nested synchronous signal while the
+     * guest runs.  Calls issued from inside the LWK signal/exception handler
+     * already execute on the alternate stack with SIGSEGV blocked, so a
+     * gate fault there would terminate the process instead of reaching the
+     * handler.  Keep the direct modeled call for that nested context; the
+     * registered guest callbacks (which validate the return address) run in
+     * normal thread context and use the kernel-range return gate. */
+    uint64_t kernel_gate = host_executing_on_signal_stack()
+        ? 0 : lwk_kernel_return_gate_guest_va();
+    if (kernel_gate) {
+        LWK_TSC_SCOPE tsc_scope;
+        if (lwk_tsc_scope_enter(LWK_TSC_DOMAIN_GUEST, &tsc_scope) < 0)
+            return -1;
+        call->result_rax = lwk_msabi_call_with_return_gate(
+            host_pc, call->rsp, call->rcx, call->rdx, call->r8, call->r9,
+            kernel_gate);
+        if (lwk_tsc_scope_leave(&tsc_scope) != 0) return -1;
+        call->return_gate = kernel_gate;
+        return 0;
+    }
     if (call->rsp) {
         LWK_TSC_SCOPE tsc_scope;
         if (lwk_tsc_scope_enter(LWK_TSC_DOMAIN_GUEST, &tsc_scope) < 0)

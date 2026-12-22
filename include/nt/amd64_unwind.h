@@ -45,6 +45,13 @@ typedef struct _LWK_GUEST_CALL {
 /* Executes translated PE code on a host call stack, never a guest stack. */
 int lwk_guest_call_msabi(LWK_GUEST_CALL* call);
 
+/* Synthetic kernel-range return gate used when the host models a kernel-to-
+ * guest call.  The guest-visible return address is an address inside the
+ * registered ntoskrnl image; when the guest returns there the fault is
+ * dispatched back to the host continuation without executing guest bytes. */
+uint64_t lwk_kernel_return_gate_guest_va(void);
+int lwk_guest_call_return_gate_fault(uint64_t guest_rip, uintptr_t* host_rip);
+
 typedef enum _LWK_UNWIND_RESULT {
     LWK_UNWIND_OK = 0,
     LWK_UNWIND_NOT_FOUND = 1,

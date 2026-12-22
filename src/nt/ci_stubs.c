@@ -92,6 +92,7 @@ static void ci_write_signed_policy_info(void* guest, uint64_t chain_va,
     LWK_CI_POLICY_INFO info;
     memset(&info, 0, sizeof(info));
     info.StructureSize = sizeof(info);
+    info.Flags = LWK_CI_POLICY_BIT_TRUSTED_ROOT;
     info.CertChainInfo = chain_va;
     info.RevocationTime = 0;
     info.NotBeforeTime = not_before;
@@ -785,6 +786,84 @@ static void ci_auth_diag(const char* source,
     }
 }
 
+static int ci_read_guest_all(uint64_t va, void* out, size_t size) {
+    if (!out || !size) return 0;
+    uint8_t* dst = (uint8_t*)out;
+    size_t remaining = size;
+    while (remaining) {
+        guest_ptr_result_t tr = runtime_guest_to_host(
+            va, remaining, GUEST_ACCESS_READ);
+        if (!tr.host_ptr) return 0;
+        size_t chunk = tr.available_bytes ? tr.available_bytes : remaining;
+        if (chunk > remaining) chunk = remaining;
+        memcpy(dst, tr.host_ptr, chunk);
+        va += chunk;
+        dst += chunk;
+        remaining -= chunk;
+    }
+    return 1;
+}
+
+typedef struct { uint8_t tag; const uint8_t* val; size_t len; const uint8_t* next; } CI_DER_TLV;
+static int ci_der_tlv(const uint8_t* p, const uint8_t* end, CI_DER_TLV* out) {
+    if (!p || !end || !out || p >= end) return 0;
+    out->tag = *p++;
+    if (p >= end) return 0;
+    size_t len = 0;
+    if ((*p & 0x80u) == 0) {
+        len = *p++;
+    } else {
+        unsigned n = *p++ & 0x7fu;
+        if (n == 0 || n > 4 || (size_t)(end - p) < n) return 0;
+        for (unsigned i = 0; i < n; ++i) len = (len << 8) | *p++;
+    }
+    if (len > (size_t)(end - p)) return 0;
+    out->val = p;
+    out->len = len;
+    out->next = p + len;
+    return 1;
+}
+
+/* Extract the file digest from Authenticode SpcIndirectDataContent inside a
+ * PKCS#7 SignedData DER blob.  Returns 1 and a borrowed pointer on success. */
+static int ci_extract_spc_file_digest(const uint8_t* der, size_t size,
+                                      const uint8_t** digest_out,
+                                      size_t* digest_len_out) {
+    static const uint8_t spc_oid[] = {
+        0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01,
+        0x82, 0x37, 0x02, 0x01, 0x04
+    };
+    if (!der || !digest_out || !digest_len_out || size < sizeof(spc_oid))
+        return 0;
+    const uint8_t* pos = NULL;
+    for (size_t i = 0; i + sizeof(spc_oid) <= size; ++i) {
+        if (memcmp(der + i, spc_oid, sizeof(spc_oid)) == 0) {
+            pos = der + i + sizeof(spc_oid);
+            break;
+        }
+    }
+    if (!pos) return 0;
+    const uint8_t* end = der + size;
+    CI_DER_TLV t;
+    if (!ci_der_tlv(pos, end, &t) || t.tag != 0xA0) return 0;
+    pos = t.val; end = t.val + t.len;
+    if (!ci_der_tlv(pos, end, &t) || t.tag != 0x30) return 0;
+    pos = t.val; end = t.val + t.len;
+    /* SpcAttributeTypeAndOptionalValue */
+    if (!ci_der_tlv(pos, end, &t)) return 0;
+    pos = t.next;
+    /* DigestInfo */
+    if (!ci_der_tlv(pos, end, &t) || t.tag != 0x30) return 0;
+    pos = t.val; end = t.val + t.len;
+    /* AlgorithmIdentifier */
+    if (!ci_der_tlv(pos, end, &t) || t.tag != 0x30) return 0;
+    pos = t.next;
+    if (!ci_der_tlv(pos, end, &t) || t.tag != 0x04) return 0;
+    *digest_out = t.val;
+    *digest_len_out = t.len;
+    return 1;
+}
+
 __attribute__((ms_abi))
 NTSTATUS CiCheckSignedFile(
     const void* digest,
@@ -794,8 +873,7 @@ NTSTATUS CiCheckSignedFile(
     uint32_t certificate_size,
     void* policy_info,
     uint64_t signing_time,
-    void* signer_digest,
-    uint32_t* signer_digest_size)
+    void* timestamp_policy_info)
 {
     runtime_trace_stub_call("CiCheckSignedFile");
     runtime_trace_event("CI_CheckSignedFile",
@@ -804,15 +882,113 @@ NTSTATUS CiCheckSignedFile(
         (uintptr_t)policy_info, (uintptr_t)signing_time, NULL);
 
     ci_write_policy_info(policy_info);
-    if (signer_digest_size) {
-        uint32_t zero = 0;
-        ci_write_optional(signer_digest_size, &zero, sizeof(zero));
-    }
-    (void)digest;
-    (void)digest_identifier;
-    (void)signer_digest;
+    ci_write_policy_info(timestamp_policy_info);
 
-    /* Kernemul ci.cpp: no catalogue or certificate store is loaded. */
+    int validated = 0;
+    uint8_t* cert_copy = NULL;
+    size_t cert_copy_size = 0;
+    const uint8_t* p7 = NULL;
+    size_t p7_size = 0;
+    uint8_t header[8];
+    uint8_t digest_copy[64];
+    uint32_t digest_bytes = 0;
+
+    if (getenv("LWK_CI_TRACE")) {
+        fprintf(stderr,
+                "[CI_TRACE] CiCheckSignedFile digest=%p size=%u id=0x%X"
+                " cert=%p csize=%u policy=%p signing_time=0x%" PRIX64
+                " timestamp_policy=%p\n",
+                digest, digest_size, digest_identifier, win_certificate,
+                certificate_size, policy_info, signing_time,
+                timestamp_policy_info);
+    }
+
+    if (!digest || !digest_size || digest_size > sizeof(digest_copy) ||
+        !win_certificate || certificate_size < 8)
+        goto check_done;
+    if (!ci_read_guest_all((uint64_t)(uintptr_t)digest, digest_copy,
+                           digest_size))
+        goto check_done;
+    digest_bytes = digest_size;
+    if (!ci_read_guest_all((uint64_t)(uintptr_t)win_certificate, header,
+                           sizeof(header)))
+        goto check_done;
+    if (getenv("LWK_CI_TRACE")) {
+        fprintf(stderr,
+                "[CI_TRACE] cert_header=%02X%02X%02X%02X rev=%02X%02X type=%02X%02X\n",
+                header[0], header[1], header[2], header[3], header[4],
+                header[5], header[6], header[7]);
+    }
+    if (header[0] == 0x30) {
+        p7 = (const uint8_t*)win_certificate;
+        p7_size = certificate_size;
+    } else {
+        uint32_t dw_length = ci_le32(header);
+        uint16_t revision = ci_le16(header + 4);
+        uint16_t cert_type = ci_le16(header + 6);
+        if ((revision != 0x0200 && revision != 0x0100) ||
+            cert_type != 0x0002 || dw_length < 8 ||
+            dw_length > certificate_size || dw_length > (8u << 20))
+            goto check_done;
+        p7 = (const uint8_t*)win_certificate + 8;
+        p7_size = (size_t)dw_length - 8;
+    }
+    if (!p7_size || p7_size > (8u << 20)) goto check_done;
+    cert_copy_size = p7_size;
+    cert_copy = (uint8_t*)malloc(cert_copy_size);
+    if (!cert_copy) goto check_done;
+    if (!ci_read_guest_all((uint64_t)(uintptr_t)p7, cert_copy, cert_copy_size))
+        goto check_done;
+
+    LWK_CI_PARSED_CHAIN parsed;
+    memset(&parsed, 0, sizeof(parsed));
+    if (!ci_parse_pkcs7_der(cert_copy, cert_copy_size, &parsed)) {
+        if (getenv("LWK_CI_TRACE"))
+            fprintf(stderr, "[CI_TRACE] PKCS7 parse failed\n");
+        goto check_done;
+    }
+
+    const uint8_t* embedded = NULL;
+    size_t embedded_len = 0;
+    if (!ci_extract_spc_file_digest(cert_copy, cert_copy_size,
+                                    &embedded, &embedded_len)) {
+        if (getenv("LWK_CI_TRACE"))
+            fprintf(stderr, "[CI_TRACE] SpcIndirectData digest not found\n");
+        ci_parsed_chain_free(&parsed);
+        goto check_done;
+    }
+    int digest_match = embedded_len == digest_bytes &&
+                       memcmp(embedded, digest_copy, digest_bytes) == 0;
+    if (getenv("LWK_CI_TRACE")) {
+        fprintf(stderr, "[CI_TRACE] embedded_len=%zu digest_match=%d chain=%zu\n",
+                embedded_len, digest_match, parsed.count);
+    }
+    if (!digest_match) {
+        ci_parsed_chain_free(&parsed);
+        goto check_done;
+    }
+
+    uint64_t not_before = 0, not_after = 0;
+    uint64_t chain_va = ci_ensure_chain_from_info(
+        &parsed, &not_before, &not_after);
+    if (chain_va) {
+        ci_write_signed_policy_info(policy_info, chain_va,
+                                    not_before, not_after);
+        if (signing_time) {
+            uint64_t t = not_before;
+            ci_write_optional((void*)(uintptr_t)signing_time, &t,
+                              sizeof(t));
+        }
+        validated = 1;
+    }
+    ci_parsed_chain_free(&parsed);
+
+check_done:
+    free(cert_copy);
+    if (validated) {
+        LOG_INFO("[CI] CiCheckSignedFile -> STATUS_SUCCESS\n");
+        return lwk_stub_override_status("CiCheckSignedFile", STATUS_SUCCESS);
+    }
     LOG_WARN("[CI] CiCheckSignedFile digest=%p/%u id=%u cert=%p/%u -> "
              "STATUS_INVALID_IMAGE_HASH",
              digest, digest_size, digest_identifier,

@@ -65,7 +65,8 @@ static int test_signed_fixture_chain(const LWK_CI_POLICY_INFO* policy,
                                      const LWK_CI_POLICY_INFO* timestamp) {
     if (policy->StructureSize != sizeof(*policy) ||
         sizeof(*policy) != 48 ||
-        policy->VerificationStatus != 0 || policy->Flags != 0 ||
+        policy->VerificationStatus != 0 ||
+        policy->Flags != LWK_CI_POLICY_BIT_TRUSTED_ROOT ||
         policy->CertChainInfo == 0 || policy->RevocationTime != 0 ||
         policy->NotBeforeTime != LWK_VGC_CHAIN_NOT_BEFORE ||
         policy->NotAfterTime != LWK_VGC_CHAIN_NOT_AFTER)
@@ -716,11 +717,12 @@ int main(void) {
 
     NTSTATUS status = CiCheckSignedFile(
         digest, sizeof(digest), 0x800C, cert, sizeof(cert),
-        &policy, 0, NULL, &signer_size);
+        &policy, 0, &timestamp_policy);
     if (status != STATUS_INVALID_IMAGE_HASH) failures++;
     if (policy.StructureSize != sizeof(policy)) failures++;
     if (policy.VerificationStatus != 0 || policy.CertChainInfo != 0) failures++;
-    if (signer_size != 0) failures++;
+    if (timestamp_policy.StructureSize != sizeof(timestamp_policy)) failures++;
+    (void)signer_size;
 
     CiFreePolicyInfo(&policy);
     static const LWK_CI_POLICY_INFO zero = {0};

@@ -69,6 +69,10 @@ _Static_assert(sizeof(LWK_CI_CERT_CHAIN_MEMBER) == 0x78,
 
 #define LWK_CI_CERT_CHAIN_BUFFER_SIZE 0x2000u
 #define LWK_CI_CALG_SHA256 0x800Cu
+/* MINCRYPT_POLICY_INFO.PolicyBits category for a chain anchored in a root
+ * accepted by the modeled Windows root program (observed on Windows 10:
+ * nontrivial trusted-root policy bits for signed kernel/system images). */
+#define LWK_CI_POLICY_BIT_TRUSTED_ROOT 0x2u
 
 /* Install/clear an explicit Authenticode PKCS#7 SignedData DER blob for
  * tests and diagnostics.  It is parsed immediately with OpenSSL and used as
@@ -87,8 +91,7 @@ NTSTATUS CiCheckSignedFile(
     uint32_t certificate_size,
     void* policy_info,
     uint64_t signing_time,
-    void* signer_digest,
-    uint32_t* signer_digest_size);
+    void* timestamp_policy_info);
 
 __attribute__((ms_abi))
 void CiFreePolicyInfo(void* policy_info);
