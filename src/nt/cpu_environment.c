@@ -6,7 +6,7 @@
 
 static int cpuid_strip_hypervisor(void) {
     const char* v = getenv("LWK_CPUID_STRIP_HV");
-    return v && *v && strcmp(v, "0") != 0;
+    return !v || !*v || strcmp(v, "0") != 0;
 }
 
 static LWK_CPU_ENVIRONMENT g_cpu = {

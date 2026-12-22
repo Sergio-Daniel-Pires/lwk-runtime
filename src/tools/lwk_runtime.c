@@ -220,8 +220,13 @@ static void lwk_register_support_module(PE_IMAGE* image,
 
 static int fault_entry_log_enabled(void) {
     static int enabled = -1;
-    if (enabled < 0)
-        enabled = getenv("LWK_NO_FAULT_ENTRY_LOG") == NULL ? 1 : 0;
+    if (enabled < 0) {
+        const char* verbose = getenv("LWK_VERBOSE_DIAGNOSTICS");
+        const char* explicit_log = getenv("LWK_FAULT_ENTRY_LOG");
+        enabled = (verbose && *verbose && strcmp(verbose, "0") != 0) ||
+                  (explicit_log && *explicit_log &&
+                   strcmp(explicit_log, "0") != 0);
+    }
     return enabled;
 }
 #ifndef ARCH_SET_GS
@@ -4878,6 +4883,14 @@ static const uint32_t g_cpuid_trap_rvas[] = {
     0x9d966, 0x9d986, 0x9da5e, 0x9da77, 0x9dada, 0x9daf3,
     0x2c98520, 0x2c9bb13, 0x2cfe16e, 0x2d05082, 0x2d50491,
 };
+static const uint64_t g_cpuid_site_rvas[] = {
+    UINT64_C(0x8ea22), UINT64_C(0x8ea31),
+    UINT64_C(0x8ea82), UINT64_C(0x290e29),
+    UINT64_C(0x191762), UINT64_C(0x191771),
+    UINT64_C(0x1917c2), UINT64_C(0x3302991),
+    UINT64_C(0x40b869a), UINT64_C(0x1fa9e7c),
+    UINT64_C(0x1aec96e),
+};
 static int g_cpuid_traps_installed;
 static unsigned g_cpuid_emu_count;
 static uint32_t g_cpuid_emu_rvas[128];
@@ -5181,6 +5194,11 @@ static void post_driver_write_utf16(uint64_t guest_va, size_t capacity_chars,
 
 static void post_driver_register_synthetic_vgc_image(void);
 
+static int synth_riot_header_enabled(void) {
+    const char* v = getenv("LWK_SYNTH_PROCESS_RIOT_HEADER");
+    return !v || !*v || strcmp(v, "0") != 0;
+}
+
 static uint64_t post_driver_alloc_synthetic_process(const char* image_name,
                                                     uint64_t pid) {
     uint64_t process = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
@@ -5188,8 +5206,7 @@ static uint64_t post_driver_alloc_synthetic_process(const char* image_name,
     if (!process) return 0;
     (void)post_driver_zero_guest(process, 0x1000);
     uint64_t section_base = UINT64_C(0x140000000);
-    const char* riot_env = getenv("LWK_SYNTH_PROCESS_RIOT_HEADER");
-    if (riot_env && *riot_env) {
+    if (synth_riot_header_enabled()) {
         post_driver_register_synthetic_vgc_image();
         uint64_t image = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
             0, 0x1000, 0x474D4952u); /* 'RIMG' */
@@ -5297,8 +5314,7 @@ static void post_driver_register_synthetic_vgc_image(void) {
 static void post_driver_probe_classify(void) {
     LWK_GUEST_STACK probe_stack;
     memset(&probe_stack, 0, sizeof(probe_stack));
-    const char* riot_env = getenv("LWK_SYNTH_PROCESS_RIOT_HEADER");
-    if (riot_env && *riot_env) post_driver_register_synthetic_vgc_image();
+    if (synth_riot_header_enabled()) post_driver_register_synthetic_vgc_image();
     uint64_t probe_rsp = 0;
     if (lwk_guest_stack_create_owned(&probe_stack, UINT64_C(0x50524F42),
                                      0, 0x100000) == 0)
@@ -6953,13 +6969,14 @@ static void post_driver_ipc_server(void) {
 }
 #endif
 
-/* Opt-in post-DriverEntry phase.  The canonical daily run leaves
- * LWK_SCHEDULE_SYSTEM_THREAD unset and still stops at the return gate; setting
- * it to a nonzero value now schedules the queued worker threads after
- * DriverEntry returns instead of running them inside PsCreateSystemThread. */
+/* Post-DriverEntry phase.  The product runtime schedules queued worker
+ * threads after a successful DriverEntry by default (one canonical round);
+ * LWK_SCHEDULE_SYSTEM_THREAD=0 keeps the old gate-only behavior for tests and
+ * LWK_POST_DRIVER_ROUNDS overrides the round count. */
 static void run_post_driver_phase(NTSTATUS status) {
     const char* mode = getenv("LWK_SCHEDULE_SYSTEM_THREAD");
-    if (!mode || strcmp(mode, "0") == 0) return;
+    if (mode && strcmp(mode, "0") == 0) return;
+    if (!mode || !*mode) mode = "1";
     if (!NT_SUCCESS(status)) {
         fprintf(stderr, "[POST_DRIVER_PHASE_SKIP] status=0x%08X non-success\n",
                 (unsigned)status);
@@ -6970,7 +6987,7 @@ static void run_post_driver_phase(NTSTATUS status) {
         return;
     }
     const char* rounds_env = getenv("LWK_POST_DRIVER_ROUNDS");
-    unsigned rounds = 4;
+    unsigned rounds = 1;
     if (rounds_env && *rounds_env) {
         unsigned long parsed = strtoul(rounds_env, NULL, 0);
         if (parsed <= 1000) rounds = (unsigned)parsed;
@@ -8330,22 +8347,15 @@ static int install_cpuid_hwbp(void) {
     } else {
         /* Default CPUID sites for the known target builds.  Select by the
          * actual 0F A2 bytes at each candidate RVA so a build never arms a
-         * v1.19 site in v1.18 (or vice versa).  v1.19 additionally executes
-         * four .grfn1 sites during core init and one later .grfn1 leaf
-         * 0x80000008 site after the physical-address scan. */
-        static const uint64_t cpuid_site_rvas[] = {
-            UINT64_C(0x8ea22), UINT64_C(0x8ea31),
-            UINT64_C(0x8ea82), UINT64_C(0x290e29),
-            UINT64_C(0x191762), UINT64_C(0x191771),
-            UINT64_C(0x1917c2), UINT64_C(0x3302991),
-            UINT64_C(0x40b869a), UINT64_C(0x1fa9e7c),
-            UINT64_C(0x1aec96e), UINT64_C(0x61afaf7),
-        };
+         * v1.19 site in v1.18 (or vice versa).  This is the validated v1.19
+         * set: v1.19 executes four .text sites during core init plus three
+         * .grfn1 sites (one later leaf 0x80000008 site after the
+         * physical-address scan). */
         for (size_t i = 0;
-             i < sizeof(cpuid_site_rvas) / sizeof(cpuid_site_rvas[0]) &&
+             i < sizeof(g_cpuid_site_rvas) / sizeof(g_cpuid_site_rvas[0]) &&
              count < CPUID_HWBP_MAX;
              ++i) {
-            uintptr_t addr = g_image_base + (uintptr_t)cpuid_site_rvas[i];
+            uintptr_t addr = g_image_base + (uintptr_t)g_cpuid_site_rvas[i];
             if (!g_image_end || addr + 2 > g_image_end) continue;
             const uint8_t* code =
                 (const uint8_t*)lwk_address_space_translate_read(addr, 2);
@@ -8382,6 +8392,8 @@ static int install_cpuid_hwbp(void) {
     if (!g_cpuid_hwbp_armed) {
         (void)sigaction(SIGRTMIN + 9, &g_cpuid_hwbp_old_action, NULL);
         g_cpuid_hwbp_sigaction_installed = 0;
+        fprintf(stderr, "[CPUID_HWBP_UNAVAILABLE] sites=%u reason=perf_unavailable\n",
+                count);
         return -1;
     }
     return 0;
@@ -17537,7 +17549,102 @@ static int print_continuation_contract(void) {
     return valid ? 0 : 1;
 }
 
-int main(void) {
+static void lwk_runtime_usage(const char* program) {
+    fprintf(stderr,
+            "usage: %s <driver.sys> [--ipc-socket PATH]\n"
+            "\n"
+            "Runs a Windows x86_64 kernel driver in the modeled LWK runtime.\n"
+            "\n"
+            "Defaults: native execution (single-step is opt-in with\n"
+            "LWK_SINGLE_STEP=1 or LWK_TRACE_FROM_ENTRY=1), LWK address mode\n"
+            "hybrid, real cached ntoskrnl image, Windows minimal GS/KPCR\n"
+            "profile, and post-DriverEntry system-thread scheduling.\n"
+            "\n"
+            "Options:\n"
+            "  --driver PATH       driver image (same as positional argument)\n"
+            "  --ipc-socket PATH   expose the loaded driver device over AF_UNIX\n"
+            "  -h, --help          show this help\n"
+            "  --version           print runtime version\n",
+            program);
+}
+
+static int lwk_runtime_parse_args(int argc, char** argv,
+                                  const char** driver_arg,
+                                  const char** ipc_socket) {
+    *driver_arg = NULL;
+    *ipc_socket = NULL;
+    for (int i = 1; i < argc; ++i) {
+        const char* arg = argv[i];
+        if (!arg || !*arg) continue;
+        if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
+            lwk_runtime_usage(argv[0]);
+            return 1;
+        }
+        if (strcmp(arg, "--version") == 0) {
+            printf("lwk-runtime 0.2.0\n");
+            return 1;
+        }
+        if (strcmp(arg, "--driver") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "%s: --driver requires a path\n", argv[0]);
+                return -1;
+            }
+            *driver_arg = argv[++i];
+            continue;
+        }
+        if (strcmp(arg, "--ipc-socket") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "%s: --ipc-socket requires a path\n", argv[0]);
+                return -1;
+            }
+            *ipc_socket = argv[++i];
+            continue;
+        }
+        if (strcmp(arg, "--") == 0) {
+            if (i + 1 < argc) *driver_arg = argv[++i];
+            break;
+        }
+        if (arg[0] == '-') {
+            fprintf(stderr, "%s: unknown option %s\n", argv[0], arg);
+            lwk_runtime_usage(argv[0]);
+            return -1;
+        }
+        if (!*driver_arg) *driver_arg = arg;
+        else {
+            fprintf(stderr, "%s: unexpected argument %s\n", argv[0], arg);
+            lwk_runtime_usage(argv[0]);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    const char* driver_arg = NULL;
+    const char* ipc_socket = NULL;
+    int parse_rc = lwk_runtime_parse_args(argc, argv, &driver_arg, &ipc_socket);
+    if (parse_rc > 0) return 0;
+    if (parse_rc < 0) return 2;
+    if (driver_arg) {
+        if (setenv("LWK_TARGET_DRIVER_PATH", driver_arg, 1) != 0) {
+            fprintf(stderr, "lwk-runtime: failed to set driver path: %s\n",
+                    strerror(errno));
+            return 1;
+        }
+    } else {
+        const char* env_driver = getenv("LWK_TARGET_DRIVER_PATH");
+        if (!env_driver || !*env_driver) {
+            lwk_runtime_usage(argv[0]);
+            return 2;
+        }
+    }
+    if (ipc_socket && *ipc_socket) {
+        if (setenv("LWK_POST_DRIVER_IPC_SOCKET", ipc_socket, 1) != 0) {
+            fprintf(stderr, "lwk-runtime: failed to set IPC socket: %s\n",
+                    strerror(errno));
+            return 1;
+        }
+    }
     cache_hot_env_flags();
     step_profile_init();
     fprintf(stderr, "[TRAP_AUDIT] enabled=%d (set LWK_TRAP_AUDIT=1 to restore)\n",
@@ -17697,7 +17804,19 @@ int main(void) {
                     g_rdtsc_pin_value);
         }
     }
-    int no_single_step = no_single_step_env && strcmp(no_single_step_env, "1") == 0;
+    /* Native execution is the default.  Diagnostic single-step is opt-in via
+     * LWK_SINGLE_STEP=1, LWK_TRACE_FROM_ENTRY=1, LWK_RKTRACE or
+     * LWK_TRACE_MAX_STEPS.  LWK_NO_SINGLE_STEP=1 is retained as an explicit
+     * opt-out/override for old scripts; LWK_SINGLE_STEP=0 also forces native. */
+    int trace_requested =
+        (single_step_env && *single_step_env && strcmp(single_step_env, "0") != 0) ||
+        (trace_from_entry_env && *trace_from_entry_env) ||
+        (getenv("LWK_RKTRACE") && *getenv("LWK_RKTRACE")) ||
+        (getenv("LWK_TRACE_MAX_STEPS") && *getenv("LWK_TRACE_MAX_STEPS"));
+    int no_single_step = !trace_requested;
+    if (no_single_step_env && *no_single_step_env &&
+        strcmp(no_single_step_env, "0") != 0)
+        no_single_step = 1;
     if (single_step_env && strcmp(single_step_env, "0") == 0)
         no_single_step = 1;
     /* allow-pairs default to native execution and enable TF only inside the
@@ -17847,13 +17966,16 @@ int main(void) {
 
     const char* nt_path = getenv("LWK_NTOSKRNL_PATH");
     const char* nt_mode = getenv("LWK_NT_MODE");
-    if (nt_mode && strcmp(nt_mode, "image") != 0 &&
+    if (nt_mode && *nt_mode && strcmp(nt_mode, "image") != 0 &&
         strcmp(nt_mode, "synthetic") != 0) {
         fprintf(stderr, "[NT_KERNEL_PE] unsupported LWK_NT_MODE=%s\n", nt_mode);
         goto cleanup;
     }
-    int nt_image_mode = nt_mode ? strcmp(nt_mode, "image") == 0
-                                 : (nt_path && *nt_path);
+    /* Product default is the real cached/downloaded kernel image.  The
+     * synthetic model is an explicit comparison opt-in via
+     * LWK_NT_MODE=synthetic. */
+    int nt_image_mode = (nt_mode && *nt_mode)
+        ? strcmp(nt_mode, "image") == 0 : 1;
     char fetched_nt_path[PATH_MAX];
     if (nt_image_mode && (!nt_path || !*nt_path)) {
         if (lwk_nt_image_fetch(fetched_nt_path, sizeof(fetched_nt_path)) != 0) {
@@ -18064,8 +18186,9 @@ int main(void) {
          * A/B in docs/lwk_copy_and_loader_contracts.md shows the read content
          * selects the 0x186E691 branch, and the KE currently matches the
          * "no data" variant.  Enable with LWK_FILE_IMAGE_BACKING=1. */
-        if (getenv("LWK_FILE_IMAGE_BACKING") &&
-            strcmp(getenv("LWK_FILE_IMAGE_BACKING"), "0") != 0) {
+        const char* file_image_backing = getenv("LWK_FILE_IMAGE_BACKING");
+        if (!file_image_backing || !*file_image_backing ||
+            strcmp(file_image_backing, "0") != 0) {
             /* Prefer the loader's file-backed allocation: the guest image is
              * split into several registered regions, while host_backing spans
              * the whole file. */

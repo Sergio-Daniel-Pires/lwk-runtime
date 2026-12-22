@@ -72,6 +72,11 @@ static const char* lwk_model_process_name(size_t index) {
     const char* override = getenv("LWK_MODEL_PROCESS_OVERRIDE");
     if (override && *override && index == LWK_MODEL_PROCESS_COUNT - 1)
         return override;
+    /* Default Windows minimal workload models the Vanguard usermode client
+     * in the last process slot (PID 164); LWK_MODEL_PROCESS_OVERRIDE can
+     * replace it for other targets. */
+    if (index == LWK_MODEL_PROCESS_COUNT - 1)
+        return "vgc.exe";
     return g_model_process_names[index];
 }
 

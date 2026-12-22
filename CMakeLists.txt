@@ -417,16 +417,16 @@ if(EXISTS "${TARGET_DRIVER_PATH}")
         TARGET_DRIVER_PATH="${TARGET_DRIVER_PATH}"
     )
 
-    add_executable(test_target_driver_entry_experimental
-        tests/test_target_driver_entry_experimental.c
+    add_executable(lwk-runtime
+        src/tools/lwk_runtime.c
     )
 
-    target_link_libraries(test_target_driver_entry_experimental runtime)
+    target_link_libraries(lwk-runtime runtime)
     if(NOT WIN32)
-        target_link_libraries(test_target_driver_entry_experimental dl)
+        target_link_libraries(lwk-runtime dl)
     endif()
 
-    target_compile_definitions(test_target_driver_entry_experimental PRIVATE
+    target_compile_definitions(lwk-runtime PRIVATE
         TARGET_DRIVER_PATH="${TARGET_DRIVER_PATH}"
     )
 
@@ -446,17 +446,17 @@ if(EXISTS "${TARGET_DRIVER_PATH}")
         if(NOT EXISTS "${LWK_UNICORN_LIBRARY}")
             message(FATAL_ERROR "Unicorn library not found at ${LWK_UNICORN_LIBRARY}")
         endif()
-        target_compile_definitions(test_target_driver_entry_experimental PRIVATE
+        target_compile_definitions(lwk-runtime PRIVATE
             LWK_HAVE_UNICORN=1
         )
-        target_include_directories(test_target_driver_entry_experimental PRIVATE
+        target_include_directories(lwk-runtime PRIVATE
             "${LWK_UNICORN_INCLUDE_DIR}"
         )
         get_filename_component(LWK_UNICORN_LIB_DIR "${LWK_UNICORN_LIBRARY}" DIRECTORY)
         # libunicorn.a references per-arch register helpers from every
         # *-softmmu archive; group them so the static link resolves.
         file(GLOB LWK_UNICORN_ARCH_LIBS "${LWK_UNICORN_LIB_DIR}/lib*-softmmu.a")
-        target_link_libraries(test_target_driver_entry_experimental
+        target_link_libraries(lwk-runtime
             -Wl,--start-group
             "${LWK_UNICORN_LIBRARY}"
             ${LWK_UNICORN_ARCH_LIBS}
@@ -467,7 +467,7 @@ if(EXISTS "${TARGET_DRIVER_PATH}")
     endif()
 
     if(NOT WIN32)
-        target_link_options(test_target_driver_entry_experimental PRIVATE -rdynamic)
+        target_link_options(lwk-runtime PRIVATE -rdynamic)
     endif()
 
     if(WIN32)

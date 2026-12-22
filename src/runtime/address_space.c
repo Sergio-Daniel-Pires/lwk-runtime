@@ -40,7 +40,9 @@ static int g_initialized;
 static lwk_address_mode_t g_mode;
 
 static lwk_address_mode_t parse_mode(const char* value) {
-    if (!value || !value[0] || strcmp(value, "native") == 0)
+    if (!value || !value[0])
+        return LWK_ADDRESS_MODE_HYBRID;
+    if (strcmp(value, "native") == 0)
         return LWK_ADDRESS_MODE_NATIVE;
     if (strcmp(value, "hybrid") == 0)
         return LWK_ADDRESS_MODE_HYBRID;
