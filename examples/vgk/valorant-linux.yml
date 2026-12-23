@@ -1,7 +1,7 @@
 name: "League of Legends + Vanguard (LWK)"
-game_slug: "league-of-legends-lwk"
-version: "LWK 0.2.1 (Wine 11.23)"
-slug: "league-of-legends-lwk-0.2.1"
+game_slug: "riot-setup"
+version: "LWK 0.2.3 (Wine 11.23)"
+slug: "riot-setup-0.2.3"
 runner: "linux"
 description: >-
   Assisted Riot Client + Vanguard installer for Linux using prebuilt Wine 11.23
@@ -17,12 +17,16 @@ notes: >-
 credits: "LWK Runtime + WineHQ Staging 11.23"
 script:
   files:
-    - engine: "https://lwk.regios.com.br/lwk/lwk-engine-0.2.1-x86_64.tar.xz"
+    - engine: "https://github.com/Sergio-Daniel-Pires/lwk-runtime/releases/latest/download/lwk-engine-x86_64.tar.xz"
   game:
     exe: "$GAMEDIR/engine/libexec/lwk-valorant"
     args: "play --game-dir \"$GAMEDIR\""
     working_dir: "$GAMEDIR"
   installer:
+    - execute:
+        file: /usr/bin/rm
+        args: "-rf \"$GAMEDIR/engine\""
+        description: "Cleaning previous LWK engine..."
     - extract:
         file: engine
         dst: "$GAMEDIR/engine"

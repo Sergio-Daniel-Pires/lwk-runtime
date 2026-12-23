@@ -56,6 +56,16 @@ const lwk_memory_region_t* lwk_mem_region_lookup(uint64_t guest_addr) {
     return NULL;
 }
 
+size_t lwk_mem_region_count(void) {
+    if (!g_inited) lwk_mem_region_init();
+    return (size_t)g_region_count;
+}
+
+const lwk_memory_region_t* lwk_mem_region_at(size_t index) {
+    if (!g_inited) lwk_mem_region_init();
+    return index < (size_t)g_region_count ? &g_regions[index] : NULL;
+}
+
 void* lwk_mem_translate(uint64_t guest_addr, size_t len, int access, uint64_t* out_guest_remaining, size_t* out_host_remaining) {
     if (!g_inited) lwk_mem_region_init();
     (void)len;

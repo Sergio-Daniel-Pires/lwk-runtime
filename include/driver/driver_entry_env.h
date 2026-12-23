@@ -98,6 +98,9 @@ typedef struct {
 
 int lwk_guest_kernel_alloc(size_t size, size_t alignment, const char* name,
                            LWK_GUEST_OBJECT* out);
+void lwk_guest_kernel_free(void* host_ptr);
+int lwk_guest_kernel_arena_info(uint64_t* guest_base, void** host_base,
+                                size_t* size);
 int lwk_guest_kernel_alloc_paged(size_t size, size_t alignment, const char* name,
                                  LWK_GUEST_OBJECT* out);
 int lwk_driver_entry_build_registry_path(LWK_GUEST_UNICODE_STRING* out);

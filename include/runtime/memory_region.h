@@ -40,6 +40,8 @@ void lwk_mem_region_remove(uint64_t guest_base);
 // Returns host pointer + fills remaining length, or NULL if not mappable
 void* lwk_mem_translate(uint64_t guest_addr, size_t len, int access, uint64_t* out_guest_remaining, size_t* out_host_remaining);
 const lwk_memory_region_t* lwk_mem_region_lookup(uint64_t guest_addr);
+size_t lwk_mem_region_count(void);
+const lwk_memory_region_t* lwk_mem_region_at(size_t index);
 
 // Safe read/write helpers
 bool lwk_mem_read(uint64_t guest_addr, void* out, size_t len);

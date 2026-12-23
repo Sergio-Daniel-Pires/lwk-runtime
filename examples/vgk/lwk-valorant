@@ -42,6 +42,7 @@ done
 PREFIX="${LWK_PREFIX:-$GAME_DIR/prefix}"
 DATA_DIR="$GAME_DIR/data"
 LOG_DIR="$GAME_DIR/logs"
+LOG_FILE="$LOG_DIR/lwk-valorant.log"
 RUN_DIR="$GAME_DIR/run"
 CACHE_DIR="$GAME_DIR/cache"
 SOCKET="${LWK_IPC_SOCKET:-$RUN_DIR/lwk-vgk.sock}"
@@ -66,6 +67,11 @@ SHIMDIR="$ENGINE_ROOT/lib/lwk/shims"
 CLIENT_EXE="$ENGINE_ROOT/lib/lwk/lwkdev_client.exe"
 
 mkdir -p "$DATA_DIR" "$LOG_DIR" "$RUN_DIR" "$CACHE_DIR"
+if : >> "$LOG_FILE" 2>/dev/null; then
+    # Stream all installer/LWK output to a persistent file as well as stdout/journal.
+    exec > >(tee -a "$LOG_FILE") 2>&1
+    printf '\n===== %s lwk-valorant %s =====\n' "$(date -Iseconds 2>/dev/null || date)" "$CMD"
+fi
 export WINEPREFIX="$PREFIX"
 export WINEARCH=win64
 export DISPLAY="${DISPLAY:-:0}"
@@ -80,6 +86,49 @@ export LWK_BIT24_CLEAR_MASK="${LWK_BIT24_CLEAR_MASK-0x01000000}"
 
 say() { printf '[%s] %s\n' "$1" "$2"; }
 fail() { say FAIL "$1"; exit 1; }
+
+run_with_heartbeat() {
+    local label="$1" logfile="$2" interval="${3:-15}"
+    shift 3
+    local start=$SECONDS pid watcher rc
+    "$@" > "$logfile" 2>&1 &
+    pid=$!
+    (
+        slept=0
+        while kill -0 "$pid" 2>/dev/null; do
+            sleep 5
+            slept=$((slept + 5))
+            if [ "$slept" -ge "$interval" ] && kill -0 "$pid" 2>/dev/null; then
+                slept=0
+                local vg_size=0 riot_files=0
+                if [ -d "$PREFIX/drive_c/Program Files/Riot Vanguard" ]; then
+                    vg_size=$(du -sk "$PREFIX/drive_c/Program Files/Riot Vanguard" 2>/dev/null | awk '{print $1}')
+                fi
+                if [ -d "$PREFIX/drive_c/Riot Games" ]; then
+                    riot_files=$(find "$PREFIX/drive_c/Riot Games" -type f 2>/dev/null | wc -l)
+                fi
+                say INFO "$label still running... elapsed=$((SECONDS - start))s (Vanguard=${vg_size:-0}KB, Riot files=${riot_files:-0})"
+            fi
+        done
+    ) &
+    watcher=$!
+    wait "$pid"; rc=$?
+    kill "$watcher" 2>/dev/null || true
+    wait "$watcher" 2>/dev/null || true
+    return "$rc"
+}
+
+lwk_curl() {
+    # Inside the Lutris Flatpak, PATH includes the old Lutris network-tools
+    # curl (7.58) and LD_LIBRARY_PATH pulls in an incompatible libcurl. Use
+    # the Flatpak runtime's /usr/bin/curl without LD_LIBRARY_PATH.
+    if [ -x /usr/bin/curl ] && \
+       { [ -e /.flatpak-info ] || [ -n "${FLATPAK_ID:-}" ] || [ -d /app ]; }; then
+        /usr/bin/env -u LD_LIBRARY_PATH /usr/bin/curl "$@"
+    else
+        curl "$@"
+    fi
+}
 
 wine_path_for() {
     local path="$1"
@@ -180,7 +229,7 @@ fetch_installer() {
         say OK "Riot setup obtained from staging ($(sha256sum "$dst" | awk '{print $1}'))" >&2
     else
         say INFO "Downloading official Riot Client/League installer..." >&2
-        if ! curl -fL --retry 3 --connect-timeout 20 -o "$dst.part" "$RIOT_INSTALLER_URL"; then
+        if ! lwk_curl -fL --retry 3 --connect-timeout 20 -o "$dst.part" "$RIOT_INSTALLER_URL"; then
             rm -f "$dst.part"
             say FAIL "official installer download failed: $RIOT_INSTALLER_URL" >&2
             return 1
@@ -213,7 +262,7 @@ fetch_vanguard_installer() {
         say OK "Vanguard setup obtained from staging ($(sha256sum "$dst" | awk '{print $1}'))" >&2
     else
         say INFO "Downloading official Vanguard setup..." >&2
-        if ! curl -fL --retry 3 --connect-timeout 20 -o "$dst.part" "$VANGUARD_INSTALLER_URL"; then
+        if ! lwk_curl -fL --retry 3 --connect-timeout 20 -o "$dst.part" "$VANGUARD_INSTALLER_URL"; then
             rm -f "$dst.part"
             say FAIL "official Vanguard setup download failed: $VANGUARD_INSTALLER_URL" >&2
             return 1
@@ -231,24 +280,53 @@ fetch_vanguard_installer() {
 cmd_prepare() {
     check_engine || return 1
     say OK "LWK engine ready (Wine 11.23 + native runtime)"
-    if [ ! -f "$PREFIX/system.reg" ]; then
+    if [ ! -s "$PREFIX/system.reg" ]; then
+        if [ -e "$PREFIX" ]; then
+            local stale=0
+            if [ ! -d "$PREFIX" ]; then
+                stale=1
+            elif [ -n "$(find "$PREFIX" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
+                stale=1
+            fi
+            if [ "$stale" = "1" ]; then
+                say WARN "Removing incomplete Wine prefix at $PREFIX (system.reg missing)"
+                timeout 20 "$WINESERVER" -k >/dev/null 2>&1 || true
+                rm -rf "$PREFIX" || { say FAIL "could not remove incomplete prefix: $PREFIX"; return 1; }
+            fi
+        fi
         say INFO "Creating isolated Wine prefix at $PREFIX"
         mkdir -p "$PREFIX"
-        if ! timeout 180 env WINEDLLOVERRIDES=mscoree,mshtml= "$WINE" wineboot --init \
-                > "$LOG_DIR/prefix-init.log" 2>&1; then
-            say FAIL "wineboot --init failed (see $LOG_DIR/prefix-init.log)"
+        timeout 180 env WINEDLLOVERRIDES=mscoree,mshtml= \
+            WINEDEBUG="${LWK_WINEBOOT_DEBUG:-fixme-all}" \
+            "$WINE" wineboot --init > "$LOG_DIR/prefix-init.log" 2>&1
+        local rc=$?
+        if [ "$rc" -ne 0 ]; then
+            say FAIL "wineboot --init failed (rc=$rc; see $LOG_DIR/prefix-init.log)"
+            tail -n 20 "$LOG_DIR/prefix-init.log" >&2 || true
             return 1
         fi
+    else
+        say INFO "Reusing existing Wine prefix at $PREFIX"
     fi
-    [ -f "$PREFIX/system.reg" ] || { say FAIL "invalid Wine prefix"; return 1; }
+    if [ ! -s "$PREFIX/system.reg" ]; then
+        say FAIL "invalid Wine prefix (missing system.reg in $PREFIX)"
+        tail -n 20 "$LOG_DIR/prefix-init.log" >&2 || true
+        return 1
+    fi
     if [ ! -f "$PREFIX/drive_c/windows/syswow64/ntdll.dll" ]; then
         say INFO "Updating Wine prefix to include 32-bit support (syswow64)..."
         timeout 180 env WINEDLLOVERRIDES=mscoree,mshtml= "$WINE" wineboot --update \
-            > "$LOG_DIR/prefix-wow64.log" 2>&1 || true
+            > "$LOG_DIR/prefix-wow64.log" 2>&1
+        local urc=$?
         timeout 20 "$WINESERVER" -k >/dev/null 2>&1 || true
+        if [ "$urc" -ne 0 ]; then
+            say WARN "wineboot --update returned $urc (see $LOG_DIR/prefix-wow64.log)"
+            tail -n 20 "$LOG_DIR/prefix-wow64.log" >&2 || true
+        fi
     fi
     [ -f "$PREFIX/drive_c/windows/syswow64/ntdll.dll" ] || {
-        say FAIL "prefix lacks 32-bit support (syswow64/ntdll.dll missing); use engine 0.2.1 or create a new prefix"
+        say FAIL "prefix lacks 32-bit support (syswow64/ntdll.dll missing); remove $PREFIX and retry"
+        tail -n 20 "$LOG_DIR/prefix-wow64.log" >&2 || true
         return 1
     }
     say OK "Wine prefix ready (with 32-bit support)"
@@ -275,11 +353,11 @@ cmd_install_riot() {
         say INFO "Running official Riot installer (Riot Client)"
         local wininstaller
         wininstaller=$(wine_path_for "$installer")
-        timeout 10800 "$WINE" "$wininstaller" \
+        run_with_heartbeat "Riot installer" "$LOG_DIR/riot-install.log" 15 \
+            timeout 10800 "$WINE" "$wininstaller" \
             --headless --install-flow --skip-to-install \
             --locale="$RIOT_LOCALE" --region="$RIOT_REGION" \
-            --product-install-patchline=live --disable-elevation \
-            > "$LOG_DIR/riot-install.log" 2>&1
+            --product-install-patchline=live --disable-elevation
         local rc=$?
         timeout 20 "$WINESERVER" -k >/dev/null 2>&1 || true
         if [ "$rc" -ne 0 ]; then
@@ -296,11 +374,12 @@ cmd_install_riot() {
         local vanguard_setup winvanguard rc
         vanguard_setup=$(fetch_vanguard_installer) || return 1
         winvanguard=$(wine_path_for "$vanguard_setup")
-        say INFO "Installing official Vanguard in the prefix (may take ~2 min)"
+        say INFO "Installing official Vanguard in the prefix (may take ~2 min; progress every 15s)"
         timeout 20 "$WINESERVER" -k >/dev/null 2>&1 || true
-        timeout 900 env -u WINEDLLPATH -u LWK_IPC_SOCKET \
+        run_with_heartbeat "Vanguard setup" "$LOG_DIR/vanguard-install.log" 15 \
+            timeout 900 env -u WINEDLLPATH -u LWK_IPC_SOCKET \
             WINEDLLOVERRIDES=mscoree,mshtml= WINEDEBUG=-all \
-            "$WINE" "$winvanguard" > "$LOG_DIR/vanguard-install.log" 2>&1
+            "$WINE" "$winvanguard"
         rc=$?
         timeout 20 "$WINESERVER" -k >/dev/null 2>&1 || true
         if ! vanguard_installed; then
@@ -655,8 +734,8 @@ cmd_stop() {
 cmd_logs() {
     printf 'Installer/runtime logs:\n'
     printf '  %s\n' "$LOG_DIR/health.log" "$LOG_DIR/lwk-runtime.log" \
-        "$LOG_DIR/riot-install.log" "$LOG_DIR/vanguard-install.log" \
-        "$LOG_DIR/prefix-registry.log"
+        "$LOG_DIR/lwk-valorant.log" "$LOG_DIR/riot-install.log" \
+        "$LOG_DIR/vanguard-install.log" "$LOG_DIR/prefix-registry.log"
     mkdir -p "$LOG_DIR"
     local dst="$LOG_DIR/lwk-diagnostics.txt"
     {
