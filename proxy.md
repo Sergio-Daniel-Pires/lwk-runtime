@@ -2428,3 +2428,13 @@ liberar via `lwk_guest_kernel_free` (arena guest); o `free()` direto causava
 
 `FATO` — testes `lwk-tools/tests/test_lutris_installer.py`: 15 passed
 (inclui o gerador determinístico de shims, sem forwarders).
+
+`FATO` — engine 0.2.3 reconstruído e publicado: archive
+`lwk-engine-0.2.3-x86_64.tar.xz` / alias `lwk-engine-x86_64.tar.xz`
+`sha256 b48a3d55dee09ab32ba9baa8dd5bb2c650ef7ac1c2e1bd1865dc81310000b4aa`
+(403,442,596 bytes) em `/var/www/lwk/lwk/`, na raiz local e no GitHub Release
+`v0.2.3` (latest) com `lwk-engine-x86_64.tar.xz{,.sha256}`; runtime no archive
+`sha256 52916b32…`, shims `ci.dll 9e536093…` / `cng.sys 620f3ecb…`.
+Gist atualizado com `lwk-valorant` sha256 `093c1d66…`; `lwk-tools` commit
+`24b3cf8`; main público `d1f4c0f` (runtime + exemplos + ponteiro do
+submódulo).
