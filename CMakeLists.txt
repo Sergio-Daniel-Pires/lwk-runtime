@@ -420,6 +420,9 @@ if(EXISTS "${TARGET_DRIVER_PATH}")
     add_executable(lwk-runtime
         src/tools/lwk_runtime.c
         src/tools/lwk_post_driver.c
+        src/tools/lwk_deep_search.c
+        src/tools/lwk_target_probes.c
+        src/tools/lwk_mutations.c
     )
 
     target_link_libraries(lwk-runtime runtime)

@@ -17,6 +17,7 @@
 #include <ctype.h>
 #include "nt/platform/platform.h"
 #include "runtime/address_space.h"
+#include "runtime/support_modules.h"
 #include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
@@ -190,6 +191,15 @@ static NTSTATUS fs_common_open(void** file_handle, uint32_t desired_access,
         lwk_fs_trace(LWK_FS_TRACE_PATH, api,
                      "detail=forced_path_not_found experiment=logs");
         return status;
+    }
+
+    /* Resolve boot-support images on demand using the shared support-module
+     * registry; unknown paths remain absent (fail-closed). */
+    {
+        char support_utf8[512];
+        if (lwk_nt_path_to_utf8(resolved.units, resolved.chars,
+                                support_utf8, sizeof(support_utf8)) >= 0)
+            (void)lwk_support_modules_resolve_guest_file(support_utf8);
     }
 
     LWK_FS_OPEN_REQUEST request;

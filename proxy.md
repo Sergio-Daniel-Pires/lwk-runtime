@@ -2517,3 +2517,24 @@ em vez de `_exit`: a fase pós-driver roda também no modo Unicorn.  Validação
 `[SSE_MEMORY_EMULATIONS] count=0` no run Unicorn; os bytes de v1.19 em
 `0x8E435/0x9F800/0x9F961` também não são os loops antigos do alvo v1.18.
 `build-unicorn` e `build-opt` reconstruídos; 5 testes CTest selecionados PASS.
+
+## Refatoração adicional (2026-12-23, continuação)
+
+- `lwk_runtime.c`: 20.657 → **13.857 linhas**. Saíram também:
+  `lwk_deep_search.c`, `lwk_target_probes.c`, `lwk_mutations.c`,
+  `runtime/env_snapshot.c`, `runtime/guest_leak_audit.c`.
+- Criado `src/runtime/support_modules.c` + `include/runtime/support_modules.h`:
+  tabela declarativa (`ci.dll`, `cng.sys`, `ntdll.dll`, `ntoskrnl.exe`),
+  resolução dinâmica enviando variável explícita → system32/fs_system32 →
+  engine `share/lwk/system32` → Wheel/Wine embutido → cache para ntoskrnl;
+  sem caminhos fixos de máquina. `file_stubs.c` consulta o registry sob
+  demanda no `fs_common_open`; `ci/cng` são carregados e registrados no boot,
+  `ntdll`/`ntoskrnl` só quando o guest abre; missing é logado
+  (`[SUPPORT_MODULE_MISSING]`) e fica ausente.
+- Removido o fast-path `emulate_bulk_sse_loop` (+ `fast_bulk_sse_enabled`,
+  `fault_set_dec_zero_flags` e chamada no handler de fault).
+- Validação Unicorn pós-refatoração (`/tmp/opencode/uc-final-refactor2.log`,
+  `fs_x86_64` mascarado): `rc=0`, `driver_status=0x00000000 (unicorn)` e
+  `(STATUS_SUCCESS)`, `crashed=0`, `imports=6020`, 11 `[CPUID_EMU]`, 3
+  `[QSORT]`, `POST_DRIVER_ROUND ran=5`, 5 threads listadas,
+  `SSE_MEMORY_EMULATIONS count=0`. `build-unicorn`/`build-opt` e 5 CTest PASS.
