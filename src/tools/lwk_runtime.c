@@ -16006,6 +16006,7 @@ static void driver_context_entry(void) {
 
 
 #ifdef LWK_HAVE_UNICORN
+#include <pthread.h>
 #include <unicorn/unicorn.h>
 
 /* Import stubs are ms_abi host functions; up to four register arguments. */
@@ -16038,6 +16039,7 @@ typedef struct _LWK_UC_RUN {
 
 static LWK_UC_RUN g_uc_run;
 static void uc_read_snapshot(uc_engine* uc, GPR_SNAPSHOT* out);
+static void uc_maybe_refresh_kuser(void);
 static uint64_t g_uc_dbg_trace_import = UINT64_MAX;
 static uint64_t g_uc_dbg_trace_steps = 0;
 static uint64_t g_uc_dbg_trace_remaining = 0;
@@ -16045,6 +16047,64 @@ static uint64_t g_uc_dbg_trace_start_rip = 0;
 static int g_uc_dbg_trace_started = 1;
 static int g_uc_pending_context_valid = 0;
 static LWK_AMD64_CONTEXT g_uc_pending_context;
+static int g_uc_probe_trace_pending = 0;
+static int g_uc_probe_trace_armed = 0;
+static uint64_t g_uc_probe_trace_steps = 0;
+static int g_uc_native_fast_pending = 0;
+static int g_uc_native_fast_used = 0;
+static unsigned g_uc_native_fast_count = 0;
+#define UC_NATIVE_FAST_MAX_TRIGGERS 8
+static uint64_t g_uc_native_fast_trigger_rips[UC_NATIVE_FAST_MAX_TRIGGERS];
+static int g_uc_native_fast_trigger_cont[UC_NATIVE_FAST_MAX_TRIGGERS];
+static size_t g_uc_native_fast_trigger_count = 0;
+static int g_uc_native_fast_cont_hit = 0;
+static int g_uc_native_hybrid_active = 0;
+static int g_uc_native_hybrid_need_step = 0;
+static unsigned g_uc_native_fast_log_count = 0;
+static int g_uc_native_fast_verbose = 0;
+
+static int uc_native_fast_trigger_is_cont(uint64_t rip) {
+    for (size_t i = 0; i < g_uc_native_fast_trigger_count; ++i)
+        if (g_uc_native_fast_trigger_rips[i] == rip)
+            return g_uc_native_fast_trigger_cont[i];
+    return 0;
+}
+
+static void uc_native_fast_add_trigger(uint64_t rip, int continuous) {
+    if (!rip || g_uc_native_fast_trigger_count >= UC_NATIVE_FAST_MAX_TRIGGERS)
+        return;
+    for (size_t i = 0; i < g_uc_native_fast_trigger_count; ++i) {
+        if (g_uc_native_fast_trigger_rips[i] == rip) {
+            if (continuous) g_uc_native_fast_trigger_cont[i] = 1;
+            return;
+        }
+    }
+    size_t i = g_uc_native_fast_trigger_count++;
+    g_uc_native_fast_trigger_rips[i] = rip;
+    g_uc_native_fast_trigger_cont[i] = continuous;
+}
+
+static void uc_native_fast_parse_rips(const char* env_name, int continuous) {
+    const char* env = getenv(env_name);
+    if (!env || !*env) return;
+    char buf[512];
+    snprintf(buf, sizeof(buf), "%s", env);
+    char* save = NULL;
+    for (char* tok = strtok_r(buf, ", ", &save); tok;
+         tok = strtok_r(NULL, ", ", &save)) {
+        char* end = NULL;
+        uint64_t rip = strtoull(tok, &end, 0);
+        if (end != tok && rip)
+            uc_native_fast_add_trigger(rip, continuous);
+    }
+}
+
+static int uc_native_fast_site_present(uint64_t rip, const uint8_t* expect,
+                                       size_t size) {
+    const uint8_t* p =
+        (const uint8_t*)lwk_address_space_translate_read(rip, size);
+    return p && memcmp(p, expect, size) == 0;
+}
 
 static void uc_dbg_trace_hook(uc_engine* uc, uint64_t address, uint32_t size,
                               void* user) {
@@ -16153,20 +16213,12 @@ static int uc_map_regions(uc_engine* uc) {
     UC_REGION* regions = calloc(count + mem_count + 1, sizeof(UC_REGION));
     if (!regions) return -1;
     size_t used = 0;
-    {
-        uint64_t arena_guest = 0;
-        void* arena_host = NULL;
-        size_t arena_size = 0;
-        if (lwk_guest_kernel_arena_info(&arena_guest, &arena_host,
-                                        &arena_size) &&
-            arena_host && arena_size && !(arena_guest & 0xFFFu)) {
-            regions[used].base = uc_phys_addr(arena_guest);
-            regions[used].end = regions[used].base + arena_size;
-            regions[used].host = arena_host;
-            regions[used].size = arena_size;
-            ++used;
-        }
-    }
+    /* Do not pre-map the whole kernel object arena.  A section view is
+     * registered inside the arena VA range but backed by the file data
+     * (`lwk_section_map_view`), not by the arena's mmap; mapping the arena
+     * wholesale would pin Unicorn's view pages to the stale arena backing.
+     * Register the individual regions instead so lazy/pending mapping always
+     * uses the current region's host_base. */
     for (size_t i = 0; i < count; ++i) {
         const LwkGuestRegion* r = lwk_address_space_region_at(i);
         if (!r || !r->host_base || !r->size) continue;
@@ -16294,6 +16346,17 @@ extern uint64_t lwk_uc_asm_call_ms(void* fn, uint64_t a1, uint64_t a2,
                                    void* host_rsp);
 extern void lwk_uc_return_trampoline(void);
 
+typedef struct _UC_NATIVE_CTX {
+    uint64_t gpr[16];
+    uint64_t rip;
+    uint64_t rflags;
+    uint8_t xmm[16][16];
+    uint32_t mxcsr;
+    uint32_t pad;
+} UC_NATIVE_CTX;
+
+static void lwk_uc_native_enter(const UC_NATIVE_CTX* ctx);
+
 __asm__(
 ".text\n"
 ".globl lwk_uc_asm_call_ms\n"
@@ -16315,7 +16378,58 @@ __asm__(
 "    popq %r15\n"
 "    retq\n"
 ".size lwk_uc_return_trampoline, .-lwk_uc_return_trampoline\n"
+".globl lwk_uc_native_enter\n"
+".type lwk_uc_native_enter,@function\n"
+"lwk_uc_native_enter:\n"
+/* RDI points to UC_NATIVE_CTX: gpr[0..15] (0..120), rip(128), rflags(136),
+ * xmm[16] (144..399), mxcsr(400).  Host callee-saved state is already held by
+ * the sigsetjmp frame; a signal handler longjmps back to it. */
+"    movq 128(%rdi), %rax\n"
+"    movq %rax, lwk_uc_native_target_rip(%rip)\n"
+"    ldmxcsr 400(%rdi)\n"
+"    movdqu 144(%rdi), %xmm0\n"
+"    movdqu 160(%rdi), %xmm1\n"
+"    movdqu 176(%rdi), %xmm2\n"
+"    movdqu 192(%rdi), %xmm3\n"
+"    movdqu 208(%rdi), %xmm4\n"
+"    movdqu 224(%rdi), %xmm5\n"
+"    movdqu 240(%rdi), %xmm6\n"
+"    movdqu 256(%rdi), %xmm7\n"
+"    movdqu 272(%rdi), %xmm8\n"
+"    movdqu 288(%rdi), %xmm9\n"
+"    movdqu 304(%rdi), %xmm10\n"
+"    movdqu 320(%rdi), %xmm11\n"
+"    movdqu 336(%rdi), %xmm12\n"
+"    movdqu 352(%rdi), %xmm13\n"
+"    movdqu 368(%rdi), %xmm14\n"
+"    movdqu 384(%rdi), %xmm15\n"
+"    pushq 136(%rdi)\n"
+"    popfq\n"
+"    movq 0(%rdi), %rax\n"
+"    movq 8(%rdi), %rcx\n"
+"    movq 16(%rdi), %rdx\n"
+"    movq 24(%rdi), %rbx\n"
+"    movq 40(%rdi), %rbp\n"
+"    movq 48(%rdi), %rsi\n"
+"    movq 64(%rdi), %r8\n"
+"    movq 72(%rdi), %r9\n"
+"    movq 80(%rdi), %r10\n"
+"    movq 88(%rdi), %r11\n"
+"    movq 96(%rdi), %r12\n"
+"    movq 104(%rdi), %r13\n"
+"    movq 112(%rdi), %r14\n"
+"    movq 120(%rdi), %r15\n"
+"    movq 32(%rdi), %rsp\n"
+"    movq 56(%rdi), %rdi\n"
+"    jmp *lwk_uc_native_target_rip(%rip)\n"
+".size lwk_uc_native_enter, .-lwk_uc_native_enter\n"
 );
+asm(".bss\n"
+    ".align 8\n"
+    ".globl lwk_uc_native_target_rip\n"
+    "lwk_uc_native_target_rip:\n"
+    ".zero 8\n"
+    ".text\n");
 
 static uint64_t uc_call_host_ms(uc_engine* uc, void* host, uint64_t rcx,
                                 uint64_t rdx, uint64_t r8, uint64_t r9,
@@ -16434,6 +16548,7 @@ static int uc_dispatch_import(uc_engine* uc, uint64_t address) {
     (void)uc_reg_write(uc, UC_X86_REG_RIP, &return_address);
     rsp += sizeof(return_address);
     (void)uc_reg_write(uc, UC_X86_REG_RSP, &rsp);
+    uc_maybe_refresh_kuser();
     ++g_uc_run.import_calls;
     if (g_uc_dbg_trace_import != UINT64_MAX &&
         g_uc_run.import_calls == g_uc_dbg_trace_import) {
@@ -16598,11 +16713,190 @@ static void uc_intr_hook(uc_engine* uc, uint32_t intno, void* user) {
     (void)uc_emu_stop(uc);
 }
 
+static int uc_kuser_memhook_enabled(void) {
+    const char* env = getenv("LWK_UC_KUSER_MEMHOOK");
+    return env && *env && strcmp(env, "0") != 0;
+}
+
+static void uc_maybe_refresh_kuser(void) {
+    /* A UC_HOOK_MEM_READ hook anywhere forces this Unicorn build to disable
+     * the TCG softmmu TLB fast path for every guest load/store
+     * (tcg_uc_has_hookmem in tcg.h).  Refresh the modeled KUSER page at
+     * architectural polling points instead and keep the read fast path. */
+    if (!uc_kuser_memhook_enabled()) runtime_refresh_kuser_shared_data();
+}
+
 static void uc_kuser_read_hook(uc_engine* uc, uc_mem_type type,
                                uint64_t address, int size, int64_t value,
                                void* user) {
     (void)uc; (void)type; (void)address; (void)size; (void)value; (void)user;
     runtime_refresh_kuser_shared_data();
+}
+
+static volatile sig_atomic_t g_uc_kuser_thread_stop;
+static void* uc_kuser_refresh_thread(void* arg) {
+    (void)arg;
+    while (!g_uc_kuser_thread_stop) {
+        runtime_refresh_kuser_shared_data();
+        struct timespec ts = {0, 1000000};
+        (void)nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+
+/* Directed native fast-loop for pure guest-compute regions (v1.19 self-MAC
+ * style straight-line SIMD blocks).  The guest image and stack are already
+ * identity-mapped in the host address space, so a monitored host context can
+ * continue the same guest code until it touches a non-host-mapped guest
+ * address (for example the next kernel import stub) or raises an exception.
+ * The exact architectural context is copied back into Unicorn at that point,
+ * so the rest of the run stays on the Unicorn backend. */
+static sigjmp_buf g_uc_native_fast_jmp;
+static volatile sig_atomic_t g_uc_native_fast_active = 0;
+static LWK_AMD64_CONTEXT g_uc_native_fast_exit_ctx;
+static volatile sig_atomic_t g_uc_native_fast_exit_signal = 0;
+static volatile uint64_t g_uc_native_fast_exit_si_addr = 0;
+static volatile uint32_t g_uc_native_fast_exit_mxcsr = 0x1F80;
+static uint64_t g_uc_native_stop_rip = 0;
+static uint8_t g_uc_native_stop_orig = 0;
+static int g_uc_native_stop_active = 0;
+
+static void uc_native_fast_sighandler(int sig, siginfo_t* info, void* uctx) {
+    if (!g_uc_native_fast_active) _exit(128 + sig);
+    ucontext_t* u = (ucontext_t*)uctx;
+    if (sig == SIGTRAP && g_uc_native_stop_active &&
+        (uint64_t)u->uc_mcontext.gregs[REG_RIP] == g_uc_native_stop_rip + 1) {
+        *(volatile uint8_t*)(uintptr_t)g_uc_native_stop_rip =
+            g_uc_native_stop_orig;
+        g_uc_native_stop_active = 0;
+        u->uc_mcontext.gregs[REG_RIP] = (greg_t)g_uc_native_stop_rip;
+        g_uc_native_fast_exit_signal = SIGTRAP;
+        g_uc_native_fast_exit_si_addr = g_uc_native_stop_rip;
+        if (u->uc_mcontext.fpregs)
+            g_uc_native_fast_exit_mxcsr = u->uc_mcontext.fpregs->mxcsr;
+        lwk_amd64_context_from_ucontext(u, &g_uc_native_fast_exit_ctx);
+        siglongjmp(g_uc_native_fast_jmp, 1);
+    }
+    g_uc_native_fast_exit_signal = sig;
+    g_uc_native_fast_exit_si_addr =
+        info ? (uint64_t)(uintptr_t)info->si_addr : 0;
+    if (u->uc_mcontext.fpregs)
+        g_uc_native_fast_exit_mxcsr = u->uc_mcontext.fpregs->mxcsr;
+    lwk_amd64_context_from_ucontext(u, &g_uc_native_fast_exit_ctx);
+    siglongjmp(g_uc_native_fast_jmp, 1);
+}
+
+static void uc_native_fast_trigger_hook(uc_engine* uc, uint64_t address,
+                                        uint32_t size, void* user) {
+    (void)size; (void)user;
+    if (g_uc_native_fast_pending) return;
+    g_uc_native_fast_pending = 1;
+    g_uc_native_fast_used = 1;
+    g_uc_native_fast_cont_hit = uc_native_fast_trigger_is_cont(address);
+    ++g_uc_native_fast_count;
+    g_uc_run.redirect = 1;
+    (void)uc_emu_stop(uc);
+}
+
+static uint8_t g_uc_native_sigstack[65536] __attribute__((aligned(64)));
+
+static int uc_run_native_fast_until_trap(uc_engine* uc, uint64_t* resume_rip) {
+    LWK_AMD64_CONTEXT in;
+    uc_read_amd64_context(uc, &in);
+    struct sigaction sa, old_segv, old_ill, old_bus, old_fpe, old_trap;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = uc_native_fast_sighandler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    stack_t ss, old_ss;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_sp = g_uc_native_sigstack;
+    ss.ss_size = sizeof(g_uc_native_sigstack);
+    ss.ss_flags = 0;
+    (void)sigaltstack(&ss, &old_ss);
+    (void)sigaction(SIGSEGV, &sa, &old_segv);
+    (void)sigaction(SIGILL, &sa, &old_ill);
+    (void)sigaction(SIGBUS, &sa, &old_bus);
+    (void)sigaction(SIGFPE, &sa, &old_fpe);
+    (void)sigaction(SIGTRAP, &sa, &old_trap);
+
+    g_uc_native_stop_active = 0;
+    const char* stop_env = getenv("LWK_UC_NATIVE_FAST_STOP_RIP");
+    if (stop_env && *stop_env) {
+        uint64_t stop_rip = strtoull(stop_env, NULL, 0);
+        if (stop_rip) {
+            g_uc_native_stop_rip = stop_rip;
+            g_uc_native_stop_orig = *(volatile uint8_t*)(uintptr_t)stop_rip;
+            *(volatile uint8_t*)(uintptr_t)stop_rip = 0xCC;
+            g_uc_native_stop_active = 1;
+        }
+    }
+
+    UC_NATIVE_CTX nctx;
+    memset(&nctx, 0, sizeof(nctx));
+    const uint64_t gpr[16] = {
+        in.rax, in.rcx, in.rdx, in.rbx, in.rsp, in.rbp, in.rsi, in.rdi,
+        in.r8, in.r9, in.r10, in.r11, in.r12, in.r13, in.r14, in.r15
+    };
+    memcpy(nctx.gpr, gpr, sizeof(gpr));
+    nctx.rip = in.rip;
+    nctx.rflags = in.rflags & ~UINT64_C(0x100);
+    memcpy(nctx.xmm, in.xmm, sizeof(nctx.xmm));
+    uint32_t mxcsr = 0x1F80;
+    (void)uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr);
+    nctx.mxcsr = mxcsr;
+    uint32_t host_mxcsr = 0;
+    __asm__ volatile("stmxcsr %0" : "=m"(host_mxcsr));
+
+    g_uc_native_fast_exit_signal = 0;
+    g_uc_native_fast_exit_si_addr = 0;
+    g_uc_native_fast_exit_mxcsr = mxcsr;
+    g_uc_native_fast_active = 1;
+    if (sigsetjmp(g_uc_native_fast_jmp, 1) == 0) {
+        lwk_uc_native_enter(&nctx);
+        g_uc_native_fast_exit_signal = SIGSEGV;
+        g_uc_native_fast_exit_ctx = in;
+    }
+    g_uc_native_fast_active = 0;
+    __asm__ volatile("ldmxcsr %0" : : "m"(host_mxcsr));
+
+    (void)sigaction(SIGSEGV, &old_segv, NULL);
+    (void)sigaction(SIGILL, &old_ill, NULL);
+    (void)sigaction(SIGBUS, &old_bus, NULL);
+    (void)sigaction(SIGFPE, &old_fpe, NULL);
+    (void)sigaction(SIGTRAP, &old_trap, NULL);
+    (void)sigaltstack(&old_ss, NULL);
+    if (g_uc_native_stop_active) {
+        *(volatile uint8_t*)(uintptr_t)g_uc_native_stop_rip =
+            g_uc_native_stop_orig;
+        g_uc_native_stop_active = 0;
+    }
+
+    if (g_uc_native_fast_exit_signal) {
+        uc_write_amd64_context(uc, &g_uc_native_fast_exit_ctx);
+        uint32_t exit_mxcsr = g_uc_native_fast_exit_mxcsr;
+        (void)uc_reg_write(uc, UC_X86_REG_MXCSR, &exit_mxcsr);
+        *resume_rip = g_uc_native_fast_exit_ctx.rip;
+        if (g_uc_native_fast_verbose || g_uc_native_fast_log_count < 32) {
+            fprintf(stderr, "[UNICORN_NATIVE_FAST_END] sig=%d "
+                            "fault=0x%016" PRIX64 " rip=0x%016" PRIX64
+                            " rsp=0x%016" PRIX64 " rax=0x%016" PRIX64
+                            " r12=0x%016" PRIX64 " r15=0x%016" PRIX64
+                            " rbp=0x%016" PRIX64 " rbx=0x%016" PRIX64 "\n",
+                    (int)g_uc_native_fast_exit_signal,
+                    g_uc_native_fast_exit_si_addr,
+                    g_uc_native_fast_exit_ctx.rip,
+                    g_uc_native_fast_exit_ctx.rsp,
+                    g_uc_native_fast_exit_ctx.rax,
+                    g_uc_native_fast_exit_ctx.r12,
+                    g_uc_native_fast_exit_ctx.r15,
+                    g_uc_native_fast_exit_ctx.rbp,
+                    g_uc_native_fast_exit_ctx.rbx);
+        }
+        ++g_uc_native_fast_log_count;
+        return 1;
+    }
+    return 0;
 }
 
 static uint64_t g_uc_block_log_every;
@@ -16621,10 +16915,39 @@ static void uc_block_progress_hook(uc_engine* uc, uint64_t address,
 static void uc_debug_probe_hook(uc_engine* uc, uint64_t address,
                                 uint32_t size, void* user) {
     (void)size; (void)user;
+    const char* probe_trace = getenv("LWK_UC_PROBE_TRACE_STEPS");
+    if (probe_trace && *probe_trace && !g_uc_probe_trace_armed &&
+        !g_uc_probe_trace_pending) {
+        g_uc_probe_trace_armed = 1;
+        g_uc_probe_trace_steps = strtoull(probe_trace, NULL, 0);
+        g_uc_probe_trace_pending = 1;
+        g_uc_run.redirect = 1;
+        (void)uc_emu_stop(uc);
+        return;
+    }
+    static uint64_t probe_hits;
+    uint64_t hit = ++probe_hits;
+    const char* every_env = getenv("LWK_UC_PROBE_EVERY");
+    if (every_env && *every_env) {
+        uint64_t every = strtoull(every_env, NULL, 0);
+        if (every > 1 && (hit % every) != 0) return;
+    }
     GPR_SNAPSHOT cur;
     uc_read_snapshot(uc, &cur);
-    fprintf(stderr, "[UNICORN_PROBE] step=%llu",
-            (unsigned long long)g_uc_run.steps);
+    static int64_t probe_t0_ns = -1;
+    if (probe_t0_ns < 0) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        probe_t0_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+    }
+    struct timespec now_ts;
+    clock_gettime(CLOCK_MONOTONIC, &now_ts);
+    int64_t now_ns = (int64_t)now_ts.tv_sec * 1000000000LL + now_ts.tv_nsec;
+    fprintf(stderr, "[UNICORN_PROBE] hit=%llu t_ms=%lld step=%llu blocks=%llu",
+            (unsigned long long)hit,
+            (long long)((now_ns - probe_t0_ns) / 1000000),
+            (unsigned long long)g_uc_run.steps,
+            (unsigned long long)g_uc_block_count);
     const char* ea_env = getenv("LWK_UC_PROBE_EA");
     if (ea_env && *ea_env) {
         char ebuf[512];
@@ -16747,6 +17070,37 @@ static int uc_map_page_table_virtual(uc_engine* uc, uint64_t address,
     return 1;
 }
 
+/* Unicorn x86_64 masks guest linear addresses to 52 bits in the softmmu.
+ * Native execution also sees the v1.19 noncanonical low-48 alias
+ * 0xFFFF7000_xxxxxxxx for the pool arena (bit 47 clear, top 16 bits set).
+ * Map such an alias page onto the real pool backing page. */
+static int uc_map_pool_noncanonical_alias(uc_engine* uc, uint64_t address) {
+    uint64_t candidate = address & UINT64_C(0x0000FFFFFFFFFFFF);
+    if (!candidate || candidate == address) return 0;
+    const LwkGuestRegion* region = lwk_address_space_lookup_guest(candidate);
+    if (!region || region->region_class != LWK_REGION_POOL ||
+        !region->host_base)
+        return 0;
+    uint64_t pool_page = candidate & ~UINT64_C(0xFFF);
+    if (pool_page < region->guest_base ||
+        pool_page - region->guest_base >= region->size)
+        return 0;
+    uint64_t alias_page = uc_phys_addr(address) & ~UINT64_C(0xFFF);
+    if (alias_page == pool_page) return 0;
+    void* host = (uint8_t*)region->host_base +
+                 (pool_page - region->guest_base);
+    uc_err merr = uc_mem_map_ptr(uc, alias_page, 0x1000, UC_PROT_ALL, host);
+    if (merr != UC_ERR_OK) return merr == UC_ERR_MAP ? 1 : 0;
+    uc_range_add(alias_page, alias_page + 0x1000);
+    static unsigned alias_logs;
+    if (alias_logs++ < 16)
+        fprintf(stderr, "[UNICORN_POOL_ALIAS_MAP] address=0x%016" PRIX64
+                        " alias_page=0x%016" PRIX64 " pool_page=0x%016" PRIX64
+                        " host=%p\n",
+                address, alias_page, pool_page, host);
+    return 1;
+}
+
 static bool uc_unmapped_hook(uc_engine* uc, uc_mem_type type,
                              uint64_t address, int size, int64_t value,
                              void* user) {
@@ -16755,6 +17109,9 @@ static bool uc_unmapped_hook(uc_engine* uc, uc_mem_type type,
     (void)user;
     ++g_uc_run.unmapped_faults;
     if (uc_map_page_table_virtual(uc, address, type, size, value)) {
+        return true;
+    }
+    if (uc_map_pool_noncanonical_alias(uc, address)) {
         return true;
     }
     if (uc_materialize_page(uc, address) == 0) {
@@ -16800,6 +17157,13 @@ static int uc_rdtsc_hook(uc_engine* uc, void* user) {
         __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
         value = ((uint64_t)hi << 32) | lo;
     }
+    {
+        static uint64_t last_host_tsc;
+        if (!last_host_tsc || value - last_host_tsc >= 1000000) {
+            last_host_tsc = value;
+            runtime_refresh_kuser_shared_data();
+        }
+    }
     uint64_t eax = (uint32_t)value;
     uint64_t edx = (uint32_t)(value >> 32);
     (void)uc_reg_write(uc, UC_X86_REG_RAX, &eax);
@@ -16811,6 +17175,7 @@ static int uc_rdtsc_hook(uc_engine* uc, void* user) {
  * execute the RaptorLake model instead of the host CPUID leaves. */
 static int uc_cpuid_hook(uc_engine* uc, void* user) {
     (void)user;
+    uc_maybe_refresh_kuser();
     uint64_t rip = g_uc_run.last_rip;
     uint64_t rax = 0, rcx = 0;
     if (!rip) (void)uc_reg_read(uc, UC_X86_REG_RIP, &rip);
@@ -16909,6 +17274,52 @@ static int call_driver_entry_unicorn(PDRIVER_INITIALIZE entry,
                                      PDRIVER_OBJECT driver,
                                      PUNICODE_STRING registry_path) {
     memset(&g_uc_run, 0, sizeof(g_uc_run));
+    g_uc_probe_trace_pending = 0;
+    g_uc_probe_trace_armed = 0;
+    g_uc_probe_trace_steps = 0;
+    g_uc_native_fast_pending = 0;
+    g_uc_native_fast_used = 0;
+    g_uc_native_fast_count = 0;
+    g_uc_native_fast_trigger_count = 0;
+    g_uc_native_fast_cont_hit = 0;
+    g_uc_native_hybrid_active = 0;
+    g_uc_native_hybrid_need_step = 0;
+    g_uc_native_fast_log_count = 0;
+    {
+        const char* verbose = getenv("LWK_UC_NATIVE_FAST_VERBOSE");
+        g_uc_native_fast_verbose = verbose && *verbose &&
+            strcmp(verbose, "0") != 0;
+        uc_native_fast_parse_rips("LWK_UC_NATIVE_FAST_RIP", 0);
+        uc_native_fast_parse_rips("LWK_UC_NATIVE_FAST_CONT_RIP", 1);
+        if (!g_uc_native_fast_trigger_count) {
+            const char* nfa = getenv("LWK_UC_NATIVE_FAST");
+            if (!nfa || !*nfa || strcmp(nfa, "0") != 0) {
+                /* v1.19 self-MAC hot blocks: the initial .riot1 pass and the
+                 * post-ExFreePoolWithTag .grfn1 pass entered through the
+                 * generated .stub0 return site 0x14020A186.  The second pass
+                 * bounces back to Unicorn on every ntoskrnl/KUSER access and
+                 * stays in native compute between those accesses until the
+                 * next imported call.  Gate the defaults on the v1.19 site
+                 * bytes so other driver images keep pure TCG behavior. */
+                static const uint8_t riot1_site[] = {
+                    0x66, 0x41, 0x0f, 0x67, 0x90, 0xc0, 0x11
+                };
+                static const uint8_t exfree_ret_site[] = {
+                    0x90, 0xe9, 0x00, 0x00, 0x00, 0x00
+                };
+                if (uc_native_fast_site_present(UINT64_C(0x148D81739),
+                                                riot1_site,
+                                                sizeof(riot1_site)))
+                    uc_native_fast_add_trigger(UINT64_C(0x148D81739), 0);
+                if (uc_native_fast_site_present(UINT64_C(0x14020A186),
+                                                exfree_ret_site,
+                                                sizeof(exfree_ret_site)))
+                    uc_native_fast_add_trigger(UINT64_C(0x14020A186), 1);
+            }
+        }
+    }
+    g_uc_block_count = 0;
+    g_uc_block_log_every = 0;
     {
         const char* progress = getenv("LWK_UC_PROGRESS");
         if (progress && *progress)
@@ -16955,6 +17366,25 @@ static int call_driver_entry_unicorn(PDRIVER_INITIALIZE entry,
         uc_close(uc);
         return -1;
     }
+    {
+        /* KUSER_SHARED_DATA is modeled once and exposed both at its kernel
+         * address and at the user-mode low alias 0x7FFE0000. */
+        void* kuser = runtime_kuser_shared_data_address();
+        if (kuser) {
+            uint64_t low = UINT64_C(0x7FFE0000);
+            uc_err kerr = uc_mem_map_ptr(uc, low, KUSER_SHARED_DATA_SIZE,
+                                         UC_PROT_ALL, kuser);
+            if (kerr == UC_ERR_OK) {
+                uc_range_add(low, low + KUSER_SHARED_DATA_SIZE);
+                fprintf(stderr, "[UNICORN_KUSER_LOW_MAP] guest=0x%016" PRIX64
+                                " host=%p size=0x%lX\n",
+                        low, kuser, (unsigned long)KUSER_SHARED_DATA_SIZE);
+            } else {
+                fprintf(stderr, "[UNICORN_KUSER_LOW_MAP_FAIL] err=%s\n",
+                        uc_strerror(kerr));
+            }
+        }
+    }
     /* Import code/data namespaces are host calls; give the fetcher zero pages
      * so the code hook can dispatch before any real byte executes. */
     static uint8_t import_zero[0x10000];
@@ -16988,6 +17418,8 @@ static int call_driver_entry_unicorn(PDRIVER_INITIALIZE entry,
     uc_hook unmapped_hook = 0, rdtsc_hook = 0, cpuid_hook = 0, kuser_hook = 0;
     uc_hook rdmsr_hook = 0, wrmsr_hook = 0;
     uc_hook block_progress_hook = 0, dbg_trace_hook = 0;
+    uc_hook probe_trace_hook = 0;
+    uc_hook native_fast_hooks[UC_NATIVE_FAST_MAX_TRIGGERS] = {0};
     uc_hook debug_probe_hooks[16] = {0};
     unsigned debug_probe_count = 0;
     if (g_uc_run.fast_mode) {
@@ -17038,12 +17470,23 @@ static int call_driver_entry_unicorn(PDRIVER_INITIALIZE entry,
                       1, 0, UC_X86_INS_WRMSR);
     {
         uint64_t kuser_phys = uc_phys_addr(KUSER_SHARED_DATA_ADDRESS);
-        (void)uc_hook_add(uc, &kuser_hook, UC_HOOK_MEM_READ,
-                          (void*)uc_kuser_read_hook, NULL,
-                          kuser_phys, kuser_phys + KUSER_SHARED_DATA_SIZE - 1);
+        if (uc_kuser_memhook_enabled()) {
+            (void)uc_hook_add(uc, &kuser_hook, UC_HOOK_MEM_READ,
+                              (void*)uc_kuser_read_hook, NULL,
+                              kuser_phys, kuser_phys + KUSER_SHARED_DATA_SIZE - 1);
+            fprintf(stderr, "[UNICORN_KUSER_MEMHOOK] enabled (forces slow"
+                            " softmmu path)\n");
+        } else {
+            uc_maybe_refresh_kuser();
+            fprintf(stderr, "[UNICORN_KUSER_MEMHOOK] disabled (fast softmmu"
+                            " path)\n");
+        }
         const char* block_log = getenv("LWK_UC_BLOCK_PROGRESS");
-        if (block_log && *block_log) {
-            g_uc_block_log_every = strtoull(block_log, NULL, 0);
+        const char* block_count_only = getenv("LWK_UC_BLOCK_COUNT_ONLY");
+        if ((block_log && *block_log) ||
+            (block_count_only && *block_count_only)) {
+            if (block_log && *block_log)
+                g_uc_block_log_every = strtoull(block_log, NULL, 0);
             (void)uc_hook_add(uc, &block_progress_hook, UC_HOOK_BLOCK,
                               (void*)uc_block_progress_hook, NULL, 1, 0);
         }
@@ -17067,6 +17510,15 @@ static int call_driver_entry_unicorn(PDRIVER_INITIALIZE entry,
                 }
             }
         }
+        for (size_t ti = 0; ti < g_uc_native_fast_trigger_count; ++ti) {
+            uint64_t trip = g_uc_native_fast_trigger_rips[ti];
+            (void)uc_hook_add(uc, &native_fast_hooks[ti], UC_HOOK_CODE,
+                              (void*)uc_native_fast_trigger_hook, NULL,
+                              trip, trip);
+            fprintf(stderr, "[UNICORN_NATIVE_FAST_SETUP] rip=0x%016" PRIX64
+                            " cont=%d\n", trip,
+                    g_uc_native_fast_trigger_cont[ti]);
+        }
     }
 
     g_trace_active = 1;
@@ -17089,9 +17541,125 @@ static int call_driver_entry_unicorn(PDRIVER_INITIALIZE entry,
     unsigned long long begin = (unsigned long long)(uintptr_t)entry;
     uint64_t resume_rip = (uint64_t)(uintptr_t)entry;
     int retried_unmapped = 0;
+    const char* slice_env = getenv("LWK_UC_SLICE_MS");
+    uint64_t slice_us = (slice_env && *slice_env)
+        ? strtoull(slice_env, NULL, 0) * UINT64_C(1000) : 0;
+    unsigned long long slices = 0;
+    pthread_t kuser_thread;
+    int kuser_thread_started = 0;
+    if (!uc_kuser_memhook_enabled()) {
+        g_uc_kuser_thread_stop = 0;
+        if (pthread_create(&kuser_thread, NULL, uc_kuser_refresh_thread,
+                           NULL) == 0)
+            kuser_thread_started = 1;
+    }
     for (;;) {
         g_uc_run.redirect = 0;
-        err = uc_emu_start(uc, resume_rip, g_native_gate.guest_base, 0, 0);
+        if (g_uc_native_hybrid_active) {
+            if (!g_uc_native_hybrid_need_step) {
+                struct timespec nf0, nf1;
+                clock_gettime(CLOCK_MONOTONIC, &nf0);
+                if (g_uc_native_fast_verbose ||
+                    g_uc_native_fast_log_count < 32)
+                    fprintf(stderr,
+                            "[UNICORN_NATIVE_FAST_BEGIN] n=%u rip=0x%016"
+                            PRIX64 "\n", g_uc_native_fast_count, resume_rip);
+                int nfr = uc_run_native_fast_until_trap(uc, &resume_rip);
+                clock_gettime(CLOCK_MONOTONIC, &nf1);
+                long long nf_ms =
+                    (long long)(nf1.tv_sec - nf0.tv_sec) * 1000
+                    + (nf1.tv_nsec - nf0.tv_nsec) / 1000000;
+                if (g_uc_native_fast_verbose ||
+                    g_uc_native_fast_log_count < 32)
+                    fprintf(stderr,
+                            "[UNICORN_NATIVE_FAST_RESUME] ok=%d"
+                            " elapsed_ms=%lld rip=0x%016" PRIX64 "\n",
+                            nfr, nf_ms, resume_rip);
+                if (!nfr) {
+                    g_uc_native_hybrid_active = 0;
+                    g_uc_native_hybrid_need_step = 0;
+                    continue;
+                }
+                g_uc_native_hybrid_need_step = 1;
+                err = UC_ERR_OK;
+            }
+            if (g_uc_native_hybrid_need_step) {
+                /* The native window stopped on an access/exception that
+                 * Unicorn owns (KUSER, object arena, import stub, privileged
+                 * instruction).  Execute just that instruction in the engine,
+                 * then continue the native window from the new RIP unless an
+                 * import boundary or the return gate was reached. */
+                uc_maybe_refresh_kuser();
+                err = uc_emu_start(uc, resume_rip, g_native_gate.guest_base,
+                                   0, 1);
+                g_uc_native_hybrid_need_step = 0;
+                if (g_uc_pending_context_valid) {
+                    uc_write_amd64_context(uc, &g_uc_pending_context);
+                    g_uc_pending_context_valid = 0;
+                    if (uc_reg_read(uc, UC_X86_REG_RIP, &resume_rip) !=
+                        UC_ERR_OK)
+                        break;
+                    continue;
+                }
+                if (g_uc_run.redirect) {
+                    g_uc_run.redirect = 0;
+                    if (uc_reg_read(uc, UC_X86_REG_RIP, &resume_rip) !=
+                        UC_ERR_OK)
+                        break;
+                    if (g_uc_native_fast_pending) {
+                        g_uc_native_fast_pending = 0;
+                        g_uc_native_fast_used = 1;
+                        g_uc_native_fast_cont_hit =
+                            uc_native_fast_trigger_is_cont(resume_rip);
+                        if (g_uc_native_fast_cont_hit) {
+                            g_uc_native_hybrid_active = 1;
+                            g_uc_native_hybrid_need_step = 0;
+                        } else {
+                            g_uc_native_hybrid_active = 0;
+                        }
+                        continue;
+                    }
+                    g_uc_native_hybrid_active = 0;
+                    continue;
+                }
+                if (err != UC_ERR_OK) {
+                    g_uc_native_hybrid_active = 0;
+                    if (uc_reg_read(uc, UC_X86_REG_RIP, &resume_rip) !=
+                        UC_ERR_OK)
+                        break;
+                    continue;
+                }
+                uint64_t after_rip = 0;
+                if (uc_reg_read(uc, UC_X86_REG_RIP, &after_rip) != UC_ERR_OK)
+                    break;
+                if (g_uc_run.halt_reason == 1 ||
+                    after_rip == g_uc_run.gate)
+                    break;
+                resume_rip = after_rip;
+                continue;
+            }
+        }
+        if (slice_us) {
+            err = uc_emu_start(uc, resume_rip, g_native_gate.guest_base,
+                               slice_us, 0);
+            size_t timed_out = 0;
+            (void)uc_query(uc, UC_QUERY_TIMEOUT, &timed_out);
+            if (timed_out && err == UC_ERR_OK) {
+                uint64_t slice_rip = 0;
+                (void)uc_reg_read(uc, UC_X86_REG_RIP, &slice_rip);
+                ++slices;
+                fprintf(stderr, "[UNICORN_SLICE] n=%llu rip=0x%016" PRIX64
+                                " imports=%llu unmapped=%llu\n",
+                        slices, slice_rip,
+                        (unsigned long long)g_uc_run.import_calls,
+                        (unsigned long long)g_uc_run.unmapped_faults);
+                uc_maybe_refresh_kuser();
+                resume_rip = slice_rip;
+                continue;
+            }
+        } else {
+            err = uc_emu_start(uc, resume_rip, g_native_gate.guest_base, 0, 0);
+        }
         if (g_uc_pending_context_valid) {
             uc_write_amd64_context(uc, &g_uc_pending_context);
             g_uc_pending_context_valid = 0;
@@ -17103,6 +17671,53 @@ static int call_driver_entry_unicorn(PDRIVER_INITIALIZE entry,
             g_uc_run.redirect = 0;
             if (uc_reg_read(uc, UC_X86_REG_RIP, &resume_rip) != UC_ERR_OK)
                 break;
+            if (g_uc_native_fast_pending) {
+                g_uc_native_fast_pending = 0;
+                int want_cont = g_uc_native_fast_cont_hit;
+                g_uc_native_fast_cont_hit = 0;
+                struct timespec nf0, nf1;
+                clock_gettime(CLOCK_MONOTONIC, &nf0);
+                if (g_uc_native_fast_verbose ||
+                    g_uc_native_fast_log_count < 32)
+                    fprintf(stderr,
+                            "[UNICORN_NATIVE_FAST_BEGIN] n=%u rip=0x%016"
+                            PRIX64 "\n", g_uc_native_fast_count, resume_rip);
+                int nfr = uc_run_native_fast_until_trap(uc, &resume_rip);
+                clock_gettime(CLOCK_MONOTONIC, &nf1);
+                long long nf_ms = (long long)(nf1.tv_sec - nf0.tv_sec) * 1000
+                                + (nf1.tv_nsec - nf0.tv_nsec) / 1000000;
+                if (g_uc_native_fast_verbose ||
+                    g_uc_native_fast_log_count < 32)
+                    fprintf(stderr,
+                            "[UNICORN_NATIVE_FAST_RESUME] ok=%d"
+                            " elapsed_ms=%lld rip=0x%016" PRIX64 "\n",
+                            nfr, nf_ms, resume_rip);
+                if (nfr) {
+                    if (want_cont) {
+                        g_uc_native_hybrid_active = 1;
+                        g_uc_native_hybrid_need_step = 1;
+                    }
+                    continue;
+                }
+            }
+            if (g_uc_probe_trace_pending) {
+                g_uc_probe_trace_pending = 0;
+                g_uc_dbg_trace_start_rip = 0;
+                g_uc_dbg_trace_started = 1;
+                g_uc_dbg_trace_steps = g_uc_probe_trace_steps;
+                g_uc_dbg_trace_remaining = g_uc_probe_trace_steps;
+                uc_err herr = uc_hook_add(
+                    uc, &probe_trace_hook, UC_HOOK_CODE,
+                    (void*)uc_dbg_trace_hook, NULL,
+                    g_image_base, g_image_end);
+                (void)uc_ctl(uc, UC_CTL_WRITE(UC_CTL_TB_FLUSH, 0));
+                fprintf(stderr,
+                        "[UNICORN_PROBE_TRACE_START] rip=0x%016" PRIX64
+                        " steps=%llu err=%s\n",
+                        resume_rip,
+                        (unsigned long long)g_uc_probe_trace_steps,
+                        uc_strerror(herr));
+            }
             continue;
         }
         if (!retried_unmapped &&
@@ -17115,6 +17730,10 @@ static int call_driver_entry_unicorn(PDRIVER_INITIALIZE entry,
             continue;
         }
         break;
+    }
+    if (kuser_thread_started) {
+        g_uc_kuser_thread_stop = 1;
+        (void)pthread_join(kuser_thread, NULL);
     }
     g_trace_active = 0;
     uint64_t exit_rip = 0, exit_rsp = 0, exit_rax = 0, exit_rcx = 0, exit_rdx = 0;

@@ -2438,3 +2438,45 @@ liberar via `lwk_guest_kernel_free` (arena guest); o `free()` direto causava
 Gist atualizado com `lwk-valorant` sha256 `093c1d66…`; `lwk-tools` commit
 `24b3cf8`; main público `d1f4c0f` (runtime + exemplos + ponteiro do
 submódulo).
+
+## Atualização v1.19 / backend Unicorn (2026-12-23)
+
+`FATO` — com `LWK_CPU_BACKEND=unicorn`, `target_driver_newest.sys` (Vanguard
+v1.19, sha256 `17c3d7e4…`, `fs_x86_64` mascarado por tmpfs, engine com apenas
+`ci.dll`/`cng.sys` gerados + `ntdll.dll`) passou a terminar em
+`driver_status=0x00000000 (unicorn)`, `crashed=0`, `imports=6020`,
+`unmapped=22`, 11 `[CPUID_EMU]` e 3 `[QSORT]`
+(`/tmp/opencode/uc-final-valid.log`, 104 s).  A sequência de 6030 eventos de
+API (incluindo callbacks nativos aninhados e reordenando o log pós-chamada do
+`[UNICORN_IMPORT]`) alinha 1:1 com a referência nativa
+`/tmp/opencode/vgk-final-min.log` até o gate de retorno.  É o retorno de
+`DriverEntry` (gate `0x670000000000`), não validação pós-load/threads.
+
+Causa do `0xC0000365` anterior: `uc_map_regions` pré-mapeava os 512 MB
+inteiros do arena de objetos do kernel (`lwk_guest_kernel_arena_info`) no
+Unicorn.  Quando `lwk_section_map_view` alocava um VA no arena e o
+re-registrava com o backing do arquivo (`rec->data + offset`), o Unicorn
+continuava com o mapeamento antigo do arena (páginas zeradas).  O guest lia
+zeros do view, não executava o parse/`qsort` de 265 entradas e chamava
+`MmUnmapViewInSystemSpace` cedo, terminando em `0xC0000365`.  Correção em
+`src/tools/lwk_runtime.c`: mapear apenas as regiões registradas/lazy pelo
+`host_base` atual, sem pré-mapear o arena inteiro.  Com isso o log mostra
+`[MM_MAP_VIEW]` → `[QSORT] base=0x7000078ede80 count=265 width=16` →
+`[MM_UNMAP_VIEW]`.
+
+Segundo gargalo: após o import 5579 (`ExFreePoolWithTag`), o passe `.grfn1`
+pós-retorno executava computação pura/ARX-sponge longa que o TCG levava >200 s
+sem chegar ao próximo import.  Foi adicionada continuação híbrida no
+fast-loop nativo: quando o gatilho `0x14020A186` (retorno do stub
+`ExFreePoolWithTag`, validado pelos bytes do site v1.19) dispara, o bloco roda
+nativo e a cada fault de acesso a KUSER/ntoskrnl/import o Unicorn executa só a
+instrução de fronteira (com os hooks de modelo) e volta ao nativo até a
+próxima chamada importada.  Gatilhos padrão habilitados no fast mode,
+desligáveis com `LWK_UC_NATIVE_FAST=0`; endereços sobrescrevíveis por
+`LWK_UC_NATIVE_FAST_RIP`/`LWK_UC_NATIVE_FAST_CONT_RIP`.
+
+`FATO` — sem regressão no alvo antigo: `target_driver.sys` com o mesmo build
+e os gatilhos v1.19 desativados pelos bytes do site terminou em
+`driver_status=0x00000000 (unicorn)`, `crashed=0`, `imports=5540`, 44 s
+(`/tmp/opencode/uc-old-target-check.log`).  `build-unicorn` e `build-opt`
+reconstruídos.
