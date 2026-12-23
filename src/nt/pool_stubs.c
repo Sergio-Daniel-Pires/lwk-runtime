@@ -16,6 +16,7 @@
 #include <unistd.h>
 #endif
 #include "nt/platform/platform.h"
+#include "runtime/target_probes.h"
 
 int g_dfg_enabled = 0;
 

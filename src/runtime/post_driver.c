@@ -58,11 +58,19 @@
 #include "nt/kernel_callbacks.h"
 #include "nt/system_stubs.h"
 #include "lwk_ipc_proto.h"
+#include "runtime/ipc_server.h"
 #include "runtime/engine_files.h"
 #include "runtime/target_profile.h"
-#include "runtime/unicorn_backend.h"
+#include "nt/backends/unicorn_backend.h"
 #include "nt/platform/platform.h"
 #include "runtime/lwk_runtime_internal.h"
+#include "nt/cpuid_emulation.h"
+#include "runtime/breakpoints.h"
+#include "runtime/post_driver.h"
+#include "runtime/runtime_state.h"
+#include "runtime/trace_state.h"
+#include "runtime/watchpoints.h"
+#include "trace/rktrace.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -74,6 +82,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
+
+static void lwk_runtime_post_driver_defer_start_bp(void);
 
 #ifndef _WIN32
 #include <signal.h>
@@ -1728,33 +1738,129 @@ static int post_driver_bind_explicit_process(uint64_t process,
     return 1;
 }
 
-static int post_driver_ipc_read_full(int fd, void* buffer, size_t length) {
-    uint8_t* p = (uint8_t*)buffer;
-    while (length) {
-        ssize_t n = read(fd, p, length);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (n == 0) return length ? 0 : 1;
-        p += (size_t)n;
-        length -= (size_t)n;
+#define POST_DRIVER_IPC_HANDLE_SLOTS 64
+
+typedef struct {
+    uint64_t handle;
+    LWK_GUEST_OBJECT file_object;
+    uint64_t file_object_guest;
+} POST_DRIVER_IPC_FILE;
+
+typedef struct {
+    PDRIVER_OBJECT live;
+    PDEVICE_OBJECT host_device;
+    uint64_t device_guest;
+    uint64_t next_handle;
+    POST_DRIVER_IPC_FILE files[POST_DRIVER_IPC_HANDLE_SLOTS];
+} POST_DRIVER_IPC_CONTEXT;
+
+static POST_DRIVER_IPC_FILE* post_driver_ipc_find_file(
+    POST_DRIVER_IPC_CONTEXT* ctx, uint64_t handle) {
+    if (!handle) return NULL;
+    for (size_t i = 0; i < POST_DRIVER_IPC_HANDLE_SLOTS; ++i) {
+        if (ctx->files[i].handle == handle) return &ctx->files[i];
     }
-    return 1;
+    return NULL;
 }
 
-static int post_driver_ipc_write_full(int fd, const void* buffer, size_t length) {
-    const uint8_t* p = (const uint8_t*)buffer;
-    while (length) {
-        ssize_t n = write(fd, p, length);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return -1;
+static POST_DRIVER_IPC_FILE* post_driver_ipc_alloc_file(
+    POST_DRIVER_IPC_CONTEXT* ctx, uint64_t* handle_out) {
+    for (size_t i = 0; i < POST_DRIVER_IPC_HANDLE_SLOTS; ++i) {
+        if (ctx->files[i].handle) continue;
+        uint64_t handle = 0;
+        for (size_t attempt = 0; attempt < POST_DRIVER_IPC_HANDLE_SLOTS;
+             ++attempt) {
+            uint64_t candidate = ++ctx->next_handle;
+            if (candidate && !post_driver_ipc_find_file(ctx, candidate)) {
+                handle = candidate;
+                break;
+            }
         }
-        p += (size_t)n;
-        length -= (size_t)n;
+        if (!handle) return NULL;
+        memset(&ctx->files[i], 0, sizeof(ctx->files[i]));
+        ctx->files[i].handle = handle;
+        *handle_out = handle;
+        return &ctx->files[i];
     }
-    return 0;
+    return NULL;
+}
+
+static void post_driver_ipc_destroy_files(POST_DRIVER_IPC_CONTEXT* ctx) {
+    for (size_t i = 0; i < POST_DRIVER_IPC_HANDLE_SLOTS; ++i) {
+        if (ctx->files[i].file_object.guest_va)
+            device_file_object_destroy(&ctx->files[i].file_object);
+        memset(&ctx->files[i], 0, sizeof(ctx->files[i]));
+    }
+}
+
+static NTSTATUS post_driver_ipc_dispatch(void* opaque,
+                                         const struct lwk_ipc_header* request,
+                                         const uint8_t* input, uint8_t* output,
+                                         struct lwk_ipc_header* response) {
+    POST_DRIVER_IPC_CONTEXT* ctx = (POST_DRIVER_IPC_CONTEXT*)opaque;
+    NTSTATUS status = STATUS_SUCCESS;
+    switch (request->op) {
+        case LWK_IPC_OP_PING:
+            return STATUS_SUCCESS;
+        case LWK_IPC_OP_OPEN: {
+            uint64_t handle = 0;
+            POST_DRIVER_IPC_FILE* file =
+                post_driver_ipc_alloc_file(ctx, &handle);
+            if (!file) return STATUS_INSUFFICIENT_RESOURCES;
+            if (device_file_object_create(ctx->host_device,
+                                          &file->file_object) !=
+                STATUS_SUCCESS) {
+                memset(file, 0, sizeof(*file));
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            file->file_object_guest = file->file_object.guest_va;
+            status = post_driver_dispatch_probe_irp(
+                ctx->live, ctx->device_guest, IRP_MJ_CREATE, 0, NULL, 0,
+                NULL, 0, file->file_object_guest, 0x20, "ipc-open");
+            if (!NT_SUCCESS(status)) {
+                device_file_object_destroy(&file->file_object);
+                memset(file, 0, sizeof(*file));
+                return status;
+            }
+            response->handle = handle;
+            return status;
+        }
+        case LWK_IPC_OP_IOCTL: {
+            POST_DRIVER_IPC_FILE* file =
+                post_driver_ipc_find_file(ctx, request->handle);
+            if (!file || !file->file_object_guest)
+                return STATUS_INVALID_HANDLE;
+            status = post_driver_dispatch_probe_irp(
+                ctx->live, ctx->device_guest, IRP_MJ_DEVICE_CONTROL,
+                request->code, (const char*)input, request->input_len,
+                output, request->output_len, file->file_object_guest, 0x20,
+                "ipc-ioctl");
+            if (NT_SUCCESS(status)) {
+                uint64_t info = g_post_driver_probe_irp_information;
+                if (info > request->output_len) {
+                    status = STATUS_INFO_LENGTH_MISMATCH;
+                } else {
+                    response->bytes_returned = (uint32_t)info;
+                    response->output_len = (uint32_t)info;
+                }
+            }
+            return status;
+        }
+        case LWK_IPC_OP_CLOSE: {
+            POST_DRIVER_IPC_FILE* file =
+                post_driver_ipc_find_file(ctx, request->handle);
+            if (!file || !file->file_object_guest)
+                return STATUS_INVALID_HANDLE;
+            status = post_driver_dispatch_probe_irp(
+                ctx->live, ctx->device_guest, IRP_MJ_CLOSE, 0, NULL, 0,
+                NULL, 0, file->file_object_guest, 0x20, "ipc-close");
+            device_file_object_destroy(&file->file_object);
+            memset(file, 0, sizeof(*file));
+            return status;
+        }
+        default:
+            return LWK_NT_NOT_IMPLEMENTED;
+    }
 }
 
 void post_driver_ipc_server(void) {
@@ -1799,30 +1905,12 @@ void post_driver_ipc_server(void) {
             device_get_name(host_device) ? device_get_name(host_device) : "?",
             device_guest, vgc_process);
 
-    struct sockaddr_un addr;
-    if (strlen(path) >= sizeof(addr.sun_path)) {
-        fprintf(stderr, "[POST_DRIVER_IPC] socket path too long\n");
-        post_driver_restore_probe_process(&process_context);
-        return;
-    }
-    int listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int listen_fd = lwk_ipc_create_listener(path, 0666, 8);
     if (listen_fd < 0) {
-        fprintf(stderr, "[POST_DRIVER_IPC] socket failed errno=%d\n", errno);
+        fprintf(stderr, "[POST_DRIVER_IPC] socket setup failed errno=%d\n", errno);
         post_driver_restore_probe_process(&process_context);
         return;
     }
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
-    unlink(path);
-    if (bind(listen_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0 ||
-        listen(listen_fd, 8) < 0) {
-        fprintf(stderr, "[POST_DRIVER_IPC] bind/listen failed errno=%d\n", errno);
-        close(listen_fd);
-        post_driver_restore_probe_process(&process_context);
-        return;
-    }
-    chmod(path, 0666);
     unsigned long max_requests = 0;
     const char* max_env = getenv("LWK_POST_DRIVER_IPC_MAX_REQUESTS");
     if (max_env && *max_env) max_requests = strtoul(max_env, NULL, 0);
@@ -1861,140 +1949,17 @@ void post_driver_ipc_server(void) {
             path, max_requests);
     fflush(stderr);
 
-    LWK_GUEST_OBJECT file_object;
-    memset(&file_object, 0, sizeof(file_object));
-    uint64_t file_object_guest = 0;
+    POST_DRIVER_IPC_CONTEXT ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.live = live;
+    ctx.host_device = host_device;
+    ctx.device_guest = device_guest;
     unsigned long served = 0;
-    int stop = 0;
-    while (!stop) {
-        int client_fd = accept(listen_fd, NULL, NULL);
-        if (client_fd < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        for (;;) {
-            struct lwk_ipc_header request;
-            struct lwk_ipc_header response;
-            memset(&request, 0, sizeof(request));
-            int rr = post_driver_ipc_read_full(client_fd, &request, sizeof(request));
-            if (rr <= 0) break;
-            memset(&response, 0, sizeof(response));
-            response.magic = LWK_IPC_MAGIC;
-            response.op = request.op;
-            response.code = request.code;
-            response.handle = request.handle;
-            uint8_t* input = NULL;
-            uint8_t* output = NULL;
-            if (request.magic != LWK_IPC_MAGIC ||
-                request.input_len > LWK_IPC_MAX_PAYLOAD ||
-                request.output_len > LWK_IPC_MAX_PAYLOAD) {
-                response.status = LWK_NT_INVALID_DEVICE_REQUEST;
-                (void)post_driver_ipc_write_full(client_fd, &response,
-                                                 sizeof(response));
-                served++;
-                if (max_requests && served >= max_requests) stop = 1;
-                break;
-            }
-            if (request.input_len) {
-                input = (uint8_t*)malloc(request.input_len);
-                if (!input ||
-                    post_driver_ipc_read_full(client_fd, input,
-                                              request.input_len) <= 0) {
-                    free(input);
-                    break;
-                }
-            }
-            if (request.output_len) {
-                output = (uint8_t*)calloc(1, request.output_len);
-                if (!output) {
-                    free(input);
-                    response.status = LWK_NT_UNSUCCESSFUL;
-                    (void)post_driver_ipc_write_full(client_fd, &response,
-                                                     sizeof(response));
-                    served++;
-                    if (max_requests && served >= max_requests) stop = 1;
-                    break;
-                }
-            }
-            NTSTATUS status = STATUS_SUCCESS;
-            switch (request.op) {
-                case LWK_IPC_OP_PING:
-                    status = STATUS_SUCCESS;
-                    break;
-                case LWK_IPC_OP_OPEN:
-                    if (!file_object_guest) {
-                        if (device_file_object_create(host_device, &file_object) !=
-                            STATUS_SUCCESS) {
-                            status = STATUS_INSUFFICIENT_RESOURCES;
-                            break;
-                        }
-                        file_object_guest = file_object.guest_va;
-                        status = post_driver_dispatch_probe_irp(
-                            live, device_guest, IRP_MJ_CREATE, 0, NULL, 0,
-                            NULL, 0, file_object_guest, 0x20, "ipc-open");
-                    }
-                    if (NT_SUCCESS(status)) response.handle = 1;
-                    break;
-                case LWK_IPC_OP_IOCTL:
-                    if (!file_object_guest) {
-                        status = STATUS_INVALID_HANDLE;
-                        break;
-                    }
-                    status = post_driver_dispatch_probe_irp(
-                        live, device_guest, IRP_MJ_DEVICE_CONTROL,
-                        request.code, (const char*)input, request.input_len,
-                        output, request.output_len, file_object_guest, 0x20,
-                        "ipc-ioctl");
-                    if (NT_SUCCESS(status)) {
-                        uint64_t info = g_post_driver_probe_irp_information;
-                        if (info > request.output_len) {
-                            status = STATUS_INFO_LENGTH_MISMATCH;
-                        } else {
-                            response.bytes_returned = (uint32_t)info;
-                            response.output_len = (uint32_t)info;
-                        }
-                    }
-                    break;
-                case LWK_IPC_OP_CLOSE:
-                    if (file_object_guest) {
-                        status = post_driver_dispatch_probe_irp(
-                            live, device_guest, IRP_MJ_CLOSE, 0, NULL, 0,
-                            NULL, 0, file_object_guest, 0x20, "ipc-close");
-                        device_file_object_destroy(&file_object);
-                        file_object_guest = 0;
-                    }
-                    break;
-                default:
-                    status = LWK_NT_NOT_IMPLEMENTED;
-                    break;
-            }
-            response.status = (int32_t)status;
-            if (post_driver_ipc_write_full(client_fd, &response,
-                                           sizeof(response)) < 0) {
-                free(input);
-                free(output);
-                break;
-            }
-            if (response.output_len &&
-                post_driver_ipc_write_full(client_fd, output,
-                                           response.output_len) < 0) {
-                free(input);
-                free(output);
-                break;
-            }
-            free(input);
-            free(output);
-            served++;
-            if (max_requests && served >= max_requests) {
-                stop = 1;
-                break;
-            }
-        }
-        close(client_fd);
-    }
+    (void)lwk_ipc_serve_listener(listen_fd, post_driver_ipc_dispatch, &ctx,
+                                 max_requests, NULL, &served);
     close(listen_fd);
     unlink(path);
-    if (file_object.guest_va) device_file_object_destroy(&file_object);
+    post_driver_ipc_destroy_files(&ctx);
     post_driver_restore_probe_process(&process_context);
     fprintf(stderr, "[POST_DRIVER_IPC_DONE] served=%lu\n", served);
 }
@@ -2182,3 +2147,18 @@ void run_post_driver_phase(NTSTATUS status) {
             ran_total, lwk_scheduler_pending(), count);
 }
 
+
+
+
+static void lwk_runtime_post_driver_defer_start_bp(void) {
+    if (!g_start_bp.installed && g_trace_start_address &&
+        !g_trace_active && g_single_step_disabled == 0) {
+        const char* defer_start = getenv("LWK_DEFER_START_BP");
+        if (defer_start && *defer_start && strcmp(defer_start, "0") != 0) {
+            int bp_rc = install_breakpoint(&g_start_bp, g_trace_start_address);
+            fprintf(stderr, "[DEFERRED_START_BP] rip=0x%016" PRIXPTR
+                            " installed=%d\n", g_trace_start_address,
+                    bp_rc == 0 ? 1 : 0);
+        }
+    }
+}

@@ -143,6 +143,13 @@ Optional Unicorn backend:
 
 Unicorn is never required for the native build. When enabled, the same
 ``lwk-runtime`` executable selects it with ``LWK_CPU_BACKEND=unicorn``.
+Post-``DriverEntry`` system threads and guest dispatch/callback handlers run
+through pooled Unicorn ``lwk_unicorn_guest_call_msabi()`` engines with their
+own registered guest stacks; the ``.grfn1`` VM handler bank is executed in
+host-native windows between Unicorn boundaries discovered from the standard
+prologue/epilogue pairs.  ``LWK_POST_DRIVER_IPC_SOCKET`` / ``--ipc-socket``
+exposes the driver's device IPC and serves guest IOCTLs (for example the
+Vanguard ``0x22C000`` probe).
 
 Running
 -------

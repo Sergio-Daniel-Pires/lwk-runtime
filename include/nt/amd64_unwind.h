@@ -44,6 +44,10 @@ typedef struct _LWK_GUEST_CALL {
 
 /* Executes translated PE code on a host call stack, never a guest stack. */
 int lwk_guest_call_msabi(LWK_GUEST_CALL* call);
+/* Explicit native-only variant for synchronous host utility callbacks
+ * (qsort/bsearch comparators) that would otherwise re-enter the Unicorn
+ * guest-call bridge thousands of times per driver entry. */
+int lwk_guest_call_msabi_native(LWK_GUEST_CALL* call);
 
 /* Synthetic kernel-range return gate used when the host models a kernel-to-
  * guest call.  The guest-visible return address is an address inside the

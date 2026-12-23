@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "runtime/host_binding.h"
 
 static __thread KIRQL* runtime_guest_irql_field;
 static __thread uint8_t* runtime_guest_kprcb_legacy_number_field;
@@ -314,7 +315,7 @@ int32_t KeSetEvent(void* Event, int32_t Increment, uint8_t Wait) {
             ++trace_logged;
             uint64_t guest_caller_rip = 0;
             uint64_t guest_caller_rsp = 0;
-            extern void* g_host_binding_top __attribute__((weak));
+            extern HOST_BINDING_FRAME* g_host_binding_top __attribute__((weak));
             if (&g_host_binding_top != NULL && g_host_binding_top) {
                 uint64_t guest_rsp_post = 0;
                 memcpy(&guest_rsp_post, g_host_binding_top,

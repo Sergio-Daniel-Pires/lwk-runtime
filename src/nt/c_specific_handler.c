@@ -7,6 +7,9 @@
 #include "pe/pe_format.h"
 #include "pe/pe_loader.h"
 #include "pe/import_address_space.h"
+#ifdef LWK_HAVE_UNICORN
+#include "nt/backends/unicorn_backend.h"
+#endif
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -298,7 +301,11 @@ LWK_C_HANDLER_RESULT lwk_c_specific_handler_dispatch(const LWK_RUNTIME_FUNCTION*
             g_handler_diag.handler_guest_va, g_handler_diag.handler_host_va,
             call.rcx, call.rdx, call.r8, call.r9, call.rsp, er_guest, ctx_guest, dc_guest);
     LWK_IAT_PATCH* iat_patches = NULL;
-    size_t iat_patch_count = patch_module_function_imports(&module, &iat_patches);
+    size_t iat_patch_count = 0;
+#ifdef LWK_HAVE_UNICORN
+    if (!lwk_unicorn_backend_is_active())
+#endif
+        iat_patch_count = patch_module_function_imports(&module, &iat_patches);
     fprintf(stderr, "[HANDLER_CALL_PATCHED] patches=%zu\n", iat_patch_count);
     int call_status = lwk_guest_call_msabi(&call);
     fprintf(stderr, "[HANDLER_CALL_RETURN] status=%d rax=0x%llx\n", call_status, (unsigned long long)call.result_rax);

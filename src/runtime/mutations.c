@@ -1,123 +1,9 @@
-
-#include "pe/pe_loader.h"
-#include "pe/pe_format.h"
-#include "pe/import_audit.h"
-#include "pe/import_address_space.h"
-#include "pe/import_registry.h"
-#include "nt/guest_module_registry.h"
-#include "nt/stub_override.h"
-#include "driver/driver_runtime.h"
-#include "driver/dispatch.h"
-#include "driver/device.h"
-#include "driver/irp.h"
-#include "driver/log.h"
-#include "trace/lwk_chunk.h"
-#include "runtime/memory_region.h"
-#include "runtime/host_stacks.h"
-#include "runtime/guest_resources.h"
-#include "runtime/native_stack.h"
-#include "runtime/execution_domain.h"
-#include "runtime/native_frames.h"
-#include "runtime/tsc_control.h"
-#include "nt/guest_ptr.h"
-#include "nt/guest_memory_operand.h"
-#include "nt/privileged_register.h"
-#include "nt/sync_stubs.h"
-#include "nt/timer_stubs.h"
-#include "nt/file_stubs.h"
-#include "nt/fs_core.h"
-#include "nt/kuser_shared_data.h"
-#include "nt/trap_stubs.h"
-#include "nt/object_manager.h"
-#include "nt/pool_stubs.h"
-#include "nt/runtime_trace.h"
-#include "nt/runtime_event_trace.h"
-#include "nt/trace_ring.h"
-#include "runtime/address_space.h"
-#include "runtime/scheduler.h"
-#include "nt/ntstatus_decode.h"
-#include "nt/nt_image_fetch.h"
-#include "nt/utf16.h"
-#include "nt/guest_exception.h"
-#include "nt/cpu_environment.h"
-#include "nt/process_registry.h"
-#include "nt/page_provider.h"
-#include "nt/amd64_unwind.h"
-#include "nt/exception_dispatch.h"
-#include "nt/c_specific_handler.h"
-#include "nt/kernel_profile.h"
-#include "nt/kernel_execution_context.h"
-#include "nt/page_table.h"
-#include "nt/thread_environment.h"
-#include "nt/list_entry.h"
-#include "nt/guest_copy.h"
-#include "nt/module_runtime.h"
-#include "nt/guest_address_profile.h"
-#include "nt/amd64_processor_layout.h"
-
-#include "nt/kernel_callbacks.h"
-#include "nt/system_stubs.h"
-#include "lwk_ipc_proto.h"
-#include "runtime/engine_files.h"
-#include "runtime/target_profile.h"
-#include "runtime/support_modules.h"
-#include "runtime/env_snapshot.h"
-#include "runtime/guest_leak_audit.h"
-#include "runtime/unicorn_backend.h"
-#include "nt/platform/platform.h"
 #include "runtime/lwk_runtime_internal.h"
-
-#include <inttypes.h>
-#include <limits.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-#ifdef _WIN32
-#include <windows.h>
-#endif
-
-#ifndef _WIN32
-#include <signal.h>
-#include <setjmp.h>
-#include <time.h>
-#include <ucontext.h>
-#include "runtime/debug_flags.h"
-#include <unistd.h>
-
-extern void* RtlPcToFileHeader(void* PcValue, void** BaseOfImage);
-extern uint32_t DbgPrompt(const char* Prompt, void* Response, uint32_t Length);
-#include <errno.h>
-#include <sys/mman.h>
-#include <sys/prctl.h>
-#include <sys/syscall.h>
-#include <sys/wait.h>
-#include <sys/ioctl.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
-#include <fcntl.h>
-#include <linux/perf_event.h>
-#include <linux/hw_breakpoint.h>
-#include <asm/prctl.h>
-#ifndef TRAP_PERF
-#define TRAP_PERF 6
-#endif
-#ifndef PERF_ATTR_SIGTRAP_BIT
-#define PERF_ATTR_SIGTRAP_BIT 1u
-#endif
-#ifndef MAP_STACK
-#define MAP_STACK 0
-#endif
-
-#ifndef ARCH_SET_GS
-#define ARCH_SET_GS 0x1001
-#endif
-#endif
-
-
-#include "runtime/lwk_runtime_internal.h"
+#include "runtime/mutations.h"
+#include "runtime/predicate_capture.h"
+#include "runtime/runtime_state.h"
+#include "runtime/snapshots.h"
+#include "runtime/trace_state.h"
 
 int mutation_register_index(const char* name) {
     static const struct {
@@ -209,7 +95,7 @@ void apply_reg_at_mutation(greg_t* raw, uintptr_t rip) {
 /* True when the target RVA is observed by the single-step handler: either TF is
  * on globally, or the target lies inside a configured allow-pair region where
  * the tracer turns TF on. */
-int mut_reg_at_under_single_step(uintptr_t target) {
+static int mut_reg_at_under_single_step(uintptr_t target) {
     if (!g_single_step_disabled) return 1;
     for (unsigned i = 0; i < g_trace_allow_count; ++i) {
         const TRACE_ALLOW_REGION* region = &g_trace_allow_regions[i];

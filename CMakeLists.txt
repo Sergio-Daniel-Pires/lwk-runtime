@@ -64,7 +64,7 @@ target_link_libraries(runtime PUBLIC CURL::libcurl ZLIB::ZLIB OpenSSL::Crypto)
 # Main executable
 # ========================
 add_executable(run_driver
-    src/tools/run_driver.c
+    examples/run_driver.c
 )
 
 target_link_libraries(run_driver runtime m)
@@ -453,17 +453,20 @@ if(EXISTS "${TARGET_DRIVER_PATH}")
         target_compile_definitions(runtime PRIVATE
             LWK_HAVE_UNICORN=1
         )
-        target_sources(lwk-runtime PRIVATE
+        # The backend symbol is called from runtime/entry_stack.c, so the
+        # implementation and Unicorn link dependencies belong to the shared
+        # runtime library; every executable linking runtime then resolves it.
+        target_sources(runtime PRIVATE
             src/nt/backends/unicorn_backend.c
         )
-        target_include_directories(lwk-runtime PRIVATE
+        target_include_directories(runtime PUBLIC
             "${LWK_UNICORN_INCLUDE_DIR}"
         )
         get_filename_component(LWK_UNICORN_LIB_DIR "${LWK_UNICORN_LIBRARY}" DIRECTORY)
         # libunicorn.a references per-arch register helpers from every
         # *-softmmu archive; group them so the static link resolves.
         file(GLOB LWK_UNICORN_ARCH_LIBS "${LWK_UNICORN_LIB_DIR}/lib*-softmmu.a")
-        target_link_libraries(lwk-runtime
+        target_link_libraries(runtime PUBLIC
             -Wl,--start-group
             "${LWK_UNICORN_LIBRARY}"
             ${LWK_UNICORN_ARCH_LIBS}

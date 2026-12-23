@@ -6,6 +6,7 @@
 #include "driver/log.h"
 
 #include <errno.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -550,3 +551,58 @@ int runtime_patch_kuser_shared_data_references(void* image_base, size_t image_si
 
     return patched;
 }
+
+#ifndef _WIN32
+#include "runtime/lwk_runtime_internal.h"
+#include "runtime/trace_state.h"
+
+
+
+KUSER_STEP_POINT g_kuser_step_points[2] = {
+    {0x2F7D0A4, "mov r8,[rax+rcx]", 0, 0, 0, 0, 0},
+    {0x2F7D7F7, "mov r9d,[r8]",     0, 0, 0, 0, 0},
+};
+
+
+void capture_kuser_step(const GPR_SNAPSHOT* regs) {
+    uintptr_t offset = regs->rip - g_image_base;
+    for (unsigned i = 0; i < sizeof(g_kuser_step_points) / sizeof(g_kuser_step_points[0]); ++i) {
+        KUSER_STEP_POINT* point = &g_kuser_step_points[i];
+        if (offset != point->offset) continue;
+
+        uint64_t ea = 0;
+        if (i == 0) ea = regs->gpr[0] + regs->gpr[1];
+        else ea = regs->gpr[8];
+        point->hits++;
+        point->last_ea = ea;
+        point->last_rax = regs->gpr[0];
+        point->last_r10 = regs->gpr[10];
+        point->last_r14 = regs->gpr[14];
+        fprintf(stderr,
+                "[KUSER_STEP] rip=image+0x%lX ins=%s hit=%u guest_ea=0x%016" PRIX64
+                " RAX=0x%016" PRIX64 " R10=0x%016" PRIX64
+                " R14=0x%016" PRIX64 "\n",
+                (unsigned long)point->offset, point->name, point->hits,
+                point->last_ea, point->last_rax, point->last_r10, point->last_r14);
+    }
+}
+
+
+void apply_kuser_mutations(void) {
+    uint8_t* page = (uint8_t*)runtime_kuser_shared_data_address();
+    if (!page) return;
+    const char* value = getenv("LWK_MUT_KUSER_320");
+    if (value && *value) {
+        uint64_t v = strtoull(value, NULL, 0);
+        memcpy(page + 0x320, &v, sizeof(v));
+        fprintf(stderr, "[KUSER_MUTATION] offset=0x320 value=0x%016" PRIX64 "\n", v);
+    }
+    value = getenv("LWK_MUT_KUSER_004");
+    if (value && *value) {
+        uint32_t v = (uint32_t)strtoul(value, NULL, 0);
+        memcpy(page + 0x004, &v, sizeof(v));
+        fprintf(stderr, "[KUSER_MUTATION] offset=0x004 value=0x%08" PRIX32 "\n", v);
+    }
+}
+
+#endif /* !_WIN32 */

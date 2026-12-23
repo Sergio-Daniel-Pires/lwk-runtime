@@ -6,6 +6,9 @@
 #include "driver/log.h"
 #include "runtime/address_space.h"
 #include "runtime/tsc_control.h"
+#ifdef LWK_HAVE_UNICORN
+#include "nt/backends/unicorn_backend.h"
+#endif
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -304,7 +307,7 @@ int lwk_guest_call_return_gate_fault(uint64_t guest_rip, uintptr_t* host_rip) {
 #endif
 }
 
-int lwk_guest_call_msabi(LWK_GUEST_CALL* call) {
+static int lwk_guest_call_msabi_impl(LWK_GUEST_CALL* call, int allow_unicorn) {
     if (!call) return -1;
     uint8_t opcode[3] = {0};
     if (lwk_guest_read(call->entry, opcode, sizeof(opcode)) == STATUS_SUCCESS) {
@@ -328,6 +331,10 @@ int lwk_guest_call_msabi(LWK_GUEST_CALL* call) {
     void* host_pc = NULL;
     if (lwk_exec_translate(call->entry, &host_pc, NULL) != 0 || !host_pc)
         return -1;
+#ifdef LWK_HAVE_UNICORN
+    if (allow_unicorn && lwk_unicorn_backend_is_active())
+        return lwk_unicorn_guest_call_msabi(call);
+#endif
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(_WIN32)
     /* A fault-based return gate needs a nested synchronous signal while the
      * guest runs.  Calls issued from inside the LWK signal/exception handler
@@ -392,6 +399,14 @@ int lwk_guest_call_msabi(LWK_GUEST_CALL* call) {
     }
     call->return_gate = 0;
     return 0;
+}
+
+int lwk_guest_call_msabi(LWK_GUEST_CALL* call) {
+    return lwk_guest_call_msabi_impl(call, 1);
+}
+
+int lwk_guest_call_msabi_native(LWK_GUEST_CALL* call) {
+    return lwk_guest_call_msabi_impl(call, 0);
 }
 
 /* Resolve the effective handler metadata for an UNWIND_INFO.  A fragment

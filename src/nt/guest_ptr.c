@@ -15,6 +15,7 @@ extern void lwk_test_guest_memory_milestone(uint64_t guest_address,
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include "nt/guest_address_profile.h"
 
 void lwk_watch_activate(uintptr_t pool_page) {
     (void)pool_page; /* mprotect approach blocked by kernel; dummy */

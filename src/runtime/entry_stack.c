@@ -1,4 +1,20 @@
 #include "runtime/lwk_runtime_internal.h"
+#include "nt/backends/unicorn_backend.h"
+#include "nt/cpuid_emulation.h"
+#include "nt/processor_control_region.h"
+#include "runtime/breakpoints.h"
+#include "runtime/diagnostic_hooks.h"
+#include "runtime/entry_stack.h"
+#include "runtime/mutations.h"
+#include "runtime/native_backend.h"
+#include "runtime/predicate_capture.h"
+#include "runtime/runtime_state.h"
+#include "runtime/snapshots.h"
+#include "runtime/trace_control.h"
+#include "runtime/trace_state.h"
+#include "runtime/watchpoints.h"
+#include "runtime/x86_decode.h"
+#include "trace/rktrace.h"
 
 #ifndef _WIN32
 
@@ -87,7 +103,7 @@ void intervene_reducer_inputs(const GPR_SNAPSHOT* regs) {
                     " rsp48=1 rsp170=1\n");
 }
 
-void apply_entry_register_mutation(void) {
+static void apply_entry_register_mutation(void) {
     static const struct {
         const char* name;
         int reg;
@@ -122,7 +138,7 @@ void stack_write_trace_enable(void) {
         g_stack_write_trace_enabled = 1;
 }
 
-void stack_write_trace_disable(void) {
+static void stack_write_trace_disable(void) {
     if (g_stack_write_trace_enabled && g_critical_ea) {
         uintptr_t page = g_critical_ea & ~(uintptr_t)0xFFF;
         mprotect((void*)page, 0x1000, PROT_READ | PROT_WRITE);
@@ -185,7 +201,7 @@ void stack_snapshot_print_critical(void) {
             *(const uint64_t*)g_critical_ea);
 }
 
-void stack_snapshot_destroy(void) {
+static void stack_snapshot_destroy(void) {
     for (unsigned i = 0; i < STACK_SNAPSHOT_COUNT; ++i) {
         free(g_stack_snapshots[i]);
         g_stack_snapshots[i] = NULL;
@@ -207,7 +223,7 @@ __attribute__((noinline)) void apply_slot_160_mutation(uintptr_t slot_160_ea,
             phase, slot_160_ea, g_slot_160_mutation_value);
 }
 
-void driver_context_entry(void) {
+static void driver_context_entry(void) {
     /* The first entry instruction is the end of the causal window. */
     uintptr_t actual_rsp = 0;
     __asm__ volatile("mov %%rsp, %0" : "=r"(actual_rsp));
@@ -243,23 +259,6 @@ void driver_context_entry(void) {
     stack_write_trace_disable();
 }
 
-
-#ifdef LWK_HAVE_UNICORN
-int call_driver_entry_unicorn(PDRIVER_INITIALIZE entry,
-                                     PDRIVER_OBJECT driver,
-                                     PUNICODE_STRING registry_path) {
-    /* The native path patches the image with INT3 breakpoints (trace start,
-     * candidates, sink).  Unicorn executes them as real instructions, so put
-     * every original byte back before the backend reads the image. */
-    restore_breakpoint(&g_start_bp);
-    restore_breakpoint(&g_candidate_bp);
-    restore_breakpoint(&g_sink_bp);
-    restore_breakpoint(&g_single_step_after_bp);
-    for (unsigned i = 0; i < 4; ++i)
-        restore_breakpoint(&g_host_swap_bp[i]);
-    return lwk_unicorn_backend_run(entry, driver, registry_path);
-}
-#endif /* LWK_HAVE_UNICORN */
 
 
 int call_driver_entry_on_clean_stack(PDRIVER_INITIALIZE entry,
@@ -549,7 +548,7 @@ void clear_trace_flag(void) {
 #endif
 }
 
-void cleanup_phase(const char* phase) {
+static void cleanup_phase(const char* phase) {
     fprintf(stderr, "cleanup_%s\n", phase);
     fflush(stderr);
 }
@@ -599,6 +598,9 @@ void cleanup_runtime(struct sigaction* old_segv,
     (void)lwk_host_signal_stack_uninstall(&g_host_signal_stack);
 
     cleanup_phase("runtime_cleanup");
+#ifdef LWK_HAVE_UNICORN
+    lwk_unicorn_backend_cleanup();
+#endif
     if (g_gs_page) {
         syscall(SYS_arch_prctl, ARCH_SET_GS, 0);
         munmap(g_gs_page, g_gs_map_size);
@@ -628,5 +630,73 @@ void cleanup_runtime(struct sigaction* old_segv,
     fprintf(stderr, "final_signal=none\n");
 }
 
+
+
+#ifndef _WIN32
+
+uint64_t g_last_binding_guest_va;
+
+int g_last_binding_rax_reported;
+
+
+int setup_guest_entry_arguments(DRIVER_OBJECT* host_driver,
+                                       UNICODE_STRING* host_registry,
+                                       const WCHAR* host_buffer,
+                                       DRIVER_OBJECT** entry_driver,
+                                       UNICODE_STRING** entry_registry) {
+#ifndef _WIN32
+    if (!lwk_address_mode_is_hybrid() && !lwk_address_mode_is_strict()) return 0;
+
+    const size_t page = 0x1000;
+    const size_t map_size = page * 3;
+    memset(&g_entry_argument_object, 0, sizeof(g_entry_argument_object));
+    if (lwk_guest_kernel_alloc(map_size, page, "DriverEntry.Arguments",
+                               &g_entry_argument_object) != 0) {
+        return -1;
+    }
+    uint64_t guest_base = g_entry_argument_object.guest_va;
+    void* host = g_entry_argument_object.host_ptr;
+
+    DRIVER_OBJECT* guest_driver = (DRIVER_OBJECT*)host;
+    UNICODE_STRING* guest_registry = (UNICODE_STRING*)((uint8_t*)host + page);
+    uint16_t* guest_buffer = (uint16_t*)((uint8_t*)host + page * 2);
+    memcpy(guest_driver, host_driver, sizeof(*host_driver));
+    memcpy(guest_buffer, host_buffer, page);
+    *guest_registry = *host_registry;
+    guest_registry->Buffer = (WCHAR*)(uintptr_t)(guest_base + page * 2);
+
+    /* DriverStart is a guest-visible IMAGE identity, not the host alias. */
+    guest_driver->DriverStart = (void*)(uintptr_t)g_image_base;
+
+    g_entry_argument_host_map = host;
+    g_driver_object_host = (uintptr_t)host;
+    g_registry_path_host = (uintptr_t)host + page;
+    g_registry_buffer_host = (uintptr_t)host + page * 2;
+    g_driver_object_guest = guest_base;
+    g_registry_path_guest = guest_base + page;
+    g_registry_buffer_guest = guest_base + page * 2;
+    *entry_driver = (DRIVER_OBJECT*)(uintptr_t)guest_base;
+    *entry_registry = (UNICODE_STRING*)(uintptr_t)(guest_base + page);
+    return 1;
+#else
+    (void)host_driver; (void)host_registry; (void)host_buffer;
+    (void)entry_driver; (void)entry_registry;
+    return 0;
+#endif
+}
+
+
+void teardown_guest_entry_arguments(DRIVER_OBJECT* host_driver) {
+#ifndef _WIN32
+    if (!g_entry_argument_host_map) return;
+    memcpy(host_driver, g_entry_argument_host_map, sizeof(*host_driver));
+    lwk_driver_entry_free_object(&g_entry_argument_object);
+    g_entry_argument_host_map = NULL;
+#else
+    (void)host_driver;
+#endif
+}
+
+#endif /* !_WIN32 */
 
 #endif /* !_WIN32 */

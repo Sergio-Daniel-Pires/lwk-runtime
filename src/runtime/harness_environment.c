@@ -1,130 +1,33 @@
+#include "runtime/harness_environment.h"
 #include "runtime/lwk_runtime_internal.h"
+#include "nt/guest_address_profile.h"
+#include "nt/kuser_shared_data.h"
+#include "nt/processor_control_region.h"
+#include "runtime/breakpoints.h"
+#include "runtime/diagnostic_hooks.h"
+#include "runtime/entry_stack.h"
+#include "runtime/exec_probes.h"
+#include "runtime/fault_emulation.h"
+#include "runtime/guest_leak_audit.h"
+#include "runtime/host_binding.h"
+#include "runtime/mutations.h"
+#include "runtime/native_backend.h"
+#include "runtime/predicate_capture.h"
+#include "runtime/report.h"
+#include "runtime/runtime_state.h"
+#include "runtime/snapshots.h"
+#include "runtime/step_profile.h"
+#include "runtime/target_probes.h"
+#include "runtime/trace_control.h"
+#include "runtime/trace_state.h"
+#include "runtime/watchpoints.h"
+#include "trace/deep_search.h"
+#include "trace/provenance.h"
+#include "trace/rktrace.h"
 
 #ifndef _WIN32
 
-/* ------------------------------------------------------------------------- */
-/* Main                                                                      */
-/* ------------------------------------------------------------------------- */
-
-void lwk_runtime_usage(const char* program) {
-    fprintf(stderr,
-            "usage: %s <driver.sys> [--ipc-socket PATH]\n"
-            "\n"
-            "Runs a Windows x86_64 kernel driver in the modeled LWK runtime.\n"
-            "\n"
-            "Defaults: native execution (single-step is opt-in with\n"
-            "LWK_SINGLE_STEP=1 or LWK_TRACE_FROM_ENTRY=1), LWK address mode\n"
-            "hybrid, real cached ntoskrnl image, Windows minimal GS/KPCR\n"
-            "profile, and post-DriverEntry system-thread scheduling.\n"
-            "\n"
-            "Options:\n"
-            "  --driver PATH       driver image (same as positional argument)\n"
-            "  --ipc-socket PATH   expose the loaded driver device over AF_UNIX\n"
-            "  -h, --help          show this help\n"
-            "  --version           print runtime version\n",
-            program);
-}
-
-int lwk_runtime_parse_args(int argc, char** argv,
-                                  const char** driver_arg,
-                                  const char** ipc_socket) {
-    *driver_arg = NULL;
-    *ipc_socket = NULL;
-    for (int i = 1; i < argc; ++i) {
-        const char* arg = argv[i];
-        if (!arg || !*arg) continue;
-        if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
-            lwk_runtime_usage(argv[0]);
-            return 1;
-        }
-        if (strcmp(arg, "--version") == 0) {
-            printf("lwk-runtime 0.2.0\n");
-            return 1;
-        }
-        if (strcmp(arg, "--driver") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "%s: --driver requires a path\n", argv[0]);
-                return -1;
-            }
-            *driver_arg = argv[++i];
-            continue;
-        }
-        if (strcmp(arg, "--ipc-socket") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "%s: --ipc-socket requires a path\n", argv[0]);
-                return -1;
-            }
-            *ipc_socket = argv[++i];
-            continue;
-        }
-        if (strcmp(arg, "--") == 0) {
-            if (i + 1 < argc) *driver_arg = argv[++i];
-            break;
-        }
-        if (arg[0] == '-') {
-            fprintf(stderr, "%s: unknown option %s\n", argv[0], arg);
-            lwk_runtime_usage(argv[0]);
-            return -1;
-        }
-        if (!*driver_arg) *driver_arg = arg;
-        else {
-            fprintf(stderr, "%s: unexpected argument %s\n", argv[0], arg);
-            lwk_runtime_usage(argv[0]);
-            return -1;
-        }
-    }
-    return 0;
-}
-
-int lwk_harness_main(int argc, char** argv) {
-    const char* driver_arg = NULL;
-    const char* ipc_socket = NULL;
-    int parse_rc = lwk_runtime_parse_args(argc, argv, &driver_arg, &ipc_socket);
-    if (parse_rc > 0) return 0;
-    if (parse_rc < 0) return 2;
-    if (driver_arg) {
-        if (setenv("LWK_TARGET_DRIVER_PATH", driver_arg, 1) != 0) {
-            fprintf(stderr, "lwk-runtime: failed to set driver path: %s\n",
-                    strerror(errno));
-            return 1;
-        }
-    } else {
-        const char* env_driver = getenv("LWK_TARGET_DRIVER_PATH");
-        if (!env_driver || !*env_driver) {
-            lwk_runtime_usage(argv[0]);
-            return 2;
-        }
-    }
-    if (ipc_socket && *ipc_socket) {
-        if (setenv("LWK_POST_DRIVER_IPC_SOCKET", ipc_socket, 1) != 0) {
-            fprintf(stderr, "lwk-runtime: failed to set IPC socket: %s\n",
-                    strerror(errno));
-            return 1;
-        }
-    }
-    cache_hot_env_flags();
-    step_profile_init();
-    fprintf(stderr, "[TRAP_AUDIT] enabled=%d (set LWK_TRAP_AUDIT=1 to restore)\n",
-            g_trap_audit_enabled);
-    int exit_code = 1;
-    int crashed = 0;
-    NTSTATUS status = STATUS_ACCESS_VIOLATION;
-    PE_IMAGE image;
-    LWK_KERNEL_RUNTIME kernel_runtime;
-    PE_IMAGE* kernel_image = NULL;
-    DRIVER_OBJECT driver;
-    memset(&image, 0, sizeof(image));
-    memset(&kernel_runtime, 0, sizeof(kernel_runtime));
-    memset(&driver, 0, sizeof(driver));
-    if (initialize_guest_address_profile() != 0) return 1;
-
-    struct sigaction old_segv;
-    struct sigaction old_trap;
-    if (install_signal_handlers(&old_segv, &old_trap) != 0) {
-        fprintf(stderr, "failed to install signal handlers\n");
-        return 1;
-    }
-
+void lwk_harness_configure_environment(LWK_HARNESS_ENVIRONMENT_CONFIG* config) {
     lwk_debug_flags_set_tf_audit(guest_tf_transition_audit);
     if (getenv("LWK_TF_SLOT_HWBP")) {
         const char* ea_env = getenv("LWK_TF_SLOT_HWBP_EA");
@@ -379,32 +282,56 @@ int lwk_harness_main(int argc, char** argv) {
                     g_regdump_rva, g_regdump_from, g_regdump_limit);
         }
     }
+    if (config) {
+        memset(config, 0, sizeof(*config));
+        config->trace_from_entry = trace_from_entry;
+        config->trace_entry_offset = trace_entry_offset;
+        config->no_single_step = no_single_step;
+        config->allow_pairs_configured = allow_pairs_configured;
+        if (single_step_after_env)
+            snprintf(config->single_step_after, sizeof(config->single_step_after),
+                     "%s", single_step_after_env);
+    }
+}
 
+int lwk_harness_load_driver_image(LWK_HARNESS_KERNEL_SELECTION* sel,
+                                  PE_IMAGE* image,
+                                  int no_single_step,
+                                  const char* single_step_after_env) {
+    sel->nt_path[0] = '\0';
     const char* nt_path = getenv("LWK_NTOSKRNL_PATH");
     const char* nt_mode = getenv("LWK_NT_MODE");
     if (nt_mode && *nt_mode && strcmp(nt_mode, "image") != 0 &&
         strcmp(nt_mode, "synthetic") != 0) {
         fprintf(stderr, "[NT_KERNEL_PE] unsupported LWK_NT_MODE=%s\n", nt_mode);
-        goto cleanup;
+        return -1;
     }
     /* Product default is the real cached/downloaded kernel image.  The
      * synthetic model is an explicit comparison opt-in via
      * LWK_NT_MODE=synthetic. */
     int nt_image_mode = (nt_mode && *nt_mode)
         ? strcmp(nt_mode, "image") == 0 : 1;
+    sel->nt_image_mode = nt_image_mode;
     char fetched_nt_path[PATH_MAX];
     if (nt_image_mode && (!nt_path || !*nt_path)) {
         if (lwk_nt_image_fetch(fetched_nt_path, sizeof(fetched_nt_path)) != 0) {
             fprintf(stderr, "[NT_KERNEL_PE] automatic ntoskrnl acquisition failed\n");
-            goto cleanup;
+            return -1;
         }
         nt_path = fetched_nt_path;
         fprintf(stderr, "[NT_KERNEL_PE] source=cache path=%s\n", nt_path);
     }
+    if (nt_path && *nt_path) {
+        size_t path_len = strlen(nt_path);
+        if (path_len >= sizeof(sel->nt_path)) path_len = sizeof(sel->nt_path) - 1;
+        memcpy(sel->nt_path, nt_path, path_len);
+        sel->nt_path[path_len] = '\0';
+        nt_path = sel->nt_path;
+    }
     if (nt_image_mode && (!nt_path || !*nt_path)) {
         fprintf(stderr, "[NT_KERNEL_PE] LWK_NT_MODE=image requires "
                         "LWK_NTOSKRNL_PATH\n");
-        goto cleanup;
+        return -1;
     }
     if (nt_image_mode && nt_path && *nt_path)
         lwk_support_modules_set_kernel_path(nt_path);
@@ -427,40 +354,40 @@ int lwk_harness_main(int argc, char** argv) {
             setenv("LWK_IMPORT_DATA_GUEST_BASE", import_data_text, 1) != 0) {
             fprintf(stderr, "[NT_KERNEL_PE] failed to select image import namespace: %s\n",
                     strerror(errno));
-            goto cleanup;
+            return -1;
         }
         fprintf(stderr, "[NT_KERNEL_PE] import_namespace=0x%016" PRIX64
                         " data_namespace=0x%016" PRIX64 "\n",
                 import_base, import_data_base);
     }
 
-    image = pe_load(harness_target_driver_path());
-    if (!image.base_address) {
+    *image = pe_load(harness_target_driver_path());
+    if (!image->base_address) {
         fprintf(stderr, "pe_load failed\n");
-        goto cleanup;
+        return -1;
     }
-    if (load_target_profile(&image) != 0) goto cleanup;
+    if (load_target_profile(image) != 0) return -1;
 
-    if (!image.fixed_base && pe_apply_relocations(&image) != 0) {
+    if (!image->fixed_base && pe_apply_relocations(image) != 0) {
         fprintf(stderr, "pe_apply_relocations failed\n");
-        goto cleanup;
+        return -1;
     }
 
     PE_IMPORT_AUDIT_REPORT audit;
     memset(&audit, 0, sizeof(audit));
-    if (pe_resolve_imports_ex(&image, &audit, 0) != 0) {
+    if (pe_resolve_imports_ex(image, &audit, 0) != 0) {
         fprintf(stderr, "pe_resolve_imports_ex failed\n");
         import_audit_print(&audit);
-        goto cleanup;
+        return -1;
     }
     g_identity_report = audit;
     if (!find_import_iat_rva("ntoskrnl.exe", "RtlPcToFileHeader",
                              &g_rtl_pc_iat_rva))
         fprintf(stderr, "[NT_KERNEL_PE_BINDING] RtlPcToFileHeader IAT RVA unavailable\n");
 
-    g_host_image_base = (uintptr_t)image.base_address;
-    g_image_base = (uintptr_t)image.executable_base;
-    g_image_end = g_image_base + image.image_size;
+    g_host_image_base = (uintptr_t)image->base_address;
+    g_image_base = (uintptr_t)image->executable_base;
+    g_image_end = g_image_base + image->image_size;
     if (no_single_step && single_step_after_env && *single_step_after_env) {
         g_single_step_after_bp.address =
             (uintptr_t)strtoull(single_step_after_env, NULL, 0);
@@ -494,6 +421,16 @@ int lwk_harness_main(int argc, char** argv) {
             g_single_step_after_bp.address = 0;
         }
     }
+    return 0;
+}
+
+int lwk_harness_bootstrap_kernel_environment(
+    LWK_HARNESS_KERNEL_SELECTION* sel, PE_IMAGE* driver_image,
+    LWK_KERNEL_RUNTIME* kernel_runtime, PE_IMAGE** kernel_image_out) {
+    PE_IMAGE* image = driver_image;
+    int nt_image_mode = sel->nt_image_mode;
+    const char* nt_path = sel->nt_path;
+    PE_IMAGE* kernel_image = NULL;
     lwk_guest_module_registry_reset();
     if (nt_image_mode) {
         LWK_KERNEL_PROFILE kernel_profile;
@@ -505,7 +442,7 @@ int lwk_harness_main(int argc, char** argv) {
                                             LWK_ORACLE_BOOT, "image-bootstrap");
         if (lwk_kernel_profile_set_physical_memory(&physical_run, 1) != 0) {
             fprintf(stderr, "[KERNEL_BOOT_PHYSICAL_MEMORY] physical profile failed\n");
-            goto cleanup;
+            return -1;
         }
         lwk_page_table_reset();
         if (lwk_page_table_configure_physical_memory(&physical_run, 1) != 0 ||
@@ -514,7 +451,7 @@ int lwk_harness_main(int argc, char** argv) {
             lwk_page_table_set_cr3(UINT64_C(0x100000000)) != 0) {
             fprintf(stderr, "[PAGE_TABLE] configuration failed: %s\n",
                     lwk_page_table_last_error());
-            goto cleanup;
+            return -1;
         }
         {
             uint64_t self_map_pa = 0;
@@ -533,7 +470,7 @@ int lwk_harness_main(int argc, char** argv) {
                     1u,
                     (unsigned long long)physical_run.page_count,
                     self_map_pa, self_map_ok ? "YES" : "NO");
-            if (!self_map_ok) goto cleanup;
+            if (!self_map_ok) return -1;
         }
         const char* mm_rva_env = getenv("LWK_NT_MM_PHYSICAL_MEMORY_BLOCK_RVA");
         uint64_t mm_rva = mm_rva_env && *mm_rva_env
@@ -544,14 +481,14 @@ int lwk_harness_main(int argc, char** argv) {
         lwk_kernel_profile_set_mm_physical_memory_block_rva(mm_rva);
         lwk_kernel_profile_get(&kernel_profile);
         NTSTATUS kernel_status = lwk_kernel_runtime_bootstrap(
-            &kernel_runtime, nt_path, g_nt_kernel_guest_base,
+            kernel_runtime, nt_path, g_nt_kernel_guest_base,
             &kernel_profile, &kernel_symbols);
         if (!NT_SUCCESS(kernel_status)) {
             fprintf(stderr, "[NT_KERNEL_PE] kernel bootstrap failed: 0x%08X\n",
                     (uint32_t)kernel_status);
-            goto cleanup;
+            return -1;
         }
-        kernel_image = &kernel_runtime.image;
+        kernel_image = &kernel_runtime->image;
         g_nt_kernel_guest_size = kernel_image->image_size;
         if (kernel_image->host_backing) {
             uint32_t pe_offset = 0;
@@ -563,14 +500,14 @@ int lwk_harness_main(int argc, char** argv) {
                         " symbol_rva=0x%llX symbol_va=0x%016" PRIX64
                         " descriptor_va=0x%016" PRIX64 " runs=%u pages=%" PRIu64
                         " validated=YES\n",
-                kernel_runtime.image.guest_base,
+                kernel_runtime->image.guest_base,
                 (unsigned long long)kernel_symbols.mm_physical_memory_block_rva,
-                kernel_runtime.boot_state.mm_physical_memory_block_symbol_guest,
-                kernel_runtime.boot_state.physical_memory_descriptor_guest,
-                kernel_runtime.boot_state.physical_memory.run_count,
-                kernel_runtime.boot_state.physical_memory.total_pages);
+                kernel_runtime->boot_state.mm_physical_memory_block_symbol_guest,
+                kernel_runtime->boot_state.physical_memory_descriptor_guest,
+                kernel_runtime->boot_state.physical_memory.run_count,
+                kernel_runtime->boot_state.physical_memory.total_pages);
         g_mm_physical_memory_block_slot =
-            kernel_runtime.boot_state.mm_physical_memory_block_symbol_guest;
+            kernel_runtime->boot_state.mm_physical_memory_block_symbol_guest;
         if (!kernel_image->base_address) {
             fprintf(stderr, "[NT_KERNEL_PE] failed path=%s\n", nt_path);
         } else {
@@ -610,13 +547,13 @@ int lwk_harness_main(int argc, char** argv) {
             /* Prefer the loader's file-backed allocation: the guest image is
              * split into several registered regions, while host_backing spans
              * the whole file. */
-            void* host_image = image.host_backing;
-            size_t backing_size = image.image_size;
+            void* host_image = image->host_backing;
+            size_t backing_size = image->image_size;
             if (!host_image) {
                 const LwkGuestRegion* image_region =
-                    lwk_address_space_lookup_guest(image.guest_base);
+                    lwk_address_space_lookup_guest(image->guest_base);
                 host_image = lwk_address_space_translate_read(
-                    image.guest_base, 1);
+                    image->guest_base, 1);
                 if (image_region && image_region->size < backing_size)
                     backing_size = image_region->size;
             }
@@ -626,7 +563,7 @@ int lwk_harness_main(int argc, char** argv) {
                     host_image, backing_size) == 0) {
                 fprintf(stderr, "[FILE_IMAGE_BACKING] module=vgk.sys"
                                 " guest=0x%016" PRIX64 " size=0x%zX\n",
-                        image.guest_base, backing_size);
+                        image->guest_base, backing_size);
             }
             void* host_kernel = kernel_image->host_backing;
             size_t kernel_size = kernel_image->image_size;
@@ -665,7 +602,7 @@ int lwk_harness_main(int argc, char** argv) {
         }
         PE_IMPORT_AUDIT_REPORT image_audit;
         memset(&image_audit, 0, sizeof(image_audit));
-        if (pe_resolve_imports_ex(&image, &image_audit, 0) != 0)
+        if (pe_resolve_imports_ex(image, &image_audit, 0) != 0)
             fprintf(stderr, "[NT_KERNEL_PE] real export rebinding incomplete\n");
         {
             uint64_t rtl_guest = 0;
@@ -674,7 +611,7 @@ int lwk_harness_main(int argc, char** argv) {
                                  &rtl_guest, &rtl_kind);
             uint64_t rtl_iat = 0;
             if (g_rtl_pc_iat_rva)
-                memcpy(&rtl_iat, (uint8_t*)image.base_address + g_rtl_pc_iat_rva,
+                memcpy(&rtl_iat, (uint8_t*)image->base_address + g_rtl_pc_iat_rva,
                        sizeof(rtl_iat));
             else
                 fprintf(stderr, "[NT_KERNEL_PE_BINDING] IAT identity missing\n");
@@ -706,10 +643,16 @@ int lwk_harness_main(int argc, char** argv) {
                     disk_path, st);
         }
     }
+    if (kernel_image_out) *kernel_image_out = kernel_image;
+    return 0;
+}
+
+int lwk_harness_register_driver_module_and_probe(PE_IMAGE* image,
+                                                 PE_IMAGE* kernel_image) {
     {
         LWK_MODULE existing;
         if (lwk_guest_module_find("vgk.sys", &existing) != 0)
-            (void)lwk_guest_module_register_image("vgk.sys", &image);
+            (void)lwk_guest_module_register_image("vgk.sys", image);
     }
     uint64_t arena_lookup = lwk_guest_module_find_base(
         g_gs_kpcr_guest + LWK_DEFAULT_NT_KPCR_ARENA_PROBE_OFFSET);
@@ -720,7 +663,7 @@ int lwk_harness_main(int argc, char** argv) {
             arena_lookup, guest_pc_lookup);
     if (arena_lookup != 0 || guest_pc_lookup != g_nt_kernel_guest_base) {
         fprintf(stderr, "guest module provenance probe failed\n");
-        goto cleanup;
+        return -1;
     }
     if ((kernel_image && kernel_image->base_address) || g_nt_mock_backing) {
         const uint16_t* mz = (const uint16_t*)lwk_address_space_translate_read(
@@ -747,20 +690,20 @@ int lwk_harness_main(int argc, char** argv) {
                     " import_base=0x%016" PRIX64
                     " vgk_base=0x%016" PRIX64 " vgk_size=0x%zX\n",
             g_nt_kernel_guest_base,
-            image.guest_base, image.image_size);
+            image->guest_base, image->image_size);
     fprintf(stderr, "[IMAGE_BASES] guest_base=0x%016" PRIX64
                     " host_base=0x%016" PRIXPTR " divergent=%d\n",
-            image.guest_base, g_host_image_base,
-            image.guest_base != (uint64_t)g_host_image_base);
+            image->guest_base, g_host_image_base,
+            image->guest_base != (uint64_t)g_host_image_base);
     fprintf(stderr, "[IMAGE_EXECUTION_BASE] executable=%p entry=%p alias=%d\n",
-            image.executable_base, image.entry_point, image.executable_alias);
+            image->executable_base, image->entry_point, image->executable_alias);
     {
         uint64_t header_image_base = 0;
-        if (image.base_address) {
-            const DOS_HEADER* hdos = (const DOS_HEADER*)image.base_address;
+        if (image->base_address) {
+            const DOS_HEADER* hdos = (const DOS_HEADER*)image->base_address;
             if (hdos->e_magic == IMAGE_DOS_SIGNATURE) {
                 const NT_HEADERS64* hnt =
-                    (const NT_HEADERS64*)((const uint8_t*)image.base_address +
+                    (const NT_HEADERS64*)((const uint8_t*)image->base_address +
                                           hdos->e_lfanew);
                 header_image_base = hnt->OptionalHeader.ImageBase;
             }
@@ -768,107 +711,27 @@ int lwk_harness_main(int argc, char** argv) {
         fprintf(stderr, "[IMAGE_RELOCATION_IDENTITY] guest=0x%016" PRIX64
                         " preferred=0x%016" PRIX64 " delta=%" PRId64
                         " applied=%d header_image_base=0x%016" PRIX64 "\n",
-                image.guest_base, image.preferred_base,
-                (int64_t)(image.guest_base - image.preferred_base),
-                (int)image.relocations_applied, header_image_base);
+                image->guest_base, image->preferred_base,
+                (int64_t)(image->guest_base - image->preferred_base),
+                (int)image->relocations_applied, header_image_base);
     }
-    rktrace_open(&image);
-    print_import_seed_snapshot(&image);
+    rktrace_open(image);
+    print_import_seed_snapshot(image);
 
-    if (TRACE_START_RVA >= image.image_size ||
-        CANDIDATE_READ_RVA >= image.image_size) {
+    if (TRACE_START_RVA >= image->image_size ||
+        CANDIDATE_READ_RVA >= image->image_size) {
         fprintf(stderr, "trace RVA is outside this image\n");
-        goto cleanup;
+        return -1;
     }
+    return 0;
+}
 
-    dispatch_initialize(&driver);
-    driver.DriverStart = (void*)(uintptr_t)image.guest_base;
-    driver.DriverSize = (ULONG)image.image_size;
-    /* The I/O manager sets DriverInit to the image entry point and
-     * DriverName to \Driver\<service>. */
-    driver.DriverInit = (PVOID)(uintptr_t)image.guest_entry_point;
-    {
-        static LWK_GUEST_OBJECT driver_name_object;
-        if (lwk_guest_kernel_alloc(32, 2, "DriverEntry.DriverName",
-                                   &driver_name_object) == 0) {
-            WCHAR* name = (WCHAR*)driver_name_object.host_ptr;
-            size_t chars = lwk_utf16_from_ascii(name, 16, "\\Driver\\vgk");
-            driver.DriverName.Length = (USHORT)(chars * sizeof(WCHAR));
-            driver.DriverName.MaximumLength =
-                (USHORT)((chars + 1) * sizeof(WCHAR));
-            driver.DriverName.Buffer =
-                (WCHAR*)(uintptr_t)driver_name_object.guest_va;
-        }
-    }
-    /* DriverObject->DriverSection is read by the packer at [DriverObject+0x28]
-     * (Kernemul chain 0x1658A24..0x16593E9 -> cmovne at 0x165945C).  A NULL
-     * section selects the 0xD59863 handler; a loader-provided section selects
-     * the 0x30046F handler.  Model the loader object so the guest sees a normal
-     * driver load instead of a bare zero field. */
-    static LWK_DRIVER_ENTRY_OBJECTS entry_loader_objects;
-    static int entry_loader_ready = 0;
-    if (!entry_loader_ready &&
-        lwk_driver_entry_build_guest_objects("vgk.sys",
-                                             &entry_loader_objects) == 0) {
-        driver.DriverSection =
-            (PVOID)(uintptr_t)entry_loader_objects.driver_section.guest_va;
-        driver.DriverExtension =
-            (PVOID)(uintptr_t)entry_loader_objects.driver_extension.guest_va;
-        entry_loader_ready = 1;
-        fprintf(stderr, "[ENTRY_LOADER_PROFILE] section=0x%016" PRIX64
-                        " extension=0x%016" PRIX64 "\n",
-                entry_loader_objects.driver_section.guest_va,
-                entry_loader_objects.driver_extension.guest_va);
-    } else if (!entry_loader_ready) {
-        fprintf(stderr, "warning: guest driver loader profile unavailable\n");
-    }
-
-    static WCHAR registry_buffer[128];
-    lwk_utf16_from_ascii(registry_buffer, sizeof(registry_buffer) / sizeof(registry_buffer[0]),
-                         "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\vgk");
-    UNICODE_STRING registry_path = {
-        .Length = (USHORT)(lwk_utf16_len(registry_buffer) * sizeof(WCHAR)),
-        .MaximumLength = (USHORT)(lwk_utf16_len(registry_buffer) * sizeof(WCHAR)),
-        .Buffer = registry_buffer
-    };
-    DRIVER_OBJECT* entry_driver = &driver;
-    UNICODE_STRING* entry_registry = &registry_path;
-
-    runtime_trap_reset();
-    lwk_object_manager_init();
-    ptr_classify_init(g_image_base, g_image_end,
-                      0x700000000000ULL, 0x708000000000ULL,
-                      0, 0);
-    runtime_trace_init();
-    if (setup_guest_entry_arguments(&driver, &registry_path, registry_buffer,
-                                    &entry_driver, &entry_registry) < 0) {
-        fprintf(stderr, "guest entry argument setup failed\n");
-        goto cleanup;
-    }
-    if (entry_loader_ready) {
-        if (lwk_driver_entry_link_driver_object(&entry_loader_objects,
-                                                g_driver_object_guest) != 0) {
-            fprintf(stderr,
-                    "warning: DriverExtension->DriverObject link failed\n");
-        }
-    }
-    exercise_target_guest_code_map();
-    apply_continuation_base_model();
-
-    int kuser_result = runtime_map_kuser_shared_data_low();
-    if (kuser_result < 0) {
-        fprintf(stderr,
-                "warning: KUSER shadow map failed (%d); canonical reads may crash\n",
-                kuser_result);
-    } else {
-        apply_kuser_mutations();
-    }
-
-    PDRIVER_INITIALIZE entry;
-    memcpy(&entry, &image.entry_point, sizeof(entry));
-
+void lwk_harness_install_probes(PE_IMAGE* image, int no_single_step,
+                                int trace_from_entry,
+                                uint64_t trace_entry_offset,
+                                int allow_pairs_configured) {
     g_trace_start_address = trace_from_entry
-        ? (uintptr_t)image.entry_point + (uintptr_t)trace_entry_offset
+        ? (uintptr_t)image->entry_point + (uintptr_t)trace_entry_offset
         : g_image_base + TRACE_START_RVA;
     if (!no_single_step) {
         const char* defer_start = getenv("LWK_DEFER_START_BP");
@@ -1014,6 +877,21 @@ int lwk_harness_main(int argc, char** argv) {
         }
     }
 
+}
+
+void lwk_harness_setup_kuser(void) {
+    int kuser_result = runtime_map_kuser_shared_data_low();
+    if (kuser_result < 0) {
+        fprintf(stderr,
+                "warning: KUSER shadow map failed (%d); canonical reads may crash\n",
+                kuser_result);
+    } else {
+        apply_kuser_mutations();
+    }
+
+}
+
+void lwk_harness_setup_gs_kpcr_environment(void) {
     /* On Linux the user-mode GS base is 0, so driver environment probes such
      * as "cmp qword ptr [gs:0x18], 0" fault at address 0x18.  Point GS at a
      * fake self-referential KPCR (modeled from the reference trace):
@@ -1151,6 +1029,11 @@ int lwk_harness_main(int argc, char** argv) {
         audit_guest_host_leaks();
     }
 
+}
+
+void lwk_harness_publish_environment_graph(
+    PE_IMAGE* image, DRIVER_OBJECT* driver,
+    LWK_DRIVER_ENTRY_OBJECTS* loader_objects, int loader_ready) {
     /* Compose the pre-entry environment graph *after* the GS/KPCR contract is
      * established, so the snapshot describes the same objects the guest will
      * use.  Both builders are the runtime's canonical constructors; the
@@ -1159,8 +1042,8 @@ int lwk_harness_main(int argc, char** argv) {
     static LWK_KERNEL_EXECUTION_CONTEXT env_thread_context;
     int env_module_list_ready = 0;
     int env_thread_ready = 0;
-    if (entry_loader_ready) {
-        if (lwk_driver_entry_build_module_list(&entry_loader_objects, "vgk.sys",
+    if (loader_ready) {
+        if (lwk_driver_entry_build_module_list(loader_objects, "vgk.sys",
                                                &env_module_list) == 0) {
             size_t module_count = 0;
             (void)lwk_driver_entry_validate_module_list(&env_module_list,
@@ -1185,7 +1068,7 @@ int lwk_harness_main(int argc, char** argv) {
         lwk_kernel_profile_get(&env_profile);
         env_profile.version = LWK_KERNEL_PROFILE_VERSION;
         env_profile.load_mode = LWK_LOAD_MODE_ANALYSIS;
-        env_profile.cpu.rip = image.guest_entry_point;
+        env_profile.cpu.rip = image->guest_entry_point;
         env_profile.cpu.cr[2] = 0x100000000;
         if (lwk_kernel_execution_context_build(&env_profile,
                                               &env_thread_context) == 0 &&
@@ -1209,11 +1092,11 @@ int lwk_harness_main(int argc, char** argv) {
     {
         const char* env_snapshot = getenv("LWK_ENV_SNAPSHOT");
         if (env_snapshot && *env_snapshot) {
-            env_snapshot_write(env_snapshot, &driver, &entry_loader_objects,
+            env_snapshot_write(env_snapshot, driver, loader_objects,
                                env_module_list_ready ? &env_module_list : NULL,
                                env_thread_ready ? &env_thread_context : NULL,
-                               g_driver_object_guest, image.guest_base,
-                               image.image_size);
+                               g_driver_object_guest, image->guest_base,
+                               image->image_size);
         }
     }
 
@@ -1242,29 +1125,29 @@ int lwk_harness_main(int argc, char** argv) {
             free(owned);
         }
     }
-    if (sigsetjmp(g_crash_jump, 1) == 0) {
-        log_mute(1);
+
+}
+
+int lwk_harness_run_fidelity_probes(PE_IMAGE* image) {
         const char* skip_probes_env = getenv("LWK_SKIP_TARGET_FIDELITY_PROBES");
         int skip_target_probes = skip_probes_env && *skip_probes_env &&
                                  strcmp(skip_probes_env, "0") != 0;
         if (!skip_target_probes) {
             exercise_target_guest_code_cpu();
-            exercise_target_guest_image_cpu(&image);
+            exercise_target_guest_image_cpu(image);
             exercise_divergent_rip_relative_identity();
             exercise_shared_image_alias_identity();
             if (exercise_guest_pool_memory() != 0) {
-                log_mute(0);
                 fprintf(stderr, "guest pool read/write probe failed\n");
-                goto cleanup;
+                return -1;
             }
         }
         if (lwk_address_mode_is_strict()) {
             LwkAddressSpaceMetrics probe_metrics;
             lwk_address_space_metrics(&probe_metrics);
             if (probe_metrics.legacy_register_rewrite_fallbacks != 0) {
-                log_mute(0);
                 fprintf(stderr, "strict probe used register rewrite fallback\n");
-                goto cleanup;
+                return -1;
             }
         }
         /* Exclude the standalone fidelity probes from full-target leak gates. */
@@ -1275,107 +1158,10 @@ int lwk_harness_main(int argc, char** argv) {
         g_host_buffer_pointer_leaks = 0;
         g_host_backing_leaks_total = 0;
         g_target_host_backing_leaks = 0;
-        int call_result = call_driver_entry_on_clean_stack(
-            entry, entry_driver, entry_registry);
-        log_mute(0);
+    return 0;
+}
 
-        if (call_result != 0) {
-            fprintf(stderr, "clean-stack DriverEntry trampoline failed\n");
-            goto cleanup;
-        }
-        status = g_driver_status;
-        run_post_driver_phase(g_driver_status);
-        {
-            const char* exec_probe = getenv("LWK_EXEC_PROBE_RIP");
-            const char* exec_probe_defer = getenv("LWK_EXEC_PROBE_DEFER");
-            int defer_probe = exec_probe_defer && *exec_probe_defer &&
-                              strcmp(exec_probe_defer, "0") != 0;
-            if (exec_probe && *exec_probe && defer_probe) {
-                release_cpuid_hwbp();
-                if (install_exec_probe_list(exec_probe) == 0)
-                    fprintf(stderr,
-                            "[EXEC_PROBE_DEFER] installed after DriverEntry\n");
-                else
-                    fprintf(stderr,
-                            "[EXEC_PROBE_DEFER] install failed\n");
-            }
-        }
-        {
-            const char* dump_devices =
-                getenv("LWK_POST_DRIVER_DUMP_DEVICE");
-            if (dump_devices && *dump_devices)
-                post_driver_log_device_namespace("after-driver");
-            post_driver_probe_device_ioctl();
-            post_driver_probe_lifecycle();
-#ifndef _WIN32
-            post_driver_ipc_server();
-#endif
-        }
-        g_target_host_backing_leaks = g_host_backing_leaks_total;
-        run_strict_unsupported_negative_test();
-        if (lwk_address_mode_is_strict() && getenv("LWK_IMAGE_EXEC_ALIAS")) {
-            LwkAddressSpaceMetrics strict_metrics;
-            lwk_address_space_metrics(&strict_metrics);
-            int strict_ok = strict_metrics.raw_fallback_reads == 0 &&
-                            strict_metrics.raw_fallback_writes == 0 &&
-                            strict_metrics.raw_fallback_execs == 0 &&
-                            strict_metrics.legacy_register_rewrite_fallbacks == 0 &&
-                            g_executed_host_image_rips == 0 &&
-                            g_host_image_pointer_leaks == 0 &&
-                            g_host_object_pointer_leaks == 0 &&
-                            g_host_buffer_pointer_leaks == 0 &&
-                            g_host_backing_leaks_total == 0 &&
-                            g_unsupported_faults_seen ==
-                                g_unsupported_faults_fail_closed &&
-                            g_strict_negative_test_pass;
-            fprintf(stderr, "strict_image_runtime_gate=%s raw=(%" PRIu64 ",%" PRIu64
-                            ",%" PRIu64 ") rewrites=%" PRIu64
-                            " host_rips=%" PRIu64 " host_leaks=(image=%" PRIu64
-                            ",object=%" PRIu64 ",buffer=%" PRIu64
-                            ",total=%" PRIu64 ") unsupported=(%" PRIu64
-                            "/%" PRIu64 ") negative=%d\n",
-                    strict_ok ? "PASS" : "FAIL",
-                    strict_metrics.raw_fallback_reads,
-                    strict_metrics.raw_fallback_writes,
-                    strict_metrics.raw_fallback_execs,
-                    strict_metrics.legacy_register_rewrite_fallbacks,
-                    g_executed_host_image_rips, g_host_image_pointer_leaks,
-                    g_host_object_pointer_leaks, g_host_buffer_pointer_leaks,
-                    g_host_backing_leaks_total, g_unsupported_faults_seen,
-                    g_unsupported_faults_fail_closed,
-                    g_strict_negative_test_pass);
-            if (!strict_ok) exit_code = 3;
-        }
-    } else {
-        log_mute(0);
-        crashed = 1;
-        status = STATUS_ACCESS_VIOLATION;
-        if (g_loop_trace_active) loop_trace_stop(NULL, "crash");
-        fprintf(stderr,
-                "[CRASH_CONTEXT] signal=%d fault_address=0x%016" PRIXPTR
-                " error_code=0x%016" PRIXPTR
-                " rip=0x%016" PRIX64 " rsp=0x%016" PRIX64
-                " rflags=0x%016" PRIX64
-                " rax=0x%016" PRIX64 " rcx=0x%016" PRIX64
-                " rdx=0x%016" PRIX64 " r8=0x%016" PRIX64
-                " r9=0x%016" PRIX64 "\n",
-                g_crash.signal_number, g_crash.fault_address,
-                g_crash.error_code, g_crash.regs.rip,
-                g_crash.regs.gpr[4], g_crash.regs.rflags,
-                g_crash.regs.gpr[0], g_crash.regs.gpr[1],
-                g_crash.regs.gpr[2], g_crash.regs.gpr[8],
-                g_crash.regs.gpr[9]);
-    }
-    /* A fault can siglongjmp out of native guest execution without passing
-     * through the return gate.  Drop the thread-scoped trap before any report,
-     * logging, or cleanup code re-enters host libc/VDSO. */
-    if (lwk_tsc_pin_disarm() != 0) {
-        fprintf(stderr, "[RDTSC_PIN_NATIVE] failed to disarm after guest exit"
-                        " errno=%d\n", errno);
-        crashed = 1;
-        status = STATUS_ACCESS_VIOLATION;
-    }
-
+void lwk_harness_print_reports(NTSTATUS status, int crashed) {
     if (getenv("LWK_DUMP_STUB_TRACE"))
         runtime_trace_dump_recent(512);
 
@@ -1417,10 +1203,11 @@ int lwk_harness_main(int argc, char** argv) {
         fprintf(stderr, "\n");
     }
     step_profile_report();
-    if (exit_code != 3)
-        exit_code = (!crashed && NT_SUCCESS(status)) ? 0 : 2;
+}
 
-cleanup:
+void lwk_harness_cleanup_runtime(struct sigaction* old_segv,
+                                 struct sigaction* old_trap,
+                                 DRIVER_OBJECT* driver) {
     /* The trace may leave TF set in the caller context.  Let the trap handler
      * clear it before entering ordinary libc/syscall cleanup code. */
     g_trace_active = 0;
@@ -1434,9 +1221,9 @@ cleanup:
         g_jump_log = NULL;
     }
     rktrace_close();
-    teardown_guest_entry_arguments(&driver);
-    cleanup_runtime(&old_segv, &old_trap);
-    return exit_code;
+    teardown_guest_entry_arguments(driver);
+    cleanup_runtime(old_segv, old_trap);
+
 }
 
 #endif /* !_WIN32 */

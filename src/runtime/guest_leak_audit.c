@@ -6,6 +6,7 @@
 
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* A qword in guest memory that lands inside one of this process's own mappings
@@ -72,3 +73,62 @@ unsigned lwk_guest_stack_audit_host_leaks(const LWK_GUEST_STACK* stack) {
     return leaks;
 }
 
+
+#ifndef _WIN32
+#include "runtime/lwk_runtime_internal.h"
+#include "nt/processor_control_region.h"
+#include "runtime/predicate_capture.h"
+#include "runtime/runtime_state.h"
+
+
+void audit_guest_host_leaks(void) {
+    unsigned leaks = 0;
+    struct modeled_region {
+        const char* name;
+        const uint8_t* base;
+        size_t size;
+    } modeled[] = {
+        {"GS_KPCR", (const uint8_t*)g_gs_kpcr, 0x1000},
+        {"GS_OBJECT_A", (const uint8_t*)g_gs_object28_page, 0x1000},
+        {"GS_OBJECT_B", (const uint8_t*)g_gs_objectb_page, 0x1000},
+    };
+    for (size_t i = 0; i < sizeof(modeled) / sizeof(modeled[0]); ++i) {
+        if (!modeled[i].base) continue;
+        for (size_t offset = 0; offset + sizeof(uint64_t) <= modeled[i].size;
+             offset += sizeof(uint64_t)) {
+            uint64_t value = 0;
+            memcpy(&value, modeled[i].base + offset, sizeof(value));
+            int is_host = 0;
+            const char* backing_name = NULL;
+            const struct {
+                const void* base;
+                size_t size;
+                const char* name;
+            } backings[] = {
+                {g_gs_page, g_gs_map_size, "GS_HOST_BACKING"},
+                {g_gs_prcb, 0x1000, "GS_PRCB_HOST_BACKING"},
+                {g_gs_object28_page, 0x1000, "OBJECT_A_HOST_BACKING"},
+                {g_gs_objectb_page, 0x1000, "OBJECT_B_HOST_BACKING"},
+            };
+            for (size_t j = 0; j < sizeof(backings) / sizeof(backings[0]); ++j) {
+                uintptr_t begin = (uintptr_t)backings[j].base;
+                uintptr_t end = begin + backings[j].size;
+                if (begin && value >= begin && value < end) {
+                    is_host = 1;
+                    backing_name = backings[j].name;
+                    break;
+                }
+            }
+            if (is_host) {
+                ++leaks;
+                fprintf(stderr, "[HOST_LEAK] region=%s offset=0x%zX"
+                                " value=0x%016" PRIX64 " backing=%s\n",
+                        modeled[i].name, offset, value, backing_name);
+            }
+        }
+    }
+    fprintf(stderr, "[HOST_LEAK_AUDIT] modeled_regions=%zu leaks=%u\n",
+            sizeof(modeled) / sizeof(modeled[0]), leaks);
+}
+
+#endif /* !_WIN32 */

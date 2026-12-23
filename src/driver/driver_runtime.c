@@ -69,6 +69,8 @@ extern void lwk_state_watch_set_image(uintptr_t base, uintptr_t end)
 #ifdef _WIN32
 #include <windows.h>
 #include <intrin.h>
+#include "runtime/native_backend.h"
+#include "runtime/snapshots.h"
 
 typedef struct {
     PDRIVER_INITIALIZE Entry;

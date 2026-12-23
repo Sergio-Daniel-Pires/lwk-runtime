@@ -1,6 +1,9 @@
 #ifndef LWK_GUEST_ADDRESS_PROFILE_H
 #define LWK_GUEST_ADDRESS_PROFILE_H
 
+#include <stddef.h>
+
+
 #include <stdint.h>
 
 /* Defaults for the Windows AMD64 guest namespace. Every runtime/harness use
@@ -31,5 +34,19 @@
 /* Synthetic model dimensions/layout, not claimed to describe a real PE. */
 #define LWK_SYNTHETIC_NT_IMAGE_SIZE UINT64_C(0x00200000)
 #define LWK_SYNTHETIC_NT_E_LFANEW UINT32_C(0x118)
+
+
+/* Runtime module API shared with the rest of the harness. */
+extern uint64_t g_nt_kernel_guest_size;
+int initialize_guest_address_profile(void);
+void record_nt_environment_access(uint64_t ea, unsigned width, int is_read, int is_store, uint64_t value);
+void lwk_test_guest_memory_milestone(uint64_t guest_address, size_t size, int access, const void* host_ptr);
+int register_mock_nt_kernel(void);
+void apply_continuation_base_model(void);
+extern uint64_t g_nt_gs_lock_field_rva;
+extern uint32_t g_nt_e_lfanew_offset;
+extern uint64_t g_nt_image_logged_rvas[20];
+extern unsigned g_nt_image_logged_count;
+extern uint64_t g_mm_physical_memory_block_slot;
 
 #endif

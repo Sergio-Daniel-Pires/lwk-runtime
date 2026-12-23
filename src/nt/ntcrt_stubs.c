@@ -1059,7 +1059,7 @@ static int32_t lwk_qsort_compare_guest(void* comparator, uint64_t base,
         .rcx = base + (uint64_t)a * width,
         .rdx = base + (uint64_t)b * width,
     };
-    if (lwk_guest_call_msabi(&call) != 0) return 0;
+    if (lwk_guest_call_msabi_native(&call) != 0) return 0;
     return (int32_t)(uint32_t)call.result_rax;
 }
 
@@ -1139,7 +1139,7 @@ void* lwk_stub_bsearch(const void* Key, const void* Base,
             .rcx = (uint64_t)(uintptr_t)Key,
             .rdx = at,
         };
-        if (lwk_guest_call_msabi(&call) != 0) return NULL;
+        if (lwk_guest_call_msabi_native(&call) != 0) return NULL;
         int32_t cmp = (int32_t)(uint32_t)call.result_rax;
         if (cmp == 0) return (void*)(uintptr_t)at;
         if (cmp < 0) high = mid; else low = mid + 1;

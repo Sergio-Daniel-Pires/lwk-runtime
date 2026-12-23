@@ -1,4 +1,13 @@
 #include "runtime/lwk_runtime_internal.h"
+#include "nt/kuser_shared_data.h"
+#include "runtime/diagnostic_hooks.h"
+#include "runtime/fault_emulation.h"
+#include "runtime/predicate_capture.h"
+#include "runtime/report.h"
+#include "runtime/runtime_state.h"
+#include "runtime/trace_state.h"
+#include "trace/provenance.h"
+#include "trace/rktrace.h"
 
 #ifndef _WIN32
 
@@ -6,7 +15,7 @@
 /* Report                                                                    */
 /* ------------------------------------------------------------------------- */
 
-const char* source_kind_name(unsigned kind) {
+static const char* source_kind_name(unsigned kind) {
     switch ((VALUE_SOURCE_KIND)kind) {
         case VALUE_SOURCE_REGISTER: return "register";
         case VALUE_SOURCE_IMMEDIATE: return "immediate";
@@ -17,7 +26,7 @@ const char* source_kind_name(unsigned kind) {
     }
 }
 
-const char* branch_kind_name(unsigned kind) {
+static const char* branch_kind_name(unsigned kind) {
     switch ((BRANCH_KIND)kind) {
         case BRANCH_DIRECT_CALL: return "CALL";
         case BRANCH_DIRECT_JMP: return "JMP";
@@ -30,13 +39,13 @@ const char* branch_kind_name(unsigned kind) {
     }
 }
 
-void print_bytes(const uint8_t bytes[BYTE_SNAPSHOT]) {
+static void print_bytes(const uint8_t bytes[BYTE_SNAPSHOT]) {
     for (unsigned i = 0; i < BYTE_SNAPSHOT; ++i) {
         fprintf(stderr, "%02X%s", bytes[i], i + 1 == BYTE_SNAPSHOT ? "" : " ");
     }
 }
 
-const REG_EVENT* find_previous_reg_event(int reg,
+static const REG_EVENT* find_previous_reg_event(int reg,
                                                 uint64_t before_sequence,
                                                 uint64_t value) {
     uint64_t available = g_reg_event_count < REG_EVENT_RING_SIZE
@@ -51,7 +60,7 @@ const REG_EVENT* find_previous_reg_event(int reg,
     return NULL;
 }
 
-const REG_EVENT* find_previous_reg_event_any(int reg,
+static const REG_EVENT* find_previous_reg_event_any(int reg,
                                                     uint64_t before_sequence) {
     uint64_t available = g_reg_event_count < REG_EVENT_RING_SIZE
                        ? g_reg_event_count : REG_EVENT_RING_SIZE;
@@ -65,7 +74,7 @@ const REG_EVENT* find_previous_reg_event_any(int reg,
     return NULL;
 }
 
-void print_register_provenance(const MEM_WRITE_EVENT* writer) {
+static void print_register_provenance(const MEM_WRITE_EVENT* writer) {
     if (writer->source_kind != VALUE_SOURCE_REGISTER || writer->source_reg < 0) {
         fprintf(stderr, "  source provenance: store source is %s\n",
                 source_kind_name(writer->source_kind));
@@ -116,7 +125,7 @@ void print_register_provenance(const MEM_WRITE_EVENT* writer) {
     }
 }
 
-void print_recent_branches(uint64_t before_sequence) {
+static void print_recent_branches(uint64_t before_sequence) {
     fprintf(stderr, "\n=== LAST CONTROL DECISIONS BEFORE WRITER ===\n");
     uint64_t available = g_branch_count < BRANCH_RING_SIZE
                        ? g_branch_count : BRANCH_RING_SIZE;
@@ -144,7 +153,7 @@ void print_recent_branches(uint64_t before_sequence) {
     if (!printed) fprintf(stderr, "  no branch events recorded\n");
 }
 
-void print_gate_report(void) {
+static void print_gate_report(void) {
     fprintf(stderr, "\n=== P3.3 ZF -> CMOV -> DISPATCHER ===\n");
     fprintf(stderr, "zf_writes=%" PRIu64 " cmov_occurrences=%u invert_zf=%d\n",
             g_zf_write_count, g_gate_count, g_invert_zf_at_gate);
@@ -283,7 +292,7 @@ void print_state_snapshot_report(void) {
 
 void print_register_provenance(const MEM_WRITE_EVENT* writer);
 
-int identity_id(const uint64_t* keys, const int* ids, uint64_t key) {
+static int identity_id(const uint64_t* keys, const int* ids, uint64_t key) {
     if (!key) return -1;
     size_t slot = (size_t)((key >> 4) % 2048);
     for (size_t n = 0; n < 2048 && keys[slot]; n++) {

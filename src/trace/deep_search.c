@@ -61,9 +61,16 @@
 #include "runtime/engine_files.h"
 #include "runtime/target_profile.h"
 #include "runtime/support_modules.h"
-#include "runtime/unicorn_backend.h"
+#include "nt/backends/unicorn_backend.h"
 #include "nt/platform/platform.h"
 #include "runtime/lwk_runtime_internal.h"
+#include "nt/processor_control_region.h"
+#include "runtime/entry_stack.h"
+#include "runtime/runtime_state.h"
+#include "runtime/snapshots.h"
+#include "runtime/trace_state.h"
+#include "runtime/x86_decode.h"
+#include "trace/deep_search.h"
 
 #include <inttypes.h>
 #include <limits.h>

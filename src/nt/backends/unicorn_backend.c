@@ -1,5 +1,14 @@
-#include "runtime/unicorn_backend.h"
+#include "nt/backends/unicorn_backend.h"
 #include "runtime/lwk_runtime_internal.h"
+#include "nt/cpuid_emulation.h"
+#include "nt/processor_control_region.h"
+#include "runtime/breakpoints.h"
+#include "runtime/entry_stack.h"
+#include "runtime/guest_resources.h"
+#include "runtime/runtime_state.h"
+#include "runtime/snapshots.h"
+#include "runtime/trace_state.h"
+#include "trace/rktrace.h"
 
 #include "nt/cpu_environment.h"
 #include "nt/exception_dispatch.h"
@@ -8,6 +17,9 @@
 #include "nt/page_table.h"
 #include "nt/runtime_trace.h"
 #include "pe/import_address_space.h"
+#include "pe/pe_format.h"
+#include "pe/pe_loader.h"
+#include "nt/guest_module_registry.h"
 #include "runtime/address_space.h"
 #include "runtime/memory_region.h"
 #include "trace/lwk_chunk.h"
@@ -24,10 +36,14 @@ extern uint32_t DbgPrompt(const char* Prompt, void* Response, uint32_t Length);
 #include <string.h>
 #include <time.h>
 #include <ucontext.h>
-#include <unicorn/unicorn.h>
-
 #include <pthread.h>
 #include <unicorn/unicorn.h>
+
+/* Post-DriverEntry Unicorn guest-call bridge state.  Each in-flight guest
+ * call (including scheduler thread contexts that can suspend inside a host
+ * stub via swapcontext) owns an independent Unicorn engine and host stack,
+ * while all engines share the process's guest-memory backing stores. */
+static int g_unicorn_backend_active = 0;
 
 /* Import stubs are ms_abi host functions; up to four register arguments. */
 typedef uint64_t (__attribute__((ms_abi)) *LWK_MS_FN4)(uint64_t, uint64_t,
@@ -363,7 +379,7 @@ static int uc_map_pending_regions(uc_engine* uc) {
 static uint8_t g_uc_host_stack[0x20000] __attribute__((aligned(64)));
 extern uint64_t lwk_uc_asm_call_ms(void* fn, uint64_t a1, uint64_t a2,
                                    uint64_t a3, uint64_t a4,
-                                   void* host_rsp);
+                                   void* host_rsp, uint64_t guest_rax);
 extern void lwk_uc_return_trampoline(void);
 
 typedef struct _UC_NATIVE_CTX {
@@ -382,13 +398,17 @@ __asm__(
 ".globl lwk_uc_asm_call_ms\n"
 ".type lwk_uc_asm_call_ms,@function\n"
 "lwk_uc_asm_call_ms:\n"
+/* Win64 host stubs see the same incoming RAX as the native binding path;
+ * otherwise null/void stubs would return a host pointer left by the
+ * trampoline (the original implementation used RAX as host_rsp scratch). */
+"    movq 8(%rsp), %rax\n"
 "    pushq %r15\n"
 "    movq %rsp, %r15\n"
-"    movq %r9, %rax\n"
+"    movq %r9, %r11\n"
 "    movq %r8, %r9\n"
 "    movq %rcx, %r8\n"
 "    movq %rsi, %rcx\n"
-"    movq %rax, %rsp\n"
+"    movq %r11, %rsp\n"
 "    jmp *%rdi\n"
 ".size lwk_uc_asm_call_ms, .-lwk_uc_asm_call_ms\n"
 ".globl lwk_uc_return_trampoline\n"
@@ -476,7 +496,10 @@ static uint64_t uc_call_host_ms(uc_engine* uc, void* host, uint64_t rcx,
     memset((void*)(host_rsp + 8), 0, window);
     memcpy((void*)(host_rsp + 8), args_copy, copy_len);
     *(uint64_t*)host_rsp = (uint64_t)(uintptr_t)&lwk_uc_return_trampoline;
-    return lwk_uc_asm_call_ms(host, rcx, rdx, r8, r9, (void*)host_rsp);
+    uint64_t guest_rax = 0;
+    (void)uc_reg_read(uc, UC_X86_REG_RAX, &guest_rax);
+    return lwk_uc_asm_call_ms(host, rcx, rdx, r8, r9, (void*)host_rsp,
+                              guest_rax);
 }
 
 static const int g_uc_xmm_reg_ids[16] = {
@@ -820,7 +843,8 @@ static void uc_native_fast_trigger_hook(uc_engine* uc, uint64_t address,
 
 static uint8_t g_uc_native_sigstack[65536] __attribute__((aligned(64)));
 
-static int uc_run_native_fast_until_trap(uc_engine* uc, uint64_t* resume_rip) {
+static int uc_run_native_fast_until_trap(uc_engine* uc, uint64_t* resume_rip,
+                                         uint64_t stop_rip_override) {
     LWK_AMD64_CONTEXT in;
     uc_read_amd64_context(uc, &in);
     struct sigaction sa, old_segv, old_ill, old_bus, old_fpe, old_trap;
@@ -842,14 +866,14 @@ static int uc_run_native_fast_until_trap(uc_engine* uc, uint64_t* resume_rip) {
 
     g_uc_native_stop_active = 0;
     const char* stop_env = getenv("LWK_UC_NATIVE_FAST_STOP_RIP");
-    if (stop_env && *stop_env) {
-        uint64_t stop_rip = strtoull(stop_env, NULL, 0);
-        if (stop_rip) {
-            g_uc_native_stop_rip = stop_rip;
-            g_uc_native_stop_orig = *(volatile uint8_t*)(uintptr_t)stop_rip;
-            *(volatile uint8_t*)(uintptr_t)stop_rip = 0xCC;
-            g_uc_native_stop_active = 1;
-        }
+    uint64_t stop_rip = stop_rip_override;
+    if (!stop_rip && stop_env && *stop_env)
+        stop_rip = strtoull(stop_env, NULL, 0);
+    if (stop_rip) {
+        g_uc_native_stop_rip = stop_rip;
+        g_uc_native_stop_orig = *(volatile uint8_t*)(uintptr_t)stop_rip;
+        *(volatile uint8_t*)(uintptr_t)stop_rip = 0xCC;
+        g_uc_native_stop_active = 1;
     }
 
     UC_NATIVE_CTX nctx;
@@ -1264,7 +1288,7 @@ static int uc_cpuid_hook(uc_engine* uc, void* user) {
  * backend handles MOV CR/DR as user-mode #GP faults and updates these values;
  * Unicorn executes at CPL0, so shadow the same CR/DR register set in the
  * engine instead of exposing Unicorn's internal paging/debug state. */
-static void uc_install_shadow_registers(uc_engine* uc) {
+static void uc_install_shadow_registers(uc_engine* uc, int verbose) {
     uint64_t cr[16] = {0};
     uint64_t dr[16] = {0};
     cr[0] = UINT64_C(0x80050033);
@@ -1284,10 +1308,11 @@ static void uc_install_shadow_registers(uc_engine* uc) {
         (void)uc_x86_set_shadow_register(uc, 0, i, cr[i]);
         (void)uc_x86_set_shadow_register(uc, 1, i, dr[i]);
     }
-    fprintf(stderr, "[UNICORN_PRIV_REGS] cr0=0x%016" PRIX64
-                    " cr3=0x%016" PRIX64 " cr4=0x%016" PRIX64
-                    " dr6=0x%016" PRIX64 " dr7=0x%016" PRIX64 "\n",
-            cr[0], cr[3], cr[4], dr[6], dr[7]);
+    if (verbose)
+        fprintf(stderr, "[UNICORN_PRIV_REGS] cr0=0x%016" PRIX64
+                        " cr3=0x%016" PRIX64 " cr4=0x%016" PRIX64
+                        " dr6=0x%016" PRIX64 " dr7=0x%016" PRIX64 "\n",
+                cr[0], cr[3], cr[4], dr[6], dr[7]);
 }
 
 int lwk_unicorn_backend_run(PDRIVER_INITIALIZE entry,
@@ -1371,7 +1396,7 @@ int lwk_unicorn_backend_run(PDRIVER_INITIALIZE entry,
         return -1;
     }
     g_uc_run.uc = uc;
-    uc_install_shadow_registers(uc);
+    uc_install_shadow_registers(uc, 1);
     if (uc_map_regions(uc) != 0 || uc_map_pool_region(uc) != 0) {
         fprintf(stderr, "[UNICORN] address-space mapping failed\n");
         uc_close(uc);
@@ -1575,7 +1600,7 @@ int lwk_unicorn_backend_run(PDRIVER_INITIALIZE entry,
                     fprintf(stderr,
                             "[UNICORN_NATIVE_FAST_BEGIN] n=%u rip=0x%016"
                             PRIX64 "\n", g_uc_native_fast_count, resume_rip);
-                int nfr = uc_run_native_fast_until_trap(uc, &resume_rip);
+                int nfr = uc_run_native_fast_until_trap(uc, &resume_rip, 0);
                 clock_gettime(CLOCK_MONOTONIC, &nf1);
                 long long nf_ms =
                     (long long)(nf1.tv_sec - nf0.tv_sec) * 1000
@@ -1693,7 +1718,7 @@ int lwk_unicorn_backend_run(PDRIVER_INITIALIZE entry,
                     fprintf(stderr,
                             "[UNICORN_NATIVE_FAST_BEGIN] n=%u rip=0x%016"
                             PRIX64 "\n", g_uc_native_fast_count, resume_rip);
-                int nfr = uc_run_native_fast_until_trap(uc, &resume_rip);
+                int nfr = uc_run_native_fast_until_trap(uc, &resume_rip, 0);
                 clock_gettime(CLOCK_MONOTONIC, &nf1);
                 long long nf_ms = (long long)(nf1.tv_sec - nf0.tv_sec) * 1000
                                 + (nf1.tv_nsec - nf0.tv_nsec) / 1000000;
@@ -1784,4 +1809,1050 @@ int lwk_unicorn_backend_run(PDRIVER_INITIALIZE entry,
      * threads, IPC, cleanup/report) runs for this backend too.  The return
      * gate and guest stack stay alive until destroy_driver_stack(). */
     return g_uc_run.halt_reason == 1 ? 0 : 3;
+}
+
+
+
+#ifdef LWK_HAVE_UNICORN
+int call_driver_entry_unicorn(PDRIVER_INITIALIZE entry,
+                                     PDRIVER_OBJECT driver,
+                                     PUNICODE_STRING registry_path) {
+    /* The native path patches the image with INT3 breakpoints (trace start,
+     * candidates, sink).  Unicorn executes them as real instructions, so put
+     * every original byte back before the backend reads the image. */
+    restore_breakpoint(&g_start_bp);
+    restore_breakpoint(&g_candidate_bp);
+    restore_breakpoint(&g_sink_bp);
+    restore_breakpoint(&g_single_step_after_bp);
+    for (unsigned i = 0; i < 4; ++i)
+        restore_breakpoint(&g_host_swap_bp[i]);
+    g_unicorn_backend_active = 1;
+    return lwk_unicorn_backend_run(entry, driver, registry_path);
+}
+#endif /* LWK_HAVE_UNICORN */
+
+
+/* ------------------------------------------------------------------------- */
+/* Post-DriverEntry guest-call execution through Unicorn                     */
+/* ------------------------------------------------------------------------- */
+
+#define UC_CALL_MAX_STATES 32
+#define UC_CALL_HOST_STACK_SIZE 0x20000u
+#define UC_CALL_GUEST_STACK_SIZE 0x200000u
+#define UC_CALL_GUEST_STACK_BASE UINT64_C(0x680000000000)
+#define UC_CALL_GUEST_STACK_STRIDE UINT64_C(0x400000)
+
+typedef struct _UC_CALL_STATE {
+    uc_engine* uc;
+    int in_use;
+    uint8_t* host_stack;
+    LWK_GUEST_STACK guest_stack;
+    UC_RANGE mapped[UC_MAX_MAPPED];
+    size_t mapped_count;
+    uint64_t return_gate;
+    int redirect;
+    int halt_reason;
+    int pending_valid;
+    LWK_AMD64_CONTEXT pending_context;
+    uint64_t result_rax;
+    uint64_t steps;
+    uint64_t imports;
+    uint64_t unmapped_faults;
+    uint64_t last_rip;
+    int fast_pending;
+    uint64_t fast_count;
+    uint64_t fast_stop_rip;
+    uc_hook fast_hook;
+    uc_hook code_hook;
+    uc_hook unmapped_hook;
+    uc_hook intr_hook;
+    uc_hook rdtsc_hook;
+    uc_hook cpuid_hook;
+    uc_hook rdmsr_hook;
+    uc_hook wrmsr_hook;
+} UC_CALL_STATE;
+
+static UC_CALL_STATE* g_uc_call_states[UC_CALL_MAX_STATES];
+static size_t g_uc_call_state_count;
+static uint64_t g_uc_call_total;
+
+static int uc_call_trace_enabled(void) {
+    const char* v = getenv("LWK_UC_CALL_TRACE");
+    return v && *v && strcmp(v, "0") != 0;
+}
+
+static uint64_t g_uc_call_trace_seen[64];
+static size_t g_uc_call_trace_seen_count;
+
+static int uc_call_should_trace(uint64_t entry) {
+    if (!uc_call_trace_enabled()) return 0;
+    if (g_uc_call_total < 32) return 1;
+    for (size_t i = 0; i < g_uc_call_trace_seen_count; ++i)
+        if (g_uc_call_trace_seen[i] == entry) return 0;
+    if (g_uc_call_trace_seen_count <
+        sizeof(g_uc_call_trace_seen) / sizeof(g_uc_call_trace_seen[0])) {
+        g_uc_call_trace_seen[g_uc_call_trace_seen_count++] = entry;
+        return 1;
+    }
+    return 0;
+}
+
+static void uc_call_range_add(UC_CALL_STATE* st, uint64_t base, uint64_t end) {
+    if (!st || base >= end || st->mapped_count >= UC_MAX_MAPPED) return;
+    for (size_t i = 0; i < st->mapped_count; ++i) {
+        if (st->mapped[i].base == base && st->mapped[i].end == end) return;
+    }
+    st->mapped[st->mapped_count].base = base;
+    st->mapped[st->mapped_count].end = end;
+    ++st->mapped_count;
+}
+
+static int uc_call_map_regions(UC_CALL_STATE* st) {
+    uc_engine* uc = st->uc;
+    size_t count = lwk_address_space_region_count();
+    size_t mem_count = lwk_mem_region_count();
+    if (!count && !mem_count) return -1;
+    UC_REGION* regions = calloc(count + mem_count + 1, sizeof(UC_REGION));
+    if (!regions) return -1;
+    size_t used = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const LwkGuestRegion* r = lwk_address_space_region_at(i);
+        if (!r || !r->host_base || !r->size) continue;
+        if (r->region_class == LWK_REGION_KERNEL_EXPORT) continue;
+        if (r->guest_base & 0xFFFu) continue;
+        size_t span = (r->size + 0xFFFu) & ~(size_t)0xFFFu;
+        regions[used].base = uc_phys_addr(r->guest_base);
+        regions[used].end = regions[used].base + span;
+        regions[used].host = r->host_base;
+        regions[used].size = span;
+        ++used;
+    }
+    for (size_t i = 0; i < mem_count; ++i) {
+        const lwk_memory_region_t* r = lwk_mem_region_at(i);
+        if (!r || !r->host_base || !r->size) continue;
+        if (r->guest_base & 0xFFFu) continue;
+        size_t span = (r->size + 0xFFFu) & ~(size_t)0xFFFu;
+        regions[used].base = uc_phys_addr(r->guest_base);
+        regions[used].end = regions[used].base + span;
+        regions[used].host = r->host_base;
+        regions[used].size = span;
+        ++used;
+    }
+    qsort(regions, used, sizeof(UC_REGION), uc_region_cmp);
+    int result = 0;
+    for (size_t i = 0; i < used && result == 0; ++i) {
+        uint64_t cursor = regions[i].base;
+        while (cursor < regions[i].end) {
+            int covered = 0;
+            for (size_t j = 0; j < st->mapped_count; ++j) {
+                if (st->mapped[j].base <= cursor &&
+                    st->mapped[j].end > cursor) {
+                    cursor = st->mapped[j].end;
+                    covered = 1;
+                    break;
+                }
+            }
+            if (covered) continue;
+            uint64_t gap_end = regions[i].end;
+            for (size_t j = 0; j < st->mapped_count; ++j) {
+                if (st->mapped[j].base > cursor &&
+                    st->mapped[j].base < gap_end)
+                    gap_end = st->mapped[j].base;
+            }
+            if (gap_end > cursor) {
+                void* host = (uint8_t*)regions[i].host +
+                             (cursor - regions[i].base);
+                uc_err err = uc_mem_map_ptr(uc, cursor, gap_end - cursor,
+                                            UC_PROT_ALL, host);
+                if (err != UC_ERR_OK) {
+                    if (err == UC_ERR_MAP && uc_call_trace_enabled())
+                        fprintf(stderr,
+                                "[UNICORN_CALL_MAP_ALREADY] base=0x%016" PRIX64
+                                " size=0x%016" PRIX64 "\n",
+                                cursor, gap_end - cursor);
+                    if (err != UC_ERR_MAP) {
+                        fprintf(stderr,
+                                "[UNICORN_CALL_MAP_FAIL] base=0x%016" PRIX64
+                                " size=0x%016" PRIX64 " err=%s\n",
+                                cursor, gap_end - cursor, uc_strerror(err));
+                        result = -1;
+                        break;
+                    }
+                }
+                uc_call_range_add(st, cursor, gap_end);
+                cursor = gap_end;
+            }
+        }
+    }
+    free(regions);
+    return result;
+}
+
+static int uc_call_map_pool_region(UC_CALL_STATE* st) {
+    extern int kernel_pool_is_mapped(void);
+    extern uint64_t kernel_pool_guest_base(void);
+    extern size_t kernel_pool_total_size(void);
+    extern void* kernel_pool_backing_ptr(void);
+    if (!kernel_pool_is_mapped()) return 0;
+    uint64_t base = kernel_pool_guest_base();
+    size_t size = kernel_pool_total_size();
+    void* backing = kernel_pool_backing_ptr();
+    if (!base || !size || !backing || (base & 0xFFFu)) return 0;
+    size_t span = (size + 0xFFFu) & ~(size_t)0xFFFu;
+    uint64_t phys = uc_phys_addr(base);
+    uint64_t end = phys + span;
+    uint64_t cursor = phys;
+    while (cursor < end) {
+        int covered = 0;
+        for (size_t j = 0; j < st->mapped_count; ++j) {
+            if (st->mapped[j].base <= cursor &&
+                st->mapped[j].end > cursor) {
+                cursor = st->mapped[j].end;
+                covered = 1;
+                break;
+            }
+        }
+        if (covered) continue;
+        uint64_t gap_end = end;
+        for (size_t j = 0; j < st->mapped_count; ++j) {
+            if (st->mapped[j].base > cursor &&
+                st->mapped[j].base < gap_end)
+                gap_end = st->mapped[j].base;
+        }
+        if (gap_end > cursor) {
+            void* host = (uint8_t*)backing + (cursor - phys);
+            uc_err err = uc_mem_map_ptr(st->uc, cursor, gap_end - cursor,
+                                        UC_PROT_ALL, host);
+            if (err != UC_ERR_OK && err != UC_ERR_MAP) {
+                fprintf(stderr, "[UNICORN_CALL_MAP_POOL_FAIL] base=0x%016"
+                                PRIX64 " size=0x%016" PRIX64 " err=%s\n",
+                        cursor, gap_end - cursor, uc_strerror(err));
+                return -1;
+            }
+            uc_call_range_add(st, cursor, gap_end);
+            cursor = gap_end;
+        }
+    }
+    return 0;
+}
+
+static int uc_call_map_explicit(UC_CALL_STATE* st, uint64_t guest_base,
+                                size_t size, void* host) {
+    uint64_t base = uc_phys_addr(guest_base);
+    uint64_t end = base + ((size + 0xFFFu) & ~(size_t)0xFFFu);
+    for (size_t i = 0; i < st->mapped_count; ++i) {
+        if (st->mapped[i].base <= base && st->mapped[i].end >= end) return 0;
+        if (st->mapped[i].end > base && st->mapped[i].base < end) {
+            /* Partially covered explicit mapping is not used by the target. */
+            return 0;
+        }
+    }
+    uc_err err = uc_mem_map_ptr(st->uc, base, end - base, UC_PROT_ALL, host);
+    if (err != UC_ERR_OK && err != UC_ERR_MAP) return -1;
+    uc_call_range_add(st, base, end);
+    return 0;
+}
+
+static int uc_call_map_pending_regions(UC_CALL_STATE* st) {
+    size_t before = st->mapped_count;
+    if (uc_call_map_regions(st) != 0) return -1;
+    if (uc_call_map_pool_region(st) != 0) return -1;
+    return st->mapped_count != before ? 1 : 0;
+}
+
+static int uc_call_pool_noncanonical_alias(UC_CALL_STATE* st, uint64_t address) {
+    uc_engine* uc = st->uc;
+    uint64_t candidate = address & UINT64_C(0x0000FFFFFFFFFFFF);
+    if (!candidate || candidate == address) return 0;
+    const LwkGuestRegion* region = lwk_address_space_lookup_guest(candidate);
+    if (!region || region->region_class != LWK_REGION_POOL ||
+        !region->host_base)
+        return 0;
+    uint64_t pool_page = candidate & ~UINT64_C(0xFFF);
+    if (pool_page < region->guest_base ||
+        pool_page - region->guest_base >= region->size)
+        return 0;
+    uint64_t alias_page = uc_phys_addr(address) & ~UINT64_C(0xFFF);
+    if (alias_page == pool_page) return 0;
+    void* host = (uint8_t*)region->host_base +
+                 (pool_page - region->guest_base);
+    uc_err merr = uc_mem_map_ptr(uc, alias_page, 0x1000, UC_PROT_ALL, host);
+    if (merr != UC_ERR_OK) return merr == UC_ERR_MAP ? 1 : 0;
+    uc_call_range_add(st, alias_page, alias_page + 0x1000);
+    return 1;
+}
+
+static uint64_t uc_call_asm_host_ms(UC_CALL_STATE* st, void* host,
+                                    uint64_t rcx, uint64_t rdx,
+                                    uint64_t r8, uint64_t r9,
+                                    uint64_t guest_rsp) {
+    const size_t window = HOST_BINDING_ARG_WINDOW;
+    uint8_t args_copy[HOST_BINDING_ARG_WINDOW];
+    memset(args_copy, 0, sizeof(args_copy));
+    size_t copy_len = window;
+    uint64_t src = guest_rsp + 8;
+    const LwkGuestRegion* region = lwk_address_space_lookup_guest(src);
+    if (region && src >= region->guest_base) {
+        uint64_t end = region->guest_base + region->size;
+        if (src >= end) copy_len = 0;
+        else if (end - src < copy_len) copy_len = (size_t)(end - src);
+    } else {
+        copy_len = 0;
+    }
+    if (copy_len &&
+        uc_mem_read(st->uc, src, args_copy, copy_len) != UC_ERR_OK)
+        copy_len = 0;
+    uintptr_t top = (uintptr_t)st->host_stack + UC_CALL_HOST_STACK_SIZE;
+    uintptr_t host_rsp = (top - window - 8) & ~(uintptr_t)0xF;
+    if ((host_rsp & 0xF) != 8) host_rsp -= 8;
+    memset((void*)(host_rsp + 8), 0, window);
+    memcpy((void*)(host_rsp + 8), args_copy, copy_len);
+    *(uint64_t*)host_rsp = (uint64_t)(uintptr_t)&lwk_uc_return_trampoline;
+    uint64_t guest_rax = 0;
+    (void)uc_reg_read(st->uc, UC_X86_REG_RAX, &guest_rax);
+    return lwk_uc_asm_call_ms(host, rcx, rdx, r8, r9, (void*)host_rsp,
+                              guest_rax);
+}
+
+static int uc_call_dispatch_import(UC_CALL_STATE* st, uc_engine* uc,
+                                   uint64_t address) {
+    void* host = lwk_import_host_target((uintptr_t)address);
+    if (!host) return 0;
+    if ((uintptr_t)host == (uintptr_t)&DbgPrompt) {
+        LWK_GUEST_EXCEPTION exc = {
+            LWK_EXCEPTION_BREAKPOINT, address, 0, 0, 0, 0
+        };
+        LWK_AMD64_CONTEXT before, after;
+        uint64_t est = 0;
+        uc_read_amd64_context(uc, &before);
+        before.rip = address;
+        before.rflags &= ~(UINT64_C(0x100) | UINT64_C(0x10000));
+        LWK_EXCEPTION_DISPATCH_RESULT dr =
+            lwk_exception_dispatch(&exc, &before, &after, &est);
+        if (dr == LWK_EXCEPTION_DISPATCH_CONTINUE_EXECUTION) {
+            st->pending_context = after;
+            st->pending_valid = 1;
+            return 1;
+        }
+    }
+    uint64_t rcx = 0, rdx = 0, r8 = 0, r9 = 0;
+    (void)uc_reg_read(uc, UC_X86_REG_RCX, &rcx);
+    (void)uc_reg_read(uc, UC_X86_REG_RDX, &rdx);
+    (void)uc_reg_read(uc, UC_X86_REG_R8, &r8);
+    (void)uc_reg_read(uc, UC_X86_REG_R9, &r9);
+    uint64_t guest_rsp = 0;
+    (void)uc_reg_read(uc, UC_X86_REG_RSP, &guest_rsp);
+    uint64_t ret = uc_call_asm_host_ms(st, host, rcx, rdx, r8, r9,
+                                       guest_rsp);
+    uint64_t rsp = 0;
+    (void)uc_reg_read(uc, UC_X86_REG_RSP, &rsp);
+    uint64_t return_address = 0;
+    if (uc_mem_read(uc, rsp, &return_address, sizeof(return_address)) !=
+        UC_ERR_OK) {
+        if (lwk_guest_read(rsp, &return_address, sizeof(return_address)) !=
+            STATUS_SUCCESS)
+            return 0;
+    }
+    (void)uc_reg_write(uc, UC_X86_REG_RAX, &ret);
+    (void)uc_reg_write(uc, UC_X86_REG_RIP, &return_address);
+    rsp += sizeof(return_address);
+    (void)uc_reg_write(uc, UC_X86_REG_RSP, &rsp);
+    uc_maybe_refresh_kuser();
+    ++st->imports;
+    return 1;
+}
+
+static void uc_call_api_code_hook(uc_engine* uc, uint64_t address,
+                                  uint32_t size, void* user) {
+    (void)size;
+    UC_CALL_STATE* st = (UC_CALL_STATE*)user;
+    if (!st) return;
+    st->last_rip = address;
+    if (address == st->return_gate) {
+        uint64_t rax = 0;
+        (void)uc_reg_read(uc, UC_X86_REG_RAX, &rax);
+        st->result_rax = rax;
+        st->halt_reason = 1;
+        (void)uc_emu_stop(uc);
+        return;
+    }
+    if (uc_call_dispatch_import(st, uc, address)) {
+        st->redirect = 1;
+        (void)uc_emu_stop(uc);
+    }
+}
+
+static bool uc_call_unmapped_hook(uc_engine* uc, uc_mem_type type,
+                                  uint64_t address, int size, int64_t value,
+                                  void* user) {
+    UC_CALL_STATE* st = (UC_CALL_STATE*)user;
+    if (!st) return false;
+    ++st->unmapped_faults;
+    if (uc_map_page_table_virtual(uc, address, type, size, value)) {
+        uint64_t page = uc_phys_addr(address) & ~UINT64_C(0xFFF);
+        uc_call_range_add(st, page, page + 0x1000);
+        return true;
+    }
+    if (uc_call_pool_noncanonical_alias(st, address)) return true;
+    if (uc_materialize_page(uc, address) == 0) {
+        uint64_t page = uc_phys_addr(address) & ~UINT64_C(0xFFF);
+        uc_call_range_add(st, page, page + 0x1000);
+        return true;
+    }
+    if (st->unmapped_faults <= 8) {
+        GPR_SNAPSHOT cur;
+        uc_read_snapshot(uc, &cur);
+        fprintf(stderr, "[UNICORN_CALL_UNMAPPED] n=%llu addr=0x%016" PRIX64
+                        " size=%d type=%d rip=0x%016" PRIX64 "\n",
+                (unsigned long long)st->unmapped_faults, address, size,
+                (int)type, cur.rip);
+    }
+    st->halt_reason = 3;
+    (void)uc_emu_stop(uc);
+    return false;
+}
+
+static void uc_call_intr_hook(uc_engine* uc, uint32_t intno, void* user) {
+    UC_CALL_STATE* st = (UC_CALL_STATE*)user;
+    uint64_t rip = 0;
+    (void)uc_reg_read(uc, UC_X86_REG_RIP, &rip);
+    if (intno >= 32) {
+        static uint64_t seen;
+        if (seen < 8) {
+            ++seen;
+            fprintf(stderr, "[UNICORN_CALL_INTR] intno=0x%X rip=0x%016"
+                            PRIX64 " ignored\n", intno, rip);
+        }
+        return;
+    }
+    fprintf(stderr, "[UNICORN_CALL_INTR] intno=0x%X rip=0x%016" PRIX64
+                    " unhandled\n", intno, rip);
+    if (st) st->halt_reason = 4;
+    (void)uc_emu_stop(uc);
+}
+
+static int uc_call_cpuid_hook(uc_engine* uc, void* user) {
+    (void)user;
+    uc_maybe_refresh_kuser();
+    uint64_t rip = 0;
+    (void)uc_reg_read(uc, UC_X86_REG_RIP, &rip);
+    uint64_t rax = 0, rcx = 0;
+    (void)uc_reg_read(uc, UC_X86_REG_RAX, &rax);
+    (void)uc_reg_read(uc, UC_X86_REG_RCX, &rcx);
+    int is_site = 0;
+    uintptr_t site_rip = 0;
+    if (g_image_base && rip >= g_image_base && rip < g_image_end) {
+        for (size_t i = 0;
+             i < sizeof(g_cpuid_site_rvas) / sizeof(g_cpuid_site_rvas[0]);
+             ++i) {
+            uintptr_t candidate =
+                (uintptr_t)(g_image_base + g_cpuid_site_rvas[i]);
+            if (rip != candidate && rip != candidate + 2) continue;
+            const uint8_t* code =
+                (const uint8_t*)lwk_address_space_translate_read(candidate, 2);
+            if (!code) code = (const uint8_t*)candidate;
+            if (code && code[0] == 0x0F && code[1] == 0xA2) {
+                is_site = 1;
+                site_rip = candidate;
+                break;
+            }
+        }
+    }
+    ULONG regs[4] = {0, 0, 0, 0};
+    if (!is_site) {
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        __asm__ volatile("cpuid"
+                         : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                         : "a"((unsigned)rax), "c"((unsigned)rcx));
+        regs[0] = (ULONG)a; regs[1] = (ULONG)b;
+        regs[2] = (ULONG)c; regs[3] = (ULONG)d;
+    } else {
+        cpuid_emu_for_rip(site_rip, (ULONG)rax, (ULONG)rcx, regs);
+        ++g_cpuid_emu_count;
+        cpuid_emu_note(site_rip);
+        if (g_cpuid_emu_count <= 16)
+            fprintf(stderr, "[CPUID_EMU] unicorn-call rip=0x%016" PRIXPTR
+                            " leaf=0x%08X sub=0x%08X -> eax=0x%08X"
+                            " ebx=0x%08X ecx=0x%08X edx=0x%08X\n",
+                    site_rip, (ULONG)rax, (ULONG)rcx,
+                    regs[0], regs[1], regs[2], regs[3]);
+    }
+    uint64_t v[4] = {regs[0], regs[1], regs[2], regs[3]};
+    (void)uc_reg_write(uc, UC_X86_REG_RAX, &v[0]);
+    (void)uc_reg_write(uc, UC_X86_REG_RBX, &v[1]);
+    (void)uc_reg_write(uc, UC_X86_REG_RCX, &v[2]);
+    (void)uc_reg_write(uc, UC_X86_REG_RDX, &v[3]);
+    return 1;
+}
+
+static void uc_call_msr_exception_dispatch(UC_CALL_STATE* st, uc_engine* uc,
+                                           uint64_t rip, const char* op,
+                                           uint32_t msr, NTSTATUS status) {
+    LWK_AMD64_CONTEXT before, after;
+    uint64_t est = 0;
+    uc_read_amd64_context(uc, &before);
+    before.rip = rip;
+    before.rflags &= ~(UINT64_C(0x100) | UINT64_C(0x10000));
+    LWK_GUEST_EXCEPTION exc = {
+        LWK_EXCEPTION_INVALID_MSR, rip, 0, 0, 0, 0
+    };
+    LWK_EXCEPTION_DISPATCH_RESULT dr =
+        lwk_exception_dispatch(&exc, &before, &after, &est);
+    fprintf(stderr, "[UNICORN_CALL_MSR] op=%s msr=0x%08X status=0x%08X"
+                    " rip=0x%016" PRIX64 " dispatch=%d\n",
+            op, msr, (unsigned)status, rip, (int)dr);
+    if (dr == LWK_EXCEPTION_DISPATCH_CONTINUE_EXECUTION) {
+        st->pending_context = after;
+        st->pending_valid = 1;
+        st->redirect = 1;
+        (void)uc_emu_stop(uc);
+    }
+}
+
+static int uc_call_rdmsr_hook(uc_engine* uc, void* user) {
+    UC_CALL_STATE* st = (UC_CALL_STATE*)user;
+    GPR_SNAPSHOT snap;
+    uc_read_snapshot(uc, &snap);
+    uint64_t rip = snap.rip;
+    uint32_t msr = (uint32_t)snap.gpr[1];
+    uint64_t value = 0;
+    NTSTATUS status = lwk_read_msr(msr, &value);
+    if (NT_SUCCESS(status)) {
+        uint64_t rax = (uint32_t)value;
+        uint64_t rdx = (uint32_t)(value >> 32);
+        (void)uc_reg_write(uc, UC_X86_REG_RAX, &rax);
+        (void)uc_reg_write(uc, UC_X86_REG_RDX, &rdx);
+        return 1;
+    }
+    uc_call_msr_exception_dispatch(st, uc, rip, "rdmsr", msr, status);
+    return 1;
+}
+
+static int uc_call_wrmsr_hook(uc_engine* uc, void* user) {
+    UC_CALL_STATE* st = (UC_CALL_STATE*)user;
+    GPR_SNAPSHOT snap;
+    uc_read_snapshot(uc, &snap);
+    uint64_t rip = snap.rip;
+    uint32_t msr = (uint32_t)snap.gpr[1];
+    uint64_t value = ((snap.gpr[2] & UINT64_C(0xFFFFFFFF)) << 32) |
+                     (snap.gpr[0] & UINT64_C(0xFFFFFFFF));
+    NTSTATUS status = lwk_write_msr(msr, value);
+    if (NT_SUCCESS(status)) return 1;
+    uc_call_msr_exception_dispatch(st, uc, rip, "wrmsr", msr, status);
+    return 1;
+}
+
+typedef struct _UC_FAST_WINDOW {
+    uint64_t entry;
+    uint64_t stop;
+} UC_FAST_WINDOW;
+
+static UC_FAST_WINDOW* g_uc_call_fast_windows;
+static size_t g_uc_call_fast_window_count;
+static uint64_t g_uc_call_fast_lo;
+static uint64_t g_uc_call_fast_hi;
+static int g_uc_call_fast_scanned;
+
+static int uc_call_fast_window_cmp(const void* a, const void* b) {
+    const UC_FAST_WINDOW* x = (const UC_FAST_WINDOW*)a;
+    const UC_FAST_WINDOW* y = (const UC_FAST_WINDOW*)b;
+    if (x->entry < y->entry) return -1;
+    if (x->entry > y->entry) return 1;
+    return 0;
+}
+
+/* The v1.19 .grfn1 section is a VMProtect-style handler bank.  Each handler
+ * uses the same register-save prologue and a matching epilogue ending in an
+ * indirect jump.  Discover those entry/epilogue pairs once, then run each
+ * handler body on the host CPU between the engine's Unicorn boundaries.  The
+ * prologue/epilogue stack frame balance is preserved because the hook fires
+ * after the initial pushes and stops immediately before the tail jump. */
+static void uc_call_build_fast_windows(void) {
+    if (g_uc_call_fast_scanned) return;
+    g_uc_call_fast_scanned = 1;
+    if (!g_image_base) return;
+    LWK_MODULE mod;
+    memset(&mod, 0, sizeof(mod));
+    int found = 0;
+    for (size_t i = 0; i < lwk_guest_module_count(); ++i) {
+        LWK_MODULE m;
+        if (lwk_guest_module_get(i, &m) == 0 && m.image &&
+            m.guest_base == g_image_base) {
+            mod = m;
+            found = 1;
+            break;
+        }
+    }
+    if (!found || !mod.image || !mod.image->base_address ||
+        mod.image->image_size < sizeof(DOS_HEADER))
+        return;
+    const PE_IMAGE* image = mod.image;
+    const uint8_t* base = (const uint8_t*)image->base_address;
+    const DOS_HEADER* dos = (const DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 ||
+        (uint64_t)dos->e_lfanew + sizeof(NT_HEADERS64) > image->image_size)
+        return;
+    const NT_HEADERS64* nt = (const NT_HEADERS64*)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    const SECTION_HEADER* sections = (const SECTION_HEADER*)(
+        (const uint8_t*)nt + sizeof(uint32_t) + sizeof(FILE_HEADER) +
+        nt->FileHeader.SizeOfOptionalHeader);
+    size_t cap = 4096;
+    UC_FAST_WINDOW* windows = malloc(cap * sizeof(*windows));
+    if (!windows) return;
+    size_t count = 0;
+    static const uint8_t prologue[] = {
+        0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec
+    };
+    static const uint8_t epilogue_tail[] = {
+        0x5b, 0x5d, 0x5f, 0x5e, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e,
+        0x41, 0x5f, 0x48, 0xff
+    };
+    for (unsigned si = 0; si < nt->FileHeader.NumberOfSections; ++si) {
+        const SECTION_HEADER* sec = &sections[si];
+        if (!(sec->Characteristics & 0x20000000u)) continue;
+        char sec_name[9];
+        memcpy(sec_name, sec->Name, 8);
+        sec_name[8] = '\0';
+        if (strcmp(sec_name, ".grfn1") != 0) continue;
+        uint64_t start = sec->VirtualAddress;
+        uint64_t size = sec->VirtualSize > sec->SizeOfRawData
+            ? sec->VirtualSize : sec->SizeOfRawData;
+        if (!size || start >= image->image_size) continue;
+        if (size > image->image_size - start)
+            size = image->image_size - start;
+        const uint8_t* seg = base + start;
+        for (uint64_t j = 0; j + sizeof(prologue) <= size; ++j) {
+            if (memcmp(seg + j, prologue, sizeof(prologue)) != 0) continue;
+            if (j + 13 > size) continue;
+            uint32_t imm = 0;
+            memcpy(&imm, seg + j + 9, sizeof(imm));
+            if (imm < 0x20 || imm > 0x1000) continue;
+            uint64_t limit = j + 0x1200;
+            if (limit + 16 > size) limit = size - 16;
+            for (uint64_t k = j + 13; k <= limit; ++k) {
+                if (seg[k] != 0x48 || seg[k + 1] != 0x81 ||
+                    seg[k + 2] != 0xc4)
+                    continue;
+                if (memcmp(seg + k + 3, &imm, 4) != 0) continue;
+                if (memcmp(seg + k + 7, epilogue_tail,
+                           sizeof(epilogue_tail)) != 0)
+                    continue;
+                int unsafe = 0;
+                for (uint64_t p = j; p + 2 < k; ++p) {
+                    if (seg[p] == 0x0f &&
+                        (seg[p + 1] == 0xa2 || seg[p + 1] == 0x31 ||
+                         seg[p + 1] == 0x32 || seg[p + 1] == 0x30 ||
+                         seg[p + 1] == 0x05 || seg[p + 1] == 0x34 ||
+                         (seg[p + 1] == 0x01 && seg[p + 2] == 0xf9))) {
+                        unsafe = 1;
+                        break;
+                    }
+                }
+                if (!unsafe) {
+                    if (count == cap) {
+                        size_t ncap = cap * 2;
+                        UC_FAST_WINDOW* grown =
+                            realloc(windows, ncap * sizeof(*windows));
+                        if (!grown) break;
+                        windows = grown;
+                        cap = ncap;
+                    }
+                    windows[count].entry =
+                        mod.guest_base + start + j;
+                    /* Stop on the handler's final indirect tail jump
+                     * (after add rsp + all eight register pops). */
+                    windows[count].stop =
+                        mod.guest_base + start + k + 0x13;
+                    ++count;
+                }
+                break;
+            }
+        }
+    }
+    qsort(windows, count, sizeof(*windows), uc_call_fast_window_cmp);
+    g_uc_call_fast_windows = windows;
+    g_uc_call_fast_window_count = count;
+    g_uc_call_fast_lo = 0;
+    g_uc_call_fast_hi = 0;
+    if (count) {
+        g_uc_call_fast_lo = windows[0].entry & ~UINT64_C(0xFFF);
+        g_uc_call_fast_hi = (windows[count - 1].stop + 0xFFF) &
+                            ~UINT64_C(0xFFF);
+    }
+    if (uc_call_trace_enabled())
+        fprintf(stderr, "[UNICORN_CALL_FAST_WINDOWS] count=%zu\n", count);
+}
+
+static void uc_call_block_hook(uc_engine* uc, uint64_t address,
+                               uint32_t size, void* user) {
+    UC_CALL_STATE* st = (UC_CALL_STATE*)user;
+    if (!st || st->fast_pending || !g_uc_call_fast_window_count) return;
+    /* The handler prologue pattern starts a few pushes after the real entry
+     * (e.g. 0x146CD19A6 inside the block beginning at 0x146CD19A0), so match
+     * any window entry contained in this basic block.  Stopping before the
+     * block lets the native window execute the whole prologue and epilogue
+     * with a balanced stack. */
+    uint64_t block_end = address + (size ? (uint64_t)size : 1);
+    size_t lo = 0, hi = g_uc_call_fast_window_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (g_uc_call_fast_windows[mid].entry < address)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo >= g_uc_call_fast_window_count ||
+        g_uc_call_fast_windows[lo].entry >= block_end)
+        return;
+    st->fast_stop_rip = g_uc_call_fast_windows[lo].stop;
+    st->fast_pending = 1;
+    ++st->fast_count;
+    (void)uc_emu_stop(uc);
+}
+
+static UC_CALL_STATE* uc_call_state_create(size_t index) {
+    UC_CALL_STATE* st = calloc(1, sizeof(*st));
+    if (!st) return NULL;
+    if (posix_memalign((void**)&st->host_stack, 64,
+                       UC_CALL_HOST_STACK_SIZE) != 0) {
+        free(st);
+        return NULL;
+    }
+    uint64_t stack_base = UC_CALL_GUEST_STACK_BASE +
+                          (uint64_t)index * UC_CALL_GUEST_STACK_STRIDE;
+    if (lwk_guest_stack_create_owned(&st->guest_stack,
+                                     UINT64_C(0x55434300) + index,
+                                     stack_base,
+                                     UC_CALL_GUEST_STACK_SIZE) != 0) {
+        fprintf(stderr, "[UNICORN_CALL_STACK_FAIL] index=%zu base=0x%016"
+                        PRIX64 "\n", index, stack_base);
+        free(st->host_stack);
+        free(st);
+        return NULL;
+    }
+    uc_err err = uc_open(UC_ARCH_X86, UC_MODE_64, &st->uc);
+    if (err != UC_ERR_OK) {
+        lwk_guest_stack_destroy(&st->guest_stack);
+        free(st->host_stack);
+        free(st);
+        return NULL;
+    }
+    uc_install_shadow_registers(st->uc, 0);
+    if (uc_call_map_regions(st) != 0 || uc_call_map_pool_region(st) != 0) {
+        uc_close(st->uc);
+        lwk_guest_stack_destroy(&st->guest_stack);
+        free(st->host_stack);
+        free(st);
+        return NULL;
+    }
+    if (uc_call_trace_enabled())
+        fprintf(stderr, "[UNICORN_CALL_MAP] index=%zu ranges=%zu\n",
+                index, st->mapped_count);
+    {
+        void* kuser = runtime_kuser_shared_data_address();
+        if (kuser)
+            (void)uc_call_map_explicit(st, UINT64_C(0x7FFE0000),
+                                       KUSER_SHARED_DATA_SIZE, kuser);
+    }
+    static uint8_t call_import_zero[0x10000];
+    (void)uc_call_map_explicit(st, UINT64_C(0xFFFFF8001F000000),
+                               sizeof(call_import_zero), call_import_zero);
+    (void)uc_call_map_explicit(st, UINT64_C(0xFFFFF8002F000000),
+                               sizeof(call_import_zero), call_import_zero);
+    (void)uc_hook_add(st->uc, &st->code_hook, UC_HOOK_CODE,
+                      (void*)uc_call_api_code_hook, st,
+                      UINT64_C(0xFFFF800000000000),
+                      UINT64_C(0xFFFFFFFFFFFFFFFE));
+    (void)uc_hook_add(st->uc, &st->unmapped_hook,
+                      UC_HOOK_MEM_READ_UNMAPPED |
+                          UC_HOOK_MEM_WRITE_UNMAPPED |
+                          UC_HOOK_MEM_FETCH_UNMAPPED,
+                      (void*)uc_call_unmapped_hook, st, 1, 0);
+    (void)uc_hook_add(st->uc, &st->intr_hook, UC_HOOK_INTR,
+                      (void*)uc_call_intr_hook, st, 1, 0);
+    (void)uc_hook_add(st->uc, &st->rdtsc_hook, UC_HOOK_INSN,
+                      (void*)uc_rdtsc_hook, st, 1, 0, UC_X86_INS_RDTSC);
+    (void)uc_hook_add(st->uc, &st->cpuid_hook, UC_HOOK_INSN,
+                      (void*)uc_call_cpuid_hook, st, 1, 0,
+                      UC_X86_INS_CPUID);
+    (void)uc_hook_add(st->uc, &st->rdmsr_hook, UC_HOOK_INSN,
+                      (void*)uc_call_rdmsr_hook, st, 1, 0,
+                      UC_X86_INS_RDMSR);
+    (void)uc_hook_add(st->uc, &st->wrmsr_hook, UC_HOOK_INSN,
+                      (void*)uc_call_wrmsr_hook, st, 1, 0,
+                      UC_X86_INS_WRMSR);
+    uc_call_build_fast_windows();
+    if (g_uc_call_fast_window_count &&
+        g_uc_call_fast_hi > g_uc_call_fast_lo)
+        (void)uc_hook_add(st->uc, &st->fast_hook, UC_HOOK_BLOCK,
+                          (void*)uc_call_block_hook, st,
+                          g_uc_call_fast_lo, g_uc_call_fast_hi - 1);
+    if (uc_call_trace_enabled())
+        fprintf(stderr, "[UNICORN_CALL_ENGINE] index=%zu guest_stack=0x%016"
+                        PRIX64 " size=0x%zX\n",
+                index, st->guest_stack.guest_base, st->guest_stack.size);
+    return st;
+}
+
+static UC_CALL_STATE* uc_call_state_acquire(void) {
+    for (size_t i = 0; i < g_uc_call_state_count; ++i) {
+        UC_CALL_STATE* st = g_uc_call_states[i];
+        if (st && !st->in_use) {
+            st->in_use = 1;
+            return st;
+        }
+    }
+    if (g_uc_call_state_count >= UC_CALL_MAX_STATES) return NULL;
+    UC_CALL_STATE* st = uc_call_state_create(g_uc_call_state_count);
+    if (!st) return NULL;
+    st->in_use = 1;
+    g_uc_call_states[g_uc_call_state_count++] = st;
+    return st;
+}
+
+static void uc_call_state_release(UC_CALL_STATE* st) {
+    if (st) st->in_use = 0;
+}
+
+int lwk_unicorn_backend_is_active(void) {
+    return g_unicorn_backend_active;
+}
+
+int lwk_unicorn_guest_call_msabi(LWK_GUEST_CALL* call) {
+    if (!call || !call->entry || !g_unicorn_backend_active) return -1;
+    UC_CALL_STATE* st = uc_call_state_acquire();
+    if (!st) return -1;
+    UC_CALL_STATE* st_opaque = st;
+    int rc = -1;
+    uint64_t return_gate = 0;
+    struct timespec t0, t1;
+    int trace_call = uc_call_should_trace(call->entry);
+    if (trace_call)
+        (void)clock_gettime(CLOCK_MONOTONIC, &t0);
+    st->redirect = 0;
+    st->halt_reason = 0;
+    st->pending_valid = 0;
+    st->fast_pending = 0;
+    st->result_rax = 0;
+    st->steps = 0;
+    st->imports = 0;
+    st->unmapped_faults = 0;
+    st->last_rip = call->entry;
+    /* Regions registered after this engine was created are mapped lazily by
+     * the unmapped memory hook, so hot guest calls avoid re-walking and
+     * sorting the address-space registry on every entry. */
+    return_gate = lwk_kernel_return_gate_guest_va();
+    if (!return_gate) goto done;
+    st->return_gate = return_gate;
+    /* Use the bridge state's persistent registered guest stack for every
+     * call.  Native host-callout callers allocate short-lived stacks (for
+     * example IRP dispatch/callback stacks) and free them on return; a
+     * persistent Unicorn-engine mapping must not point at that freed host
+     * memory.  The call ABI passes arguments in registers, so a fresh top of
+     * the state stack preserves the same entry contract. */
+    uint64_t rsp = 0;
+    {
+        uint64_t top = st->guest_stack.guest_base + st->guest_stack.size;
+        rsp = ((top - 0x200) & ~UINT64_C(0xF)) - 8;
+    }
+    if (uc_mem_write(st->uc, rsp, &return_gate, sizeof(return_gate)) !=
+        UC_ERR_OK) {
+        fprintf(stderr, "[UNICORN_CALL_STACK_WRITE_FAIL] entry=0x%016" PRIX64
+                        " rsp=0x%016" PRIX64 "\n",
+                call->entry, rsp);
+        goto done;
+    }
+    uint64_t zero = 0;
+    static const int gpr_zero_ids[] = {
+        UC_X86_REG_RAX, UC_X86_REG_RBX, UC_X86_REG_RBP, UC_X86_REG_RSI,
+        UC_X86_REG_RDI, UC_X86_REG_R10, UC_X86_REG_R11, UC_X86_REG_R12,
+        UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15
+    };
+    for (size_t i = 0; i < sizeof(gpr_zero_ids) / sizeof(gpr_zero_ids[0]);
+         ++i)
+        (void)uc_reg_write(st->uc, gpr_zero_ids[i], &zero);
+    (void)uc_reg_write(st->uc, UC_X86_REG_RCX, &call->rcx);
+    (void)uc_reg_write(st->uc, UC_X86_REG_RDX, &call->rdx);
+    (void)uc_reg_write(st->uc, UC_X86_REG_R8, &call->r8);
+    (void)uc_reg_write(st->uc, UC_X86_REG_R9, &call->r9);
+    uint64_t eflags = UINT64_C(0x202);
+    (void)uc_reg_write(st->uc, UC_X86_REG_EFLAGS, &eflags);
+    uint32_t mxcsr = 0x1F80;
+    (void)uc_reg_write(st->uc, UC_X86_REG_MXCSR, &mxcsr);
+    (void)uc_reg_write(st->uc, UC_X86_REG_RSP, &rsp);
+    (void)uc_reg_write(st->uc, UC_X86_REG_RIP, &call->entry);
+    if (g_gs_kpcr_guest)
+        (void)uc_reg_write(st->uc, UC_X86_REG_GS_BASE, &g_gs_kpcr_guest);
+    if (trace_call)
+        fprintf(stderr,
+                "[UNICORN_CALL_BEGIN] entry=0x%016" PRIX64
+                " rcx=0x%016" PRIX64 " rdx=0x%016" PRIX64
+                " r8=0x%016" PRIX64 " r9=0x%016" PRIX64
+                " rsp=0x%016" PRIX64 " gate=0x%016" PRIX64 "\n",
+                call->entry, call->rcx, call->rdx, call->r8, call->r9,
+                rsp, return_gate);
+    static long cached_progress_us = -2;
+    if (cached_progress_us == -2) {
+        const char* progress_ms = getenv("LWK_UC_CALL_PROGRESS_MS");
+        cached_progress_us = (progress_ms && *progress_ms)
+            ? strtol(progress_ms, NULL, 0) * 1000 : 0;
+    }
+    uint64_t progress_last = 0;
+    if (cached_progress_us > 0) {
+        struct timespec now;
+        (void)clock_gettime(CLOCK_MONOTONIC, &now);
+        progress_last = (uint64_t)now.tv_sec * 1000000000u +
+                        (uint64_t)now.tv_nsec;
+    }
+    uint64_t resume_rip = call->entry;
+    for (;;) {
+        st->redirect = 0;
+        uc_err err = uc_emu_start(st->uc, resume_rip, return_gate,
+                                  cached_progress_us > 0
+                                      ? (uint64_t)cached_progress_us : 0,
+                                  0);
+        if (st->fast_pending) {
+            st->fast_pending = 0;
+            if (uc_reg_read(st->uc, UC_X86_REG_RIP, &resume_rip) !=
+                UC_ERR_OK)
+                break;
+            uint64_t fast_resume = resume_rip;
+            int fast_rc = uc_run_native_fast_until_trap(
+                st->uc, &fast_resume, st->fast_stop_rip);
+            if (!fast_rc) {
+                fprintf(stderr, "[UNICORN_CALL_FAST_FAIL] entry=0x%016"
+                                PRIX64 " rip=0x%016" PRIX64 "\n",
+                        call->entry, resume_rip);
+                break;
+            }
+            if (uc_reg_read(st->uc, UC_X86_REG_RIP, &resume_rip) !=
+                UC_ERR_OK)
+                break;
+            continue;
+        }
+        if (st->pending_valid) {
+            uc_write_amd64_context(st->uc, &st->pending_context);
+            st->pending_valid = 0;
+            if (uc_reg_read(st->uc, UC_X86_REG_RIP, &resume_rip) !=
+                UC_ERR_OK)
+                break;
+            continue;
+        }
+        if (st->redirect) {
+            st->redirect = 0;
+            uint64_t rip = 0;
+            if (uc_reg_read(st->uc, UC_X86_REG_RIP, &rip) != UC_ERR_OK)
+                break;
+            resume_rip = rip;
+            if (st->halt_reason == 1) {
+                uint64_t rax = 0;
+                (void)uc_reg_read(st->uc, UC_X86_REG_RAX, &rax);
+                st->result_rax = rax;
+                rc = 0;
+                break;
+            }
+            continue;
+        }
+        if (st->halt_reason == 1) {
+            rc = 0;
+            break;
+        }
+        if (err == UC_ERR_OK) {
+            uint64_t rip = 0;
+            (void)uc_reg_read(st->uc, UC_X86_REG_RIP, &rip);
+            if (rip == return_gate) {
+                uint64_t rax = 0;
+                (void)uc_reg_read(st->uc, UC_X86_REG_RAX, &rax);
+                st->result_rax = rax;
+                rc = 0;
+                break;
+            }
+            if (cached_progress_us > 0) {
+                struct timespec now;
+                (void)clock_gettime(CLOCK_MONOTONIC, &now);
+                uint64_t now_ns = (uint64_t)now.tv_sec * 1000000000u +
+                                  (uint64_t)now.tv_nsec;
+                if (now_ns - progress_last >=
+                    (uint64_t)cached_progress_us * 1000u) {
+                    progress_last = now_ns;
+                    fprintf(stderr,
+                            "[UNICORN_CALL_PROGRESS] entry=0x%016" PRIX64
+                            " rip=0x%016" PRIX64 " imports=%llu"
+                            " unmapped=%llu\n",
+                            call->entry, rip,
+                            (unsigned long long)st->imports,
+                            (unsigned long long)st->unmapped_faults);
+                }
+                resume_rip = rip;
+                continue;
+            }
+            fprintf(stderr, "[UNICORN_CALL_STOP] entry=0x%016" PRIX64
+                            " rip=0x%016" PRIX64 " halt=%d\n",
+                    call->entry, rip, st->halt_reason);
+            break;
+        }
+        if ((err == UC_ERR_READ_UNMAPPED || err == UC_ERR_WRITE_UNMAPPED ||
+             err == UC_ERR_FETCH_UNMAPPED) &&
+            uc_call_map_pending_regions(st) > 0) {
+            if (uc_reg_read(st->uc, UC_X86_REG_RIP, &resume_rip) !=
+                UC_ERR_OK)
+                break;
+            continue;
+        }
+        fprintf(stderr, "[UNICORN_CALL_ERR] entry=0x%016" PRIX64
+                        " err=%s rip=0x%016" PRIX64 "\n",
+                call->entry, uc_strerror(err), st->last_rip);
+        break;
+    }
+    if (rc == 0) {
+        call->result_rax = st->result_rax;
+        call->return_gate = return_gate;
+    }
+    if (trace_call) {
+        (void)clock_gettime(CLOCK_MONOTONIC, &t1);
+        long long ms = (long long)(t1.tv_sec - t0.tv_sec) * 1000 +
+                       (t1.tv_nsec - t0.tv_nsec) / 1000000;
+        fprintf(stderr,
+                "[UNICORN_CALL_END] entry=0x%016" PRIX64 " rc=%d"
+                " rax=0x%016" PRIX64 " imports=%llu unmapped=%llu"
+                " elapsed_ms=%lld fast=%llu\n",
+                call->entry, rc, call->result_rax,
+                (unsigned long long)st->imports,
+                (unsigned long long)st->unmapped_faults, ms,
+                (unsigned long long)st->fast_count);
+    }
+done:
+    (void)st_opaque;
+    uc_call_state_release(st);
+    ++g_uc_call_total;
+    return rc;
+}
+
+void lwk_unicorn_backend_cleanup(void) {
+    if (g_uc_call_total)
+        fprintf(stderr, "[UNICORN_CALL_SUMMARY] calls=%llu engines=%zu\n",
+                (unsigned long long)g_uc_call_total,
+                g_uc_call_state_count);
+    for (size_t i = 0; i < g_uc_call_state_count; ++i) {
+        UC_CALL_STATE* st = g_uc_call_states[i];
+        if (!st) continue;
+        if (st->uc) uc_close(st->uc);
+        if (st->guest_stack.registered) {
+            uint64_t base = st->guest_stack.guest_base;
+            lwk_guest_stack_destroy(&st->guest_stack);
+            (void)base;
+        }
+        free(st->host_stack);
+        free(st);
+        g_uc_call_states[i] = NULL;
+    }
+    g_uc_call_state_count = 0;
+    free(g_uc_call_fast_windows);
+    g_uc_call_fast_windows = NULL;
+    g_uc_call_fast_window_count = 0;
+    g_uc_call_fast_lo = 0;
+    g_uc_call_fast_hi = 0;
+    g_uc_call_fast_scanned = 0;
+    g_unicorn_backend_active = 0;
 }
