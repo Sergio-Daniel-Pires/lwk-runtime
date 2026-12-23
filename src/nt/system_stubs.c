@@ -3555,7 +3555,7 @@ static NTSTATUS lwk_section_map_view(LWK_SECTION_RECORD* rec, uint64_t offset,
         return STATUS_INSUFFICIENT_RESOURCES;
     uint64_t base_va = slot.guest_va;
     lwk_address_space_unregister(base_va);
-    free(slot.host_ptr);
+    lwk_guest_kernel_free(slot.host_ptr);
 
     int exec = (rec->protection & LWK_SECTION_EXEC_PROTECTIONS) != 0;
     uint32_t perms = LWK_REGION_PERM_READ |

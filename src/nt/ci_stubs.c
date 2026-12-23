@@ -114,7 +114,7 @@ static void ci_release_vgc_chain(void) {
     if (g_vgc_chain.host_ptr) {
         if (g_vgc_chain.guest_va)
             (void)lwk_address_space_unregister(g_vgc_chain.guest_va);
-        free(g_vgc_chain.host_ptr);
+        lwk_guest_kernel_free(g_vgc_chain.host_ptr);
     }
     memset(&g_vgc_chain, 0, sizeof(g_vgc_chain));
     g_vgc_chain_ready = 0;

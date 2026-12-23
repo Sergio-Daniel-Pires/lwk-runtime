@@ -10,6 +10,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 
 #define LWK_GUEST_KERNEL_OBJECT_BASE UINT64_C(0xFFFF900000000000)
 
@@ -38,6 +41,10 @@ typedef struct __attribute__((packed)) {
 #define LWK_KLDR_IN_LOAD_ORDER_LINKS 0x00u
 
 static uint64_t g_next_object;
+static uint64_t g_object_page_base;
+static uint8_t* g_object_host_mapping;
+static size_t g_object_host_size;
+#define LWK_OBJECT_HOST_ARENA_BYTES ((size_t)512u * 1024u * 1024u)
 
 static int initialize_guest_object_arena(void) {
     if (g_next_object) return 0;
@@ -47,8 +54,48 @@ static int initialize_guest_object_arena(void) {
     /* This arena models kernel object VAs and is serviced by the guest fault
      * translator; it must remain canonical and must not wrap. */
     if (!base || (base >> 48) != UINT64_C(0xFFFF) || (base & 0xF)) return -1;
+#ifndef _WIN32
+    g_object_page_base = base & ~UINT64_C(0xFFF);
+    g_object_host_size = LWK_OBJECT_HOST_ARENA_BYTES;
+    void* mapping = mmap(NULL, g_object_host_size, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS
+#ifdef MAP_NORESERVE
+                             | MAP_NORESERVE
+#endif
+                         , -1, 0);
+    if (mapping == MAP_FAILED) {
+        g_object_host_mapping = NULL;
+        g_object_host_size = 0;
+        return -1;
+    }
+    g_object_host_mapping = (uint8_t*)mapping;
+#endif
     g_next_object = base;
     return 0;
+}
+
+void lwk_guest_kernel_free(void* host_ptr) {
+#ifndef _WIN32
+    if (g_object_host_mapping && host_ptr &&
+        (uint8_t*)host_ptr >= g_object_host_mapping &&
+        (uint8_t*)host_ptr < g_object_host_mapping + g_object_host_size)
+        return; /* arena-owned: guest VAs are never reused */
+#endif
+    free(host_ptr);
+}
+
+int lwk_guest_kernel_arena_info(uint64_t* guest_base, void** host_base,
+                                size_t* size) {
+#ifndef _WIN32
+    if (!g_object_host_mapping) return 0;
+    if (guest_base) *guest_base = g_object_page_base;
+    if (host_base) *host_base = (void*)g_object_host_mapping;
+    if (size) *size = g_object_host_size;
+    return 1;
+#else
+    (void)guest_base; (void)host_base; (void)size;
+    return 0;
+#endif
 }
 
 int lwk_guest_kernel_alloc(size_t size, size_t alignment, const char* name,
@@ -58,12 +105,22 @@ int lwk_guest_kernel_alloc(size_t size, size_t alignment, const char* name,
     uint64_t guest = (g_next_object + alignment - 1) & ~(uint64_t)(alignment - 1);
     uint64_t end = guest + size;
     if (end < guest) return -1;
-    void* host = calloc(1, size);
+    void* host = NULL;
+#ifndef _WIN32
+    uint64_t offset = guest - g_object_page_base;
+    if (!g_object_host_mapping || offset > g_object_host_size ||
+        size > g_object_host_size - offset)
+        return -1;
+    host = g_object_host_mapping + offset;
+    memset(host, 0, size);
+#else
+    host = calloc(1, size);
     if (!host) return -1;
+#endif
     if (lwk_address_space_register(guest, host, size,
             LWK_REGION_PERM_READ | LWK_REGION_PERM_WRITE,
             LWK_REGION_OBJECT, 0, NULL) != 0) {
-        free(host);
+        lwk_guest_kernel_free(host);
         return -1;
     }
     lwk_address_space_record_producer(guest, host, size, LWK_REGION_OBJECT,
@@ -114,7 +171,7 @@ int lwk_guest_kernel_alloc_paged(size_t size, size_t alignment, const char* name
 void lwk_driver_entry_free_object(LWK_GUEST_OBJECT* object) {
     if (!object || !object->host_ptr) return;
     lwk_address_space_unregister(object->guest_va);
-    free(object->host_ptr);
+    lwk_guest_kernel_free(object->host_ptr);
     memset(object, 0, sizeof(*object));
 }
 

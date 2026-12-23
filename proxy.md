@@ -2382,3 +2382,49 @@ logs `/tmp/opencode/e2e-run1/e2e-logs/e2e.log`) incluindo Health e
 `750x516` em `/tmp/opencode/e2e-lutris-shots/`, docs/site atualizados com
 engine 0.2.1). Limitações mantidas: bit 24 no workaround interno, login e
 partida online NOT_CHECKED.
+
+## Atualização 2026-12-23: Unicorn e runtime sem `fs_x86_64`
+
+`FATO` — o backend Unicorn opt-in (`build-unicorn/lwk-runtime`,
+`LWK_CPU_BACKEND=unicorn`, `-DLWK_WITH_UNICORN=ON`) alcançou
+`driver_status=0x00000000 (unicorn)` com `fs_x86_64` mascarado por tmpfs:
+`uc-eng-final-only-ci-cng.log` (`target_driver.sys` sha256 `04a449c0…`,
+imports=5294, unmapped=19, crashed=0), `uc-eng-final-all-wine.log`
+(imports=5294) e `uc-case-final2-ntdll.log` (imports=5287, crashed=0).
+Referência completa com fs: `uc-allimports-new.log` (status 0, imports=5454).
+
+`FATO` — a dependência de arquivos proprietários de `fs_x86_64` foi
+substituída por shims PE open-source gerados por
+`lwk-tools/lwkdev/lutris/gen_support_modules.py` em
+`share/lwk/system32`: `ci.dll` (10 exports) e `cng.sys` (9 exports BCrypt).
+O runtime resolve o root pelo `/proc/self/exe` e prefere
+`share/lwk/system32` sobre `lib/wine/x86_64-windows`.  O `cng.sys` do Wine
+exporta BCrypt por **forwarders** (EAT apontando para `.edata`), que o alvo
+rejeita com `STATUS_PROCEDURE_NOT_FOUND (0xC000007A)`; os shims têm EAT
+apontando para `.text` executável e tabelas de export ordenadas.
+
+`FATO` — mutação no `target_driver.sys`: remover `ci.dll` faz fault em
+`rip=0x14007CDDE` lendo `0xFFFFF80020000000`; remover `cng.sys` faz fault no
+mesmo RIP lendo `0xFFFFF80021000000` (`STATUS_ACCESS_VIOLATION`); o par de
+shims gerados sem nenhum outro módulo de suporte já atinge status 0.
+
+`FATO` — Vanguard real (`data/drivers/target_driver_newest.sys`, sha256
+`17c3d7e4…`, 149,955,840 bytes, nativo, `fs_x86_64` mascarado): o conjunto
+mínimo é `ci.dll` + `cng.sys` gerados + `ntdll.dll` do Wine registrado como
+`\SystemRoot\System32\ntdll.dll`.  `vgk-final-min.log` (runtime final
+`build-opt/lwk-runtime` sha256 `52916b32…`, apenas esses 3 arquivos no engine
+root) atingiu `[NATIVE_DRIVER_ENTRY] ... status=0x00000000` e
+`[POST_DRIVER_IPC_LISTEN] ...` (`ipc=true`, 185.97s).  Mutação: apenas
+`ntdll.dll` (`vgk-A-ntdll.log`) passou (status 0, ipc=true, 221.52s);
+apenas `win32k.sys` (`vgk-B-win32k.log`) falhou; `ntdll.dll` + `win32k.sys`
+(`vgk-C-files.log`, 224.06s) e todos os arquivos Wine disponíveis
+(`vgk-wine.log`, status 0, ipc=true, 172.5s) passaram.  Assim
+`fltmgr`, `ndis`, `tbs`, `tdi`, `win32k`, `hal`, `kd` e `wdfldr` não são
+declarados pelo runtime final.
+
+`FATO` — corrigido `MmFreeIndependentPages` (`src/nt/ntoskrnl_stubs.c`) para
+liberar via `lwk_guest_kernel_free` (arena guest); o `free()` direto causava
+`free(): invalid pointer` no caminho de erro quando o `ntdll.dll` faltava.
+
+`FATO` — testes `lwk-tools/tests/test_lutris_installer.py`: 15 passed
+(inclui o gerador determinístico de shims, sem forwarders).

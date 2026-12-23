@@ -1381,7 +1381,8 @@ void MmFreeIndependentPages(void* BaseAddress, size_t NumberOfBytes) {
                 base, NumberOfBytes);
     lwk_page_provider_unregister_range(rec->guest, rec->size);
     lwk_address_space_unregister(rec->guest);
-    free(rec->host);
+    /* host belongs to the guest-object arena on Linux (or calloc on Win32). */
+    lwk_guest_kernel_free(rec->host);
     rec->guest = 0;
     rec->size = 0;
     rec->host = NULL;
