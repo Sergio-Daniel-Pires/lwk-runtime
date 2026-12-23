@@ -1,223 +1,289 @@
 LWK Runtime
 ===========
 
-LWK Runtime is a lightweight compatibility runtime for loading, inspecting,
-auditing, and controlled execution of PE-based kernel driver images in
-user mode.
+LWK Runtime is a userspace compatibility runtime and diagnostics harness for
+Windows x86-64 PE kernel driver images. It loads and relocates a driver,
+builds a modeled NT-style address space and kernel environment, binds imports
+to modeled stubs, and can execute driver entry points and a limited
+post-``DriverEntry`` phase under controlled instrumentation.
 
-The project focuses on modeling a small subset of NT-style kernel interfaces
-well enough to support import auditing, runtime diagnostics, and selected
-driver execution paths.
+The project is intended for compatibility research, import auditing, trace
+analysis, and controlled execution experiments. It is not a complete kernel
+emulator and it does not include or require proprietary Windows system files.
 
-Status
-------
+Current Scope
+-------------
 
-LWK currently supports:
+- PE loading, section mapping, base relocations, exports, and import resolution.
+- Import auditing/classification: implemented, failure stub, instrumented,
+  trap, blocker, unresolved, missing module, and missing export.
+- Modeled guest address space with registered regions, lazy mappings, guest
+  stacks/frames, page tables, physical memory, GS/KPCR aliases, and the kernel
+  object arena.
+- Modeled NT driver environment: ``DRIVER_OBJECT``, ``DEVICE_OBJECT``, IRPs
+  and MDLs, registry and filesystem paths, object manager, pool allocator,
+  synchronization/timer/system/CI/CNG stubs, CPUID/RDTSC/TSC control, debug
+  flags, exception dispatch, and unwind support.
+- Native execution backend (default) using the host process, signal-based
+  traps, single-step/hardware watchpoints where requested.
+- Opt-in Unicorn CPU backend for A/B execution and non-single-step runs.
+- Post-``DriverEntry`` system-thread scheduling and optional device/IPC probes.
+- RKTRACE emission, chunk checkpoints (CV1), Deep Frame Search, provenance and
+  environment-snapshot diagnostics.
+- Declarative/dynamic support-module resolution for ``ci.dll``, ``cng.sys``,
+  ``ntdll.dll``, and ``ntoskrnl.exe``.
 
-- loading PE-based ``.sys`` images;
-- applying base relocations;
-- resolving registered imports;
-- auditing unresolved imports, implemented stubs, failure stubs,
-  instrumented stubs, and blockers;
-- initializing modeled ``DRIVER_OBJECT`` and ``DEVICE_OBJECT`` structures;
-- creating modeled IRPs;
-- dispatching ``IRP_MJ_DEVICE_CONTROL`` requests;
-- handling common IOCTL transfer methods;
-- returning modeled ``IoStatus.Status`` and ``IoStatus.Information`` values;
-- running selected driver paths through a local command-line tool.
+Observed driver status values are terminal diagnostics, not goals. Different
+kernel images and modeled environments can legitimately produce different
+return values; runtime changes should fix the underlying environmental or
+modeling cause rather than force a particular status.
 
-Safety Model
+Architecture
 ------------
 
-LWK does not blindly execute a driver's entry point.
+The codebase is split by responsibility:
 
-Before execution, the import audit checks whether the image still depends on
-unresolved imports or blocker APIs.
+``src/pe/``
+    PE parsing, relocations, exports, import audit and import registry.
 
-A driver should only be considered safe for regular entry-point execution when:
+``src/nt/``
+    NT API surface and guest environment: stubs, address space/guest pointers,
+    page tables, exceptions, kernel/user shared data, file and sync primitives,
+    plus platform-specific helpers.
 
-::
+``src/nt/backends/``
+    CPU execution backends. ``native_nt.c`` is the default backend and
+    ``unicorn_backend.c`` is built only when Unicorn support is enabled.
 
-   unresolved == 0
-   blockers == 0
-   safe_to_call_driverentry == true
+``src/driver/``
+    Driver object, device, IRP/MDL, dispatch and I/O modeling.
 
-Until then, the expected workflow is:
+``src/runtime/``
+    Shared runtime services: address-space and memory-region helpers, guest
+    resources/stacks/frames, scheduler, TSC control, target profile, engine
+    file resolution, support-module registry, environment snapshot, guest leak
+    audit, post-driver phase, mutation hooks, and target probes.
 
-::
+``src/trace/``
+    RKTRACE/chunk support, trace DFG, and Deep Frame Search.
 
-   load image
-   apply relocations
-   audit imports
-   classify unresolved imports
-   add modeled stubs or traps
-   test behavior
-   repeat
+``src/tools/``
+    Command-line entry points and server front ends:
+    ``lwk_runtime.c`` (driver harness), ``run_driver.c`` (loader/audit tool),
+    and ``lwk_ipc_server.c`` (IPC server).
 
-Import Classification
----------------------
+``include/``
+    Public headers mirroring the source layout. ``include/runtime/`` holds the
+    runtime module APIs, including the internal bridge used by the harness
+    modules.
 
-Imports can be classified as:
+``tests/``
+    C unit and integration tests registered in CMake/CTest.
 
-``IMPLEMENTED``
-   A modeled implementation exists and is expected to provide useful behavior.
+``lwk-tools/``
+    Reusable Python/C analysis tools for trace comparison, chunk verification,
+    provenance, semantic reduction, RKTRACE inspection, and deep-search reports.
+    See ``lwk-tools/README.md``.
 
-``FAILURE_STUB``
-   The function is present, but intentionally returns a controlled failure.
+Support Modules and Host Files
+------------------------------
 
-``INSTRUMENTED``
-   The function records diagnostic information and may provide limited behavior.
+The runtime does not depend on local hardcoded paths or on the ``fs_x86_64``
+bundle. Support images are resolved dynamically by ``src/runtime/support_modules.c``
+in this order:
 
-``TRAP``
-   The function represents a dangerous or semantically important operation.
-   Instead of executing it directly, the runtime should record a diagnostic
-   event and stop or alter execution in a controlled way.
+1. an explicit per-module environment override;
+2. ``LWK_SYSTEM32_DIR`` / ``LWK_FS_SYSTEM32_DIR``;
+3. the engine's ``share/lwk/system32`` directory;
+4. the engine's Wine ``x86_64-windows`` directories;
+5. for ``ntoskrnl.exe``, the cached kernel image resolver or
+   ``LWK_NTOSKRNL_PATH``.
 
-``BLOCKER``
-   The function must prevent regular entry-point execution until explicitly
-   handled.
-
-Local Target Driver Audit
--------------------------
-
-A local target driver can be audited by placing it at:
-
-::
-
-   data/drivers/target_driver.sys
-
-This file is intentionally local-only and should not be committed.
-
-If the file exists, CMake enables the optional target-driver audit executable:
-
-::
-
-   test_import_audit_target_driver
-
-If the file does not exist, that target is skipped.
-
-Pwndbg em Tmux
---------------
-
-Para abrir um GDB com pwndbg em um layout 2x2 (70% para
-disassembly/stack e 30% para registradores/backtrace):
-
-::
-
-    ./lwk-tools/pwndbg-tmux.sh ./build/meu_programa
-
-As panes mostram disassembly, registradores, stack e backtrace. Para iniciar
-um programa com argumentos, use a sintaxe do GDB:
-
-::
-
-    ./lwk-tools/pwndbg-tmux.sh --args ./build/meu_programa argumento
-
-Para iniciar o programa automaticamente desde a primeira instrucao:
-
-::
-
-    ./lwk-tools/pwndbg-tmux.sh --starti ./build/meu_programa
-
-Para parar automaticamente na entrada real do driver, depois que o wrapper
-preencher ``g_driver_entry``:
-
-::
-
-    ./lwk-tools/pwndbg-tmux.sh --starti --driver-entry ./build/meu_programa
-
-O mesmo fluxo pode ser ativado manualmente dentro do GDB com o comando curto
-``drentry``.
-
-Dentro do tmux, ``Ctrl-b`` seguido de uma seta seleciona outra pane. Com a
-pane selecionada, digite comandos GDB normalmente. ``Ctrl-b`` seguido de
-``z`` maximiza a pane atual e ``Ctrl-b`` seguido de ``z`` novamente restaura
-o layout 2x2.
-
-Atalhos na pane de disassembly: ``Ctrl-b F7`` faz ``si``, ``Ctrl-b F8`` faz
-``ni``, ``Ctrl-b F9`` continua, ``Ctrl-b F10`` mostra instrucoes anteriores ao
-PC, ``Ctrl-b F11`` mostra instrucoes ao redor do PC e ``Ctrl-b F12`` cria um
-breakpoint no PC atual. Os comandos ``prevpc`` e ``aroundpc`` tambem podem ser
-digitados diretamente no GDB.
-
-O GDB da pane ``disasm`` e a unica instancia de depuracao. As outras panes
-recebem a saida do pwndbg, portanto ``si``, ``ni``, ``continue``, breakpoints e
-buscas atualizam todas elas para o mesmo processo.
-
-A sessao pode ser reaberta com ``tmux attach -t pwndbg`` e encerrada com
-``tmux kill-session -t pwndbg``.
+``ci.dll`` and ``cng.sys`` are registered at boot if present. ``ntdll.dll`` and
+``ntoskrnl.exe`` are resolved on demand when the guest opens them through the
+modeled filesystem. Missing modules are logged (for example
+``[SUPPORT_MODULE_MISSING]``) and remain unavailable rather than being invented.
 
 Build
 -----
 
-Configure and build:
+Requirements on Linux x86-64:
+
+- a C11 compiler and CMake 3.10 or newer;
+- ``libcurl``, ``zlib``, and OpenSSL development libraries;
+- pthreads and ``dl``;
+- for ``lwk-tools/``, Python 3.10 (the project Python includes Triton).
+
+Configure and build the native runtime/tests:
 
 ::
 
-   cmake -S . -B build
-   cmake --build build
+   cmake -S . -B build-opt
+   cmake --build build-opt -j4
 
-Run the local test script:
+The ``lwk-runtime`` executable is configured with a local driver image for
+its default integration path. Driver binaries are not tracked in git, so if
+``data/drivers/target_driver_newest.sys`` is absent, point CMake at any local
+PE driver (or use any tracked test driver path):
+
+::
+
+   cmake -S . -B build-opt -DTARGET_DRIVER_PATH=/path/to/driver.sys
+   cmake --build build-opt -j4
+
+Optional Unicorn backend:
+
+::
+
+   cmake -S . -B build-unicorn \
+     -DLWK_WITH_UNICORN=ON \
+     -DLWK_UNICORN_INCLUDE_DIR=/path/to/unicorn/include \
+     -DLWK_UNICORN_LIBRARY=/path/to/libunicorn.a
+   cmake --build build-unicorn -j4
+
+Unicorn is never required for the native build. When enabled, the same
+``lwk-runtime`` executable selects it with ``LWK_CPU_BACKEND=unicorn``.
+
+Running
+-------
+
+Basic harness invocation:
+
+::
+
+   ./build-opt/lwk-runtime /path/to/driver.sys
+   ./build-opt/lwk-runtime --driver /path/to/driver.sys --ipc-socket /tmp/lwk.sock
+
+The driver path can also be supplied with ``LWK_TARGET_DRIVER_PATH``. Native
+execution is the default. Single-step tracing is opt-in through
+``LWK_TRACE_FROM_ENTRY=1``; ``LWK_NO_SINGLE_STEP=1`` selects the native
+reference execution path. The optional Unicorn backend is selected with:
+
+::
+
+   LWK_CPU_BACKEND=unicorn ./build-opt/lwk-runtime /path/to/driver.sys
+
+Useful environment variables include:
+
+``LWK_ADDRESS_MODE=hybrid``
+    Address-space modeling mode (``hybrid`` is the default for the driver
+    harness).
+
+``LWK_NT_MODE=image|synthetic``
+    Use the cached/downloaded ``ntoskrnl.exe`` image or the synthetic model.
+
+``LWK_NTOSKRNL_PATH``
+    Explicit kernel image path; overrides cache lookup.
+
+``LWK_SYSTEM32_DIR`` / ``LWK_FS_SYSTEM32_DIR``
+    Explicit support-module directory for ``ci.dll``/``cng.sys``/``ntdll.dll``.
+
+``LWK_TRACE_FROM_ENTRY=1``
+    Enable the diagnostic single-step/RKTRACE path.
+
+``LWK_RKTRACE=/path/file.rktrace``
+    Write an RKTRACE capture when tracing is enabled.
+
+``LWK_DEEPSEARCH=1``
+    Enable Deep Frame Search; summarize with
+    ``lwk-tools/deep_search_report.py``.
+
+``LWK_ENV_SNAPSHOT=/path/env.json``
+    Write the pre-entry environment snapshot consumed by
+    ``lwk-tools/env_contract_audit.py``.
+
+``LWK_VERBOSE_DIAGNOSTICS=1``
+    Restore verbose per-step diagnostics while keeping compact health signals.
+
+Additional diagnostic knobs (trace-ignore pairs, hardware watchpoints,
+mutation hooks, mutation-of-register-at-RVA, probe traces, deterministic
+profiles, and post-driver probes) are documented in ``AGENTS.md`` and the
+local ``docs/`` tree. Generated traces, logs, and experimental outputs belong in
+``/tmp/opencode`` or ``lwk-tools/out/``, never in the repository root.
+
+Tests
+-----
+
+Run the CMake/CTest suite:
+
+::
+
+   ctest --test-dir build-opt --output-on-failure
+
+Run the legacy convenience test script:
 
 ::
 
    ./run-test.sh
 
-Run selected test binaries manually:
+Run selected individual binaries (examples):
 
 ::
 
-   ./build/test_ntcrt_stubs
-   ./build/test_pool_stubs
-   ./build/test_file_stubs
-   ./build/test_time_stubs
-   ./build/test_driver_ioctl
-   ./build/test_driver_ioctl_matrix
-   ./build/test_import_audit_sioctl
+   ./build-opt/test_pe_loader
+   ./build-opt/test_ntcrt_stubs
+   ./build-opt/test_pool_stubs
+   ./build-opt/test_file_stubs
+   ./build-opt/test_time_stubs
+   ./build-opt/test_irp_buffer_sentinel
+   ./build-opt/test_ntstatus
 
-Run the optional local target-driver audit, if available:
+Run the Python tool tests:
 
 ::
 
-   ./build/test_import_audit_target_driver
+   PYTHONPATH=lwk-tools /root/.pyenv/versions/3.10.14/bin/python3.10 \
+     -m unittest discover -s lwk-tools/tests
+
+Python tooling
+--------------
+
+The canonical trace and provenance tools live in ``lwk-tools/``. Common
+entry points include:
+
+- ``rktrace.py`` — validate/inspect RKTRACE files and build block indexes;
+- ``compare_traces.py`` — normalized trace comparison;
+- ``chunk_checkpoint.py`` / ``chunk_verify.py`` — CV1 differential chunk
+  checkpoints and domain comparison (FLOW, MEMORY, WRITES, CTRL);
+- ``trace_provenance.py`` — register/memory reaching-writer explanations;
+- ``semantic_block_reducer.py`` — semantic block reduction;
+- ``deep_search_report.py`` — Deep Frame Search tree report;
+- ``env_contract_audit.py`` / ``ke_phase_snapshot.py`` — environment snapshot
+  auditing;
+- ``pwndbg-tmux.sh`` — GDB/pwndbg tmux layout helper.
+
+See ``lwk-tools/README.md`` for the tool inventory and Python requirements.
 
 Repository Notes
 ----------------
 
-Driver binaries are local artifacts and should not be committed.
-
-Markdown files are ignored in this repository. Documentation intended for
-version control should use reStructuredText.
-
-Naming Guidelines
------------------
-
-Prefer neutral compatibility/runtime terminology in file names, functions,
-tests, and documentation.
-
-Recommended terms include:
-
-- ``runtime``
-- ``compat``
-- ``modeled``
-- ``instrumented``
-- ``synthetic``
-- ``target_driver``
-
-Avoid names tied to a specific vendor, product, or protected external driver.
+- Driver binaries (``*.sys``), generated traces (``*.rktrace``, ``*.htrace``),
+  build directories, local docs, and investigation scratch files are ignored.
+  Do not commit local driver images or generated artifacts.
+- ``proxy.md`` and ``docs/`` are local working notes and are ignored; the
+  tracked README is ``README.rst``. Markdown files are ignored by default, so
+  versioned documentation should use reStructuredText.
+- Keep analysis scripts and diagnostics out of the source root: reusable tools
+  belong in ``lwk-tools/``, tests in ``lwk-tools/tests/`` or ``tests/``, and
+  generated output in ``lwk-tools/out/`` or ``/tmp/opencode``.
+- Prefer neutral compatibility/runtime terminology in names and documentation:
+  ``runtime``, ``compat``, ``modeled``, ``instrumented``, ``synthetic``,
+  ``target_driver``. Avoid names tied to a specific vendor or protected
+  external driver.
 
 Project Direction
 -----------------
 
-The current development direction is incremental:
+The development direction is incremental and evidence-driven:
 
-1. keep PE loading and relocation stable;
-2. expand the import registry;
-3. classify unresolved imports;
-4. implement small, well-tested runtime stubs;
-5. add safety traps for dangerous operations;
-6. only execute more complex paths after the audit allows it.
+1. keep PE loading, relocation, import auditing, and the address-space model
+   stable;
+2. fix environmental/modeling causes exposed by traces and A/B comparisons;
+3. expand modeled NT interfaces in small, tested increments;
+4. keep native execution as the functional reference and Unicorn as an
+   optional comparison/execution backend;
+5. preserve diagnostic contracts (RKTRACE, env snapshots, leak audits) while
+   keeping the main runtime modular and the repository clean.
 
-The goal is not to emulate an entire kernel. The goal is to build a small,
-testable compatibility runtime for controlled driver analysis and execution
-experiments.
+The goal is not to emulate an entire kernel, but to build a small, testable
+compatibility runtime for controlled driver analysis and execution experiments.
