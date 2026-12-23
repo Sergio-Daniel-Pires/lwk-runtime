@@ -2480,3 +2480,40 @@ e os gatilhos v1.19 desativados pelos bytes do site terminou em
 `driver_status=0x00000000 (unicorn)`, `crashed=0`, `imports=5540`, 44 s
 (`/tmp/opencode/uc-old-target-check.log`).  `build-unicorn` e `build-opt`
 reconstruídos.
+
+## Refatoração modular do `lwk_runtime.c` (2026-12-23)
+
+Baseline preservado em `a0a037f` / tag `pre-runtime-refactor-20261223`.
+Extraídos do arquivo principal (sem tocar nos itens incertos do ponto 4 do
+inventário):
+
+- `src/runtime/engine_files.c` + `include/runtime/engine_files.h`: resolução de
+  arquivos/shim do engine, leitura de arquivo host e registro de imagem;
+- `src/runtime/target_profile.c` + `include/runtime/target_profile.h`: perfil de
+  RVAs do alvo (+ remoção dos campos/funções SGM);
+- `src/tools/unicorn_backend.c` + `include/runtime/unicorn_backend.h`: backend
+  Unicorn completo;
+- `src/tools/lwk_post_driver.c`: fase pós-`DriverEntry` e probes/IPC;
+- `src/tools/lwk_runtime_internal.h`: ponte interna mínima do executável;
+- `win32_veh_handler` movido para `src/nt/platform/platform_win32.c`.
+
+Removidos gates legados de investigação: `[ENV_MILESTONE]`,
+`print_continuation_contract`/`LWK_REQUIRE_CONTINUATION_CONTRACT` e toda a
+mutação SGM (`LWK_MUT_SGM*`, breakpoint SGM1).  `env_snapshot_write` foi
+mantido: é o produtor documentado do `LWK_ENV_SNAPSHOT` usado por
+`lwk-tools/env_contract_audit.py` e `lwk-tools/ke_phase_snapshot.py`.
+`audit_guest_stack_host_leaks` também foi mantido: emite
+`[HOST_LEAK_AUDIT_STACK]`, sinal de saúde documentado em
+`docs/lwk_ke_alignment.md`.
+
+O backend Unicorn agora retorna ao harness comum após o gate de `DriverEntry`,
+em vez de `_exit`: a fase pós-driver roda também no modo Unicorn.  Validação
+`/tmp/opencode/uc-refactor-valid.log` (101 s, `LWK_CPU_BACKEND=unicorn`,
+`fs_x86_64` mascarado): `driver_status=0x00000000 (unicorn)`, `crashed=0`,
+`imports=6020`, 11 `[CPUID_EMU]`, 3 `[QSORT]`,
+`[POST_DRIVER_PHASE_START] pending=5 threads=5`,
+`[POST_DRIVER_ROUND] ran=5`, `[POST_DRIVER_PHASE_END] ran_total=5`,
+`driver_status=0x00000000 (STATUS_SUCCESS)` e `rc=0`.
+`[SSE_MEMORY_EMULATIONS] count=0` no run Unicorn; os bytes de v1.19 em
+`0x8E435/0x9F800/0x9F961` também não são os loops antigos do alvo v1.18.
+`build-unicorn` e `build-opt` reconstruídos; 5 testes CTest selecionados PASS.

@@ -419,6 +419,7 @@ if(EXISTS "${TARGET_DRIVER_PATH}")
 
     add_executable(lwk-runtime
         src/tools/lwk_runtime.c
+        src/tools/lwk_post_driver.c
     )
 
     target_link_libraries(lwk-runtime runtime)
@@ -448,6 +449,9 @@ if(EXISTS "${TARGET_DRIVER_PATH}")
         endif()
         target_compile_definitions(lwk-runtime PRIVATE
             LWK_HAVE_UNICORN=1
+        )
+        target_sources(lwk-runtime PRIVATE
+            src/tools/unicorn_backend.c
         )
         target_include_directories(lwk-runtime PRIVATE
             "${LWK_UNICORN_INCLUDE_DIR}"

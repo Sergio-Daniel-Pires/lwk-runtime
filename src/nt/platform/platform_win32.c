@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <setjmp.h>
 #include "driver/driver_entry_env.h"
+#include "nt/kuser_shared_data.h"
+#include <string.h>
 
 /* ================================================================
  * Memory (stub — not functional yet)
@@ -217,6 +219,123 @@ static LONG WINAPI state_watch_veh(EXCEPTION_POINTERS* ep); /* forward */
 
 static LONG WINAPI lwk_crash_veh(EXCEPTION_POINTERS* ep) {
     return state_watch_veh(ep);
+}
+
+/* Restored from the previous harness: VEH that emulates canonical KUSER
+ * accesses (KUSER_SHARED_DATA_ADDRESS..+KUSER_SHARED_DATA_SIZE) against the modeled shadow page.
+ * Emulation keys on the fault address, so computed addressing such as
+ * "mov r8,[rax+rcx]" (no register holding the canonical base) also works. */
+static LONG WINAPI lwk_kuser_veh_handler(EXCEPTION_POINTERS* ep) {
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code != EXCEPTION_ACCESS_VIOLATION)
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    ULONG_PTR fault_addr = (ULONG_PTR)ep->ExceptionRecord->ExceptionInformation[1];
+    ULONG_PTR kuser_base = (ULONG_PTR)KUSER_SHARED_DATA_ADDRESS;
+    ULONG_PTR kuser_end  = kuser_base + KUSER_SHARED_DATA_SIZE;
+
+    if (fault_addr < kuser_base || fault_addr >= kuser_end)
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    void* shadow = runtime_kuser_shared_data_address();
+    if (!shadow) return EXCEPTION_CONTINUE_SEARCH;
+
+    static int veh_count = 0;
+    ULONG_PTR offset = fault_addr - kuser_base;
+    CONTEXT* ctx = ep->ContextRecord;
+    uint8_t* ip = (uint8_t*)ep->ExceptionRecord->ExceptionAddress;
+
+    (void)veh_count; (void)offset; /* used in debug builds */
+
+    int has_rex = 0;
+    if (ip[0] >= 0x40 && ip[0] <= 0x4F) { has_rex = 1; ip++; }
+    uint8_t rex = has_rex ? ip[-1] : 0;
+    int rex_w = (rex >> 3) & 1;
+    int rex_r = (rex >> 2) & 1;
+
+    uintptr_t* const dest_map[16] = {
+        &ctx->Rax, &ctx->Rcx, &ctx->Rdx, &ctx->Rbx,
+        &ctx->Rsp, &ctx->Rbp, &ctx->Rsi, &ctx->Rdi,
+        &ctx->R8,  &ctx->R9,  &ctx->R10, &ctx->R11,
+        &ctx->R12, &ctx->R13, &ctx->R14, &ctx->R15
+    };
+
+    if (ip[0] == 0x8B || ip[0] == 0x8A) { /* MOV r, r/m */
+        int is_byte = (ip[0] == 0x8A);
+        int is_32bit = (!has_rex || !rex_w);
+        uint8_t modrm = ip[1];
+        int reg = ((modrm >> 3) & 7) | (rex_r << 3);
+        uintptr_t* dst = (reg < 16) ? dest_map[reg] : NULL;
+        if (dst) {
+            if (is_byte) {
+                *(uint64_t*)dst = (uint64_t)*(uint8_t*)((uint8_t*)shadow + offset);
+            } else if (is_32bit) {
+                *(uint64_t*)dst = (uint64_t)*(uint32_t*)((uint8_t*)shadow + offset);
+            } else {
+                memcpy(dst, (uint8_t*)shadow + offset, 8);
+            }
+            int insn_len = (has_rex ? 1 : 0) + 2;
+            uint8_t modrm2 = ip[1];
+            if ((modrm2 & 0xC7) == 0x04 && (modrm2 & 0xC0) != 0xC0) insn_len += 1; /* SIB */
+            if ((modrm2 & 0xC0) == 0x40) insn_len += 1;                            /* disp8 */
+            else if ((modrm2 & 0xC0) == 0x80) insn_len += 4;                       /* disp32 */
+            ctx->Rip += insn_len;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+
+    if (ip[0] == 0x0F && (ip[1] == 0xB6 || ip[1] == 0xB7)) { /* MOVZX r, r/m8|r/m16 */
+        int is_word = (ip[1] == 0xB7);
+        uint8_t modrm = ip[2];
+        int reg = ((modrm >> 3) & 7) | (rex_r << 3);
+        uintptr_t* dst = (reg < 16) ? dest_map[reg] : NULL;
+        if (dst) {
+            if (is_word) *(uint64_t*)dst = (uint64_t)*(uint16_t*)((uint8_t*)shadow + offset);
+            else *(uint64_t*)dst = (uint64_t)*(uint8_t*)((uint8_t*)shadow + offset);
+            int insn_len = (has_rex ? 1 : 0) + 3;
+            uint8_t modrm2 = ip[2];
+            if ((modrm2 & 0xC7) == 0x04 && (modrm2 & 0xC0) != 0xC0) insn_len += 1;
+            if ((modrm2 & 0xC0) == 0x40) insn_len += 1;
+            else if ((modrm2 & 0xC0) == 0x80) insn_len += 4;
+            ctx->Rip += insn_len;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+
+    if (ip[0] == 0x8D) { /* LEA r, m — resolve to the shadow address instead */
+        uint8_t modrm = ip[1];
+        int reg = ((modrm >> 3) & 7) | (rex_r << 3);
+        uintptr_t* dst = (reg < 16) ? dest_map[reg] : NULL;
+        if (dst) {
+            *dst = (uintptr_t)shadow + offset;
+            int insn_len = (has_rex ? 1 : 0) + 2;
+            uint8_t modrm2 = ip[1];
+            if ((modrm2 & 0xC7) == 0x04 && (modrm2 & 0xC0) != 0xC0) insn_len += 1;
+            if ((modrm2 & 0xC0) == 0x40) insn_len += 1;
+            else if ((modrm2 & 0xC0) == 0x80) insn_len += 4;
+            ctx->Rip += insn_len;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+
+    /* Fallback: rewrite any register holding a canonical KUSER address */
+    uintptr_t shadow_addr = (uintptr_t)shadow + offset;
+    for (int i = 0; i < 16; i++) {
+        uintptr_t val = *dest_map[i];
+        if (val >= kuser_base && val < kuser_end) {
+            *dest_map[i] = shadow_addr;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        if (val == kuser_base) {
+            *dest_map[i] = (uintptr_t)shadow;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void lwk_windows_install_kuser_veh(void) {
+    AddVectoredExceptionHandler(1, lwk_kuser_veh_handler);
 }
 
 void lwk_windows_install_veh(void) {
