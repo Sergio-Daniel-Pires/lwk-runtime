@@ -62,7 +62,7 @@
 #include "runtime/target_profile.h"
 #include "runtime/unicorn_backend.h"
 #include "nt/platform/platform.h"
-#include "tools/lwk_runtime_internal.h"
+#include "runtime/lwk_runtime_internal.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -113,7 +113,7 @@ extern uint32_t DbgPrompt(const char* Prompt, void* Response, uint32_t Length);
 #endif
 #endif
 
-#include "tools/lwk_runtime_internal.h"
+#include "runtime/lwk_runtime_internal.h"
 
 static uint64_t g_post_driver_vgc_process = 0;
 

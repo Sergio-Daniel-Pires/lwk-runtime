@@ -32,6 +32,7 @@ add_compile_options(
 # ========================
 file(GLOB_RECURSE PE_SRC "src/pe/*.c")
 file(GLOB_RECURSE NT_SRC "src/nt/*.c")
+list(REMOVE_ITEM NT_SRC "${CMAKE_SOURCE_DIR}/src/nt/backends/unicorn_backend.c")
 file(GLOB_RECURSE PLATFORM_SRC "src/nt/platform/*.c")
 file(GLOB_RECURSE DRIVER_SRC "src/driver/*.c")
 file(GLOB_RECURSE TRACE_SRC "src/trace/*.c")
@@ -419,10 +420,6 @@ if(EXISTS "${TARGET_DRIVER_PATH}")
 
     add_executable(lwk-runtime
         src/tools/lwk_runtime.c
-        src/tools/lwk_post_driver.c
-        src/tools/lwk_deep_search.c
-        src/tools/lwk_target_probes.c
-        src/tools/lwk_mutations.c
     )
 
     target_link_libraries(lwk-runtime runtime)
@@ -454,7 +451,7 @@ if(EXISTS "${TARGET_DRIVER_PATH}")
             LWK_HAVE_UNICORN=1
         )
         target_sources(lwk-runtime PRIVATE
-            src/tools/unicorn_backend.c
+            src/nt/backends/unicorn_backend.c
         )
         target_include_directories(lwk-runtime PRIVATE
             "${LWK_UNICORN_INCLUDE_DIR}"

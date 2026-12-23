@@ -1,5 +1,5 @@
 #include "runtime/unicorn_backend.h"
-#include "tools/lwk_runtime_internal.h"
+#include "runtime/lwk_runtime_internal.h"
 
 #include "nt/cpu_environment.h"
 #include "nt/exception_dispatch.h"

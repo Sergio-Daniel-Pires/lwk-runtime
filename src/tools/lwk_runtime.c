@@ -65,7 +65,7 @@
 #include "runtime/guest_leak_audit.h"
 #include "runtime/unicorn_backend.h"
 #include "nt/platform/platform.h"
-#include "tools/lwk_runtime_internal.h"
+#include "runtime/lwk_runtime_internal.h"
 
 #include <inttypes.h>
 #include <limits.h>

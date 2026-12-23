@@ -65,7 +65,7 @@
 #include "runtime/guest_leak_audit.h"
 #include "runtime/unicorn_backend.h"
 #include "nt/platform/platform.h"
-#include "tools/lwk_runtime_internal.h"
+#include "runtime/lwk_runtime_internal.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -117,7 +117,7 @@ extern uint32_t DbgPrompt(const char* Prompt, void* Response, uint32_t Length);
 #endif
 
 
-#include "tools/lwk_runtime_internal.h"
+#include "runtime/lwk_runtime_internal.h"
 
 int mutation_register_index(const char* name) {
     static const struct {
