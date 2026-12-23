@@ -450,6 +450,9 @@ if(EXISTS "${TARGET_DRIVER_PATH}")
         target_compile_definitions(lwk-runtime PRIVATE
             LWK_HAVE_UNICORN=1
         )
+        target_compile_definitions(runtime PRIVATE
+            LWK_HAVE_UNICORN=1
+        )
         target_sources(lwk-runtime PRIVATE
             src/nt/backends/unicorn_backend.c
         )
