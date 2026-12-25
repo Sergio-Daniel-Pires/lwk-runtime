@@ -4,6 +4,9 @@
 #include "nt/ntdef.h"
 #include "nt/time_stubs.h"
 
+void lwk_model_register_process_image_path(uint64_t process,
+                                           const char* basename);
+
 #define SystemBasicInformation           0
 #define SystemProcessorInformation       1
 #define SystemTimeOfDayInformation       3
@@ -237,6 +240,24 @@ __attribute__((ms_abi)) NTSTATUS ZwQueryVirtualMemory(
     void* ProcessHandle, void* BaseAddress, ULONG MemoryInformationClass,
     void* MemoryInformation, SIZE_T MemoryInformationLength,
     SIZE_T* ReturnLength);
+__attribute__((ms_abi)) NTSTATUS ZwAllocateVirtualMemory(
+    void* ProcessHandle, void** BaseAddress, uint64_t ZeroBits,
+    SIZE_T* RegionSize, uint32_t AllocationType, uint32_t Protect);
+__attribute__((ms_abi)) NTSTATUS ZwFreeVirtualMemory(
+    void* ProcessHandle, void** BaseAddress, SIZE_T* RegionSize,
+    uint32_t FreeType);
+__attribute__((ms_abi)) NTSTATUS ZwProtectVirtualMemory(
+    void* ProcessHandle, void** BaseAddress, SIZE_T* RegionSize,
+    uint32_t NewProtect, uint32_t* OldProtect);
+__attribute__((ms_abi)) NTSTATUS ZwLockVirtualMemory(
+    void* ProcessHandle, void** BaseAddress, SIZE_T* RegionSize,
+    uint32_t LockType);
+__attribute__((ms_abi)) NTSTATUS ZwUnlockVirtualMemory(
+    void* ProcessHandle, void** BaseAddress, SIZE_T* RegionSize,
+    uint32_t LockType);
+__attribute__((ms_abi)) NTSTATUS ZwFlushVirtualMemory(
+    void* ProcessHandle, void** BaseAddress, SIZE_T* RegionSize,
+    void** IoStatus);
 __attribute__((ms_abi)) NTSTATUS ExGetFirmwareEnvironmentVariable(
     void* VariableName, void* VendorGuid, void* Buffer,
     ULONG* BufferSize, ULONG* Attributes);

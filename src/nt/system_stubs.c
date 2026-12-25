@@ -20,6 +20,8 @@
 #include "nt/guest_ptr.h"
 #include "nt/kernel_execution_context.h"
 #include "nt/kernel_profile.h"
+#include "nt/kernel_callbacks.h"
+#include "driver/driver_entry_env.h"
 #include "nt/page_table.h"
 #include "nt/page_provider.h"
 #include "nt/pool_stubs.h"
@@ -35,6 +37,9 @@ extern int g_dfg_enabled;
 #include <time.h>
 #include <stdio.h>
 #include <inttypes.h>
+#ifndef _WIN32
+#include <dirent.h>
+#endif
 
 #define LWK_NT_MAJOR_VERSION 10
 #define LWK_NT_MINOR_VERSION 0
@@ -82,6 +87,49 @@ static const char* lwk_model_process_name(size_t index) {
 
 static LWK_GUEST_OBJECT g_model_process_objects[LWK_MODEL_PROCESS_COUNT];
 static int g_model_process_attempted[LWK_MODEL_PROCESS_COUNT];
+
+#define LWK_MODEL_IMAGE_PATH_MAX 256
+typedef struct {
+    uint64_t process_va;
+    char path[192];
+} LWK_MODEL_IMAGE_PATH_ENTRY;
+static LWK_MODEL_IMAGE_PATH_ENTRY
+    g_model_image_paths[LWK_MODEL_IMAGE_PATH_MAX];
+
+void lwk_model_register_process_image_path(uint64_t process,
+                                           const char* basename) {
+    if (!process || !basename || !*basename) return;
+    char full_path[192];
+    int written = snprintf(
+        full_path, sizeof(full_path),
+        "\\Device\\HarddiskVolume1\\Windows\\System32\\%s", basename);
+    if (written <= 0 || (size_t)written >= sizeof(full_path)) return;
+    for (size_t i = 0; i < LWK_MODEL_IMAGE_PATH_MAX; ++i) {
+        if (g_model_image_paths[i].process_va == process) {
+            strncpy(g_model_image_paths[i].path, full_path,
+                    sizeof(g_model_image_paths[i].path) - 1);
+            g_model_image_paths[i].path[
+                sizeof(g_model_image_paths[i].path) - 1] = '\0';
+            return;
+        }
+        if (!g_model_image_paths[i].process_va) {
+            g_model_image_paths[i].process_va = process;
+            strncpy(g_model_image_paths[i].path, full_path,
+                    sizeof(g_model_image_paths[i].path) - 1);
+            g_model_image_paths[i].path[
+                sizeof(g_model_image_paths[i].path) - 1] = '\0';
+            return;
+        }
+    }
+}
+
+static const char* lwk_model_process_image_path(uint64_t process) {
+    if (!process) return NULL;
+    for (size_t i = 0; i < LWK_MODEL_IMAGE_PATH_MAX; ++i)
+        if (g_model_image_paths[i].process_va == process)
+            return g_model_image_paths[i].path;
+    return NULL;
+}
 
 static uint64_t lwk_model_process_id(size_t index) {
     return (uint64_t)(index + 1) * 4u;
@@ -162,6 +210,325 @@ static int lwk_model_write_guest(uint64_t guest, const void* data, size_t len) {
         remaining -= chunk;
     }
     return 1;
+}
+
+#define LWK_HOST_PROCESS_MAX 256
+typedef struct {
+    int in_use;
+    int notified;
+    uint64_t pid;
+    uint64_t host_pid;
+    uint64_t host_start_time;
+    uint64_t process_va;
+    uint64_t image_va;
+    uint64_t session_va;
+    LWK_GUEST_OBJECT notify_info_object;
+} LWK_HOST_PROCESS_MODEL;
+
+static LWK_HOST_PROCESS_MODEL g_host_processes[LWK_HOST_PROCESS_MAX];
+static int g_host_process_notify_busy = 0;
+
+static const char* lwk_host_process_image_name(void) {
+    const char* env = getenv("LWK_HOST_PROCESS_IMAGE_NAME");
+    if (env && *env) return env;
+    return "VALORANT-Win64-Shipping.exe";
+}
+
+static int lwk_pid_cmdline_matches(uint64_t pid, const char* image_name) {
+    if (!image_name || !*image_name) return 0;
+    const char* base = strrchr(image_name, '\\');
+    if (!base) base = strrchr(image_name, '/');
+    base = base ? base + 1 : image_name;
+#ifdef _WIN32
+    (void)pid;
+    (void)base;
+    return 1;
+#else
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%llu/cmdline",
+             (unsigned long long)pid);
+    FILE* fp = fopen(path, "rb");
+    if (!fp) return 0;
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    buf[n] = '\0';
+    size_t i = 0;
+    while (i < n) {
+        size_t len = strlen(buf + i);
+        if (len && strstr(buf + i, base)) return 1;
+        i += len + 1;
+    }
+    return 0;
+#endif
+}
+
+#ifndef _WIN32
+static int lwk_proc_start_time(uint64_t pid, uint64_t* start_out) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%llu/stat",
+             (unsigned long long)pid);
+    FILE* fp = fopen(path, "rb");
+    if (!fp) return 0;
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    buf[n] = '\0';
+    char* rp = strrchr(buf, ')');
+    if (!rp) return 0;
+    char* p = rp + 1;
+    /* Fields after comm start at field 3 (state); starttime is field 22. */
+    for (int field = 3; field < 22; ++field) {
+        while (*p == ' ') ++p;
+        while (*p && *p != ' ') ++p;
+        if (!*p) return 0;
+    }
+    while (*p == ' ') ++p;
+    if (!*p) return 0;
+    unsigned long long v = strtoull(p, NULL, 10);
+    if (start_out) *start_out = (uint64_t)v;
+    return 1;
+}
+#endif
+
+static int lwk_host_process_find_live(const char* image_name,
+                                      uint64_t* host_pid_out,
+                                      uint64_t* start_time_out) {
+#ifdef _WIN32
+    (void)image_name;
+    if (host_pid_out) *host_pid_out = 0;
+    if (start_time_out) *start_time_out = 0;
+    return 1;
+#else
+    if (host_pid_out) *host_pid_out = 0;
+    if (start_time_out) *start_time_out = 0;
+    if (!image_name || !*image_name) return 0;
+    DIR* dir = opendir("/proc");
+    if (!dir) return 0;
+    int found = 0;
+    struct dirent* ent = NULL;
+    while ((ent = readdir(dir)) != NULL) {
+        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+        uint64_t pid = strtoull(ent->d_name, NULL, 10);
+        if (!lwk_pid_cmdline_matches(pid, image_name)) continue;
+        uint64_t start = 0;
+        if (!lwk_proc_start_time(pid, &start)) continue;
+        if (host_pid_out) *host_pid_out = pid;
+        if (start_time_out) *start_time_out = start;
+        found = 1;
+        break;
+    }
+    closedir(dir);
+    return found;
+#endif
+}
+
+static void lwk_host_process_fill_image(uint64_t image_va) {
+    if (!image_va) return;
+    uint8_t img[LWK_PAGE_SIZE];
+    memset(img, 0, sizeof(img));
+    static const uint8_t dos[0x20] = {
+        'M','Z',0x90,0x00,0x03,0x00,0x00,0x00,
+        0x04,0x00,0x00,0x00,0xff,0xff,'R','I',
+        'O','T',0x00,0x00,0x07,0x14,0x03,0xba,
+        0x40,0x00,0x00,0x00,0x00,0x00,0x00,0x00
+    };
+    memcpy(img, dos, sizeof(dos));
+    uint32_t pe_off = 0x80;
+    memcpy(img + 0x3c, &pe_off, sizeof(pe_off));
+    static const uint8_t pe_sig[4] = { 'P', 'E', 0, 0 };
+    memcpy(img + pe_off, pe_sig, sizeof(pe_sig));
+    (void)lwk_model_write_guest(image_va, img, sizeof(img));
+}
+
+static LWK_HOST_PROCESS_MODEL* lwk_host_process_find(uint64_t pid) {
+    for (size_t i = 0; i < LWK_HOST_PROCESS_MAX; ++i)
+        if (g_host_processes[i].in_use && g_host_processes[i].pid == pid)
+            return &g_host_processes[i];
+    return NULL;
+}
+
+static int lwk_host_process_slot_alive(const LWK_HOST_PROCESS_MODEL* slot) {
+    if (!slot || !slot->in_use) return 0;
+#ifdef _WIN32
+    return 1;
+#else
+    if (!slot->host_pid) return 0;
+    uint64_t start = 0;
+    if (!lwk_proc_start_time(slot->host_pid, &start)) return 0;
+    if (!lwk_pid_cmdline_matches(slot->host_pid,
+                                 lwk_host_process_image_name()))
+        return 0;
+    return start == slot->host_start_time;
+#endif
+}
+
+static void lwk_host_process_sweep(void) {
+    if (g_host_process_notify_busy) return;
+    for (size_t i = 0; i < LWK_HOST_PROCESS_MAX; ++i) {
+        LWK_HOST_PROCESS_MODEL* slot = &g_host_processes[i];
+        if (!slot->in_use) continue;
+        if (lwk_host_process_slot_alive(slot)) continue;
+        if (slot->notified && lwk_kernel_callbacks_count(1) > 0) {
+            uint64_t result = 0;
+            g_host_process_notify_busy = 1;
+            int invoked = lwk_kernel_callbacks_invoke_kind(
+                1, slot->process_va, slot->pid, 0, 0, &result);
+            g_host_process_notify_busy = 0;
+            fprintf(stderr,
+                    "[HOST_PROCESS_EXIT] pid=%" PRIu64 " process=0x%016"
+                    PRIX64 " invoked=%d result=0x%016" PRIX64 "\n",
+                    slot->pid, slot->process_va, invoked, result);
+        }
+        memset(slot, 0, sizeof(*slot));
+    }
+}
+
+static LWK_HOST_PROCESS_MODEL* lwk_host_process_alloc(uint64_t pid,
+                                                      uint64_t host_pid,
+                                                      uint64_t host_start) {
+    for (size_t i = 0; i < LWK_HOST_PROCESS_MAX; ++i) {
+        LWK_HOST_PROCESS_MODEL* slot = &g_host_processes[i];
+        if (slot->in_use) continue;
+        memset(slot, 0, sizeof(*slot));
+        void* process = ExAllocatePoolWithTag(0, LWK_PAGE_SIZE, 0x43524F50u);
+        void* image = ExAllocatePoolWithTag(0, LWK_PAGE_SIZE, 0x474D4952u);
+        void* session = ExAllocatePoolWithTag(0, 0x20, 0x53534553u);
+        if (!process || !image || !session) return NULL;
+        slot->process_va = (uint64_t)(uintptr_t)process;
+        slot->image_va = (uint64_t)(uintptr_t)image;
+        slot->session_va = (uint64_t)(uintptr_t)session;
+        slot->host_pid = host_pid;
+        slot->host_start_time = host_start;
+        uint8_t proc[LWK_PAGE_SIZE];
+        memset(proc, 0, sizeof(proc));
+        uint8_t zeros[LWK_PAGE_SIZE];
+        memset(zeros, 0, sizeof(zeros));
+        (void)lwk_model_write_guest(slot->image_va, zeros, sizeof(zeros));
+        (void)lwk_model_write_guest(slot->session_va, zeros, 0x20);
+        lwk_host_process_fill_image(slot->image_va);
+        uint32_t session_id = 1;
+        (void)lwk_model_write_guest(slot->session_va + 8, &session_id,
+                                    sizeof(session_id));
+        uint64_t dtb = UINT64_C(0x100000000);
+        uint32_t active_threads = 1;
+        uint64_t section_base = slot->image_va;
+        uint64_t session_va = slot->session_va;
+        const char* name = lwk_host_process_image_name();
+        memcpy(proc + LWK_CONTEXT_EPROCESS_UNIQUE_PROCESS_ID_OFFSET, &pid, 8);
+        memcpy(proc + LWK_CONTEXT_EPROCESS_DIRECTORY_TABLE_BASE_OFFSET,
+               &dtb, 8);
+        memcpy(proc + LWK_CONTEXT_EPROCESS_SECTION_BASE_ADDRESS_OFFSET,
+               &section_base, 8);
+        memcpy(proc + LWK_CONTEXT_EPROCESS_ACTIVE_THREADS_OFFSET,
+               &active_threads, sizeof(active_threads));
+        memcpy(proc + LWK_CONTEXT_EPROCESS_SESSION_OFFSET, &session_va, 8);
+        size_t len = strlen(name);
+        if (len > 15) len = 15;
+        memcpy(proc + LWK_CONTEXT_EPROCESS_IMAGE_FILE_NAME_OFFSET, name, len);
+        proc[0x90] = 8;
+        (void)lwk_model_write_guest(slot->process_va, proc, sizeof(proc));
+        lwk_model_register_process_image_path(slot->process_va, name);
+        slot->in_use = 1;
+        slot->pid = pid;
+        fprintf(stderr,
+                "[HOST_PROCESS] pid=%" PRIu64 " host_pid=%" PRIu64
+                " process=0x%016" PRIX64
+                " image=%s session=0x%016" PRIX64 " section=0x%016" PRIX64
+                "\n", pid, host_pid, slot->process_va, name, session_va,
+                section_base);
+        return slot;
+    }
+    return NULL;
+}
+
+static void lwk_host_process_notify_create(LWK_HOST_PROCESS_MODEL* slot) {
+    if (!slot || slot->notified) return;
+    if (g_host_process_notify_busy) return;
+    if (lwk_kernel_callbacks_count(1) == 0) return;
+    LWK_GUEST_OBJECT info_obj;
+    memset(&info_obj, 0, sizeof(info_obj));
+    if (lwk_guest_kernel_alloc(0x100, 8, "PS_CREATE_NOTIFY_INFO",
+                               &info_obj) != 0)
+        return;
+    uint8_t* info = (uint8_t*)info_obj.host_ptr;
+    memset(info, 0, 0x100);
+    const char* name = lwk_host_process_image_name();
+    size_t nlen = strlen(name);
+    if (nlen > 63) nlen = 63;
+    uint64_t info_va = info_obj.guest_va;
+    uint64_t image_name = info_va + 0x60;
+    uint64_t image_buffer = info_va + 0x80;
+    uint64_t size = 0x48;
+    uint32_t flags = 1;
+    uint64_t parent = 4;
+    uint64_t creating_process = 4;
+    uint64_t creating_thread = 0x800;
+    uint32_t image_length = (uint32_t)(nlen * 2);
+    uint32_t image_maximum = image_length + 2;
+    memcpy(info + 0x00, &size, 8);
+    memcpy(info + 0x08, &flags, 4);
+    memcpy(info + 0x10, &parent, 8);
+    memcpy(info + 0x18, &creating_process, 8);
+    memcpy(info + 0x20, &creating_thread, 8);
+    memcpy(info + 0x30, &image_name, 8);
+    memcpy(info + 0x60, &image_length, 2);
+    memcpy(info + 0x62, &image_maximum, 2);
+    memcpy(info + 0x68, &image_buffer, 8);
+    uint16_t* image_text = (uint16_t*)(info + 0x80);
+    for (size_t i = 0; i < nlen; ++i)
+        image_text[i] = (uint16_t)(unsigned char)name[i];
+    image_text[nlen] = 0;
+    uint64_t result = 0;
+    g_host_process_notify_busy = 1;
+    int invoked = lwk_kernel_callbacks_invoke_kind(
+        1, slot->process_va, slot->pid, info_va, 0, &result);
+    g_host_process_notify_busy = 0;
+    slot->notify_info_object = info_obj;
+    slot->notified = 1;
+    fprintf(stderr,
+            "[HOST_PROCESS_CREATE] pid=%" PRIu64 " process=0x%016" PRIX64
+            " image=%s invoked=%d result=0x%016" PRIX64 "\n",
+            slot->pid, slot->process_va, name, invoked, result);
+}
+
+static uint64_t lwk_host_process_eprocess(uint64_t pid) {
+    if (g_host_process_notify_busy) {
+        LWK_HOST_PROCESS_MODEL* existing = lwk_host_process_find(pid);
+        return existing ? existing->process_va : 0;
+    }
+    uint64_t host_pid = 0;
+    uint64_t host_start = 0;
+    if (!lwk_host_process_find_live(lwk_host_process_image_name(),
+                                    &host_pid, &host_start))
+        return 0;
+    LWK_HOST_PROCESS_MODEL* slot = lwk_host_process_find(pid);
+    if (!slot) {
+        /* Reuse the synthetic client EPROCESS across repeated launches.
+         * The real vgk driver keeps a fixed 32-row protected-process table
+         * and Wine recycles process IDs; reusing the modeled process avoids
+         * exhausting that table with stale rows from earlier launches. */
+        for (size_t i = 0; i < LWK_HOST_PROCESS_MAX; ++i) {
+            if (g_host_processes[i].in_use && g_host_processes[i].notified) {
+                slot = &g_host_processes[i];
+                break;
+            }
+        }
+        if (!slot)
+            slot = lwk_host_process_alloc(pid, host_pid, host_start);
+    }
+    if (!slot) return 0;
+    if (slot->pid != pid) {
+        uint64_t new_pid = pid;
+        (void)lwk_model_write_guest(
+            slot->process_va + LWK_CONTEXT_EPROCESS_UNIQUE_PROCESS_ID_OFFSET,
+            &new_pid, sizeof(new_pid));
+        slot->pid = pid;
+    }
+    slot->host_pid = host_pid;
+    slot->host_start_time = host_start;
+    lwk_host_process_notify_create(slot);
+    return slot->process_va;
 }
 
 static void lwk_model_write_u32(void* ptr, ULONG value) {
@@ -1700,14 +2067,201 @@ void PsReleaseProcessExitSynchronization(void* Process) {
     (void)Process;
 }
 
+static LWK_GUEST_OBJECT g_fake_client_process_object;
+static LWK_GUEST_OBJECT g_fake_client_session_object;
+static LWK_GUEST_OBJECT g_fake_client_image_object;
+
+static void lwk_fake_client_apply_patches(uint8_t* host) {
+    const char* path = getenv("LWK_PSLOOKUP_FAKE_PATCH_FILE");
+    if (!path || !*path) return;
+    FILE* fp = fopen(path, "r");
+    if (!fp) return;
+    char line[512];
+    while (fgets(line, sizeof(line), fp)) {
+        char* p = line;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p == '#' || *p == '\n' || *p == '\0') continue;
+        unsigned long offset = strtoul(p, &p, 0);
+        if (offset >= LWK_PAGE_SIZE) continue;
+        while (*p == ' ' || *p == '\t') ++p;
+        while (*p && *p != '\n' && offset < LWK_PAGE_SIZE) {
+            while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+            if (!*p || *p == '\n' || *p == '#') break;
+            char* end = NULL;
+            unsigned long value = strtoul(p, &end, 16);
+            if (end == p) break;
+            host[offset++] = (uint8_t)value;
+            p = end;
+        }
+    }
+    fclose(fp);
+}
+
+static uint64_t lwk_fake_client_eprocess(uint64_t pid, const char* name) {
+    if (!g_fake_client_process_object.guest_va) {
+        if (lwk_guest_kernel_alloc_paged(LWK_PAGE_SIZE, LWK_PAGE_SIZE,
+                                         "Process.EPROCESS.fake_client",
+                                         &g_fake_client_process_object) != 0)
+            return 0;
+    }
+    uint8_t* host = (uint8_t*)g_fake_client_process_object.host_ptr;
+    memset(host, 0, LWK_PAGE_SIZE);
+    uint64_t dtb = UINT64_C(0x100000000);
+    uint32_t active_threads = 1;
+    uint64_t section_base = UINT64_C(0x140000000);
+    if (!g_fake_client_image_object.guest_va &&
+        lwk_guest_kernel_alloc_paged(LWK_PAGE_SIZE, LWK_PAGE_SIZE,
+                                     "Process.Image.fake_client",
+                                     &g_fake_client_image_object) == 0) {
+        uint8_t* img = (uint8_t*)g_fake_client_image_object.host_ptr;
+        memset(img, 0, LWK_PAGE_SIZE);
+        const uint8_t dos[0x20] = {
+            'M','Z',0x90,0x00,0x03,0x00,0x00,0x00,
+            0x04,0x00,0x00,0x00,0xff,0xff,'R','I',
+            'O','T',0x00,0x00,0x07,0x14,0x03,0xba,
+            0x40,0x00,0x00,0x00,0x00,0x00,0x00,0x00
+        };
+        memcpy(img, dos, sizeof(dos));
+        uint32_t pe_off = 0x80;
+        memcpy(img + 0x3c, &pe_off, sizeof(pe_off));
+        const uint8_t pe_sig[4] = { 'P', 'E', 0, 0 };
+        memcpy(img + pe_off, pe_sig, sizeof(pe_sig));
+        const char* image_file = getenv("LWK_PSLOOKUP_FAKE_IMAGE_FILE");
+        if (image_file && *image_file) {
+            FILE* fp = fopen(image_file, "rb");
+            if (fp) {
+                size_t got = fread(img, 1, LWK_PAGE_SIZE, fp);
+                fclose(fp);
+                fprintf(stderr, "[PS_LOOKUP] image file=%s bytes=%zu\n",
+                        image_file, got);
+            }
+        }
+    }
+    if (g_fake_client_image_object.guest_va)
+        section_base = g_fake_client_image_object.guest_va;
+    if (!g_fake_client_session_object.guest_va &&
+        lwk_guest_kernel_alloc_paged(LWK_PAGE_SIZE, LWK_PAGE_SIZE,
+                                     "Process.Session.fake_client",
+                                     &g_fake_client_session_object) == 0) {
+        uint8_t* session = (uint8_t*)g_fake_client_session_object.host_ptr;
+        memset(session, 0, LWK_PAGE_SIZE);
+        uint32_t session_id = 1;
+        memcpy(session + 8, &session_id, sizeof(session_id));
+    }
+    uint64_t session = g_fake_client_session_object.guest_va;
+    memcpy(host + LWK_CONTEXT_EPROCESS_UNIQUE_PROCESS_ID_OFFSET, &pid, 8);
+    memcpy(host + LWK_CONTEXT_EPROCESS_DIRECTORY_TABLE_BASE_OFFSET, &dtb, 8);
+    memcpy(host + LWK_CONTEXT_EPROCESS_SECTION_BASE_ADDRESS_OFFSET,
+           &section_base, 8);
+    memcpy(host + LWK_CONTEXT_EPROCESS_ACTIVE_THREADS_OFFSET,
+           &active_threads, sizeof(active_threads));
+    memcpy(host + 0x2e8, &session, sizeof(session));
+    size_t len = strlen(name);
+    if (len > 15) len = 15;
+    memcpy(host + LWK_CONTEXT_EPROCESS_IMAGE_FILE_NAME_OFFSET, name, len);
+    host[0x90] = 8;
+    lwk_fake_client_apply_patches(host);
+    memcpy(host + LWK_CONTEXT_EPROCESS_UNIQUE_PROCESS_ID_OFFSET, &pid, 8);
+    return g_fake_client_process_object.guest_va;
+}
+
+static uint64_t g_fake_client_notified_pid = 0;
+static int g_fake_client_notify_busy = 0;
+
+static void lwk_notify_fake_client_create(uint64_t pid, uint64_t process,
+                                           const char* name) {
+    if (!name || !*name || g_fake_client_notify_busy) return;
+    if (g_fake_client_notified_pid == pid) return;
+    g_fake_client_notified_pid = pid;
+    g_fake_client_notify_busy = 1;
+    uint64_t info = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+        0, 0x100, 0x4E435450u);
+    if (info) {
+        uint8_t zero[0x100];
+        memset(zero, 0, sizeof(zero));
+        (void)lwk_model_write_guest(info, zero, sizeof(zero));
+        uint64_t size = 0x48;
+        uint32_t flags = 1;
+        uint64_t parent = 4;
+        uint64_t creating_process = 4;
+        uint64_t creating_thread = 0x800;
+        uint64_t image_name = info + 0x60;
+        uint64_t image_buffer = info + 0x80;
+        size_t nlen = strlen(name);
+        if (nlen > 63) nlen = 63;
+        uint32_t image_length = (uint32_t)(nlen * 2);
+        uint32_t image_maximum = image_length + 2;
+        (void)lwk_model_write_guest(info + 0x00, &size, 8);
+        (void)lwk_model_write_guest(info + 0x08, &flags, 4);
+        (void)lwk_model_write_guest(info + 0x10, &parent, 8);
+        (void)lwk_model_write_guest(info + 0x18, &creating_process, 8);
+        (void)lwk_model_write_guest(info + 0x20, &creating_thread, 8);
+        (void)lwk_model_write_guest(info + 0x30, &image_name, 8);
+        (void)lwk_model_write_guest(image_name + 0, &image_length, 2);
+        (void)lwk_model_write_guest(image_name + 2, &image_maximum, 2);
+        (void)lwk_model_write_guest(image_name + 8, &image_buffer, 8);
+        for (size_t i = 0; i <= nlen; ++i) {
+            uint16_t ch = i < nlen ? (uint16_t)(unsigned char)name[i] : 0;
+            (void)lwk_model_write_guest(image_buffer + i * 2, &ch, 2);
+        }
+        uint64_t result = 0;
+        int rc = lwk_kernel_callbacks_invoke_kind(1, process, pid, info, 0,
+                                                  &result);
+        fprintf(stderr,
+                "[PS_LOOKUP_NOTIFY] pid=%" PRIu64 " process=0x%016" PRIX64
+                " name=%s invoked=%d result=0x%016" PRIX64 "\n",
+                pid, process, name, rc, result);
+    }
+    g_fake_client_notify_busy = 0;
+}
+
 __attribute__((ms_abi))
 NTSTATUS PsLookupProcessByProcessId(uint64_t ProcessId, void** ProcessOut) {
     runtime_trace_stub_call("PsLookupProcessByProcessId");
-    if (ProcessId < 4 || (ProcessId & 3u)) return STATUS_INVALID_CID;
-    size_t index = (size_t)(ProcessId / 4u) - 1u;
-    if (index >= LWK_MODEL_PROCESS_COUNT) return STATUS_INVALID_CID;
-    uint64_t eprocess = lwk_model_process_eprocess(index);
+    uint64_t eprocess = 0;
+    if (ProcessId >= 4 && !(ProcessId & 3u)) {
+        size_t index = (size_t)(ProcessId / 4u) - 1u;
+        if (index < LWK_MODEL_PROCESS_COUNT)
+            eprocess = lwk_model_process_eprocess(index);
+    }
+    if (!eprocess) eprocess = lwk_host_process_eprocess(ProcessId);
+    if (!eprocess) {
+        const char* fake_name = getenv("LWK_PSLOOKUP_FAKE_NAME");
+        if (fake_name && *fake_name &&
+            lwk_pid_cmdline_matches(ProcessId, fake_name)) {
+            eprocess = lwk_fake_client_eprocess(ProcessId, fake_name);
+            fprintf(stderr, "[PS_LOOKUP] pid=%" PRIu64 " fake name=%s"
+                    " eprocess=0x%016" PRIX64 "\n",
+                    ProcessId, fake_name, eprocess);
+            extern int g_runtime_trace_stub_live;
+            g_runtime_trace_stub_live = 1;
+            lwk_notify_fake_client_create(ProcessId, eprocess, fake_name);
+        } else {
+            fprintf(stderr, "[PS_LOOKUP] pid=%" PRIu64 " miss\n", ProcessId);
+            return STATUS_INVALID_CID;
+        }
+    } else {
+        fprintf(stderr, "[PS_LOOKUP] pid=%" PRIu64 " model eprocess=0x%016"
+                PRIX64 "\n", ProcessId, eprocess);
+    }
     if (!eprocess) return STATUS_INSUFFICIENT_RESOURCES;
+    {
+        const char* force_path = getenv("LWK_PSLOOKUP_FORCE_EPROCESS_FILE");
+        if (force_path && *force_path) {
+            FILE* fp = fopen(force_path, "r");
+            if (fp) {
+                unsigned long long forced = 0;
+                if (fscanf(fp, "%llx", &forced) == 1 && forced) {
+                    eprocess = (uint64_t)forced;
+                    fprintf(stderr,
+                            "[PS_LOOKUP] pid=%" PRIu64
+                            " forced eprocess=0x%016" PRIX64 "\n",
+                            ProcessId, eprocess);
+                }
+                fclose(fp);
+            }
+        }
+    }
     if (ProcessOut) {
         guest_ptr_result_t tr = runtime_guest_to_host(
             (uint64_t)(uintptr_t)ProcessOut, sizeof(uint64_t),
@@ -1878,8 +2432,13 @@ NTSTATUS SeLocateProcessImageName(void* Process, void** ImageFileName) {
         }
     }
     const char* prefix = "\\Device\\HarddiskVolume1\\Windows\\System32\\";
-    char full_path[160];
-    snprintf(full_path, sizeof(full_path), "%s%s", prefix, name);
+    char full_path[192];
+    const char* registered_path =
+        lwk_model_process_image_path((uint64_t)(uintptr_t)Process);
+    if (registered_path && *registered_path)
+        snprintf(full_path, sizeof(full_path), "%s", registered_path);
+    else
+        snprintf(full_path, sizeof(full_path), "%s%s", prefix, name);
     size_t chars = strlen(full_path);
     PUNICODE_STRING us = (PUNICODE_STRING)ExAllocatePoolWithTag(
         0, sizeof(UNICODE_STRING), 0x4E455049u); /* 'IPEN' */
@@ -2474,6 +3033,123 @@ static size_t lwk_build_windows_boot_option(uint8_t* out, size_t cap) {
     /* End of device path. */
     p[0] = 0x7f; p[1] = 0xff; p[2] = 4; p[3] = 0;
     return total;
+}
+
+__attribute__((ms_abi))
+NTSTATUS ZwAllocateVirtualMemory(void* ProcessHandle, void** BaseAddress,
+                                 uint64_t ZeroBits, SIZE_T* RegionSize,
+                                 uint32_t AllocationType, uint32_t Protect) {
+    runtime_trace_stub_call("ZwAllocateVirtualMemory");
+    (void)ProcessHandle;
+    (void)ZeroBits;
+    if (!BaseAddress || !RegionSize) return STATUS_INVALID_PARAMETER;
+    guest_ptr_result_t br = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)BaseAddress, sizeof(uint64_t), GUEST_ACCESS_WRITE);
+    guest_ptr_result_t sr = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)RegionSize, sizeof(SIZE_T), GUEST_ACCESS_READ);
+    if (!br.host_ptr || br.available_bytes < sizeof(uint64_t) ||
+        !sr.host_ptr || sr.available_bytes < sizeof(SIZE_T))
+        return STATUS_ACCESS_VIOLATION;
+    uint64_t requested_base = 0;
+    SIZE_T requested_size = 0;
+    memcpy(&requested_base, br.host_ptr, sizeof(requested_base));
+    memcpy(&requested_size, sr.host_ptr, sizeof(requested_size));
+    if (!requested_size) return STATUS_INVALID_PARAMETER;
+    if (requested_size > (SIZE_T)UINT64_C(256) * 1024 * 1024)
+        return STATUS_INVALID_PARAMETER;
+    SIZE_T rounded = (requested_size + LWK_PAGE_SIZE - 1) &
+                     ~(SIZE_T)(LWK_PAGE_SIZE - 1);
+    void* mem = ExAllocatePoolWithTag(0, rounded, 0x6D655256u);
+    if (!mem) return STATUS_INSUFFICIENT_RESOURCES;
+    uint64_t addr = (uint64_t)(uintptr_t)mem;
+    uint8_t zero[256];
+    memset(zero, 0, sizeof(zero));
+    for (SIZE_T off = 0; off < rounded; off += sizeof(zero)) {
+        SIZE_T chunk = rounded - off < sizeof(zero) ? rounded - off
+                                                   : sizeof(zero);
+        (void)lwk_model_write_guest(addr + off, zero, chunk);
+    }
+    memcpy(br.host_ptr, &addr, sizeof(addr));
+    memcpy(sr.host_ptr, &rounded, sizeof(rounded));
+    fprintf(stderr,
+            "[ZW_ALLOC_VM] req_base=0x%016" PRIX64 " req_size=0x%zX"
+            " type=0x%X protect=0x%X -> base=0x%016" PRIX64 " size=0x%zX\n",
+            requested_base, (size_t)requested_size, AllocationType, Protect,
+            addr, (size_t)rounded);
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS ZwFreeVirtualMemory(void* ProcessHandle, void** BaseAddress,
+                             SIZE_T* RegionSize, uint32_t FreeType) {
+    runtime_trace_stub_call("ZwFreeVirtualMemory");
+    (void)ProcessHandle;
+    (void)BaseAddress;
+    (void)FreeType;
+    if (RegionSize) {
+        guest_ptr_result_t sr = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)RegionSize, sizeof(SIZE_T),
+            GUEST_ACCESS_WRITE);
+        if (sr.host_ptr && sr.available_bytes >= sizeof(SIZE_T)) {
+            SIZE_T zero = 0;
+            memcpy(sr.host_ptr, &zero, sizeof(zero));
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS ZwProtectVirtualMemory(void* ProcessHandle, void** BaseAddress,
+                                SIZE_T* RegionSize, uint32_t NewProtect,
+                                uint32_t* OldProtect) {
+    runtime_trace_stub_call("ZwProtectVirtualMemory");
+    (void)ProcessHandle;
+    (void)BaseAddress;
+    (void)RegionSize;
+    (void)NewProtect;
+    if (OldProtect) {
+        guest_ptr_result_t op = runtime_guest_to_host(
+            (uint64_t)(uintptr_t)OldProtect, sizeof(uint32_t),
+            GUEST_ACCESS_WRITE);
+        if (op.host_ptr && op.available_bytes >= sizeof(uint32_t)) {
+            uint32_t old = 0x40u; /* PAGE_EXECUTE_READWRITE */
+            memcpy(op.host_ptr, &old, sizeof(old));
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS ZwLockVirtualMemory(void* ProcessHandle, void** BaseAddress,
+                             SIZE_T* RegionSize, uint32_t LockType) {
+    runtime_trace_stub_call("ZwLockVirtualMemory");
+    (void)ProcessHandle;
+    (void)BaseAddress;
+    (void)RegionSize;
+    (void)LockType;
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS ZwUnlockVirtualMemory(void* ProcessHandle, void** BaseAddress,
+                               SIZE_T* RegionSize, uint32_t LockType) {
+    runtime_trace_stub_call("ZwUnlockVirtualMemory");
+    (void)ProcessHandle;
+    (void)BaseAddress;
+    (void)RegionSize;
+    (void)LockType;
+    return STATUS_SUCCESS;
+}
+
+__attribute__((ms_abi))
+NTSTATUS ZwFlushVirtualMemory(void* ProcessHandle, void** BaseAddress,
+                              SIZE_T* RegionSize, void** IoStatus) {
+    runtime_trace_stub_call("ZwFlushVirtualMemory");
+    (void)ProcessHandle;
+    (void)BaseAddress;
+    (void)RegionSize;
+    (void)IoStatus;
+    return STATUS_SUCCESS;
 }
 
 __attribute__((ms_abi))

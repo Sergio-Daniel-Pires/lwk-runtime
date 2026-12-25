@@ -238,8 +238,20 @@ void runtime_reset_irql(void) {
 
 __attribute__((ms_abi))
 void KeInitializeMutex(void* Mutex, ULONG Level) {
-    (void)Mutex;
     (void)Level;
+    if (!Mutex) return;
+    guest_ptr_result_t translation = runtime_guest_to_host(
+        (uint64_t)(uintptr_t)Mutex, 0x18, GUEST_ACCESS_WRITE);
+    if (!translation.host_ptr || translation.available_bytes < 0x18) return;
+    uint8_t* header = (uint8_t*)translation.host_ptr;
+    memset(header, 0, 0x18);
+    header[0] = 2; /* MutantObject */
+    header[2] = (uint8_t)(0x18 / sizeof(uint32_t));
+    int32_t signal_state = 1; /* initially unowned/signaled */
+    memcpy(header + 4, &signal_state, sizeof(signal_state));
+    uint64_t self = (uint64_t)(uintptr_t)Mutex + 8;
+    memcpy(header + 8, &self, sizeof(self));
+    memcpy(header + 16, &self, sizeof(self));
 }
 
 __attribute__((ms_abi))
@@ -491,8 +503,14 @@ static int wait_set_signaled_take(LWK_WAIT_SET* set, uint32_t* index_out)
                 int32_t state = 0;
                 uint8_t type = 0;
                 if (event_read_state((void*)(uintptr_t)set->objects[i],
-                                     &state, &type) && type == 1)
-                    (void)event_write_state((void*)(uintptr_t)set->objects[i], 0);
+                                     &state, &type)) {
+                    if (type == 1)
+                        (void)event_write_state(
+                            (void*)(uintptr_t)set->objects[i], 0);
+                    else if (type == 2 && state > 0)
+                        (void)event_write_state(
+                            (void*)(uintptr_t)set->objects[i], state - 1);
+                }
             }
             return 1;
         }
@@ -683,9 +701,11 @@ NTSTATUS KeDelayExecutionThread(uint8_t WaitMode, uint8_t Alertable,
 
 __attribute__((ms_abi))
 ULONG KeReleaseMutex(void* Mutex, int Wait) {
-    (void)Mutex;
     (void)Wait;
-    return 0;
+    int32_t previous = 0;
+    if (!event_read_state(Mutex, &previous, NULL)) return 0;
+    (void)event_write_state(Mutex, 1);
+    return (ULONG)previous;
 }
 
 __attribute__((ms_abi))

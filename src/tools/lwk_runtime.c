@@ -271,6 +271,8 @@ static int lwk_harness_main(int argc, char** argv) {
             goto cleanup;
         }
         status = g_driver_status;
+        if (getenv("LWK_UC_FN_ENTRY") && *getenv("LWK_UC_FN_ENTRY"))
+            goto cleanup;
         run_post_driver_phase(g_driver_status);
         {
             const char* exec_probe = getenv("LWK_EXEC_PROBE_RIP");

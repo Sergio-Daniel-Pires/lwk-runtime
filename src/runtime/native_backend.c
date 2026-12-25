@@ -2201,6 +2201,32 @@ static void segv_handler(int signal_number, siginfo_t* info, void* context_ptr) 
                             " host_ea=%p value=0x%016" PRIX64 "\n",
                     fault_ea, mapping.host_ptr, value);
         }
+        {
+            const char* ep_base_env = getenv("LWK_TRACE_EPROCESS_BASE");
+            const char* ep_base2_env = getenv("LWK_TRACE_EPROCESS_BASE2");
+            const char* ep_envs[2] = { ep_base_env, ep_base2_env };
+            const char* ep_tags[2] = { "EPROCESS_ACCESS", "EPROCESS_ACCESS2" };
+            for (int ei = 0; ei < 2; ++ei) {
+                if (!ep_envs[ei] || !*ep_envs[ei]) continue;
+                uint64_t ep_base = strtoull(ep_envs[ei], NULL, 0);
+                uint64_t ep_value = 0;
+                if (mapping.host_ptr)
+                    memcpy(&ep_value, mapping.host_ptr, sizeof(ep_value));
+                if (fault_ea >= ep_base && fault_ea < ep_base + 0x4000u) {
+                    fprintf(stderr,
+                            "[%s] access=%s rip=0x%016" PRIXPTR
+                            " ea=0x%016" PRIXPTR " off=0x%zx value=0x%016"
+                            PRIX64 " bytes=",
+                            ep_tags[ei],
+                            fault_access == GUEST_ACCESS_WRITE ? "WRITE" : "READ",
+                            fault_rip, fault_ea, (size_t)(fault_ea - ep_base),
+                            ep_value);
+                    for (unsigned i = 0; i < sizeof(bytes); ++i)
+                        fprintf(stderr, "%02X", bytes[i]);
+                    fprintf(stderr, "\n");
+                }
+            }
+        }
         if (emulate_guest_memory_fault(info, ctx)) {
             uintptr_t resume_rip = (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP];
             /* Linux clears TF while delivering SIGSEGV. Re-arm single-step

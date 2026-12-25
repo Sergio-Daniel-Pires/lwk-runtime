@@ -249,6 +249,7 @@ typedef struct {
 
 
 int g_df_enabled = 0;
+static int g_df_unicorn_backend = 0;
 static int g_df_step_depth = 2;
 static uint64_t g_df_max_steps = 5000000;
 static uint64_t g_df_loop_cap = 64;
@@ -662,6 +663,31 @@ static void df_classify(uintptr_t from, uintptr_t to, DF_XFER* out) {
 
 static void df_note_backedge(DF_OPEN_FRAME* frame, uintptr_t from,
                              uintptr_t to, const DF_XFER* xfer) {
+    if (g_df_unicorn_backend) {
+        /* No hardware probe in the Unicorn transfer-only path: every taken
+         * backward conditional branch is already observable at the block
+         * hook, so count it in software and keep the frame in STEP. */
+        if (!xfer->conditional) return;
+        DF_STATIC_FRAME* stat = &g_df_static[frame->sid - 1];
+        DF_LOOP_RECORD* record = NULL;
+        for (uint32_t i = 0; i < stat->loop_count; ++i) {
+            if (stat->loops[i].head == to &&
+                stat->loops[i].exit == xfer->fallthrough) {
+                record = &stat->loops[i];
+                break;
+            }
+        }
+        if (!record) {
+            if (stat->loop_count >= DF_MAX_LOOPS) return;
+            record = &stat->loops[stat->loop_count++];
+            memset(record, 0, sizeof(*record));
+            record->head = to;
+            record->exit = xfer->fallthrough;
+            record->have = 1;
+        }
+        record->stepped_hits++;
+        return;
+    }
     if (!xfer->conditional) {
         fprintf(stderr, "[DEEP_GUARD] sid=%u reason=loop_complex"
                         " latch=0x%016" PRIXPTR " head=0x%016" PRIXPTR "\n",
@@ -796,7 +822,8 @@ static void df_open_child(DF_OPEN_FRAME* parent, uintptr_t from, uintptr_t to,
     child->generation = g_df_generation;
     child->mode = DF_MODE_STEP;
 
-    int step = (depth <= (uint32_t)g_df_step_depth) ||
+    int step = g_df_unicorn_backend ||
+               depth <= (uint32_t)g_df_step_depth ||
                df_expand_matches(depth, from, to);
     if (created) {
         stat->confidence = step ? DF_CONF_STEP_DISCOVERED
@@ -944,10 +971,9 @@ void deep_search_root_start(uintptr_t entry, greg_t* raw) {
     ++g_df_nodes_created;
 }
 
-void deep_search_on_retired(uintptr_t from, const GPR_SNAPSHOT* pre,
-                                   uintptr_t to, const GPR_SNAPSHOT* post,
-                                   greg_t* raw) {
-    (void)raw;
+static void df_on_transfer(uintptr_t from, const GPR_SNAPSHOT* pre,
+                           uintptr_t to, const GPR_SNAPSHOT* post,
+                           int from_valid) {
     if (!g_df_enabled) return;
     df_drain_events();
     if (g_df_done) return;
@@ -1005,9 +1031,23 @@ void deep_search_on_retired(uintptr_t from, const GPR_SNAPSHOT* pre,
         return;
     }
 
+    /* Unicorn block boundaries can occur without a control transfer (TB
+     * split/fallthrough) or with an undecoded block.  Host transitions above
+     * still need to run; entering the guest tree requires a real
+     * call/ret/jcc/jmp instruction at `from`. */
+    if (!from_valid) return;
+
     DF_OPEN_FRAME* top = &g_df_stack[g_df_sp - 1];
     DF_STATIC_FRAME* stat = &g_df_static[top->sid - 1];
     stat->stepped++;
+
+    if (g_df_unicorn_backend &&
+        ++g_df_steps_stepped >= g_df_max_steps) {
+        fprintf(stderr, "[DEEP_GUARD] sid=%u reason=max_steps steps=%" PRIu64
+                        "\n", top->sid, g_df_steps_stepped);
+        g_df_done = 1;
+        return;
+    }
 
     if (top->mode != DF_MODE_STEP) return;
     df_log_entry_registers(from, to, g_df_sp - 1, post);
@@ -1029,11 +1069,43 @@ void deep_search_on_retired(uintptr_t from, const GPR_SNAPSHOT* pre,
         df_note_backedge(top, from, to, &xfer);
         return;
     }
-    if (++g_df_steps_stepped >= g_df_max_steps) {
+    if (!g_df_unicorn_backend &&
+        ++g_df_steps_stepped >= g_df_max_steps) {
         fprintf(stderr, "[DEEP_GUARD] sid=%u reason=max_steps steps=%" PRIu64
                         "\n", top->sid, g_df_steps_stepped);
         g_df_done = 1;
     }
+}
+
+void deep_search_on_retired(uintptr_t from, const GPR_SNAPSHOT* pre,
+                            uintptr_t to, const GPR_SNAPSHOT* post,
+                            greg_t* raw) {
+    (void)raw;
+    df_on_transfer(from, pre, to, post, 1);
+}
+
+void deep_search_unicorn_start(uintptr_t entry) {
+    g_df_unicorn_backend = 1;
+    if (!g_df_enabled) return;
+    if (g_df_root_entry) entry = g_df_root_entry;
+    deep_search_root_start(entry, NULL);
+}
+
+int deep_search_is_done(void) {
+    return g_df_done != 0;
+}
+
+void deep_search_unicorn_on_block_edge(uintptr_t from, uintptr_t to,
+                                       const GPR_SNAPSHOT* post,
+                                       int from_valid) {
+    if (!g_df_enabled || g_df_done || !post || g_df_sp == 0) return;
+    /* The Unicorn block hook runs at the callee/return-target block entry,
+     * after the transfer has updated RSP.  df_open_child expects the RSP
+     * immediately before a call; reconstruct it (+8 for the pushed return
+     * address) so the shared tree code can read [post_rsp] as return_rip. */
+    GPR_SNAPSHOT pre = *post;
+    pre.gpr[4] = post->gpr[4] + 8;
+    df_on_transfer(from, &pre, to, post, from_valid);
 }
 
 void deep_search_after_resume(greg_t* raw) {
@@ -1079,6 +1151,26 @@ void deep_search_finish(void) {
                 frame->stepped, frame->rsp_mismatches,
                 df_status_name(frame->status),
                 df_confidence_name(frame->confidence));
+    }
+    if (g_df_unicorn_backend) {
+        g_df_loops_counted = 0;
+        g_df_loop_iterations_total = 0;
+        for (uint32_t i = 0; i < g_df_static_count; ++i) {
+            DF_STATIC_FRAME* frame = &g_df_static[i];
+            for (uint32_t l = 0; l < frame->loop_count; ++l) {
+                DF_LOOP_RECORD* record = &frame->loops[l];
+                if (!record->stepped_hits) continue;
+                ++g_df_loops_counted;
+                g_df_loop_iterations_total += record->stepped_hits;
+                fprintf(stderr, "[DEEP_LOOP] sid=%u head=0x%016" PRIXPTR
+                                " exit=0x%016" PRIXPTR " stepped=%" PRIu64
+                                " hardware=%" PRIu64 " total=%" PRIu64
+                                " source=UC_BLOCK\n",
+                        frame->sid, record->head, record->exit,
+                        record->stepped_hits, record->hw_hits,
+                        record->stepped_hits + record->hw_hits);
+            }
+        }
     }
     uint64_t wall_ms = g_df_wall_start_ms
         ? df_now_ms() - g_df_wall_start_ms : 0;

@@ -9,6 +9,7 @@
 #include "runtime/snapshots.h"
 #include "runtime/trace_state.h"
 #include "trace/rktrace.h"
+#include "trace/deep_search.h"
 
 #include "nt/cpu_environment.h"
 #include "nt/exception_dispatch.h"
@@ -74,6 +75,31 @@ typedef struct _LWK_UC_RUN {
 } LWK_UC_RUN;
 
 static LWK_UC_RUN g_uc_run;
+
+/* Direct v1.19 .grfn1 function-entry trace mode.  The existing Unicorn
+ * backend is started at a caller-provided prologue entry; an instruction hook
+ * counts steps after entry and a block hook records the executed block path.
+ * No HWBP / allow-pair is required: Unicorn hooks do the counting. */
+static int g_uc_fn_mode = 0;
+static uint64_t g_uc_fn_entry = 0;
+static uint64_t g_uc_fn_boundary = 0;
+static uint64_t g_uc_fn_max_steps = 1000000;
+static uint64_t g_uc_fn_entry_rsp = 0;
+static uint64_t g_uc_fn_steps = 0;
+static int g_uc_fn_lowered = 0;
+static int g_uc_fn_have_prev = 0;
+static uint64_t g_uc_fn_prev_va = 0;
+static uint64_t g_uc_fn_prev_rsp = 0;
+static uint64_t g_uc_fn_epilogue_start = 0;
+static uint64_t g_uc_fn_terminal_va = 0;
+static int g_uc_fn_epilogue_found = 0;
+static const char* g_uc_fn_epilogue_kind = "none";
+static uint64_t g_uc_fn_initial_nv[8];
+static int g_uc_fn_initial_nv_valid = 0;
+static const char* g_uc_fn_path = NULL;
+static FILE* g_uc_fn_path_fp = NULL;
+static uint64_t g_uc_fn_zero_pages = 0;
+
 static void uc_read_snapshot(uc_engine* uc, GPR_SNAPSHOT* out);
 static void uc_maybe_refresh_kuser(void);
 static uint64_t g_uc_dbg_trace_import = UINT64_MAX;
@@ -140,6 +166,378 @@ static int uc_native_fast_site_present(uint64_t rip, const uint8_t* expect,
     const uint8_t* p =
         (const uint8_t*)lwk_address_space_translate_read(rip, size);
     return p && memcmp(p, expect, size) == 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Unicorn Deep Search: transfer-only block-boundary decoder.                 */
+/*                                                                            */
+/* UC_HOOK_BLOCK fires once per basic block, so there is no per-instruction   */
+/* TF/HWBP cost.  At each boundary we decode only the tail of the previous    */
+/* block to identify a call/ret/jcc/jmp and validate it against the runtime   */
+/* stack/CFG transition (call pushes previous block end, ret pops the target, */
+/* taken jcc/jmp target equals the next block).  Non-transfer TB splits are   */
+/* ignored.  The #[DEEP_*] tree comes from the shared deep_search.c code.    */
+/* ------------------------------------------------------------------------- */
+
+typedef enum {
+    UC_DF_X_NONE = 0,
+    UC_DF_X_CALL,
+    UC_DF_X_RET,
+    UC_DF_X_JCC,
+    UC_DF_X_JMP
+} UC_DF_XFER_KIND;
+
+typedef struct {
+    UC_DF_XFER_KIND kind;
+    int conditional;
+    int indirect;
+    int has_target;
+    uint64_t from;
+    uint64_t target;
+    uint64_t fallthrough;
+    uint64_t ret_imm;
+    size_t len;
+} UC_DF_XFER;
+
+static size_t uc_df_prefix_len(const uint8_t* p, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        uint8_t b = p[i];
+        if (b == 0x66 || b == 0x67 || b == 0xF0 || b == 0xF2 ||
+            b == 0xF3 || b == 0x2E || b == 0x36 || b == 0x3E ||
+            b == 0x26 || b == 0x64 || b == 0x65 ||
+            (b >= 0x40 && b <= 0x4F)) {
+            ++i;
+            continue;
+        }
+        break;
+    }
+    return i;
+}
+
+static int uc_df_modrm_len(const uint8_t* p, size_t n, size_t pos,
+                           size_t* out) {
+    if (pos >= n) return 0;
+    uint8_t modrm = p[pos++];
+    unsigned mod = (modrm >> 6) & 3u;
+    unsigned rm = modrm & 7u;
+    if (mod != 3u) {
+        if (rm == 4u) {
+            if (pos >= n) return 0;
+            uint8_t sib = p[pos++];
+            if (mod == 0u && (sib & 7u) == 5u) {
+                if (pos + 4 > n) return 0;
+                pos += 4;
+            }
+        } else if (mod == 0u && rm == 5u) {
+            if (pos + 4 > n) return 0;
+            pos += 4;
+        }
+        if (mod == 1u) {
+            if (pos + 1 > n) return 0;
+            pos += 1;
+        } else if (mod == 2u) {
+            if (pos + 4 > n) return 0;
+            pos += 4;
+        }
+    }
+    *out = pos;
+    return 1;
+}
+
+static int uc_df_decode_xfer(const uint8_t* p, size_t n, uint64_t rip,
+                             UC_DF_XFER* out) {
+    memset(out, 0, sizeof(*out));
+    out->from = rip;
+    out->kind = UC_DF_X_NONE;
+    size_t pos = uc_df_prefix_len(p, n);
+    if (pos >= n) return 0;
+    uint8_t op = p[pos++];
+    int32_t rel32 = 0;
+    int8_t rel8 = 0;
+    size_t len = 0;
+
+    if (op == 0xE8) {
+        if (pos + 4 > n) return 0;
+        len = pos + 4;
+        memcpy(&rel32, p + pos, 4);
+        out->kind = UC_DF_X_CALL;
+        out->has_target = 1;
+        out->fallthrough = rip + len;
+        out->target = rip + len + (int64_t)rel32;
+    } else if (op == 0xE9) {
+        if (pos + 4 > n) return 0;
+        len = pos + 4;
+        memcpy(&rel32, p + pos, 4);
+        out->kind = UC_DF_X_JMP;
+        out->has_target = 1;
+        out->fallthrough = rip + len;
+        out->target = rip + len + (int64_t)rel32;
+    } else if (op == 0xEB) {
+        if (pos + 1 > n) return 0;
+        len = pos + 1;
+        rel8 = (int8_t)p[pos];
+        out->kind = UC_DF_X_JMP;
+        out->has_target = 1;
+        out->fallthrough = rip + len;
+        out->target = rip + len + (int64_t)rel8;
+    } else if (op >= 0x70 && op <= 0x7F) {
+        if (pos + 1 > n) return 0;
+        len = pos + 1;
+        rel8 = (int8_t)p[pos];
+        out->kind = UC_DF_X_JCC;
+        out->conditional = 1;
+        out->has_target = 1;
+        out->fallthrough = rip + len;
+        out->target = rip + len + (int64_t)rel8;
+    } else if (op == 0x0F) {
+        if (pos >= n) return 0;
+        uint8_t op2 = p[pos++];
+        if (op2 < 0x80 || op2 > 0x8F) return 0;
+        if (pos + 4 > n) return 0;
+        len = pos + 4;
+        memcpy(&rel32, p + pos, 4);
+        out->kind = UC_DF_X_JCC;
+        out->conditional = 1;
+        out->has_target = 1;
+        out->fallthrough = rip + len;
+        out->target = rip + len + (int64_t)rel32;
+    } else if (op == 0xC3 || op == 0xCB) {
+        len = pos;
+        out->kind = UC_DF_X_RET;
+        out->fallthrough = rip + len;
+    } else if (op == 0xC2 || op == 0xCA) {
+        if (pos + 2 > n) return 0;
+        len = pos + 2;
+        out->ret_imm = (uint64_t)p[pos] | ((uint64_t)p[pos + 1] << 8);
+        out->kind = UC_DF_X_RET;
+        out->fallthrough = rip + len;
+    } else if (op == 0xFF) {
+        if (pos >= n) return 0;
+        unsigned ext = (p[pos] >> 3) & 7u;
+        if (ext != 2u && ext != 4u) return 0;
+        size_t end = 0;
+        if (!uc_df_modrm_len(p, n, pos, &end)) return 0;
+        len = end;
+        out->kind = (ext == 2u) ? UC_DF_X_CALL : UC_DF_X_JMP;
+        out->indirect = 1;
+        out->fallthrough = rip + len;
+    } else {
+        return 0;
+    }
+    if (len > 15) return 0;
+    out->len = len;
+    return 1;
+}
+
+static int uc_df_read_u64(uc_engine* uc, uint64_t address, uint64_t* out) {
+    if (uc_mem_read(uc, address, out, sizeof(*out)) == UC_ERR_OK) return 1;
+    const void* p = lwk_address_space_translate_read(address, sizeof(*out));
+    if (p) {
+        memcpy(out, p, sizeof(*out));
+        return 1;
+    }
+    return 0;
+}
+
+static int uc_df_find_last_xfer(uc_engine* uc, uint64_t prev_addr,
+                                uint64_t prev_end, uint64_t to,
+                                uint64_t post_rsp, UC_DF_XFER* best) {
+    if (prev_end <= prev_addr) return 0;
+    uint64_t start = prev_end > 15 ? prev_end - 15 : 0;
+    if (start < prev_addr) start = prev_addr;
+    size_t n = (size_t)(prev_end - start);
+    if (n == 0 || n > 15) return 0;
+    uint8_t local[32];
+    const uint8_t* p =
+        (const uint8_t*)lwk_address_space_translate_read(start, n);
+    if (!p) {
+        if (uc_mem_read(uc, start, local, n) != UC_ERR_OK) return 0;
+        p = local;
+    }
+    int found = 0;
+    for (size_t off = 0; off < n; ++off) {
+        UC_DF_XFER xfer;
+        if (!uc_df_decode_xfer(p + off, n - off, start + off, &xfer))
+            continue;
+        if (xfer.len != n - off) continue;
+        if (xfer.kind == UC_DF_X_CALL) {
+            uint64_t stack_top = 0;
+            if (!uc_df_read_u64(uc, post_rsp, &stack_top) ||
+                stack_top != prev_end)
+                continue;
+            if (!xfer.indirect && xfer.target != to) continue;
+        } else if (xfer.kind == UC_DF_X_RET) {
+            if (post_rsp < 8 + xfer.ret_imm) continue;
+            uint64_t popped = 0;
+            if (!uc_df_read_u64(uc, post_rsp - 8 - xfer.ret_imm, &popped) ||
+                popped != to)
+                continue;
+        } else if (xfer.kind == UC_DF_X_JCC ||
+                   xfer.kind == UC_DF_X_JMP) {
+            /* Only taken transfers are tree events; fallthrough block splits
+             * are ambiguous with instruction bytes and never enter the tree.
+             * Indirect jmp is not classified by deep_search (same as native). */
+            if (!xfer.has_target || xfer.target != to) continue;
+        } else {
+            continue;
+        }
+        if (!found || xfer.from < best->from) {
+            *best = xfer;
+            found = 1;
+        }
+    }
+    return found;
+}
+
+static int g_uc_df_have_prev = 0;
+static uint64_t g_uc_df_prev_addr = 0;
+static uint64_t g_uc_df_prev_size = 0;
+static uint64_t g_uc_df_start_rip = 0;
+static int g_uc_df_started = 1;
+static int g_uc_df_stop_on_done = 0;
+
+/* Debug/range probe: log the first block whose address falls in
+ * LWK_UC_PROBE_RANGE=0xSTART:0xEND and the decoded predecessor transfer. */
+static int g_uc_range_probe = 0;
+static int g_uc_range_stop = 1;
+static int g_uc_range_hit = 0;
+static uint64_t g_uc_range_count = 1;
+static uint64_t g_uc_range_seen = 0;
+static uint64_t g_uc_range_lo = 0;
+static uint64_t g_uc_range_hi = 0;
+static int g_uc_range_prev_valid = 0;
+static uint64_t g_uc_range_prev_addr = 0;
+static uint64_t g_uc_range_prev_size = 0;
+#define UC_RANGE_RING 32
+static struct {
+    uint64_t addr;
+    uint32_t size;
+} g_uc_range_ring[UC_RANGE_RING];
+static unsigned g_uc_range_ring_count = 0;
+
+static void uc_range_probe_block_hook(uc_engine* uc, uint64_t address,
+                                      uint32_t size, void* user) {
+    (void)user;
+    if (!g_uc_range_probe) return;
+    if (address >= g_uc_range_lo && address <= g_uc_range_hi &&
+        g_uc_range_seen < g_uc_range_count) {
+        ++g_uc_range_seen;
+        if (g_uc_range_seen == 1) {
+            g_uc_range_hit = 1;
+            uint64_t rsp = 0;
+            (void)uc_reg_read(uc, UC_X86_REG_RSP, &rsp);
+            GPR_SNAPSHOT snap;
+            uc_read_snapshot(uc, &snap);
+            fprintf(stderr, "[UNICORN_RANGE_HIT] rip=0x%016" PRIX64
+                            " size=0x%X rsp=0x%016" PRIX64
+                            " rflags=0x%016" PRIX64
+                            " rax=0x%016" PRIX64 " rbx=0x%016" PRIX64
+                            " rcx=0x%016" PRIX64 " rdx=0x%016" PRIX64 "\n",
+                    address, size, rsp, snap.rflags, snap.gpr[0], snap.gpr[3],
+                    snap.gpr[1], snap.gpr[2]);
+            unsigned history = g_uc_range_ring_count < UC_RANGE_RING
+                ? g_uc_range_ring_count : UC_RANGE_RING;
+            for (unsigned i = 0; i < history; ++i) {
+                unsigned idx =
+                    (g_uc_range_ring_count - 1 - i) % UC_RANGE_RING;
+                fprintf(stderr, "[UNICORN_RANGE_HIST] n=%u block=0x%016"
+                                PRIX64 " size=0x%X\n",
+                        i + 1, g_uc_range_ring[idx].addr,
+                        g_uc_range_ring[idx].size);
+            }
+            if (g_uc_range_prev_valid) {
+                uint64_t prev_end =
+                    g_uc_range_prev_addr + g_uc_range_prev_size;
+                UC_DF_XFER xfer;
+                int found = uc_df_find_last_xfer(uc, g_uc_range_prev_addr,
+                                                 prev_end, address, rsp,
+                                                 &xfer);
+                fprintf(stderr, "[UNICORN_RANGE_EDGE] prev_block=0x%016"
+                                PRIX64 " prev_size=0x%X prev_end=0x%016"
+                                PRIX64 " found=%d from=0x%016" PRIX64
+                                " kind=%d conditional=%d indirect=%d"
+                                " target=0x%016" PRIX64
+                                " fallthrough=0x%016" PRIX64 "\n",
+                        g_uc_range_prev_addr, g_uc_range_prev_size, prev_end,
+                        found, found ? xfer.from : 0,
+                        found ? (int)xfer.kind : -1,
+                        found ? xfer.conditional : 0,
+                        found ? xfer.indirect : 0,
+                        found ? xfer.target : 0,
+                        found ? xfer.fallthrough : 0);
+            }
+        } else {
+            fprintf(stderr, "[UNICORN_RANGE_BLOCK] n=%" PRIu64
+                            " rip=0x%016" PRIX64 " size=0x%X\n",
+                    g_uc_range_seen, address, size);
+        }
+        if (g_uc_range_stop && g_uc_range_seen >= g_uc_range_count) {
+            g_uc_run.halt_reason = 6;
+            (void)uc_emu_stop(uc);
+            return;
+        }
+    }
+    unsigned slot = g_uc_range_ring_count % UC_RANGE_RING;
+    g_uc_range_ring[slot].addr = address;
+    g_uc_range_ring[slot].size = size;
+    ++g_uc_range_ring_count;
+    g_uc_range_prev_addr = address;
+    g_uc_range_prev_size = size;
+    g_uc_range_prev_valid = 1;
+}
+
+static void uc_df_block_hook(uc_engine* uc, uint64_t address, uint32_t size,
+                             void* user) {
+    (void)user;
+    if (!g_df_enabled) return;
+    if (g_uc_df_start_rip && !g_uc_df_started) {
+        if (address != g_uc_df_start_rip) return;
+        g_uc_df_started = 1;
+        g_uc_df_have_prev = 0;
+        fprintf(stderr, "[UNICORN_DEEPSEARCH_START] rip=0x%016" PRIX64 "\n",
+                address);
+        deep_search_unicorn_start((uintptr_t)address);
+        g_uc_df_prev_addr = address;
+        g_uc_df_prev_size = size;
+        g_uc_df_have_prev = 1;
+        return;
+    }
+    if (deep_search_is_done()) {
+        if (g_uc_df_stop_on_done) {
+            g_uc_run.halt_reason = 5;
+            (void)uc_emu_stop(uc);
+        }
+        return;
+    }
+    uint64_t rsp = 0;
+    (void)uc_reg_read(uc, UC_X86_REG_RSP, &rsp);
+    GPR_SNAPSHOT post;
+    memset(&post, 0, sizeof(post));
+    post.rip = address;
+    post.gpr[4] = rsp;
+    const char* regs_env = getenv("LWK_DEEPSEARCH_REG_SNAPSHOT");
+    if (regs_env && *regs_env) uc_read_snapshot(uc, &post);
+
+    int have_prev = g_uc_df_have_prev;
+    uint64_t prev_addr = g_uc_df_prev_addr;
+    uint64_t prev_end = g_uc_df_prev_addr + g_uc_df_prev_size;
+    g_uc_df_prev_addr = address;
+    g_uc_df_prev_size = size;
+    g_uc_df_have_prev = 1;
+    if (!have_prev) return;
+
+    UC_DF_XFER xfer;
+    int found = uc_df_find_last_xfer(uc, prev_addr, prev_end, address, rsp,
+                                     &xfer);
+    if (found) {
+        deep_search_unicorn_on_block_edge(xfer.from, address, &post, 1);
+        return;
+    }
+    if (!(prev_addr >= g_image_base && prev_addr < g_image_end) ||
+        !(address >= g_image_base && address < g_image_end)) {
+        deep_search_unicorn_on_block_edge(prev_addr, address, &post, 0);
+    }
 }
 
 static void uc_dbg_trace_hook(uc_engine* uc, uint64_t address, uint32_t size,
@@ -604,6 +1002,107 @@ static int uc_dispatch_import(uc_engine* uc, uint64_t address) {
     return 1;
 }
 
+static const int g_uc_nv_reg_ids[8] = {
+    UC_X86_REG_RBX, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
+    UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15
+};
+
+static void uc_fn_block_hook(uc_engine* uc, uint64_t address, uint32_t size,
+                             void* user) {
+    (void)user;
+    if (!g_uc_fn_mode || !g_uc_fn_path_fp) return;
+    uint64_t rsp = 0;
+    (void)uc_reg_read(uc, UC_X86_REG_RSP, &rsp);
+    fprintf(g_uc_fn_path_fp, "%llx %x %llx\n",
+            (unsigned long long)address, size, (unsigned long long)rsp);
+}
+
+static void uc_fn_code_hook(uc_engine* uc, uint64_t address, uint32_t size,
+                            void* user) {
+    (void)size;
+    (void)user;
+    if (!g_uc_fn_mode) return;
+    uint64_t rsp = 0;
+    (void)uc_reg_read(uc, UC_X86_REG_RSP, &rsp);
+    if (!g_uc_fn_initial_nv_valid) {
+        for (int i = 0; i < 8; ++i)
+            (void)uc_reg_read(uc, g_uc_nv_reg_ids[i], &g_uc_fn_initial_nv[i]);
+        g_uc_fn_entry_rsp = rsp;
+        g_uc_fn_initial_nv_valid = 1;
+    }
+    // In fn-entry discovery, kernel/module calls are opaque: simulate a
+    // return-zero so the function's own path is not diverted into ntoskrnl.
+    if (address >= UINT64_C(0xFFFF800000000000)) {
+        uint64_t retaddr = 0;
+        if (uc_mem_read(uc, rsp, &retaddr, sizeof(retaddr)) == UC_ERR_OK &&
+            retaddr) {
+            uint64_t nrsp = rsp + 8;
+            uint64_t zero = 0;
+            (void)uc_reg_write(uc, UC_X86_REG_RSP, &nrsp);
+            (void)uc_reg_write(uc, UC_X86_REG_RIP, &retaddr);
+            (void)uc_reg_write(uc, UC_X86_REG_RAX, &zero);
+            g_uc_run.redirect = 1;
+            (void)uc_emu_stop(uc);
+            return;
+        }
+    }
+    ++g_uc_fn_steps;
+    if (g_uc_fn_max_steps && g_uc_fn_steps > g_uc_fn_max_steps) {
+        g_uc_run.halt_reason = 2;
+        (void)uc_emu_stop(uc);
+        return;
+    }
+    if (rsp < g_uc_fn_entry_rsp) g_uc_fn_lowered = 1;
+    uint64_t frame_rsp = g_uc_fn_boundary
+        ? (g_uc_fn_entry_rsp - g_uc_fn_boundary) : 0;
+    if (g_uc_fn_lowered && frame_rsp && g_uc_fn_have_prev &&
+        g_uc_fn_prev_rsp == frame_rsp && rsp > frame_rsp) {
+        g_uc_fn_epilogue_start = g_uc_fn_prev_va;
+    }
+    if (g_uc_fn_lowered && rsp == g_uc_fn_entry_rsp) {
+        uint8_t b[8] = {0};
+        (void)uc_mem_read(uc, address, b, sizeof(b));
+        int is_ret = (b[0] == 0xC3 || b[0] == 0xC2);
+        int is_jmp_ind =
+            (b[0] == 0xFF && (b[1] & 0x38) == 0x20) ||
+            (b[0] == 0x41 || b[0] == 0x48 || b[0] == 0x49) &&
+                b[1] == 0xFF && (b[2] & 0x38) == 0x20;
+        int is_jmp_direct = 0;
+        if (b[0] == 0xE9 && size >= 5) {
+            int32_t disp = 0;
+            memcpy(&disp, b + 1, sizeof(disp));
+            uint64_t tgt = address + 5 + (int64_t)disp;
+            if (tgt < g_image_base || tgt >= g_image_end) is_jmp_direct = 1;
+        } else if (b[0] == 0xEB && size >= 2) {
+            int8_t disp = (int8_t)b[1];
+            uint64_t tgt = address + 2 + (int64_t)disp;
+            if (tgt < g_image_base || tgt >= g_image_end) is_jmp_direct = 1;
+        }
+        if (is_ret || is_jmp_ind || is_jmp_direct) {
+            uint64_t ret_slot = 0;
+            (void)uc_mem_read(uc, rsp, &ret_slot, sizeof(ret_slot));
+            int nv_ok = 1;
+            for (int i = 0; i < 8; ++i) {
+                uint64_t v = 0;
+                (void)uc_reg_read(uc, g_uc_nv_reg_ids[i], &v);
+                if (v != g_uc_fn_initial_nv[i]) nv_ok = 0;
+            }
+            if (nv_ok && ret_slot == g_uc_run.gate) {
+                g_uc_fn_epilogue_found = 1;
+                g_uc_fn_terminal_va = address;
+                g_uc_fn_epilogue_kind =
+                    is_ret ? "ret" : (is_jmp_ind ? "jmp_ind" : "jmp_rel");
+                g_uc_run.halt_reason = 7;
+                (void)uc_emu_stop(uc);
+                return;
+            }
+        }
+    }
+    g_uc_fn_prev_va = address;
+    g_uc_fn_prev_rsp = rsp;
+    g_uc_fn_have_prev = 1;
+}
+
 static void uc_code_hook(uc_engine* uc, uint64_t address, uint32_t size,
                          void* user) {
     (void)size;
@@ -622,6 +1121,12 @@ static void uc_code_hook(uc_engine* uc, uint64_t address, uint32_t size,
         g_uc_run.redirect = 1;
         (void)uc_emu_stop(uc);
         return;
+    }
+    if (g_uc_dbg_trace_start_rip && !g_uc_dbg_trace_started) {
+        if (address != g_uc_dbg_trace_start_rip) return;
+        g_uc_dbg_trace_started = 1;
+        fprintf(stderr, "[UNICORN_RKTRACE_START] rip=0x%016" PRIX64 "\n",
+                address);
     }
     if (g_trace_max_steps && g_p33_step >= g_trace_max_steps) {
         g_uc_run.halt_reason = 2;
@@ -1148,10 +1653,23 @@ static int uc_map_pool_noncanonical_alias(uc_engine* uc, uint64_t address) {
 static bool uc_unmapped_hook(uc_engine* uc, uc_mem_type type,
                              uint64_t address, int size, int64_t value,
                              void* user) {
-    (void)type;
     (void)value;
     (void)user;
     ++g_uc_run.unmapped_faults;
+    if (g_uc_fn_mode &&
+        (type == UC_MEM_READ_UNMAPPED || type == UC_MEM_WRITE_UNMAPPED) &&
+        g_uc_fn_zero_pages < 4096) {
+        uint64_t page = address & ~UINT64_C(0xFFF);
+        if (uc_mem_map(uc, page, 0x1000, UC_PROT_ALL) == UC_ERR_OK) {
+            ++g_uc_fn_zero_pages;
+            uint64_t end = address + (uint64_t)size - 1;
+            for (uint64_t p = page + 0x1000; p <= end; p += 0x1000) {
+                if (uc_mem_map(uc, p, 0x1000, UC_PROT_ALL) == UC_ERR_OK)
+                    ++g_uc_fn_zero_pages;
+            }
+            return true;
+        }
+    }
     if (uc_map_page_table_virtual(uc, address, type, size, value)) {
         return true;
     }
@@ -1319,6 +1837,104 @@ int lwk_unicorn_backend_run(PDRIVER_INITIALIZE entry,
                                      PDRIVER_OBJECT driver,
                                      PUNICODE_STRING registry_path) {
     memset(&g_uc_run, 0, sizeof(g_uc_run));
+    g_uc_fn_mode = 0;
+    g_uc_fn_entry = 0;
+    g_uc_fn_boundary = 0;
+    g_uc_fn_max_steps = 1000000;
+    g_uc_fn_entry_rsp = 0;
+    g_uc_fn_steps = 0;
+    g_uc_fn_lowered = 0;
+    g_uc_fn_have_prev = 0;
+    g_uc_fn_prev_va = 0;
+    g_uc_fn_prev_rsp = 0;
+    g_uc_fn_epilogue_start = 0;
+    g_uc_fn_terminal_va = 0;
+    g_uc_fn_epilogue_found = 0;
+    g_uc_fn_epilogue_kind = "none";
+    g_uc_fn_initial_nv_valid = 0;
+    g_uc_fn_path = NULL;
+    g_uc_fn_path_fp = NULL;
+    g_uc_fn_zero_pages = 0;
+    {
+        const char* fn_entry = getenv("LWK_UC_FN_ENTRY");
+        if (fn_entry && *fn_entry) {
+            uint64_t v = strtoull(fn_entry, NULL, 0);
+            if (v) {
+                g_uc_fn_mode = 1;
+                g_uc_fn_entry = v;
+                entry = (PDRIVER_INITIALIZE)(uintptr_t)v;
+                const char* b = getenv("LWK_UC_FN_BOUNDARY");
+                if (b && *b) g_uc_fn_boundary = strtoull(b, NULL, 0);
+                const char* ms = getenv("LWK_UC_FN_MAX_STEPS");
+                if (ms && *ms) g_uc_fn_max_steps = strtoull(ms, NULL, 0);
+                g_uc_fn_path = getenv("LWK_UC_FN_PATH");
+                if (g_uc_fn_path && *g_uc_fn_path)
+                    g_uc_fn_path_fp = fopen(g_uc_fn_path, "w");
+                fprintf(stderr,
+                        "[UNICORN_FN_MODE] entry=0x%016" PRIX64
+                        " boundary=0x%llx max_steps=%llu path=%s\n",
+                        g_uc_fn_entry, (unsigned long long)g_uc_fn_boundary,
+                        (unsigned long long)g_uc_fn_max_steps,
+                        g_uc_fn_path ? g_uc_fn_path : "-");
+            }
+        }
+    }
+    g_uc_dbg_trace_start_rip = 0;
+    g_uc_dbg_trace_started = 1;
+    g_uc_df_have_prev = 0;
+    g_uc_df_prev_addr = 0;
+    g_uc_df_prev_size = 0;
+    g_uc_df_start_rip = 0;
+    g_uc_df_started = 1;
+    g_uc_df_stop_on_done = 0;
+    g_uc_range_probe = 0;
+    g_uc_range_stop = 1;
+    g_uc_range_hit = 0;
+    g_uc_range_count = 1;
+    g_uc_range_seen = 0;
+    g_uc_range_lo = 0;
+    g_uc_range_hi = 0;
+    g_uc_range_prev_valid = 0;
+    g_uc_range_prev_addr = 0;
+    g_uc_range_prev_size = 0;
+    g_uc_range_ring_count = 0;
+    {
+        const char* range = getenv("LWK_UC_PROBE_RANGE");
+        if (range && *range) {
+            char* endp = NULL;
+            uint64_t lo = strtoull(range, &endp, 0);
+            if (endp && *endp == ':') {
+                uint64_t hi = strtoull(endp + 1, NULL, 0);
+                if (lo && hi >= lo) {
+                    g_uc_range_lo = lo;
+                    g_uc_range_hi = hi;
+                    g_uc_range_probe = 1;
+                    const char* stop = getenv("LWK_UC_PROBE_RANGE_STOP");
+                    g_uc_range_stop =
+                        !stop || !*stop || strcmp(stop, "0") != 0;
+                    const char* count = getenv("LWK_UC_PROBE_RANGE_COUNT");
+                    if (count && *count) {
+                        uint64_t value = strtoull(count, NULL, 0);
+                        if (value) g_uc_range_count = value;
+                    }
+                    fprintf(stderr, "[UNICORN_RANGE_SETUP] lo=0x%016" PRIX64
+                                    " hi=0x%016" PRIX64 " stop=%d"
+                                    " count=%" PRIu64 "\n",
+                            lo, hi, g_uc_range_stop, g_uc_range_count);
+                }
+            }
+        }
+        const char* dsrip = getenv("LWK_UC_DEEPSEARCH_START_RIP");
+        if (dsrip && *dsrip) {
+            uint64_t value = strtoull(dsrip, NULL, 0);
+            if (value) {
+                g_uc_df_start_rip = value;
+                g_uc_df_started = 0;
+            }
+        }
+        const char* stop = getenv("LWK_UC_DEEPSEARCH_STOP_ON_DONE");
+        g_uc_df_stop_on_done = stop && *stop && strcmp(stop, "0") != 0;
+    }
     g_uc_probe_trace_pending = 0;
     g_uc_probe_trace_armed = 0;
     g_uc_probe_trace_steps = 0;
@@ -1373,7 +1989,8 @@ int lwk_unicorn_backend_run(PDRIVER_INITIALIZE entry,
         int trace_needed = lwk_chunk_active() || g_rktrace_fd >= 0 ||
             g_rktrace_raw_fd >= 0 || g_trace_count_only != 0 ||
             g_stepdump_to != 0 || g_trace_max_steps != 0 ||
-            g_pushfq_leak_log != 0 || (slow && *slow && strcmp(slow, "0") != 0);
+            g_pushfq_leak_log != 0 || g_uc_fn_mode != 0 ||
+            (slow && *slow && strcmp(slow, "0") != 0);
         g_uc_run.fast_mode = !trace_needed;
     }
     g_uc_mapped_count = 0;
@@ -1430,20 +2047,47 @@ int lwk_unicorn_backend_run(PDRIVER_INITIALIZE entry,
                          UC_PROT_ALL, import_zero);
     (void)uc_mem_map_ptr(uc, uc_phys_addr(data_base), sizeof(import_zero),
                          UC_PROT_ALL, import_zero);
+    static uint8_t fn_scratch[0x10000];
+    static uint8_t fn_gs_zero[0x20000];
+    if (g_uc_fn_mode) {
+        (void)uc_mem_map_ptr(uc, uc_phys_addr(UINT64_C(0x700100000000)),
+                             sizeof(fn_scratch), UC_PROT_ALL, fn_scratch);
+        (void)uc_mem_map_ptr(uc, uc_phys_addr(UINT64_C(0x7FF00000)),
+                             sizeof(fn_gs_zero), UC_PROT_ALL, fn_gs_zero);
+        if (uc_mem_map(uc, 0, 0x1000, UC_PROT_ALL) == UC_ERR_OK) {
+            uint8_t nullret[3] = {0x31, 0xC0, 0xC3};
+            (void)uc_mem_write(uc, 0, nullret, sizeof(nullret));
+        }
+    }
 
     uint64_t value = (uint64_t)(uintptr_t)driver;
-    (void)uc_reg_write(uc, UC_X86_REG_RCX, &value);
-    value = (uint64_t)(uintptr_t)registry_path;
-    (void)uc_reg_write(uc, UC_X86_REG_RDX, &value);
+    if (g_uc_fn_mode) {
+        const char* zero_args = getenv("LWK_UC_FN_ARGS_ZERO");
+        value = (zero_args && *zero_args && strcmp(zero_args, "0") != 0)
+            ? 0 : UINT64_C(0x700100000100);
+        (void)uc_reg_write(uc, UC_X86_REG_RCX, &value);
+        (void)uc_reg_write(uc, UC_X86_REG_RDX, &value);
+        (void)uc_reg_write(uc, UC_X86_REG_R8, &value);
+        (void)uc_reg_write(uc, UC_X86_REG_R9, &value);
+    } else {
+        (void)uc_reg_write(uc, UC_X86_REG_RCX, &value);
+        value = (uint64_t)(uintptr_t)registry_path;
+        (void)uc_reg_write(uc, UC_X86_REG_RDX, &value);
+        value = 0;
+        (void)uc_reg_write(uc, UC_X86_REG_R8, &value);
+        (void)uc_reg_write(uc, UC_X86_REG_R9, &value);
+    }
     value = 0;
-    (void)uc_reg_write(uc, UC_X86_REG_R8, &value);
-    (void)uc_reg_write(uc, UC_X86_REG_R9, &value);
     (void)uc_reg_write(uc, UC_X86_REG_RAX, &value);
     value = initial_rsp;
     (void)uc_reg_write(uc, UC_X86_REG_RSP, &value);
     value = UINT64_C(0x202);
     (void)uc_reg_write(uc, UC_X86_REG_EFLAGS, &value);
-    if (g_gs_kpcr_guest) {
+    if (g_uc_fn_mode) {
+        value = UINT64_C(0x7FF00000);
+        (void)uc_reg_write(uc, UC_X86_REG_GS_BASE, &value);
+        (void)uc_reg_write(uc, UC_X86_REG_FS_BASE, &value);
+    } else if (g_gs_kpcr_guest) {
         value = g_gs_kpcr_guest;
         (void)uc_reg_write(uc, UC_X86_REG_GS_BASE, &value);
     }
@@ -1454,7 +2098,8 @@ int lwk_unicorn_backend_run(PDRIVER_INITIALIZE entry,
     uc_hook unmapped_hook = 0, rdtsc_hook = 0, cpuid_hook = 0, kuser_hook = 0;
     uc_hook rdmsr_hook = 0, wrmsr_hook = 0;
     uc_hook block_progress_hook = 0, dbg_trace_hook = 0;
-    uc_hook probe_trace_hook = 0;
+    uc_hook probe_trace_hook = 0, deep_search_hook = 0, range_probe_hook = 0;
+    uc_hook fn_code_hook = 0, fn_block_hook = 0;
     uc_hook native_fast_hooks[UC_NATIVE_FAST_MAX_TRIGGERS] = {0};
     uc_hook debug_probe_hooks[16] = {0};
     unsigned debug_probe_count = 0;
@@ -1487,8 +2132,31 @@ int lwk_unicorn_backend_run(PDRIVER_INITIALIZE entry,
                               g_image_base, g_image_end);
         }
     } else {
+        const char* dbg_rip = getenv("LWK_UC_TRACE_FROM_RIP");
+        if (dbg_rip && *dbg_rip) {
+            g_uc_dbg_trace_start_rip = strtoull(dbg_rip, NULL, 0);
+            g_uc_dbg_trace_started = g_uc_dbg_trace_start_rip ? 0 : 1;
+        }
         (void)uc_hook_add(uc, &code_hook, UC_HOOK_CODE, (void*)uc_code_hook,
                           NULL, 1, 0);
+    }
+    if (g_df_enabled) {
+        (void)uc_hook_add(uc, &deep_search_hook, UC_HOOK_BLOCK,
+                          (void*)uc_df_block_hook, NULL, 1, 0);
+        fprintf(stderr, "[UNICORN_DEEPSEARCH] hook=block"
+                        " transfers=call,ret,jcc,jmp\n");
+    }
+    if (g_uc_range_probe) {
+        (void)uc_hook_add(uc, &range_probe_hook, UC_HOOK_BLOCK,
+                          (void*)uc_range_probe_block_hook, NULL, 1, 0);
+    }
+    if (g_uc_fn_mode) {
+        (void)uc_hook_add(uc, &fn_code_hook, UC_HOOK_CODE,
+                          (void*)uc_fn_code_hook, NULL, 1, 0);
+        if (g_uc_fn_path_fp) {
+            (void)uc_hook_add(uc, &fn_block_hook, UC_HOOK_BLOCK,
+                              (void*)uc_fn_block_hook, NULL, 1, 0);
+        }
     }
     (void)uc_hook_add(uc, &unmapped_hook,
                       UC_HOOK_MEM_READ_UNMAPPED |
@@ -1574,6 +2242,8 @@ int lwk_unicorn_backend_run(PDRIVER_INITIALIZE entry,
                 er ? er->host_base : NULL,
                 probe[0], probe[1], probe[2], probe[3], g_uc_mapped_count);
     }
+    if (g_df_enabled && g_uc_df_started)
+        deep_search_unicorn_start((uintptr_t)entry);
     unsigned long long begin = (unsigned long long)(uintptr_t)entry;
     uint64_t resume_rip = (uint64_t)(uintptr_t)entry;
     int retried_unmapped = 0;
@@ -1611,6 +2281,9 @@ int lwk_unicorn_backend_run(PDRIVER_INITIALIZE entry,
                             "[UNICORN_NATIVE_FAST_RESUME] ok=%d"
                             " elapsed_ms=%lld rip=0x%016" PRIX64 "\n",
                             nfr, nf_ms, resume_rip);
+                /* Native-fast windows bypass the Unicorn block hook; do not
+                 * synthesize a block edge across the skipped region. */
+                if (g_df_enabled) g_uc_df_have_prev = 0;
                 if (!nfr) {
                     g_uc_native_hybrid_active = 0;
                     g_uc_native_hybrid_need_step = 0;
@@ -1728,6 +2401,7 @@ int lwk_unicorn_backend_run(PDRIVER_INITIALIZE entry,
                             "[UNICORN_NATIVE_FAST_RESUME] ok=%d"
                             " elapsed_ms=%lld rip=0x%016" PRIX64 "\n",
                             nfr, nf_ms, resume_rip);
+                if (g_df_enabled) g_uc_df_have_prev = 0;
                 if (nfr) {
                     if (want_cont) {
                         g_uc_native_hybrid_active = 1;
@@ -1778,9 +2452,49 @@ int lwk_unicorn_backend_run(PDRIVER_INITIALIZE entry,
     (void)uc_reg_read(uc, UC_X86_REG_RAX, &exit_rax);
     (void)uc_reg_read(uc, UC_X86_REG_RCX, &exit_rcx);
     (void)uc_reg_read(uc, UC_X86_REG_RDX, &exit_rdx);
+    if (g_df_enabled) {
+        GPR_SNAPSHOT final_snapshot;
+        uc_read_snapshot(uc, &final_snapshot);
+        g_prev_rip = (uintptr_t)exit_rip;
+        g_prev_regs = final_snapshot;
+    }
     if (err == UC_ERR_OK && exit_rip == g_native_gate.guest_base) {
         g_driver_status = (uint32_t)exit_rax;
         g_uc_run.halt_reason = 1;
+    }
+    if (g_uc_fn_mode) {
+        uint64_t final_nv[8] = {0};
+        int nv_ok = 1;
+        for (int i = 0; i < 8; ++i) {
+            (void)uc_reg_read(uc, g_uc_nv_reg_ids[i], &final_nv[i]);
+            if (final_nv[i] != g_uc_fn_initial_nv[i]) nv_ok = 0;
+        }
+        uint64_t ret_slot = 0;
+        (void)uc_mem_read(uc, exit_rsp, &ret_slot, sizeof(ret_slot));
+        const char* status = g_uc_fn_epilogue_found ? "epilogue_found"
+            : (err == UC_ERR_FETCH_UNMAPPED ? "fetch_unmapped"
+               : (g_uc_fn_steps > g_uc_fn_max_steps ? "step_limit" : "stopped"));
+        fprintf(stderr,
+                "[UNICORN_FN_RESULT] status=%s entry=0x%016" PRIX64
+                " epilogue_start=0x%016" PRIX64
+                " terminal_va=0x%016" PRIX64
+                " epilogue_kind=%s steps=%llu step_limit=%llu"
+                " entry_rsp=0x%016" PRIX64 " final_rsp=0x%016" PRIX64
+                " final_rip=0x%016" PRIX64 " ret_slot=0x%016" PRIX64
+                " gate=0x%016" PRIX64
+                " rsp_restored=%d saved_regs_restored=%d err=%s\n",
+                status, g_uc_fn_entry, g_uc_fn_epilogue_start,
+                g_uc_fn_terminal_va, g_uc_fn_epilogue_kind,
+                (unsigned long long)g_uc_fn_steps,
+                (unsigned long long)g_uc_fn_max_steps,
+                g_uc_fn_entry_rsp, exit_rsp, exit_rip, ret_slot,
+                g_native_gate.guest_base,
+                exit_rsp == g_uc_fn_entry_rsp ? 1 : 0,
+                nv_ok, uc_strerror(err));
+        if (g_uc_fn_path_fp) {
+            fclose(g_uc_fn_path_fp);
+            g_uc_fn_path_fp = NULL;
+        }
     }
     fprintf(stderr,
             "[UNICORN_EXIT] err=%s halt=%d fast=%d steps=%llu imports=%llu"

@@ -362,6 +362,25 @@ int main(void) {
             printf("FAIL: KeResetEvent mismatch\n");
             return 1;
         }
+        memset(event, 0xAA, sizeof(event));
+        KeInitializeMutex(event, 0);
+        memcpy(&signal_state, event + 4, sizeof(signal_state));
+        memcpy(&flink, event + 8, sizeof(flink));
+        memcpy(&blink, event + 16, sizeof(blink));
+        if (event[0] != 2 || event[2] != 6 || signal_state != 1 ||
+            flink != expected_self || blink != expected_self) {
+            printf("FAIL: KeInitializeMutex layout mismatch\n");
+            return 1;
+        }
+        if (KeWaitForSingleObject(event, 0, 0, 0, NULL) !=
+            STATUS_SUCCESS) {
+            printf("FAIL: KeWaitForSingleObject on initialized mutex\n");
+            return 1;
+        }
+        if (KeReleaseMutex(event, 0) != 1) {
+            printf("FAIL: KeReleaseMutex previous state mismatch\n");
+            return 1;
+        }
         lwk_address_space_reset();
     }
 

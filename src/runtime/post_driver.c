@@ -285,6 +285,7 @@ static uint64_t post_driver_alloc_synthetic_process(const char* image_name,
     size_t name_len = strlen(image_name);
     if (name_len > 15) name_len = 15;
     (void)post_driver_write_guest(process + 0x338, image_name, name_len);
+    lwk_model_register_process_image_path(process, image_name);
     fprintf(stderr,
             "[POST_DRIVER_SYNTH_PROCESS] guest=0x%016" PRIX64
             " pid=%" PRIu64 " name=%s read_pid=%" PRIu64
@@ -320,6 +321,12 @@ static void post_driver_find_pointer(const char* phase, uint64_t value) {
             " hits=%u\n", phase, value, hits);
 }
 
+static const char* post_driver_host_process_image_name(void) {
+    const char* env = getenv("LWK_HOST_PROCESS_IMAGE_NAME");
+    if (env && *env) return env;
+    return "VALORANT-Win64-Shipping.exe";
+}
+
 static void post_driver_register_synthetic_vgc_image(void) {
     static int registered = 0;
     if (registered) return;
@@ -337,21 +344,31 @@ static void post_driver_register_synthetic_vgc_image(void) {
     memcpy(image + 0x3c, &pe_off, sizeof(pe_off));
     static const uint8_t pe_sig[4] = { 'P','E',0,0 };
     memcpy(image + pe_off, pe_sig, sizeof(pe_sig));
-    (void)lwk_file_stub_register_image(
-        "\\SystemRoot\\System32\\vgc.exe", image, sizeof(image));
-    (void)lwk_file_stub_register_image(
-        "\\Device\\HarddiskVolume1\\Windows\\System32\\vgc.exe",
-        image, sizeof(image));
-    (void)lwk_fs_set_signature_valid_utf8(
-        "\\SystemRoot\\System32\\vgc.exe", 1);
-    (void)lwk_fs_set_signature_valid_utf8(
-        "\\Device\\HarddiskVolume1\\Windows\\System32\\vgc.exe", 1);
+    const char* basenames[3] = {
+        "vgc.exe", post_driver_host_process_image_name(), "VALORANT-Win64-"
+    };
+    unsigned paths = 0;
+    for (size_t bi = 0; bi < 3; ++bi) {
+        const char* base = basenames[bi];
+        if (!base || !*base) continue;
+        char system_path[256];
+        char device_path[256];
+        snprintf(system_path, sizeof(system_path),
+                 "\\SystemRoot\\System32\\%s", base);
+        snprintf(device_path, sizeof(device_path),
+                 "\\Device\\HarddiskVolume1\\Windows\\System32\\%s",
+                 base);
+        (void)lwk_file_stub_register_image(system_path, image, sizeof(image));
+        (void)lwk_file_stub_register_image(device_path, image, sizeof(image));
+        (void)lwk_fs_set_signature_valid_utf8(system_path, 1);
+        (void)lwk_fs_set_signature_valid_utf8(device_path, 1);
+        paths += 2;
+    }
     fprintf(stderr,
-            "[POST_DRIVER_CLASSIFY_IMAGE] paths=2 size=0x%zX marker=RIOT"
+            "[POST_DRIVER_CLASSIFY_IMAGE] paths=%u size=0x%zX marker=RIOT"
             " signature=valid\n",
-            sizeof(image));
+            paths, sizeof(image));
 }
-
 static void post_driver_probe_classify(void) {
     LWK_GUEST_STACK probe_stack;
     memset(&probe_stack, 0, sizeof(probe_stack));
@@ -478,7 +495,47 @@ static void post_driver_invoke_callbacks(void) {
                     post_driver_read_u32(UINT64_C(0x1400B36D8)));
         }
     }
-    if (val_process) {
+    const char* val_create_env = getenv("LWK_POST_DRIVER_VAL_CREATE");
+    int val_create = val_create_env && *val_create_env;
+    if (val_process && val_create) {
+        uint64_t info = (uint64_t)(uintptr_t)ExAllocatePoolWithTag(
+            0, 0x100, 0x4E435456u);
+        if (info) {
+            (void)post_driver_zero_guest(info, 0x100);
+            uint64_t size = 0x48;
+            uint32_t flags = 1;
+            uint64_t parent = 4;
+            uint64_t creating_process = 4;
+            uint64_t creating_thread = 0x800;
+            uint64_t image_name = info + 0x60;
+            uint64_t image_buffer = info + 0x80;
+            const char* vn = "VALORANT-Win64-Shipping.exe";
+            uint32_t image_length = (uint32_t)(strlen(vn) * 2);
+            uint32_t image_maximum = image_length + 2;
+            uint16_t image_text[64];
+            memset(image_text, 0, sizeof(image_text));
+            for (size_t ci = 0; vn[ci] && ci < 63; ++ci)
+                image_text[ci] = (uint16_t)(unsigned char)vn[ci];
+            (void)post_driver_write_guest(info + 0x00, &size, 8);
+            (void)post_driver_write_guest(info + 0x08, &flags, 4);
+            (void)post_driver_write_guest(info + 0x10, &parent, 8);
+            (void)post_driver_write_guest(info + 0x18, &creating_process, 8);
+            (void)post_driver_write_guest(info + 0x20, &creating_thread, 8);
+            (void)post_driver_write_guest(info + 0x30, &image_name, 8);
+            (void)post_driver_write_guest(image_name + 0, &image_length, 2);
+            (void)post_driver_write_guest(image_name + 2, &image_maximum, 2);
+            (void)post_driver_write_guest(image_name + 8, &image_buffer, 8);
+            (void)post_driver_write_guest(image_buffer, image_text,
+                                          sizeof(image_text));
+            rc = lwk_kernel_callbacks_invoke_kind(1, val_process, 16, info,
+                                                  0, &result);
+            fprintf(stderr,
+                    "[POST_DRIVER_CALLBACK_RESULT] kind=1(val_create)"
+                    " invoked=%d result=0x%016" PRIX64 " flags=0x%08X\n",
+                    rc, result, post_driver_read_u32(UINT64_C(0x1400B36D8)));
+        }
+    }
+    if (val_process && !val_create) {
         rc = lwk_kernel_callbacks_invoke_kind(1, val_process, 16, 0, 0,
                                               &result);
         fprintf(stderr,
@@ -1493,6 +1550,79 @@ static NTSTATUS post_driver_dispatch_probe_irp(
                         "[TEST_OVERRIDE_22C00C_LAST] before=0x%02X after=0x%02X\n",
                         before, output[11]);
             }
+            const char* file = getenv("LWK_OVERRIDE_22C00C_FILE");
+            if (file && *file) {
+                char hexbuf[128] = {0};
+                FILE* fp = fopen(file, "r");
+                if (fp) {
+                    if (fgets(hexbuf, sizeof(hexbuf), fp)) {
+                        char* nl = strpbrk(hexbuf, "\r\n");
+                        if (nl) *nl = '\0';
+                    }
+                    fclose(fp);
+                }
+                size_t len = strlen(hexbuf);
+                if (len >= 2) {
+                    if (len > 24) len = 24;
+                    uint8_t before[12];
+                    memcpy(before, output, 12);
+                    for (size_t i = 0; i + 1 < len; i += 2) {
+                        char pair[3] = {hexbuf[i], hexbuf[i + 1], 0};
+                        output[i / 2] = (uint8_t)strtoul(pair, NULL, 16);
+                    }
+                    fprintf(stderr,
+                            "[TEST_OVERRIDE_22C00C_FILE] before="
+                            "%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X"
+                            " after="
+                            "%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X\n",
+                            before[0], before[1], before[2], before[3],
+                            before[4], before[5], before[6], before[7],
+                            before[8], before[9], before[10], before[11],
+                            output[0], output[1], output[2], output[3],
+                            output[4], output[5], output[6], output[7],
+                            output[8], output[9], output[10], output[11]);
+                }
+            }
+        }
+        if (major == IRP_MJ_DEVICE_CONTROL && code == 0x22C034u &&
+            output_length >= 8) {
+            char hexbuf[128] = {0};
+            const char* file = getenv("LWK_OVERRIDE_22C034_FILE");
+            if (file && *file) {
+                FILE* fp = fopen(file, "r");
+                if (fp) {
+                    if (fgets(hexbuf, sizeof(hexbuf), fp)) {
+                        char* nl = strpbrk(hexbuf, "\r\n");
+                        if (nl) *nl = '\0';
+                    }
+                    fclose(fp);
+                }
+            }
+            if (!hexbuf[0]) {
+                const char* env = getenv("LWK_OVERRIDE_22C034_HEX");
+                if (env && *env) snprintf(hexbuf, sizeof(hexbuf), "%s", env);
+            }
+            if (hexbuf[0]) {
+                uint8_t before[8];
+                memcpy(before, output, 8);
+                size_t nbytes = strlen(hexbuf) / 2;
+                if (nbytes > 8) nbytes = 8;
+                for (size_t i = 0; i < nbytes; ++i) {
+                    char pair[3] = {hexbuf[i*2], hexbuf[i*2+1], 0};
+                    output[i] = (uint8_t)strtoul(pair, NULL, 16);
+                }
+                fprintf(stderr,
+                        "[TEST_OVERRIDE_22C034] before="
+                        "%02X%02X%02X%02X%02X%02X%02X%02X after="
+                        "%02X%02X%02X%02X%02X%02X%02X%02X input=",
+                        before[0], before[1], before[2], before[3],
+                        before[4], before[5], before[6], before[7],
+                        output[0], output[1], output[2], output[3],
+                        output[4], output[5], output[6], output[7]);
+                for (ULONG i = 0; i < input_length && i < 16; ++i)
+                    fprintf(stderr, "%02X", (unsigned char)input[i]);
+                fprintf(stderr, "\n");
+            }
         }
         fprintf(stderr,
                 "[POST_DRIVER_DEVICE_IOCTL_RESULT] tag=%s major=0x%02X"
@@ -1842,6 +1972,64 @@ static NTSTATUS post_driver_ipc_dispatch(void* opaque,
                 } else {
                     response->bytes_returned = (uint32_t)info;
                     response->output_len = (uint32_t)info;
+                }
+                if (request->code == 0x0022C0D4u && output &&
+                    response->output_len >= 9) {
+                    const char* ov_path = getenv("LWK_OVERRIDE_D4_FILE");
+                    if (ov_path && *ov_path) {
+                        FILE* ov = fopen(ov_path, "r");
+                        if (ov) {
+                            char lines[16][64];
+                            size_t nlines = 0;
+                            while (nlines < 16 &&
+                                   fgets(lines[nlines],
+                                         sizeof(lines[nlines]), ov)) {
+                                char* c = lines[nlines];
+                                while (*c == ' ' || *c == '\t') ++c;
+                                if (!*c || *c == '#' || *c == '\n') continue;
+                                memmove(lines[nlines], c, strlen(c) + 1);
+                                ++nlines;
+                            }
+                            fclose(ov);
+                            static unsigned d4_seq;
+                            unsigned seq = d4_seq++;
+                            if (nlines) {
+                                const char* hex = lines[seq % nlines];
+                                if (strncmp(hex, "native", 6) == 0 ||
+                                    strncmp(hex, "passthru", 8) == 0) {
+                                    fprintf(stderr,
+                                            "[D4_OVERRIDE] call=%u line=%u/%zu"
+                                            " left-native %02X%02X%02X%02X"
+                                            "%02X%02X%02X%02X%02X\n",
+                                            seq, seq % nlines, nlines,
+                                            output[0], output[1], output[2],
+                                            output[3], output[4], output[5],
+                                            output[6], output[7], output[8]);
+                                } else {
+                                    size_t n = 0;
+                                    for (size_t i = 0; hex[i] && n < 9;) {
+                                        while (hex[i] == ' ' ||
+                                               hex[i] == '\t') ++i;
+                                        if (!hex[i] || hex[i] == '\n') break;
+                                        unsigned int v = 0;
+                                        if (sscanf(hex + i, "%2x", &v) != 1)
+                                            break;
+                                        output[n++] = (uint8_t)v;
+                                        i += 2;
+                                    }
+                                    if (n == 9)
+                                        fprintf(stderr,
+                                                "[D4_OVERRIDE] call=%u line=%u/%zu"
+                                                " applied %02X%02X%02X%02X%02X"
+                                                "%02X%02X%02X%02X\n",
+                                                seq, seq % nlines, nlines,
+                                                output[0], output[1], output[2],
+                                                output[3], output[4], output[5],
+                                                output[6], output[7], output[8]);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             return status;

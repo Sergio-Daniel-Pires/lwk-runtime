@@ -28,6 +28,13 @@
   before blaming the tree. Cap diagnostic logs (`| head`, `timeout`, redirect
   to `lwk-tools/out/`), and prune exploratory `lwk-tools/out/<run>` dirs after
   the numbers are recorded in `docs/`.
+- **`/mnt/lwk/store/@prefix/lwk-riot`** (symlink `/mnt/lwk/prefix/lwk-riot`) is
+  the **principal** Riot/Vanguard/LoL prefix. Treat it as shared, read-only
+  state: do **not** run invasive experiments, install/overwrite shims, mutate
+  services/registry, or delete/modify anything inside it. Never delete the
+  prefix or its files. For experiments use isolated copies/prefixes under
+  `/tmp/opencode/`; read-only inspection and hashing of the installed binaries
+  is allowed.
 - Run heavy commands in tmux **and** wait for completion from a background
   shell:
   `tmux new-session -d -s NAME "CMD; tmux wait-for -S NAME"`, then
@@ -45,6 +52,15 @@
   `docs/leak_bisection_sop.md`). Note that `LWK_TRACE_IGNORE_PAIRS` only turns
   off TF over a region (it does not skip instructions) and `LWK_RKTRACE` only
   controls the capture file, so neither disables single-step.
+
+## Principal Riot/Vanguard prefix
+
+The canonical prefix for the Riot/Vanguard/LoL laboratory and for static
+inspection of the installed components is `/mnt/lwk/store/@prefix/lwk-riot`
+(also reachable as `/mnt/lwk/prefix/lwk-riot`). It is **not** a disposable test
+tree: do not run invasive tests in it, do not overwrite its binaries/registry/
+services with shims, and do not delete it. Use copies under `/tmp/opencode/`
+for any experiment. See `docs/LAB_ENVIRONMENT.md` §1.
 
 ## Objective
 

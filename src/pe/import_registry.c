@@ -235,6 +235,12 @@ static IMPORT_REGISTRY_ENTRY g_imports[] = {
     {"ntoskrnl.exe", "SeLocateProcessImageName", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ZwQueryObject", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ZwQueryVirtualMemory", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ZwAllocateVirtualMemory", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ZwFreeVirtualMemory", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ZwProtectVirtualMemory", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ZwLockVirtualMemory", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ZwUnlockVirtualMemory", NULL, IMPORT_STUB_FUNCTION},
+    {"ntoskrnl.exe", "ZwFlushVirtualMemory", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "ExGetFirmwareEnvironmentVariable", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "MmIsAddressValid", NULL, IMPORT_STUB_FUNCTION},
     {"ntoskrnl.exe", "MmGetPhysicalAddress", NULL, IMPORT_STUB_FUNCTION},
@@ -634,6 +640,18 @@ static void init_registry_entry(IMPORT_REGISTRY_ENTRY* e) {
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwQueryObject);
         else if (strcmp(e->SymbolName, "ZwQueryVirtualMemory") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwQueryVirtualMemory);
+        else if (strcmp(e->SymbolName, "ZwAllocateVirtualMemory") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwAllocateVirtualMemory);
+        else if (strcmp(e->SymbolName, "ZwFreeVirtualMemory") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwFreeVirtualMemory);
+        else if (strcmp(e->SymbolName, "ZwProtectVirtualMemory") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwProtectVirtualMemory);
+        else if (strcmp(e->SymbolName, "ZwLockVirtualMemory") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwLockVirtualMemory);
+        else if (strcmp(e->SymbolName, "ZwUnlockVirtualMemory") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwUnlockVirtualMemory);
+        else if (strcmp(e->SymbolName, "ZwFlushVirtualMemory") == 0)
+            e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ZwFlushVirtualMemory);
         else if (strcmp(e->SymbolName, "ExGetFirmwareEnvironmentVariable") == 0)
             e->Address = import_function_address((IMPORT_FUNCTION_POINTER)&ExGetFirmwareEnvironmentVariable);
         else if (strcmp(e->SymbolName, "MmIsAddressValid") == 0)
