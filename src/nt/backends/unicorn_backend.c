@@ -1017,6 +1017,108 @@ static void uc_fn_block_hook(uc_engine* uc, uint64_t address, uint32_t size,
             (unsigned long long)address, size, (unsigned long long)rsp);
 }
 
+static int uc_fn_decode_call_target(uc_engine* uc, uint64_t address,
+                                    uint32_t size, uint64_t* target_out) {
+    uint8_t b[16] = {0};
+    if (uc_mem_read(uc, address, b, sizeof(b)) != UC_ERR_OK) return 0;
+    size_t off = 0;
+    while (off < sizeof(b) && (b[off] & 0xF0) == 0x40) ++off;
+    if (off >= sizeof(b)) return 0;
+    uint8_t rex = off ? b[off - 1] : 0;
+    if (b[off] == 0xE8 && off + 5 <= sizeof(b)) {
+        int32_t rel = 0;
+        memcpy(&rel, b + off + 1, sizeof(rel));
+        *target_out = address + size + (int64_t)rel;
+        return 1;
+    }
+    if (b[off] != 0xFF || off + 1 >= sizeof(b) ||
+        ((b[off + 1] >> 3) & 7u) != 2u)
+        return 0;
+    uint8_t modrm = b[off + 1];
+    uint8_t mod = modrm >> 6;
+    uint8_t rm = modrm & 7u;
+    if (mod == 3) {
+        unsigned ridx = rm + ((rex & 1u) ? 8u : 0u);
+        if (ridx >= 16u) return 0;
+        (void)uc_reg_read(uc, g_uc_reg_ids[ridx], target_out);
+        return 1;
+    }
+    const uint8_t* p = b + off + 2;
+    uint64_t addr = 0;
+    int have_base = 0, have_index = 0;
+    unsigned base_idx = 0, index_idx = 0, scale = 1;
+    int64_t disp = 0;
+    unsigned rex_b = rex & 1u, rex_x = (rex >> 1) & 1u;
+    if (rm == 4) {
+        if (p >= b + sizeof(b)) return 0;
+        uint8_t sib = *p++;
+        scale = 1u << (sib >> 6);
+        unsigned sib_base = sib & 7u;
+        unsigned sib_index = (sib >> 3) & 7u;
+        if (mod == 0 && sib_base == 5 && !rex_b) {
+            have_base = 0;
+            disp = (int32_t)(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
+        } else {
+            have_base = 1;
+            base_idx = sib_base + rex_b * 8u;
+        }
+        if (sib_index != 4 || rex_x) {
+            have_index = 1;
+            index_idx = sib_index + rex_x * 8u;
+        }
+    } else if (mod == 0 && rm == 5) {
+        int32_t d = (int32_t)(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
+        addr = address + size + (int64_t)d;
+        have_base = have_index = 0;
+        uint64_t memval = 0;
+        if (uc_mem_read(uc, addr, &memval, sizeof(memval)) != UC_ERR_OK) {
+            *target_out = 0;
+            return 1;
+        }
+        *target_out = memval;
+        return 1;
+    } else {
+        have_base = 1;
+        base_idx = rm + rex_b * 8u;
+    }
+    if (have_base && mod != 0 && mod != 1 && mod != 2) return 0;
+    if (mod == 1) {
+        disp += (int8_t)p[0];
+    } else if (mod == 2) {
+        disp += (int32_t)(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
+    } else if (rm == 4 && mod == 0 && have_base) {
+        /* no displacement */
+    } else if (rm == 4 && mod == 0 && !have_base) {
+        /* disp32 already read above */
+    }
+    if (have_base) {
+        uint64_t v = 0;
+        (void)uc_reg_read(uc, g_uc_reg_ids[base_idx], &v);
+        addr += v;
+    }
+    if (have_index) {
+        uint64_t v = 0;
+        (void)uc_reg_read(uc, g_uc_reg_ids[index_idx], &v);
+        addr += v * scale;
+    }
+    addr += (uint64_t)disp;
+    uint64_t memval = 0;
+    if (uc_mem_read(uc, addr, &memval, sizeof(memval)) != UC_ERR_OK) {
+        *target_out = 0;
+        return 1;
+    }
+    *target_out = memval;
+    return 1;
+}
+
+static int uc_fn_target_is_executable(uint64_t target) {
+    if (!target) return 0;
+    if (target >= g_image_base && target < g_image_end) return 1;
+    if (target >= UINT64_C(0xFFFF800000000000)) return 1;
+    if (lwk_address_space_lookup_guest(target) != NULL) return 1;
+    return 0;
+}
+
 static void uc_fn_code_hook(uc_engine* uc, uint64_t address, uint32_t size,
                             void* user) {
     (void)size;
@@ -1051,6 +1153,25 @@ static void uc_fn_code_hook(uc_engine* uc, uint64_t address, uint32_t size,
         g_uc_run.halt_reason = 2;
         (void)uc_emu_stop(uc);
         return;
+    }
+    {
+        uint64_t call_target = 0;
+        if (uc_fn_decode_call_target(uc, address, size, &call_target) &&
+            !uc_fn_target_is_executable(call_target)) {
+            uint64_t ret = address + size;
+            uint64_t zero = 0;
+            (void)uc_reg_write(uc, UC_X86_REG_RAX, &zero);
+            (void)uc_reg_write(uc, UC_X86_REG_RIP, &ret);
+            g_uc_run.redirect = 1;
+            (void)uc_emu_stop(uc);
+            fprintf(stderr,
+                    "[UNICORN_FN_STEP_OVER] rip=0x%016" PRIX64
+                    " target=0x%016" PRIX64 " ret=0x%016" PRIX64
+                    " steps=%llu\n",
+                    address, call_target, ret,
+                    (unsigned long long)g_uc_fn_steps);
+            return;
+        }
     }
     if (rsp < g_uc_fn_entry_rsp) g_uc_fn_lowered = 1;
     uint64_t frame_rsp = g_uc_fn_boundary
@@ -2057,6 +2178,15 @@ int lwk_unicorn_backend_run(PDRIVER_INITIALIZE entry,
         if (uc_mem_map(uc, 0, 0x1000, UC_PROT_ALL) == UC_ERR_OK) {
             uint8_t nullret[3] = {0x31, 0xC0, 0xC3};
             (void)uc_mem_write(uc, 0, nullret, sizeof(nullret));
+        }
+        const char* seed_stack = getenv("LWK_UC_FN_SEED_STACK");
+        if (seed_stack && *seed_stack && strcmp(seed_stack, "0") != 0) {
+            uint64_t sp = UINT64_C(0x700100000100);
+            uint64_t next_page = (initial_rsp + 0x1000) & ~UINT64_C(0xFFF);
+            (void)uc_mem_map(uc, next_page, 0x1000, UC_PROT_ALL);
+            uc_range_add(next_page, next_page + 0x1000);
+            for (uint64_t off = 0x28; off < 0x1000; off += 8)
+                (void)uc_mem_write(uc, initial_rsp + off, &sp, sizeof(sp));
         }
     }
 
