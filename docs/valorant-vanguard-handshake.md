@@ -3088,3 +3088,11 @@ loader rejeitava e procurava outra base.  Fix: tratar `flags & 0x10` como
 `MAP_FIXED` (split da reserva `_mmap_ours` + `mem_unmap` da janela + `mem_map`
 exato em `a1`), mantendo o caso `MAP_FIXED_NOREPLACE` (EEXIST).  O comit do fix e
 o resultado do fresh seguinte estão no log de commits.
+
+`FATO` — depois do fix de `MAP_FIXED`: fresh8 (`TIMEOUT=150`, allowlist com o prefixo)
+= 598 syscalls e o loader **mapeou a view em `0x100110000`** (`len 0x73c000`, fd 13,
+`copied=7585792`) — o loop de 4 GiB sumiu.  O TIMEOUT 150 s cortou dentro do loop de
+bookkeeping de proteção por página do Wine (`ntdll.so+0x65c93..0x65d36`, 1851 páginas
+da view, sem syscalls) — legítimo, só lento em Unicorn.  fresh9 com `TIMEOUT=400`
+rodando.  Commits: lwk-tools `280f68d` (fcntl F_GETFL, getdents64, statfs/fstatfs,
+MAP_FIXED replace, PROT_READ large probe) + parent `9ec2bca`.
