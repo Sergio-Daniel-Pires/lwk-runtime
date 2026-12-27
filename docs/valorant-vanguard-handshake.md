@@ -3434,3 +3434,15 @@ mapeando um **span enorme** em chunks (loop Python que o `emu_stop` do watchdog 
 interrompe).  Instrumentação: `BRK_REQ a1=… cur=… span=…` e **cap**: se o span >
 64 MB, retorna o `cur` (não mapeia — como Linux faria se `brk` excedesse o limite).
 fresh44 para ver o `a1` real.
+
+### Atualização 2026-12-28 (51) — fresh44: BRK_REQ mostra `cur=0x1d0000000000` (bug: `WineBoundary` sem `.snapshot` → `[heap]` não achado → span 0x385595013000 → BRK_CAP) e `lseek(fd=584)` UNHANDLED
+
+`FATO` — fresh44 (`BRK_REQ`/`BRK_CAP`): `BRK_REQ a1=0x555595013000 cur=0x1d0000000000
+span=0x385595013000` — o `cur` era o **default `0x1D0000000000`**, não o fim do
+`[heap]` (0x555594ff2000).  Causa: `_linux_brk` faz `for r in self.snapshot.regions` —
+`WineBoundary` **não tem `self.snapshot`** (só o `Machine` tem) → `AttributeError` →
+`he=None` → `_brk` fica no default.  Fix: `handle()` guarda `self.snapshot =
+ctx.snapshot` na entrada.  O `BRK_CAP` (span > 64 MB) devolveu `cur` → o vgc fez
+`MMAP 1MB`, tentou de novo dois `openat(Logs)` (0x542/0x543) e depois
+`lseek(fd=584)` → UNHANDLED.  `lseek` em fd desconhecido agora devolve **-EBADF**
+(como Linux) em vez de parar o trace.  fresh45 em andamento.
