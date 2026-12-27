@@ -3036,3 +3036,29 @@ sintético morre em 11 syscalls, então só o run real/replay reproduz o caminho
 O replay (`vgc_iter.sh`, ~12 s) só é confiável até o EOF do log gravado: o log
 `vgc_live_ws.jsonl` pertence a um fresh diferente e o replay para em
 `EMU_ERROR UC_ERR_WRITE_UNMAPPED` (655 syscalls) — não é regressão do engine.
+
+### Atualização 2026-12-27 (30) — `"41: %04x"` é ID de mensagem de log do VGC (tabela por-thread); `141:` da referência é o mesmo bloco
+
+`FATO` — o formato dos logs do VGC (`Logs/vgc_2026-12-27_00-07-25_decrypted.txt`, referência
+nativa `sc start vgc`): cada linha é `[tid][timestamp][level]: <id>: <valor>`, ex.:
+`0: 1.19.4-11+20261215.121922 ; Tue Dec 15 12:19:56 2026 ; 1210` (versão),
+`108: "C:\Program Files\Riot Vanguard\vgc.exe"`, `286: 0x00000000`, `58: 0`,
+`52:`, `54:`, `16: vgk`, `90: 429580418`, **`141: eu.vg.ac.pvp.net:8443;eu2.vg.ac.pvp.net:443`**,
+**`91:`**, **`181: 0 ; 42 ; 456 ; ...`**, `HB: E000013A`, `27: vgm.exe`, `28: 0`,
+`286: 0xe000013a`.  (Ver também `vgc_2026-12-26_15-13-07_decrypted.txt`.)
+
+`FATO` — no snapshot do VGC, a região heap rw-p `0x740000-0x810000` contém **blocos de
+tabela de log por thread**, cada um com 30 entradas de `0x30` bytes:
+`[flag=3 u32][id u16][tag=0x8146 u16][fmt UTF-16][nome]`.  O bloco da thread main
+(`0x74ea88..`): `1 '41: %04x\n'`, `2 '47: %04x\n'`, `3 '71: %ld\n'`, …, `18 '108: %s\n'`, …;
+o bloco em `0x74f028`: `0 '141: %S\n'`, `1 '142: %s\n'`, … — ou seja, os ids dos
+**format strings** são `id+1` (0-based no bloco, 1-based no formato).  O `"41: %04x\n"` do
+`std::filesystem_error` é o **id 1 do bloco da thread main** (o `%04x` é um status/HRESULT).
+
+`OBSERVAÇÃO` — o log de referência mostra que o VGC alcança `141`/`91`/`181`/`HB` no
+caminho nativo; o trace Unicorn (2980 syscalls) não chega a escrever `Logs/` e aborta com
+`filesystem_error(what="41: %04x\n")`.  Hipótese a checar no run em andamento: o
+`WineBoundary` esquenta `openat` sempre `O_RDONLY` e nega caminhos fora da allowlist
+(o `trace_fwd.py` usava `['/usr','/etc','/mnt/lwk','/sys']`, sem o prefixo
+`/tmp/opencode/e2e-unicorn-run1`), então o VGC não consegue abrir/criar o arquivo de log em
+`Program Files/Riot Vanguard/Logs` — e o erro vira `filesystem_error("41: 0000")`/etc.
