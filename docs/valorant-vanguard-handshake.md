@@ -3203,3 +3203,10 @@ pelo **vDSO** (`__vdso_gettimeofday`), que lê `[vvar]` → `tv_sec=0` → epoch
 1970-01-01.  (O `CLOCK_GETTIME` syscall modelado devolve `tv_sec=1000000` =
 1970-01-12; as syscalls 96/201/229 nem aparecem no SYSHIST — o caminho é o vDSO.)
 É cosmético (nome do arquivo de log); não bloqueia.
+
+`OBSERVAÇÃO` — fresh21: EPIPE voltou (3636 syscalls, `WS_WRITE_ERR fd=5 dup=4` no
+`map_image_view 0x46` de `0x180000000`, depois de `get_handle_fd/recvmsg` com fd
+1343) — intermitente: o mesmo código no fresh20 não teve EPIPE (chegou a `Logs/`).
+A causa do EPIPE (wineserver fecha a conexão do cliente) ainda não é determinística
+→ rodar fresh22 para passar do brk com sorte; se o EPIPE repetir, capturar stderr do
+wineserver/ver qual request o derruba.
