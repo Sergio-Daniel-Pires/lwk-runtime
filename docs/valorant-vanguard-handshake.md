@@ -3446,3 +3446,15 @@ ctx.snapshot` na entrada.  O `BRK_CAP` (span > 64 MB) devolveu `cur` → o vgc f
 `MMAP 1MB`, tentou de novo dois `openat(Logs)` (0x542/0x543) e depois
 `lseek(fd=584)` → UNHANDLED.  `lseek` em fd desconhecido agora devolve **-EBADF**
 (como Linux) em vez de parar o trace.  fresh45 em andamento.
+
+### Atualização 2026-12-28 (52) — fresh45 lento (250 sys em 80 s!) = load 11 + 20 processos wine órfãos (services/svchost/plugplay de rodadas antigas) + `wineserver -d1`; limpeza ampla e `-d1` removido
+
+`FATO` — fresh45: `TIMING sys=250 t=79.9` (vs 19-23 s nos runs limpos) → a máquina
+estava com **load average 11** (4 cores) por causa de **20+ processos wine órfãos**
+dos runs anteriores (`services.exe`, `svchost.exe`, `plugplay.exe`, `explorer.exe`,
+`rpcss.exe` de cada fresh que ninguém matou) + o `wineserver -f -d1` logando 21 MB no
+stderr.  O faulthandler mostrou a thread principal em `emu_start` (código guest
+girando).  `snap_and_trace.sh` agora: `wineserver -f` **sem** `-d1`; novo
+`fast/run_fresh_clean.sh` mata os órfãos (`services.exe`/`svchost.exe`/`plugplay.exe`/
+`explorer.exe`/`rpcss.exe`/`winedevice`/`wineserver`/`vgc.exe`/`sc.exe`) antes de
+rodar.  fresh46 em andamento.
