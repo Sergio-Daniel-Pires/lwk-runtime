@@ -3242,3 +3242,10 @@ e a conexão fechou.
 ~30-40%) e com marcadores `TIMING sys=N t=…` no `trace_fwd.py` para medir onde o
 tempo vai.  Se ainda não bastar: otimizar `_mmap_fill_file`/page-loop e as syscalls
 mais quentes.
+
+`FATO` — **o timeout de 300 s do SCM é configurável no registry do prefixo**:
+`/tmp/opencode/e2e-unicorn-run1/game/prefix/system.reg`
+`[System\ControlSet001\Control] "ServicesPipeTimeout"="300000"` (ms; lido pelo
+`services.exe` do Wine — strings `service_pipe_timeout`/`service_kill_timeout`).
+Subido para **3600000** (1 h) no prefixo descartável (`system.reg.bak` guardado).
+O wineserver/_services_ lê o valor ao iniciar → vale para o próximo fresh.
