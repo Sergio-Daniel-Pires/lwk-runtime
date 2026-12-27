@@ -3119,3 +3119,5 @@ qual dup (fresh11 em andamento).
 wineserver.  Causa provável: `( timeout 120 "$WINE" sc start vgc & )` no
 `snap_and_trace.sh` matava o cliente `sc start` aos 120 s; o trace (287 s) só chega ao
 `map_view` depois disso.  Fix: timeout do `sc start` → 900 s (fresh12 em andamento).
+
+`FATO` — fresh12 (sc start timeout 900): EPIPE continua (`WS_WRITE_ERR fd=7 dup=4 err=[Errno 32] Broken pipe`), então não era o timeout.  **Causa**: o `_linux_recvmsg` real escrevia no cmsg o **número do fd host** do SCM_RIGHTS (ex. `13`), que colide com o fd 13 do **guest** (o vgc tem dois req pipes para o wineserver: `WS_FWD {13:'req'}`); o guest faz `mmap(fd=13)` e depois `close(13)` → `_linux_close` fecha o host fd 13 (que pode ser o dup de um pipe forwardado) e remove o ws_fwd 13 → pipe req quebrado → EPIPE no `map_view` (0x45) → `exit(60)`.  Fix: o cmsg leva um **fd sintético do guest** (alocado em `_ufdnext`, nunca colide com o namespace do guest), e `_ufdp[gfd] = host_fd` mantém o mapeamento para read/mmap/close.  fresh13 em andamento.
