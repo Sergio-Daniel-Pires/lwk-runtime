@@ -3314,3 +3314,8 @@ RREP rsize=0 → hang) — **mas a máquina está carregada** (load avg 8-10, 4 
 os fresh30/31 ficaram ~2× mais lentos (750 sys em 330 s vs 144 s).  Fix: o watchdog
 imprime `STOP_RING` antes do `emu_stop`; fresh32 com `WALL_WATCHDOG=150` +
 `LWK_BLOCK_WATCH=500000` para pegar o ring do hang de sys 1114 rápido.
+
+`OBSERVAÇÃO` — fresh32 (WALL_WATCHDOG=150, LWK_BLOCK_WATCH=500000) estava rodando no
+momento da checagem (trace em 31 KB, 23:22:59; WS_FWD ok `{5:'req',8:'reply',...}`).
+Como o `WALL_WATCHDOG=150` está curto, alterado para `WALL_WATCHDOG=200` +
+`LWK_BLOCK_WATCH=1000000` (fresh33) para pegar o `STOP_RING` do hang de sys 1114.
