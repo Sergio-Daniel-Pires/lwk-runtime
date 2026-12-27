@@ -1,0 +1,2857 @@
+Deu certo agora — o REA está com o Ghidra 12.2 ativo. O que aconteceu:
+- O jogo completo estourou o timeout de 330s no Ghidra (238 MB, .text de ~160 MB, 357k funções). Não foi falha de instalação nem OOM confirmado; só é grande demais para a análise automática completa nesse prazo.
+- Mas consegui usar o REA do jeito certo: recortei só a função do bootstrap e abri como raw-binary no Ghidra pelo REA. A decompilação saiu instantaneamente.
+O bootstrap que procurávamos está em:
+- VA 0x140956BE10 (RVA/file offset 0x956BE10)
+- tamanho 0xB17 (2839 bytes), até 0x140956C927
+- Achei porque a string UTF-16 do pipe em 0xA392190 tem uma única referência LEA em 0x140956C00B; os limites da função vieram do .pdata.
+O que o pseudocódigo mostra nessa função:
+1. Confere/inicia o serviço vgc via APIs de serviço:
+- OpenSCManagerW
+- OpenServiceW(..., 0x14) (query + start)
+- QueryServiceStatus em loop
+- StartServiceW quando parado
+- Sleep(100) entre tentativas
+2. Depois entra num loop de 100 tentativas chamando:
+- CreateFileW(L"\\\\.\\pipe\\933823D3-C77B-4BAE-89D7-A92B567236BC", 0xC0000000, 0, 0, OPEN_EXISTING, 0, 0)
+- em falha registra GetLastError, espera/backoff e repete; se estourar as 100, retorna erro (-75/0xffffffb5 no caminho visto).
+3. Quando o pipe abre:
+- marca o byte +0x9 do contexto como ativo
+- cria um objeto e chama CreateThread para a rotina em 0x140956A320
+- monta a mensagem inicial com *(u32*) = 0x64 e escreve no pipe; o restante da função segue com a lógica de envio/recebimento.
+Também testei o stub.dll no Ghidra pelo REA (ele analisa rápido): só exporta packman em 0x18036B660, tem .stub0/.stub1, e não tem strings de Vanguard/pipe — é o packman/carregador do jogo, não o bootstrap do Vanguard.
+Próximo passo natural: usar esse mesmo recorte/decompilação para mapear os dois WriteFile do jogo (o frame de 103 bytes e o segundo de 1330 bytes) e o ponto exato em que ele espera resposta do vgc. Quer que eu siga por essa função?
+
+Dá para tentar chamar direto, sim — e agora sabemos exatamente o que essa chamada exige e onde estão os pontos de bloqueio.
+O que mapeamos na função de bootstrap (0x140956BE10):
+- A função pública/estática que a chama é 0x140956BDA0.
+- Ela pega um lock global em 0x140D674EC8, lê o singleton do VanguardManager em 0x140D674EF0 e, se ele for nulo, retorna -69 (0xFFFFFFBB).
+- Depois chama:
+- rcx = singleton (this)
+- rdx = ponteiro para um std::string com a lista de endpoints
+- r8 = int* de saída do status
+- O bootstrap 0x140956BE10:
+- chama 0x140956BCE0 para resetar/limpar o estado (this+9 e o lock/objeto em this+0x30);
+- inicia/consulta o serviço vgc via SCM;
+- tenta abrir \\.\pipe\933823D3-... até 100 vezes;
+- cria a thread em 0x140956A320 → 0x1409570520 (que cria os workers 0x140956B9C0/0x140956DD40 e depois entra no leitor 0x140956F940);
+- primeiro WriteFile: em 0x140956C730, via helper 0x14095735C0, envia o frame 0x64 de 103 bytes;
+- segundo WriteFile: na função 0x140956E6B0, em 0x140956F429, monta e envia o frame 0x65 — o trace de 1330 bytes;
+- o leitor 0x140956F940 usa:
+- PeekNamedPipe pelo slot 0x14A1015A8
+- ReadFile pelo slot 0x14A101608
+- faz até 100 tentativas; quando o frame lido tem tipo 0x02, marca this+9 = 0 e chama o tratamento de desconexão 0x140956E130.
+- O helper de escrita 0x14095735C0 chama WriteFile pelo slot 0x14A101610. Se WriteFile falha com GetLastError() == 232 (ERROR_NO_DATA) ou 233 (ERROR_PIPE_NOT_CONNECTED), ele retorna 0xFFFFFFB2 = -78. Isso bate com o VAN -78.
+Sobre chamar a função direto no Win64-Shipping:
+Tecnicamente é viável, mas tem três pré-requisitos:
+1. Os slots de importação precisam estar resolvidos. No arquivo eles são só um sentinela 0x64ED21FAB0F443AF; quem resolve é o .stub/stub.dll!packman no entry point (RVA 0xE620000). Chamar antes disso dá crash.
+2. O singleton 0x140D674EF0 precisa existir e estar inicializado, ou você teria que criar o objeto this manualmente com os locks/estruturas em +0x30.
+3. A chamada precisa usar ABI Win64 (rcx/rdx/r8), não a ABI Linux do Frida/processo hospedeiro. Dá para fazer com Frida ou com um pequeno stub injetado no processo do jogo, depois do loader e antes do engine carregar.
+Ou seja: um processo VALORANT-Win64-Shipping.exe real (para o vgc ver a identidade correta), pausado logo após o packman, com uma thread injetada chamando 0x140956BDA0(endpoints, &status) — isso pularia o carregamento do jogo. O próximo passo para viabilizar isso seria achar quem inicializa o singleton 0x140D674EF0 e se ele já existe antes do engine.
+Mas tem uma notícia ainda melhor para testar sem abrir o jogo:
+O nosso cliente Node já reproduz o caminho real do jogo. No trace antigo do jogo, o leitor chamou PeekNamedPipe, viu 36 bytes disponíveis e leu 36 bytes do pipe. O nosso cliente Node recebe exatamente 36 bytes: o frame 0x02 com payload b2 00 00 00 (178 / 0xB2). E o leitor do jogo trata justamente type == 0x02 como desconexão.
+Então o teste rápido é:
+1. Subir o host LWK uma vez.
+2. Iniciar vgk + vgc no Wine (sem Riot Client).
+3. Rodar o cliente Node que conecta no pipe, manda o 0x64 de 103 B e o 0x65 de 1330 B e lê a resposta.
+4. Observar o vgc devolvendo o 0x02 com 0xB2 e não chegando aos records 141/191.
+Isso leva ~6 s por ciclo e reproduz o VAN -78 sem abrir o jogo. O que precisa ser corrigido agora é por que o vgc está mandando esse disconnect 0xB2 logo no aceite; aí podemos usar o teste rápido para iterar.
+Sim — se esse código for para substituir o servidor IPC do lwk-runtime que está rodando hoje, ele tem problemas sérios para o caso do Vanguard:
+1. CLI incompatível com o wrapper
+- O lwk-valorant chama lwk-runtime <vgk.sys> --ipc-socket <path>.
+- Esse código aceita argv[1] = driver, argv[2] = socket_path. Ele trataria literalmente "--ipc-socket" como caminho do socket e ignoraria o caminho real. O cliente nunca acharia o socket.
+2. Atende um cliente por vez e bloqueia o accept
+- handle_client() fica no for (;;) até o cliente desconectar; o accept seguinte só acontece depois.
+- Qualquer cliente lento, conexão persistente ou IOCTL que trave congela o LWK inteiro. vgc, jogo, lwkdev_client e probes competem pelo mesmo servidor.
+3. API errada para o Vanguard real
+- Esse código usa driver_runtime_load() e driver_runtime_device_io_control() (a API simples de run_driver/testes).
+- O engine real é o lwk_runtime.c com toda a fase post_driver_*: threads do driver, callbacks, agendamento, ring de eventos, modelo de processo etc.
+- Esse servidor só chama DriverEntry e depois espia IOCTL avulso. As threads internas do vgk.sys (monitor/scan/LBR) não são executadas e os callbacks não são modelados.
+4. IRP sem contexto de arquivo/processo
+- O driver_runtime_device_io_control() genérico não preenche o que o driver real espera:
+- RequestorMode = UserMode
+- FileObject / OriginalFileObject do device (vgk guarda estado por file object)
+- IO_STATUS_BLOCK/Iosb
+- flags de IRP_BUFFERED_IO/IRP_INPUT_OPERATION
+- processo chamador modelado (vgc.exe)
+- Nos nossos logs, os IOCTLs do vgk.sys aparecem com file_object=0xFFFF900000323290 e requestor_mode=1; esse servidor não fornece isso.
+5. OPEN sempre devolve handle 1
+- Não há modelagem de múltiplos file objects, referências ou fechamento. Se dois clientes abrem o device ou se o driver diferencia FileObject, o estado fica incorreto.
+6. Não trata STATUS_PENDING/conclusão assíncrona
+- Ele responde na mesma hora com o status retornado pelo dispatch. IOCTL que completa depois (ou overlapped) fica sem resposta ou com status errado.
+7. Problemas menores
+- Se o header falha, ele responde erro e fecha sem drenar o payload (aceitável porque fecha, mas pode gerar EPIPE no cliente).
+- Não verifica erro de write_full() do header nem faz shutdown().
+- SIGTERM não interrompe um handle_client preso.
+- O resp.output_len é limitado ao req.output_len, mas bytes_returned pode ser maior; se o cliente usar bytes_returned, há inconsistência.
+Conclusão: como servidor didático para driver sintético, tudo bem. Para o vgk.sys real + vgc.exe, ele perde contexto, execução de threads/callbacks e concorrência — é bem provável que o vgc caia justamente em falha de resposta/desconexão 0x02/0xB2. O servidor atual embutido no lwk-runtime é o que tem o modelo necessário.
+Sobre o teste rastreado que eu tinha iniciado: corrigi o cwd, mas esqueci de exportar ELECTRON_RUN_AS_NODE=1 no trace-session.sh; por isso o “cliente Node” abriu o Riot Client em vez de rodar o script. Já encerrei tudo que ficou aberto. Na próxima rodada eu adiciono essa variável e o Node volta a ser o cliente de pipe.
+
+Status
+O que já está comprovado
+1. O teste rápido reproduz o VAN -78 sem abrir o jogo.
+- logs/trace/pipe-result.txt:
+- conecta no pipe \\.\pipe\933823D3-...;
+- envia o frame 0x64 de 103 B (endpoints 43 B + com.riotgames.valorant 22 B);
+- vgc responde imediatamente 36 B:
+02 00 00 00 24 00 00 00 01 00 00 00 ... 04 00 00 00 b2 00 00 00
+ou seja, frame 0x02 com payload 0xB2 (178);
+- depois fecha o pipe (EPIPE).
+2. O vgc desconecta antes de ler o handshake.
+- Trace +file do vgc (logs/trace2/vgc-trace.log):
+- NtFsControlFile 0x00110030 → FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE (ClientProcessId);
+- NtDeviceIoControlFile 0x0022C0D4 → consulta ao vgk (16 B in / 9 B out);
+- grava log;
+- NtWriteFile de 36 B no pipe → exatamente o 0x02/0xB2;
+- NtFsControlFile 0x00110004 (disconnect) e cria novo pipe/listen.
+- Não existe NtReadFile no pipe antes disso. Portanto, o conteúdo dos frames 0x64/0x65 não é o que causa o disconnect imediato.
+3. O que o vgk faz no 0x22C0D4 (via LWK/REA):
+- chama PsLookupProcessByProcessId com o PID do cliente (ex.: 0x1E0=480, 0x1E4=484, 0x1FC=508);
+- no LWK, PsLookupProcessByProcessId só aceita PIDs modelados 4..164 (múltiplos de 4); para o PID real do cliente retorna STATUS_INVALID_CID (0xC000000B).
+- Esse era o primeiro bloqueio.
+4. Testes com runtime patcheado (engine/libexec/lwk-runtime-patched; original intacto):
+- A) forçar o lookup a aceitar o PID (clamp para índice 3): o vgk passou a executar ExAcquireSpinLockShared, ExReleaseSpinLockShared, ObfDereferenceObject e IofCompleteRequest, mas o vgc continuou respondendo 0x02/0xB2.
+- B) devolver EPROCESS modelo com nome VALORANT-Win64- e PID do cliente: continuou 0x02/0xB2.
+- C) devolver o objeto sintético do jogo criado pelo próprio LWK (0x7000099BC5A0, usado nos callbacks do driver): confirmei no log ObfDereferenceObject rcx=0x00007000099BC5A0, e mesmo assim o vgc continuou com 0x02/0xB2.
+Ou seja: o problema não é apenas o PsLookup falhar; o vgk rejeita o cliente mesmo recebendo o objeto que ele conhece, ou há outra verificação/estado dentro do 0x22C0D4.
+Fidelidade do fast-test
+- 0x64 (103 B): estruturalmente fiel. Bate com o trace antigo do jogo (103 B) e com o contrato do protocolo. A string de endpoints não está no binário do jogo (vem de config); usamos a de 43 B conhecida (eu.vg.ac.pvp.net:8443;eu2.vg.ac.pvp.net:443).
+- 0x65 (1330 B): agora enviamos a estrutura correta de 4 campos:
+- tag 0: 36 B (player id);
+- tag 1: 1186 B (access token);
+- tag 2: 22 B (com.riotgames.valorant);
+- tag 3: 36 B (session id).
+Isso bate com o builder do jogo (0x140956E6B0 → 0x140956E630) e com o total de 1330 B do trace antigo.
+Porém o conteúdo é placeholder (UUIDs zerados e token A...); não temos um token real do Riot Client. Hoje isso ainda não afeta o teste porque o vgc não chega a ler o pipe.
+O que falta
+1. Descobrir a verificação exata que faz o 0x22C0D4 rejeitar. Próximos testes:
+- retornar o objeto sintético do jogo e sobrescrever seu campo de PID (+0x1D0) com o PID real do cliente (ainda não testado);
+- verificar se o vgk compara com uma lista interna/status que não é só o ponteiro do EPROCESS;
+- decodificar os logs pvpv do vgc (registros 90/178) para ver a mensagem do disconnect; já temos o layout do container, mas a derivação da chave RC4 ainda não foi resolvida;
+- se necessário, instrumentação mais fina (watchpoints/GDB no host ou trace do LWK) para ver quais campos o driver lê após o PsLookup.
+2. Depois de passar pelo 0x22C0D4, validar o que o vgc lê dos frames 0x64/0x65 e se valida o conteúdo do 0x65.
+Artefatos
+- logs/trace2/pipe-result.txt
+- logs/trace2/vgc-trace.log
+- logs/trace2/runtime.log
+- logs/trace/probe-full.js
+- run/trace-session-patched.sh
+- engine/libexec/lwk-runtime-patched (patch experimental/diagnóstico; original preservado)
+
+---
+
+## Atualização 2026-12-23 (VPS) — WIP
+
+### Ambiente e artefatos
+
+- Laboratório `/mnt/lwk`: Wine nativo `lwk-wine-0.1.0`, prefixo `/mnt/lwk/prefix/lwk-riot`
+  (symlink para `/mnt/lwk/store/@prefix/lwk-riot`), bridge `/mnt/lwk/bridge/lwkdev`,
+  Xvfb `:99`, decodificador `/mnt/lwk/bin/vgc_log_decrypt.py`.
+- `vgk.sys` da VPS e do desktop: mesmo hash `17c3d7e4ee337864cedfc0766a15603456235dc51b5474889a9a1f575b78db4c`.
+- `vgk.so`, `lwkdev.so`, `lwkdev_client.exe` do bridge: md5 idêntico ao engine do desktop.
+- Artefatos copiados para `/root/workplace/lwk-runtime/lab-vanguard/` (ignorado via
+  `.git/info/exclude`): `local-tests/`, `rea-artifacts/`, `game/` (Win64 do VALORANT),
+  `probe-full.js`, `run-vps-fast-test.sh`.
+- `run-vps-fast-test.sh` exporta `LWK_CI_DLL_PATH`/`LWK_CNG_SYS_PATH` para
+  `lab-vanguard/local-tests/data/modules/{ci.dll,cng.sys}`; o `stop_host` agora mata também
+  o processo filho do runtime achado por `--ipc-socket <socket>` (antes só matava o PID do
+  wrapper e deixava runtimes órfãos).
+- MinGW disponível na VPS: `/usr/bin/x86_64-w64-mingw32-gcc` (GCC 13-win32), `g++`, `i686`.
+
+### 1. Reprodução do VAN -78 na VPS (confirmada)
+
+Com o runtime antigo (`lab-vanguard/local-tests/engine/libexec/lwk-runtime`), o smoke da VPS
+reproduziu o quadro do desktop:
+
+```
+0200000024000000010000000000000000000000000000000000000004000000b2000000
+```
+
+`pipe-result.txt`: conecta, envia `0x64` 103 B, lê o frame `0x02` de 36 B com payload `0xB2`,
+envia `0x65`, toma EPIPE. Log `vgc_2026-12-23_16-52-32.log` decodificado:
+
+```
+[184][...][-]: 191: 0022C0D4 ; c0000008
+[184][...][-]: 178: 472
+```
+
+No desktop funcional (`vgc_2026-12-23_11-30-52.log` decodificado) não existe record 191; só
+`178: 480`. Record 191 é `IOCTL code ; NTSTATUS` (notas REA). `0xC0000008` =
+`STATUS_INVALID_HANDLE`.
+
+### 2. Causa raiz do `0022C0D4 ; c0000008` (confirmada)
+
+O bridge Wine <-> runtime abre **uma conexão AF_UNIX por RPC**:
+`lwk-tools/lwkdev/lwkdev_unix.c` (`rpc()`: `connect`/`write`/`read`/`close` a cada
+OPEN/IOCTL/CLOSE). O driver PE guarda o `handle` retornado no OPEN em
+`FileObject->FsContext` (`lwk-tools/lwkdev/lwkdev.c`) e o reenvia no IOCTL/CLOSE.
+
+O runtime tinha **um único `file_object` compartilhado** entre todos os clientes e sempre
+devolvia `handle=1`:
+
+1. `vgc.exe` faz OPEN -> cria o `file_object` compartilhado (handle 1).
+2. O probe `lwkdev_client` faz OPEN (reusa o mesmo), IOCTL `0x22C000` e **CLOSE** ->
+   `device_file_object_destroy()` destrói o objeto compartilhado e zera `file_object_guest`.
+3. Na conexão do pipe, o `vgc` chama `NtDeviceIoControlFile 0x0022C0D4`: o dispatcher vê
+   `!file_object_guest`, devolve `STATUS_INVALID_HANDLE (0xC0000008)` sem logar
+   `POST_DRIVER_DEVICE_IOCTL_START`; o `vgc` grava o record 191 e envia o disconnect
+   `0x02/0xB2`.
+
+Por isso o `0x22C0D4` não aparecia no `runtime.log` da VPS e funcionava no desktop (onde o
+`lwkdev_client` rodava antes do `vgc`, então o OPEN do `vgc` recriava o objeto).
+
+### 3. Correção aplicada na fonte
+
+No worktree canônico `/root/workplace/lwk-runtime/src/runtime/post_driver.c`:
+- `POST_DRIVER_IPC_CONTEXT` agora tem tabela de até 64 `POST_DRIVER_IPC_FILE`
+  (`handle`, `file_object`, `file_object_guest`) e `next_handle`;
+- `LWK_IPC_OP_OPEN` cria novo `file_object`, aloca handle único e devolve em `response->handle`;
+- `LWK_IPC_OP_IOCTL` e `LWK_IPC_OP_CLOSE` localizam pelo `request->handle`;
+- `CLOSE` destrói só o objeto daquele handle; handle desconhecido devolve `STATUS_INVALID_HANDLE`;
+- no shutdown do listener os objetos restantes são destruídos.
+
+A mesma correção foi aplicada no worktree limpo de `main` (`0.2.3`, ainda monolítico):
+`/tmp/opencode/lwk-main-vanguard/src/tools/lwk_runtime.c`.
+
+Builds feitos:
+- `/tmp/opencode/lwk-main-vanguard/build-opt/lwk-runtime` (main sem Unicorn): sobe
+  `POST_DRIVER_IPC_LISTEN`, `lwkdev_client 0x22C000` OK, mas o serviço `vgc` não chegou a
+  RUNNING (ficou parado antes de abrir o log/`vgk`; o mesmo prefixo/Wine funciona com o
+  runtime antigo). Investigar diferença de estado/versão do `main` versus o binário antigo.
+- `/tmp/opencode/lwk-build-unicorn-vanguard/lwk-runtime` (worktree atual com a correção,
+  `-DLWK_WITH_UNICORN=ON`): teste em andamento com `LWK_CPU_BACKEND=unicorn`.
+- `build-opt` atual (worktree `unicorn-backend` com refactor em andamento, sem Unicorn) tem
+  regressão: `DriverEntry` retorna 0 mas sai com
+  `[POST_DRIVER_PHASE_SKIP] no pending threads` + `[POST_DRIVER_IPC] no device object`,
+  sem `POST_DRIVER_IPC_LISTEN`.
+
+Observação: o usuário liberou usar tanto o backend Unicorn quanto o native; o time está
+modificando muito o Unicorn na VPS no momento.
+
+== WIP ==
+
+
+---
+
+## Atualização 2026-12-23 17:50 (VPS) — pós-correção de handles, WIP
+
+### Onde estamos / goal
+
+Objetivo atual: fazer o `vgc.exe` aceitar o cliente do pipe (hoje o probe Node/Electron ou um
+cliente renomeado) e responder ao frame `0x64` em vez de mandar `0x02/0xB2` (VAN -78). Só depois
+disso validar o conteúdo do `0x65` real. O `VAN -78` na VPS já é reproduzido sem abrir o jogo.
+
+### Confirmado com a correção de handle na VPS
+
+- Prefixo isolado criado em `/tmp/opencode/lwk-prefix-iso` (cópia de ~3,5 GB do prefixo
+  `lwk-riot` sem `League of Legends`, só Windows/Vanguard/Riot Client) para evitar colisão
+  com o outro agente no prefixo compartilhado `/mnt/lwk/prefix/lwk-riot`.
+- Runtime nativo do `main` limpo em `/tmp/opencode/lwk-main-vanguard`:
+  `/tmp/opencode/lwk-main-vanguard/build-opt/lwk-runtime` (com a correção de handles em
+  `src/tools/lwk_runtime.c` e patches experimentais em `src/nt/system_stubs.c`).
+- Com esse runtime:
+  - o host chega a `POST_DRIVER_IPC_LISTEN`;
+  - o `vgc` sobe (`RUNNING`), faz `22C028`, `22C00C` e `22C0D4` em file_objects diferentes
+    (`0xFFFF900000286630` etc.);
+  - o `lwkdev_client` fecha o file_object dele sem invalidar o do `vgc` (2 `ipc-open` no log);
+  - o `0x22C0D4` agora é despachado (`dispatch=0x00000000 io=0x00000000 info=9`) e o log do
+    `vgc` **não tem mais o record `191: 0022C0D4 ; c0000008`**; só `178: <pid do cliente>`.
+- **Mas o `vgc` ainda manda `02 00 00 00 24 00 00 00 01 00 00 00 ... 04 00 00 00 b2 00 00 00`.**
+  Ou seja: o handle compartilhado era uma causa real do `c0000008`, mas existe uma segunda
+  barreira que faz o `vgc` rejeitar o cliente antes de ler o pipe.
+
+### Trace do `vgc` confirmado (sem `NtReadFile` antes do B2)
+
+Ordem no trace `+file` do `vgc` quando o cliente conecta no pipe:
+1. `NtFsControlFile(pipe, 0x00110030)` = `FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE`
+   (`ClientProcessId`).
+2. `NtDeviceIoControlFile(0x94, 0x0022C0D4, in=16, out=9)`.
+3. `NtWriteFile(log)` (record 178 com o PID do cliente).
+4. `NtWriteFile(pipe, 0x24)` = frame `0x02` payload `0xB2`.
+5. disconnect (`0x00110004`), `NtCreateNamedPipeFile`, listen de novo.
+Não existe `NtReadFile` no pipe antes disso. Portanto a decisão de mandar B2 sai do PID do
+cliente + resposta/status do `0x22C0D4` (ou de alguma consulta que o `vgc` faça fora do trace
+de file, ex.: query de processo/imagem).
+
+### O que o handler `0x22C0D4` do `vgk` faz (stub calls observados)
+
+Mapeando os `host_target` do log do runtime com `nm -n` do binário:
+- `KeQueryPerformanceCounter`
+- `IoGetCurrentProcess`
+- `PsGetProcessImageFileName` (chamado antes do lookup; provavelmente sobre o processo atual)
+- `ExAcquireSpinLockShared`/`ExReleaseSpinLockShared`
+- `KeGetCurrentIrql`, `KeEnterCriticalRegion`, `ExAcquireRundownProtectionCacheAwareEx`,
+  `KeGetCurrentProcessorNumberEx`, `PsGetCurrentProcessId`, `PsGetCurrentThreadId`,
+  `ExReleaseRundownProtectionCacheAwareEx`, `KeLeaveCriticalRegion`
+- `IoGetCurrentProcess` de novo
+- **`PsLookupProcessByProcessId(pid_do_cliente)`**
+- `ExAcquireSpinLockShared`/`ExReleaseSpinLockShared`
+- `ObfDereferenceObject`
+- `IofCompleteRequest`
+- `KeQueryPerformanceCounter`
+
+Observação: `PsLookupProcessByProcessId` recebe o PID real do cliente Wine (ex.: 392, 516).
+O stub original só aceita PIDs modelo 4..164 (múltiplos de 4) e devolve `STATUS_INVALID_CID`
+para o PID real.
+
+### Testes com fake EPROCESS (ainda insuficientes)
+
+Patch experimental em `/tmp/opencode/lwk-main-vanguard/src/nt/system_stubs.c`:
+- log `[PS_LOOKUP] pid=...` em toda chamada;
+- se `LWK_PSLOOKUP_FAKE_NAME` estiver setado e o PID não for modelo, cria EPROCESS fake
+  (0x1000 bytes) com `UniqueProcessId` = PID pedido, `ImageFileName` = nome (15 chars),
+  `SectionBaseAddress`, `DirectoryTableBase`, `ActiveThreads`, `Session` (offset 0x2e8) e
+  imagem mínima `MZ/PE/RIOT`; retorna sucesso;
+- `LWK_PSLOOKUP_FAKE_IMAGE_FILE` carrega os primeiros 0x1000 bytes de um PE real para a imagem
+  do fake (ex.: `/tmp/opencode/game_pe.bin`, primeiros 0x1000 bytes do
+  `VALORANT-Win64-Shipping.exe`; `SizeOfHeaders` do jogo = 0x1000);
+- `LWK_PSLOOKUP_FAKE_PATCH_FILE` aplica patches `offset hexbytes` no EPROCESS fake a cada
+  lookup (permite variar campos sem reiniciar o host);
+- `g_runtime_trace_stub_live` (em `runtime_trace.c`) imprime `[STUB_LIVE] nome` após ativar.
+
+Resultados:
+- Com fake EPROCESS (PID correto + nome `VALORANT-Win64-Shipping.exe`), `PsLookup` retorna
+  sucesso e o `0x22C0D4` continua `dispatch=0 info=9`; o `vgc` ainda manda B2.
+- Saída de 9 bytes do D4 observada: o último byte é sempre `0x3D`; os bytes `[4..7]` da saída
+  repetem os bytes `[4..7]` da entrada; os 4 primeiros mudam (parece transformação/cifra do
+  driver). Exemplo: in `2EB029394D88029F39C2D041F1181F32` -> out `66FD0D384D88029F3D`.
+- Subir o probe usando hardlink de `Riot Client.exe` renomeado para
+  `VALORANT-Win64-Shipping.exe` dentro do prefixo isolado também deu B2.
+- Ou seja: só nome + PID no fake EPROCESS ainda não satisfaz o handler/`vgc`.
+
+### Teste em andamento (host novo)
+
+Host iniciado em `/tmp/opencode/lwk-prefix-iso` com:
+- `LWK_PSLOOKUP_FAKE_NAME=VALORANT-Win64-Shipping.exe`,
+- `LWK_PSLOOKUP_FAKE_IMAGE_FILE=/tmp/opencode/game_pe.bin` (cabeçalho PE real do jogo),
+- `LWK_OVERRIDE_D4_FILE=/tmp/opencode/d4_override.txt` (se o arquivo existir com 9 bytes em
+  hex, sobrescreve a saída do `0x22C0D4`; permite testar valores de saída sem reiniciar o host),
+- log em `/root/workplace/lwk-runtime/lab-vanguard/logs/host-live.log`.
+
+`LWK_OVERRIDE_D4_FILE` foi adicionado em `/tmp/opencode/lwk-main-vanguard/src/tools/lwk_runtime.c`
+no case `LWK_IPC_OP_IOCTL` (após `post_driver_dispatch_probe_irp`, quando `request.code ==
+0x22C0D4` e `response.output_len >= 9`).
+
+### Metodologia / como rodar sem reiniciar o host a cada teste
+
+1. Build do runtime experimental:
+   `cd /tmp/opencode/lwk-main-vanguard && cmake --build build-opt --target lwk-runtime -j$(nproc)`
+   (configurado com `-DTARGET_DRIVER_PATH=/root/workplace/lwk-runtime/data/drivers/target_driver_newest.sys`).
+2. Subir o host uma vez, desacoplado:
+   ```
+   ( cd /root/workplace/lwk-runtime/lab-vanguard/local-tests && \
+     setsid env LWK_DUMP_IOCTL_HEX=1 \
+       LWK_TEST_CLEAR_E1368_MASK=0x01000000 \
+       LWK_CI_DLL_PATH=$LAB/local-tests/data/modules/ci.dll \
+       LWK_CNG_SYS_PATH=$LAB/local-tests/data/modules/cng.sys \
+       LWK_PSLOOKUP_FAKE_NAME=VALORANT-Win64-Shipping.exe \
+       LWK_PSLOOKUP_FAKE_IMAGE_FILE=/tmp/opencode/game_pe.bin \
+       LWK_OVERRIDE_D4_FILE=/tmp/opencode/d4_override.txt \
+       /tmp/opencode/lwk-main-vanguard/build-opt/lwk-runtime \
+       /root/workplace/lwk-runtime/data/drivers/target_driver_newest.sys \
+       --ipc-socket /root/workplace/lwk-runtime/lab-vanguard/run/lwk-vgk.sock \
+       >> /root/workplace/lwk-runtime/lab-vanguard/logs/host-live.log 2>&1 < /dev/null & )
+   ```
+   Esperar `POST_DRIVER_IPC_LISTEN` no log (~3 min).
+3. Em uma única sessão SSH (para os processos Wine não morrerem ao fechar antes do teste):
+   exportar `WINEPREFIX=/tmp/opencode/lwk-prefix-iso`, `WINEARCH=win64`, `DISPLAY=:99`,
+   `WINEDLLPATH=/mnt/lwk/bridge/lwkdev/lib/wine:/mnt/lwk/bridge/lwkdev/lib/wine-vgk`,
+   `WINEDLLOVERRIDES='advapi32=n,b;vgk.sys=b;mscoree,mshtml='`,
+   `LWK_IPC_SOCKET=/root/workplace/lwk-runtime/lab-vanguard/run/lwk-vgk.sock`,
+   `LWK_DEVICE_NAME='\Device\vgk_PLZNOHACK'`, `LWK_LINK_NAME='\DosDevices\vgk'`,
+   `WINEDEBUG='-all,vgc:+file,vgc.exe:+file'`, `ELECTRON_DISABLE_SANDBOX=1`,
+   `ELECTRON_RUN_AS_NODE=1`.
+   Rodar `wine cmd /c ver`, aguardar `wine sc query vgk` = RUNNING, rodar
+   `wine sc start vgc`, aguardar `wine sc query vgc` = RUNNING.
+4. Rodar o probe (`Riot Client.exe` ou o hardlink `VALORANT-Win64-Shipping.exe` com
+   `probe-full.js`), ou criar/rodar um cliente MinGW próprio. Vários probes podem rodar na
+   mesma sessão: o `vgc` re-cria o pipe após cada disconnect.
+5. Antes de cada probe, opcionalmente alterar `/tmp/opencode/d4_override.txt` (9 bytes hex) ou
+   `/tmp/opencode/fake_patch.txt` (com `LWK_PSLOOKUP_FAKE_PATCH_FILE` setado no host) para
+   testar variações sem reboot do host.
+6. Encerrar só o Wine do prefixo isolado com
+   `/mnt/lwk/runtime/native-bundle/lwk-wine-0.1.0/bin/wineserver -k` (com `WINEPREFIX` isolado).
+
+Atenção: o `run-vps-fast-test.sh` com `KEEP=1` deixa Wine/host vivos e o SSH pode ficar
+pendurado; para iteração rápida, preferir host desacoplado + sessão SSH manual como acima.
+O script continua bom para o smoke completo (com `KEEP=0`).
+
+### Próximos passos
+
+1. Testar o host novo com o cabeçalho PE real do jogo no fake EPROCESS: ver se o `0x22C0D4`
+   muda a saída ou se o `vgc` para de mandar B2.
+2. Testar overrides da saída de 9 bytes do `0x22C0D4` (`/tmp/opencode/d4_override.txt`):
+   variar principalmente o último byte (`0x3D`), os 4 primeiros e bytes `[4..7]` para
+   descobrir se o `vgc` valida o conteúdo e qual valor espera.
+3. Se o override não mudar nada, investigar se o `vgc` consulta o processo cliente por fora
+   (API Win32/Wine de processo, caminho do executável, assinatura, etc.) ou se o handler
+   `0x22C0D4` lê campos do EPROCESS que ainda estão zerados; usar `LWK_PSLOOKUP_FAKE_PATCH_FILE`
+   para varrer campos candidatos e `[PS_LOOKUP]`/`[STUB_LIVE]` para confirmar chamadas.
+4. Se necessário, analisar o handler `0x1402CBE88`/caller do `vgc` via REA (slices já em
+   `lab-vanguard/rea-artifacts`; o dissasembly linear é ofuscado, usar Ghidra/REA em função
+   real ou instrumentação dinâmica).
+5. Depois que o `vgc` aceitar o cliente e parar de mandar B2, validar o handshake real
+   `0x64` (103 B) -> `0x65` (1330 B) e a resposta `0x09`/heartbeat; só então voltar ao desktop.
+
+### Builds/árvores de referência
+
+- `/root/workplace/lwk-runtime`: worktree canônico (`unicorn-backend`, com muitas mudanças
+  em andamento do time; `src/runtime/post_driver.c` já tem a correção de handles).
+- `/tmp/opencode/lwk-main-vanguard`: worktree limpo de `main` (0.2.3) com correção de handles,
+  fake lookup/log e override D4; é o runtime usado nos testes manuais atuais.
+- `/tmp/opencode/lwk-head-vanguard`: worktree limpo de `HEAD` (`b50d536`), build nativo
+  falhou no `DriverEntry` (`0xC0000365`); não usar.
+- `/tmp/opencode/lwk-build-unicorn-vanguard`: build Unicorn do worktree atual; travou no
+  `DriverEntry` (parou em ~910 linhas; pode ser lentidão/edição em andamento do Unicorn).
+- Binário antigo que ainda sobe o vgc (mas tem o bug de handle): 
+  `/root/workplace/lwk-runtime/lab-vanguard/local-tests/engine/libexec/lwk-runtime`.
+- MinGW na VPS: `/usr/bin/x86_64-w64-mingw32-gcc` (GCC 13-win32), usar se precisar compilar
+  um cliente de pipe/probe próprio.
+
+== WIP ==
+
+
+---
+
+## Atualização 2026-12-23 19:20 (VPS) — GOAL, estado atual, como testar e próximos passos
+
+### GOAL (o que estamos tentando provar/corrigir)
+
+No LWK da VPS (`root@regios.com.br`), com `vgk.sys` real (`target_driver_newest.sys`) e o
+`vgc.exe` real dentro do Wine do laboratório, fazer o `vgc` **aceitar o processo cliente do
+pipe e completar o handshake**:
+
+1. o cliente conecta em `\\.\pipe\933823D3-C77B-4BAE-89D7-A92B567236BC`;
+2. manda o frame `0x64` (103 B: endpoints + `com.riotgames.valorant`);
+3. o `vgc` não responde `0x02/0xB2` (VAN -78) nem `0x02/0xC4` (196);
+4. o `vgc` responde com `0x65` (1330 B: player id 36, token 1186, produto 22, sessão 36)
+   e `0x09`/heartbeat conforme o protocolo;
+5. validar o handshake real (inclusive o conteúdo do `0x65`) e só então repetir o teste no
+   desktop (`/home/sergio/Games/riot-setup`, engine 0.2.3) e no jogo de verdade.
+
+Restrição: **não** substituir `vgc`/`vgk` por pipe falso/emulador de protocolo como solução
+para jogo online (risco de VAL 5/ban). Correções devem ser no LWK/bridge/fonte; overrides e
+fakes atuais são instrumentação de diagnóstico.
+
+### Escopo do teste de handshake vs. o `VAN -78` do jogo (2026-12-23)
+
+- **No nível do protocolo/pipe o teste é o mesmo caminho do `VAN -78`:** o probe faz o papel
+  do cliente `GameShooter`/`VALORANT-Win64-Shipping`, abre o pipe, envia `0x64`/`0x65` e
+  recebe do `vgc` o frame `0x02/0xB2` (36 B) seguido de fechamento/`EPIPE`. É o sintoma de
+  rejeição que este documento chama de `VAN -78`.
+- **No nível do código do jogo ainda não é literalmente o mesmo caminho:** não executamos a
+  função `0x14095735C0` do `GameShooter`; portanto não observamos o retorno `int32 -78`
+  (`0xFFFFFFB2`) sendo calculado dentro dela. Naquela função, `-78` sai quando `WriteFile`
+  falha com `GetLastError == 232` (`ERROR_NO_DATA`) ou `233` (`ERROR_PIPE_NOT_CONNECTED`);
+  no probe o caminho equivalente é o pipe fechando/`EPIPE` depois do `0x02/0xB2`. O byte
+  `0xB2` do payload é `178` positivo; o `-78` é `0xFFFFFFB2`, mesmo byte baixo.
+- **Status/frame esperado (critério de sucesso):** o handshake saudável **não** é `0x02/0xB2`
+  nem `0x02/0xC4`; o `vgc` deve aceitar o cliente e responder com o frame `0x65` (1330 B:
+  player id 36, token 1186, produto 22, sessão 36) e `0x09`/heartbeat conforme o protocolo.
+  Para o IOCTL `0x22C0D4` (9 bytes) o valor exato esperado ainda é **desconhecido**: o
+  runtime canônico devolve `...3D` e o `vgc` rejeita com `0xB2`; com override
+  `000000000000000000` (zero9) o `vgc` passa da primeira rejeição, lê o `0x64`, loga
+  endpoints (`141`) e depois manda `0x02/0xC4` (196) — ou seja, `zero9` destrava a primeira
+  etapa mas ainda não é o valor saudável completo.
+- **Outros testes já feitos:** `lab-vanguard/scripts/tests.txt` tem as variações de override
+  do D4 `zero8_3d` (`00000000000000003D`), `zero9`
+  (`000000000000000000`) e `ff9` (`FFFFFFFFFFFFFFFFFF`; ainda sem resultado registrado);
+  `LWK_PSLOOKUP_FAKE_NAME` / `LWK_PSLOOKUP_FAKE_IMAGE_FILE` / `LWK_PSLOOKUP_FAKE_PATCH_FILE`
+  (fake EPROCESS para `PsLookupProcessByProcessId`; com nome/PID do cliente ainda deu `B2`);
+  `LWK_OVERRIDE_22C00C_LAST=0x40/0x41` (mostrou que o bit 24/estado do `0x22C00C` controla
+  `vgc` `RUNNING` vs `STOPPED`); A/B nativo vs Unicorn (ambos com o mesmo `E1368` residual
+  `0x400/0x2400`; o Unicorn reproduziu `B2`). Próximo teste útil: variar os 9 bytes do D4
+  (incluindo bits individuais dos 4 primeiros bytes e do último) ou usar REA no handler
+  `0x1402CBE88`/caller para achar a condição exata que rejeita o cliente no D4.
+
+### Estado atual em uma tela
+
+- **Handles/file_object do post-driver IPC: corrigido e confirmado.** Antes o runtime tinha um
+  único `file_object` e sempre devolvia `handle=1`; o `lwkdev_client` fechava e invalidava o
+  `vgc`. Agora cada OPEN cria `file_object` + handle único; `0x22C0D4` é despachado
+  (`dispatch=0 io=0 info=9`) e o `vgc` **não grava mais** `record 191: 0022C0D4 ; c0000008`.
+- **Ainda manda `0x02/0xB2` por outro motivo:** o último byte da saída de 9 bytes do
+  `0x22C0D4` está saindo `0x3D` (61) e o `vgc` trata isso como rejeição inicial antes de ler
+  o pipe. Com override `000000000000000000` (9 zeros), o `vgc` **passa dessa primeira
+  rejeição**, lê o `0x64`, decodifica/loga os endpoints (`record 141`) e depois manda
+  `0x02/0xC4` (196) — ou seja, entra na próxima etapa/validação e falha nela (ou a saída zero
+  também não é o valor correto esperado).
+- **Host atual:** o host em execução/último boot está em `tmux` na sessão `lwk-vanguard`
+  com:
+  - binário `/tmp/opencode/iris-host` (cópia do runtime do `main` com patches);
+  - driver `/tmp/opencode/iris-driver.sys` (symlink para
+    `/root/workplace/lwk-runtime/data/drivers/target_driver_newest.sys`);
+  - socket IPC `/tmp/opencode/iris.sock`;
+  - log `/tmp/opencode/iris-host.log`;
+  - pid em `/tmp/opencode/host-tmux.pid`, exit code em `/tmp/opencode/host-exit.txt`.
+  Na última verificação o PID `2459756` estava rodando e o boot ainda estava em ~17548 linhas
+  (sem socket ainda). **Conferir antes de testar:**
+  `pgrep -af '^/tmp/opencode/iris-host '` e
+  `grep -a POST_DRIVER_IPC_LISTEN /tmp/opencode/iris-host.log`.
+- **Cuidado com kill externo:** duas vezes o host foi morto por SIGKILL (`rc=137`) junto com
+  o `vgc`. O `bpftrace` capturou:
+  `SIGKILL sender=bash/<pid> target=vgk-host-main/<pid>` e depois `pkill` matando
+  `winedevice.exe/wineserver` (provável limpeza ampla do outro agente e2e batendo em
+  `vgk`/`lwk`/`vgc`). Por isso os nomes foram trocados para `iris-host`, `iris-driver.sys` e
+  `iris.sock` (sem `lwk-runtime`/`vgk`/`vgc` no cmdline). Ainda assim, se o host morrer,
+  capturar o responsável com:
+  ```bash
+  timeout 1200 bpftrace -e 'tracepoint:signal:signal_generate { if (args->sig == 9) { printf("%llu SIGKILL sender=%s/%d target=%s/%d\n", nsecs, comm, pid, args->comm, args->pid); } }' > /tmp/opencode/sigkill.log 2>&1
+  ```
+
+### Artefatos persistentes (fora de `/tmp` volátil)
+
+Tudo em `/root/workplace/lwk-runtime/lab-vanguard/` (ignorado pelo git):
+
+- `scripts/host-tmux.sh` — sobe o host `iris-host` no tmux com os envs experimentais;
+- `scripts/manual-probe-session.sh` — sobe Wine/prefixo isolado, probe `0x22C000`, inicia
+  `vgc` via `sc start`, roda casos de `/tmp/opencode/tests.txt`;
+- `scripts/trace-zero9.sh` — sessão limpa com `WINEDEBUG=vgc:+file` e override do D4
+  (`OVERRIDE_HEX`, default `000000000000000000`) para capturar o trace completo do `vgc`;
+- `scripts/run-host-and-probes.sh` — wrapper antigo host+probes (obsoleto após o rename,
+  ajustar paths se usar);
+- `scripts/vgcwrap.c` / `scripts/vgcwrap.exe` — wrapper de serviço experimental (não usar como
+  solução; ver abaixo);
+- `scripts/tests.txt` — casos atuais `label|exe|override_hex`;
+- `bin/iris-host`, `bin/game_pe.bin` (primeiros 0x1000 bytes do PE real do
+  `VALORANT-Win64-Shipping.exe`);
+- `patches/post_driver-handle-fix.patch` — diff da correção de handles aplicada em
+  `/root/workplace/lwk-runtime/src/runtime/post_driver.c`;
+- `patches/main-worktree.patch` — diff do worktree limpo
+  `/tmp/opencode/lwk-main-vanguard` (correção de handle no `lwk_runtime.c` monolítico +
+  fake `PsLookup` + log `[STUB_LIVE]` + override do D4). **São patches experimentais; parte
+  deve ser refeita/limpa na fonte canônica antes de commit.**
+- Fonte/worktree limpo usado nos testes: `/tmp/opencode/lwk-main-vanguard` (branch `main`
+  0.2.3, detached, com patches não commitados).
+- Prefixo isolado (para não colidir com o prefixo compartilhado do outro agente):
+  `/tmp/opencode/lwk-prefix-iso` (~3,5 GB; cópia de `lwk-riot` sem League of Legends).
+  Backup antigo de registro em `/tmp/opencode/lwk-prefix-iso/system.reg.bak`.
+
+### Mudanças feitas no prefixo isolado (para reproduzir)
+
+Em `/tmp/opencode/lwk-prefix-iso/system.reg`:
+
+1. `[System\ControlSet001\Control]`
+   `"ServicesPipeTimeout"="300000"`
+   **Tem que ser REG_SZ (string)!** Existia
+   `"ServicesPipeTimeout"=dword:000493e0` (REG_DWORD) e o `services.exe` do Wine ignora
+   DWORD; ele só lê se o tipo for `REG_SZ` (1), faz `wcstol` e usa como ms. O default
+   interno do Wine é 10 s, e o `vgc` leva ~10–15 s para inicializar (por isso o erro 1053
+   intermitente).
+2. Serviço `vgc`: `"Start"=dword:00000003` (demanda) para não correr com o `vgk` no boot;
+   o `vgc` deve ser iniciado só depois de `vgk=RUNNING` + probe `0x22C000` OK.
+   (Se colocar `Start=2`, o `vgc` pode subir antes do device `\\.\vgk` e sair com
+   `record 219: c0000001`, `59: c0000034`, `27: vgm.exe`, `28: 0`.)
+3. Serviço `vgcwrap`: `"Start"=dword:00000004` (desabilitado; não é necessário).
+4. Hardlink `C:\Riot Games\Riot Client\RiotClientElectron\VALORANT-Win64-Shipping.exe` ->
+   `Riot Client.exe` (para o probe Electron rodar com o nome de imagem do jogo).
+5. `vgtray-settings.json` foi apagado uma vez; não é crítico.
+
+### Como testar (passo a passo na VPS)
+
+1. **Conferir/subir o host** (boot ~3–4 min):
+   ```bash
+   ssh root@regios.com.br
+   tmux kill-session -t lwk-vanguard 2>/dev/null || true
+   tmux new-session -d -s lwk-vanguard -n host \
+     'bash /root/workplace/lwk-runtime/lab-vanguard/scripts/host-tmux.sh'
+   # esperar:
+   grep -a POST_DRIVER_IPC_LISTEN /tmp/opencode/iris-host.log
+   ls -l /tmp/opencode/iris.sock
+   pgrep -af '^/tmp/opencode/iris-host '
+   ```
+   O `host-tmux.sh` apaga `/tmp/opencode/iris.sock` e o log antes de subir. Se o log parar em
+   ~17548 linhas, ainda está no meio do DriverEntry/post-driver; aguardar/ver `wc -l`.
+2. **Limpar o Wine isolado** antes de cada sessão:
+   ```bash
+   WINEPREFIX=/tmp/opencode/lwk-prefix-iso \
+     /mnt/lwk/runtime/native-bundle/lwk-wine-0.1.0/bin/wineserver -k || true
+   ```
+3. **Sessão manual de probes** (host já pronto):
+   ```bash
+   # editar /tmp/opencode/tests.txt (linha: label|exe|override_hex)
+   bash /root/workplace/lwk-runtime/lab-vanguard/scripts/manual-probe-session.sh
+   ```
+   O script exporta `WINEPREFIX=/tmp/opencode/lwk-prefix-iso`, `DISPLAY=:99`,
+   `WINEDLLPATH=/mnt/lwk/bridge/lwkdev/lib/wine:/mnt/lwk/bridge/lwkdev/lib/wine-vgk`,
+   `WINEDLLOVERRIDES='advapi32=n,b;vgk.sys=b;mscoree,mshtml='`,
+   `LWK_IPC_SOCKET=/tmp/opencode/iris.sock`, `LWK_DEVICE_NAME='\Device\vgk_PLNOHACK'`,
+   `LWK_LINK_NAME='\DosDevices\vgk'`, `WINEDEBUG=-all`.
+   Ele roda `wine cmd /c ver`, espera `vgk=RUNNING`, roda `lwkdev_client \\.\vgk 0x22C000`
+   (precisa dar `ok=1 bytes=493`; `CreateFileA failed err=31` = device/host não pronto ou
+   host morto), e inicia `wine sc start vgc` (demanda). O `vgc` leva ~10–15 s; o timeout
+   aumentado deixou de matar. Depois roda cada probe e imprime o resultado.
+4. **Probe com trace do vgc** (para entender o caminho pós-D4):
+   ```bash
+   bash /root/workplace/lwk-runtime/lab-vanguard/scripts/trace-zero9.sh
+   # resultados:
+   #   /tmp/opencode/vgc-trace-zero9.log (trace +file do vgc)
+   #   /tmp/opencode/trace-result.txt
+   # variáveis: OVERRIDE_HEX=000000000000000000 (default), EXE=..., RESULT=...
+   ```
+   O script usa `ServicesPipeTimeout` (300 s) para aguentar o trace na inicialização do
+   `vgc`; se o vgc levar mais que o loop (90 s), aumentar o loop.
+5. **Logs e decodificação**:
+   ```bash
+   D="/tmp/opencode/lwk-prefix-iso/drive_c/Program Files/Riot Vanguard/Logs"
+   ls -lt "$D" | head
+   python3 /mnt/lwk/bin/vgc_log_decrypt.py "$D/vgc_XXXX.log"
+   cat "${D}/vgc_XXXX_decrypted.txt"
+   grep -anE 'code=0x0022C0D4|D4_OVERRIDE|PS_LOOKUP.*fake|INPUT_FULL|OUTPUT_FULL|tag=ipc-open|tag=ipc-close' /tmp/opencode/iris-host.log | tail -80
+   ```
+   Um `vgc` saudável gera log de ~1 KB com `286/58/52/54/16/286/90`; o caminho de falha
+   de inicialização gera `219 c0000001 / 59 c0000034 / 16 vgk / 27 vgm.exe / 28 0`.
+   Quando o cliente é rejeitado:
+   - `B2`: fallback antes de ler o pipe (D4 com último byte `0x3D`);
+   - `C4` (196): depois de ler `0x64`, registra `141: <endpoints>`, `91:`, `196: <pid>`,
+     `HB: E000013A` e depois `0x02/0xC4`.
+6. **Se o `vgc` morrer entre probes:** o `sc start` isolado pode não recuperar; reiniciar a
+   sessão Wine inteira (`wineserver -k`, `wine cmd /c ver`, esperar vgk, probe, `sc start vgc`).
+   O `manual-probe-session.sh` tenta `sc start` de novo, mas prefira uma sessão limpa por caso
+   quando o teste anterior levou a `C4`/exit.
+7. **Se o host for morto externamente:** usar o `bpftrace` acima e conferir `host-exit.txt`;
+   subir de novo com `host-tmux.sh` (tmux sobrevive ao fechamento do SSH).
+
+### O que já foi testado (resumo do que funciona e do que não funciona)
+
+| Teste | Resultado |
+|---|---|
+| Runtime antigo `local-tests` na VPS | Reproduz `0x02/0xB2`; `vgc.log` decodificado: `191: 0022C0D4 ; c0000008`, `178: <pid do Node>` |
+| Correção de handles por OPEN (main) | 2 `ipc-open` separados; D4 despachado `dispatch=0 info=9`; sem record 191; **mas ainda B2** (último byte do D4 = `0x3D`) |
+| Fake `PsLookupProcessByProcessId` para PID real com nome `VALORANT-Win64-Shipping.exe` | lookup sucesso, D4 info=9; ainda B2 |
+| Fake EPROCESS + cabeçalho PE real do jogo (`game_pe.bin`, 0x1000 headers) + seção/session/active threads | ainda B2 (o handler continua devolvendo último byte `0x3D`) |
+| Cliente renomeado `VALORANT-Win64-Shipping.exe` (hardlink do Electron) | ainda B2 (não é só nome do processo) |
+| Override D4 = `000000000000000000` (9 zeros) | **muda o caminho:** lê `0x64`, loga `141` endpoints, `91:`, `196: <pid>`, `HB: E000013A`, envia `0x02/0xC4` e o `vgc` cai/sai |
+| Override D4 = `00000000000000003D` | volta a mandar `0x02/0xB2`; confirma que o **último byte** é o gatilho da rejeição inicial |
+| `vgc` sem `ServicesPipeTimeout` REG_SZ | erro 1053 / serviço não inicia em ~10 s |
+| `vgc` com `ServicesPipeTimeout=300000` (REG_SZ), `Start=3`, depois de vgk+probe | inicia confiável em ~12 s (`vgc=RUNNING`) |
+| Wrapper de serviço `vgcwrap.exe` | serviço reporta RUNNING rápido, mas filho vgc não é elevado: `Process is not elevated`, exit 10010; descartado |
+| Build `build-opt` atual (`unicorn-backend`, Unicorn OFF) | `DriverEntry` retorna 0 mas `POST_DRIVER_PHASE_SKIP no pending threads` + `no device object` |
+| Build limpo `HEAD` (`b50d536`, Unicorn OFF) | `DriverEntry` status `0xC0000365`; não serve |
+| Build unicorn ON do worktree atual (`/tmp/opencode/lwk-build-unicorn-vanguard`) | travou no `DriverEntry` (~910 linhas; possível WIP/lentidão do time no Unicorn) |
+| Runtime `main` limpo nativo | host sobe até `POST_DRIVER_IPC_LISTEN`; é o usado nos testes |
+
+### Entendimento do handler `0x22C0D4` / saída de 9 bytes
+
+Sequência de stubs observada no handler do `vgk` durante o D4 (mapeada com `nm` do runtime):
+`KeQueryPerformanceCounter` -> `IoGetCurrentProcess` -> `PsGetProcessImageFileName` (antes do
+lookup; provavelmente processo atual `vgc`) -> spinlocks/IRQL/critical region/rundown/current
+pid/thread -> `IoGetCurrentProcess` -> **`PsLookupProcessByProcessId(pid_cliente)`** ->
+spinlocks -> `ObfDereferenceObject` -> `IofCompleteRequest` -> `KeQueryPerformanceCounter`.
+
+- O PID real do cliente Wine é passado ao lookup (ex.: 548, 628; no passado 476/480/516).
+- O runtime fake aceita qualquer PID desconhecido se `LWK_PSLOOKUP_FAKE_NAME` estiver setado.
+- A entrada de 16 bytes do D4 parece conter: bytes `[4..7]` ecoados na saída `[4..7]`;
+  bytes `[8..11]` correlacionam com o PID do cliente (ex.: PID 548 -> `19 C2 D0 41`;
+  PID 628 -> `49 C2 D0 41`; baixo byte = pid_low XOR `0x3D`); bytes `[0..7]` mudam por
+  chamada; `[12..15]` variam entre chamadas (`F1 18 1F 32` / `F1 5A 1F 32`).
+- A saída de 9 bytes: o último byte é `0x3D` no handler real atual; `[4..7]` repetem a
+  entrada `[4..7]`; `[0..3]` variam. Com o cliente real/zero override houve às vezes uma
+  **segunda chamada D4** para o mesmo PID com `[12..15]` diferente (ver `host-live.log`
+  linhas 43753/43881/44011), sugerindo que o D4 é usado mais de uma vez no fluxo.
+- **Hipótese atual:** o último byte `0x3D` é um status/código de falha do handler (o `vgc`
+  rejeita com B2 antes de ler o pipe); `0x00` faz o `vgc` seguir. O `0xC4` posterior pode ser
+  (a) uma segunda validação D4 ou (b) a validação do frame `0x64`/`0x65` (token placeholder
+  `A...`/UUIDs zerados) — confirmar com o trace `+file` do `trace-zero9.sh`.
+
+### Próximos passos (ordem sugerida)
+
+1. **Confirmar a ordem pós-D4-zero:** rodar `trace-zero9.sh` (uma sessão limpa, override
+   zero) e analisar `/tmp/opencode/vgc-trace-zero9.log`:
+   - ver se há `NtReadFile` no pipe do `0x64` antes da resposta `C4`;
+   - localizar a segunda chamada `NtDeviceIoControlFile 0x0022c0d4` e o que o `vgc` faz entre
+     a leitura do `0x64`/`0x65` e o `0xC4`;
+   - ver a ordem `record 141/91/196` e o `HB: E000013A` no log decodificado.
+2. **Descobrir por que o handler devolve `0x3D` e como obter `0x00` no último byte:**
+   - usar `LWK_PSLOOKUP_FAKE_PATCH_FILE=/tmp/opencode/fake_patch.txt` (formato
+     `offset hexbytes` por linha; aplicado no EPROCESS fake a cada lookup) para variar campos
+     candidatos (proteção/signature/token/ImageFileName/SectionBase/UniqueProcessId/etc.);
+   - se necessário, instrumentar leituras de memória do handler ou analisar
+     `0x1402CBE88` via REA/Ghidra (os slices `vgk_2cbe88.bin`, `vgk_10de0c.bin`,
+     `rea-artifacts/` estão no laboratório; código é ofuscado, melhor Ghidra ou
+     instrumentação dinâmica);
+   - alternativa de diagnóstico: estender o override do runtime para suportar patch parcial
+     (`offset hexbytes`) e testar último byte `0` mantendo os 8 primeiros do handler real;
+     isso exige rebuild/restart do host (~3 min).
+3. **Se `0x00` no último byte passar da primeira etapa, investigar o `0xC4`:**
+   - testar `0x64`/`0x65` reais (token verdadeiro do Riot Client) e/ou capturar um handshake
+     real para entender a validação; ver se o `C4` é auth do `0x65` ou segunda etapa do D4;
+   - checar se o `vgc` valida o processo cliente também por caminho/assinatura/token
+     (Wine/nativo) além do D4.
+4. **Levar a correção para a fonte canônica** `/root/workplace/lwk-runtime` no branch
+   `unicorn-backend` (cuidado: worktree em uso pelo outro agente; não reverter mudanças
+   alheias). A correção de handles já está em `src/runtime/post_driver.c`; o fake/override
+   foram só no worktree `/tmp/opencode/lwk-main-vanguard` (diff em
+   `lab-vanguard/patches/main-worktree.patch`). Depois rebuildar e validar com
+   `lwkdev_client 0x22C000` + handshake.
+5. **Quando o handshake passar na VPS**, repetir no desktop (engine 0.2.3 / prefixo
+   `/home/sergio/Games/riot-setup`) e só então testar o jogo real; atualizar este doc.
+
+### Observações operacionais
+
+- A VPS é compartilhada com outro agente rodando e2e/Unicorn (`debugger`, prefixo
+  `/tmp/opencode/e2e-unicorn-run1`); usar o prefixo isolado e o socket `/tmp/opencode/iris.sock`.
+  Evitar nomes de comando que casem com limpezas amplas (`lwk-runtime`, `vgk`, `vgc`) no host.
+- O outro agente pode rodar `pkill`/reset que mata `winedevice`/`wineserver` do nosso prefixo
+  isolado também (o `full_native_reset.sh` mata `winedevice` globalmente). Se o Wine sumir,
+  apenas reiniciar a sessão; o host `/tmp/opencode/iris-host` em tmux deve permanecer se não
+  for morto pelo SIGKILL externo.
+- O `vgc` leva ~10–15 s para criar o log/inicializar; não confundir com travamento. O
+  `ServicesPipeTimeout` REG_SZ no registro do prefixo isolado é essencial.
+- `WINEDEBUG=vgc:+file` deixa a inicialização do `vgc` bem mais lenta; use-o apenas com o
+  timeout de 300 s e, se possível, somente para o trace pontual.
+- `CreateFileA(\\\\.\\vgk) failed err=31` no `lwkdev_client` normalmente significa host
+  morto/não pronto, socket antigo, ou `vgk`/Wine sem device; checar o host e reiniciar.
+- A doc termina aqui; se houver novas pistas, continuar apendando abaixo.
+
+== WIP ==
+
+---
+
+## Atualização 2026-12-23 (VPS) — trace do `trace-zero9.sh` com override zero
+
+Observação nova obtida com o host já pronto (`iris-host`, socket `/tmp/opencode/iris.sock`),
+`vgc` reiniciado e `trace-zero9.sh` (override do D4 = `000000000000000000`, `WINEDEBUG=vgc:+file,vgc.exe:+file`):
+
+- **O `vgc` chama `0x22C0D4` duas vezes:**
+  1. antes de criar o named pipe (`NtCreateNamedPipeFile`), na thread inicial;
+  2. depois de aceitar o cliente e ler o frame `0x64` (103 B), na thread que trata a conexão.
+  A segunda chamada acontece antes do `NtWriteFile` do frame `0x02/0xC4`.
+- **Com o override zero**, o `vgc` lê os `0x67` (103 B, frame `0x64`) e os `0x532` (1330 B, frame `0x65`)
+  do pipe, registra `141: <endpoints>`, `91:`, `HB: E000013A`, `196: <pid do cliente>`,
+  `48: 0 ; 42 ; <pid> ; 0`, responde `0x02/0xC4` (36 B) no pipe e em seguida cai/sai
+  (`27: vgm.exe`, `28: 0`, `286: 0xe000013a`).
+  Ou seja, o `0xC4` vem depois de ler o `0x64`/`0x65` e de uma segunda chamada ao D4.
+- **Sequência de stubs do handler do `0x22C0D4`** (mapeada pelo `host_target` dos logs
+  `GUEST_API_DISPATCH_REGS` contra o `nm` do `iris-host`, no bloco entre `IOCTL_START` e `IOCTL_RESULT`):
+  `KeQueryPerformanceCounter` → `IoGetCurrentProcess` → `PsGetProcessImageFileName` →
+  `ExAcquireSpinLockShared`/`ExReleaseSpinLockShared` → `KeGetCurrentIrql` →
+  `KeEnterCriticalRegion` → `ExAcquireRundownProtectionCacheAwareEx` →
+  `KeGetCurrentProcessorNumberEx` → `PsGetCurrentProcessId` → `PsGetCurrentThreadId` →
+  `ExReleaseRundownProtectionCacheAwareEx` → `KeLeaveCriticalRegion` →
+  `IoGetCurrentProcess` → `PsLookupProcessByProcessId(pid do cliente)` →
+  `ExAcquireSpinLockShared`/`ExReleaseSpinLockShared` → `ObfDereferenceObject(eprocess)` →
+  `IofCompleteRequest` → `KeQueryPerformanceCounter`.
+- **PID e último byte:** o `vgc` passa o PID real do cliente (ex.: `484` = `0x1E4`) ao lookup;
+  o handler devolve naturalmente o último byte `0x3D` na saída de 9 bytes do D4. Por isso o
+  override zero (último byte `0`) faz o `vgc` **passar da primeira rejeição (`0x02/0xB2`)** e
+  seguir para a segunda etapa, terminando em `0x02/0xC4`; com último byte `0x3D` ele volta ao
+  `0xB2` antes mesmo de ler o pipe.
+- **Próximo passo derivado:** descobrir por que o handler retorna `0x3D` (quais campos/leituras
+  do EPROCESS fake ou de outras estruturas do cliente o levam a esse valor) e o que a segunda
+  chamada ao D4 valida antes do `0xC4`. O caminho de instrumentação é logar os acessos
+  `[GUEST_MEMORY_FAULT]` à página do EPROCESS fake (`0xFFFF900000288000`) com
+  `LWK_VERBOSE_DIAGNOSTICS=1` (ou log direcionado no handler de SIGSEGV do runtime) para ver
+  exatamente quais offsets o handler lê.
+
+== WIP ==
+
+Está documentado e persistido, sim. Resumo exato:
+Patches que eu realmente fiz
+1. /root/workplace/lwk-runtime/src/runtime/post_driver.c (worktree canônico unicorn-backend)
+- correção de handles por OPEN/IOCTL/CLOSE (fim do handle=1 e file_object compartilhado).
+- salvo em: lab-vanguard/patches/post_driver-handle-fix.patch.
+2. /tmp/opencode/lwk-main-vanguard (worktree limpo main 0.2.3)
+- patch de handles no lwk_runtime.c monolítico + runtime_trace.c;
+- fake PsLookupProcessByProcessId/EPROCESS no system_stubs.c;
+- LWK_OVERRIDE_D4_FILE e logs [PS_LOOKUP]/[D4_OVERRIDE].
+- diff completo salvo em: lab-vanguard/patches/main-worktree.patch (3 arquivos: runtime_trace.c, system_stubs.c, lwk_runtime.c).
+Onde está documentado
+- No doc /root/workplace/lwk-runtime/docs/valorant-vanguard-handshake.md:
+- a correção de handles e o motivo dela;
+- o patch experimental do main (system_stubs.c, lwk_runtime.c, LWK_OVERRIDE_D4_FILE);
+- a tabela do que foi testado;
+- a seção de artefatos com os dois patches;
+- o caveat de que o patch do main é experimental/diagnóstico e precisa ser refeito/limpo na fonte canônica.
+- Sobre o Unicorn: eu não deixei patch fonte novo no worktree do Unicorn; o que houve foi build/teste em /tmp/opencode/lwk-build-unicorn-vanguard (travou no DriverEntry), e isso está registrado no doc. O build unicorn-backend atual com regressão (no pending threads/no device object) também está na tabela.
+Persistência
+- Além de lab-vanguard/patches/, deixei o tmux lwk-persist rodando um rsync a cada 60s de /tmp/opencode/lwk-main-vanguard (e do prefixo isolado, scripts e bins) para:
+/root/workplace/lwk-runtime/lab-vanguard/persist/
+- Então o worktree main inteiro com os patches também fica espelhado no workplace, não só o diff.
+
+---
+
+## Atualização Unicorn (2026-12-23, noite)
+
+`FATO` — o backend Unicorn do worktree canônico foi validado no mesmo palco
+de serviço do laboratório:
+
+- `target_driver_newest.sys` com `LWK_CPU_BACKEND=unicorn`: `driver_status=0x00000000 (unicorn)`,
+  `POST_DRIVER_ROUND ran=5`, `POST_DRIVER_PHASE_END ran_total=5`, IPC em
+  `[POST_DRIVER_IPC_LISTEN]`.
+- Correção de regressão Unicorn no bridge de imports: `lwk_uc_asm_call_ms()`
+  usava `RAX` como scratch de `host_rsp`, fazendo stubs host `void` devolverem
+  ponteiro de stack host (ex.: callback kind=3 retornava `0x5E1106C587A8`);
+  agora usa `R11` e recebe o `RAX` guest pelo 7º argumento. Callback kind=3
+  passa a retornar `0`, igual ao nativo/iris.
+- O `E1368` residual (`0x400`/`0x2400`) aparece também no A/B nativo com o
+  mesmo prefixo; não é regressão do Unicorn. Para o teste de serviço usamos
+  temporariamente `LWK_TEST_CLEAR_E1368_MASK=0x01002400` + módulos reais
+  `fs_x86_64` (`ci.dll`, `cng.sys`, `ntdll.dll`): `E1368` antes
+  `0x01002400` -> depois `0x00000000`.
+- Health focado: `HEALTH_RC=0`, com `[OK] vgk.sys driver ran in LWK (IPC
+  active)`, `[OK] LWK <-> Wine bridge responding (IOCTL 0x22C000)` e
+  `[OK] vgk and vgc services RUNNING`; o `vgc` faz `22C028` e `22C00C` no
+  handler Unicorn (`dispatch=0`/`io=0`, `22C00C` retornando `3D C0 D0 41`).
+  Evidência: `/tmp/opencode/unicorn-final-pass-host.log`,
+  `/tmp/opencode/unicorn-final-pass-health.log`.
+- `FATO` — teste de handshake executado no mesmo host Unicorn com
+  `/tmp/opencode/run_unicorn_handshake.sh` (probe `probe-full.js` via
+  `VALORANT-Win64-Shipping.exe` no prefixo `e2e-unicorn-run1`, módulos reais
+  do `fs_x86_64`, workaround `LWK_TEST_CLEAR_E1368_MASK=0x01002400`):
+  - `vgk` e `vgc` ficaram `RUNNING`; `vgc` fez no handler Unicorn
+    `0x14010DE0C`: `0x22C000` (493 B), `0x22C028` (16 B), `0x22C00C` (12 B,
+    `...3DC0D041`) e `0x22C0D4` (`input_len=16 output_len=9`,
+    `dispatch=0 io=0 info=9`, saída `...3D`).
+  - **VAN -78 reproduzido sem abrir o jogo**: o probe conectou no pipe,
+    enviou `0x64` (103 B) e `0x65` (1330 B), recebeu `0x02`/`0xB2` (36 B) e
+    `EPIPE` (o mesmo caminho de rejeição do `VAN -78`); o log decifrado do
+    `vgc` registra `58: 0` e `178: 600`, sem `191: 0022C0D4 ; c0000008` — a
+    correção de handle por `file_object` funciona no Unicorn.
+  - Próxima barreira é a mesma já documentada: saída do `0x22C0D4` com último
+    byte `0x3D` (o `vgc` rejeita antes de ler o pipe -> `0xB2`); o runtime
+    canônico ainda não tem os patches experimentais de `PsLookup` fake /
+    override D4 do `lwk-main-vanguard` que levam ao estágio seguinte
+    (`0x64` lido -> `0x02/0xC4`).
+  - Evidência: `/tmp/opencode/unicorn-handshake/{result.txt,host.log,vgc-latest-decrypted.txt,probe.out}`.
+
+
+---
+
+## Atualização 2026-12-24 — matriz do `0x22C0D4` (VAN -78 / B2 / C4)
+
+`FATO` — com host nativo (`/tmp/opencode/goal-vgk.sock`, prefixo
+`e2e-unicorn-run1/game/prefix`, runtime experimental com override por chamada),
+cada conexão do probe faz **duas chamadas** `0x22C0D4`:
+
+- 1ª chamada: `input[12..15] = F1 18 1F 32`;
+- 2ª chamada: `input[12..15] = F1 5A 1F 32`.
+
+A matriz de overrides (validando `[D4_OVERRIDE]` no host log para garantir que
+o valor certo caiu na chamada certa) mostra:
+
+| Chamada | Saída testada (`[0..7]` = 0) | Resultado observado |
+|---|---|---|
+| 1ª | `byte8=0x00` | passa (lê `0x64`/`0x65`, chega à 2ª chamada) |
+| 1ª | `byte8=0x01` | passa |
+| 1ª | `byte8=0x3C` | passa |
+| 1ª | `byte8=0x3D` | **rejeita com `0x02/0xB2`** (sem `NtReadFile`) |
+| 1ª | `byte8=0x3E` | passa |
+| 1ª | `byte8=0x40` | passa |
+| 2ª | `byte8=0x00`, `0x01`, `0x3C`, `0x3E`, `0xFF` | **rejeita com `0x02/0xC4`** (`196: <pid>`) |
+| 2ª | `byte8=0x3D` | **passa**; loga `181` (com UUID do frame `0x65`) e não envia B2/C4 |
+
+- A leitura consistente é que `byte8` é codificado com XOR `0x3D`
+  (`raw = byte8 ^ 0x3D`): a 1ª chamada rejeita `raw == 0` (saída natural do
+  handler = `...3D`, isto é, `raw=0`) e a 2ª aceita `raw == 0` (`byte8=0x3D`).
+  A 2ª chamada já está naturalmente correta; a 1ª sai `raw=0` no modelo atual.
+- Override `1ª=00..00` + `2ª=..3D` reproduz o estágio sem B2/C4: `vgc` lê
+  `0x64`/`0x65`, extrai o UUID do frame, loga `181` e encerra a conexão/processo
+  sem enviar frame no pipe. O próximo passo é descobrir por que o handler real
+  retorna `raw=0` na 1ª chamada (não lê o EPROCESS fake; suspeita de checagem
+  de tabela interna / processo cliente não registrado) e testar com ponteiros
+  sintéticos de processo registrados pelo driver.
+
+
+---
+
+## Atualização 2026-12-24 — registro do processo cliente pelo próprio driver (fim do B2/C4 local)
+
+`FATO` — a tabela de processos protegidos do `target_driver_newest.sys`
+(base `0x140000000`) está em `0x1401e1378` (32 linhas de 0x20 bytes; lock em
+`0x1401e1778`; ponteiro do EPROCESS em `+0x10`; chave de classificação em
+`+0x08`). O handler `0x22C0D4` aceita um processo quando o lookup na tabela
+encontra o EPROCESS e `(chave & 0x200) == 0x200`. As linhas são inseridas pelo
+callback `PsSetCreateProcessNotifyRoutineEx` (kind=1) do próprio `vgk`, que
+valida a imagem (abre o caminho de `SeLocateProcessImageName`, passa por
+`CiValidateFileObject`/`BCryptVerifySignature`) e só então grava a linha:
+
+- `vgc.exe` (`0x700009620ac0` no boot canônico): `flags=0x7`, `u4=0x1`,
+  `chave=0x20122`, `extra=0x20`;
+- `VALORANT-Win64-Shipping.exe` (`0x700009627f30` no cliente real da 1ª
+  sessão): `flags=0x6`, `u4=0x1`, `chave=0x21fdf`, `extra=0x10`.
+
+`FATO` — a causa do `0x02/0xB2` no runtime canônico era que o EPROCESS do
+cliente retornado por `PsLookupProcessByProcessId` não existia no modelo (PIDs
+do Wine são Windows PIDs, não os PIDs Linux) e, portanto, não tinha sido
+submetido ao callback kind=1; a linha do cliente nunca era criada. Além disso,
+`SeLocateProcessImageName` montava o caminho a partir dos 15 bytes de
+`ImageFileName` (`VALORANT-Win64-`), e o callback falhava no `IoCreateFileEx`
+antes de assinatura/inserção. No caminho de sucesso, o callback também usa
+`ZwAllocateVirtualMemory`/`ZwLockVirtualMemory` e `KeInitializeMutex`/
+`KeWaitForSingleObject`; os stubs `ZwAllocateVirtualMemory`,
+`ZwFreeVirtualMemory`, `ZwProtectVirtualMemory`, `ZwLockVirtualMemory`,
+`ZwUnlockVirtualMemory` e `ZwFlushVirtualMemory` foram adicionados ao
+`import_registry`, e `KeInitializeMutex` deixou de ser no-op (inicializa o
+mutex sinalizado) em `src/nt/sync_stubs.c`.
+
+`FATO` — correção no runtime canônico (`/root/workplace/lwk-runtime`):
+
+- `src/nt/system_stubs.c`: modelo de processo host/cliente para PIDs não
+  modelados (`LWK_HOST_PROCESS_IMAGE_NAME`, default
+  `VALORANT-Win64-Shipping.exe`): aloca EPROCESS/sessão/imagem no pool
+  (`0x7000...`, marcador `RIOT`), registra o caminho completo da imagem,
+  invoca o callback kind=1 uma vez (com `PS_CREATE_NOTIFY_INFO`), e só aceita
+  o PID quando existe processo host vivo cujo `/proc/<pid>/cmdline` contém o
+  basename configurado; durante o próprio callback (busy) PIDs fora do modelo
+  retornam `STATUS_INVALID_CID`, encerrando a enumeração do driver. Guarda o
+  caminho de imagem por EPROCESS para `SeLocateProcessImageName`.
+- `src/runtime/post_driver.c`: registra imagens sintéticas assinadas para
+  `vgc.exe` e para o nome do processo cliente (`LWK_HOST_PROCESS_IMAGE_NAME`)
+  em `\SystemRoot\System32\...` e
+  `\Device\HarddiskVolume1\Windows\System32\...`, e associa o caminho de
+  imagem aos processos sintéticos.
+- `src/pe/import_registry.c` + `include/nt/system_stubs.h`: bindings dos stubs
+  de memória virtual usados pelo callback.
+- `src/nt/sync_stubs.c`: `KeInitializeMutex` inicializa mutex sinalizado e
+  `KeReleaseMutex` restaura o estado (teste em `tests/test_sync_stubs.c`).
+- Nenhum override de D4, nenhuma injeção manual de linha na tabela e nenhum
+  `PsLookup` fake por variável: o próprio driver grava a linha do cliente.
+
+`FATO` — validação nativa canônica (`build-opt/lwk-runtime`, socket
+`/tmp/opencode/goal-vgk.sock`, log `/tmp/opencode/canon-host.log`, script
+`/tmp/opencode/start_canon_host.sh`):
+
+- 1ª sessão (`canon-native7`): `[HOST_PROCESS] pid=468 ... process=0x700009627f30`;
+  `[ZW_ALLOC_VM] ... req_size=0x200000 ... base=0x70000962b270`;
+  `[HOST_PROCESS_CREATE] pid=468 ... invoked=1`; D4 natural 1ª chamada
+  `...3C`, 2ª chamada `...3D`; `vgc` decifrado: `141: eu...;eu2...`, `181:
+  0 ; 42 ; 468 ; 488959936; 00000000-0000-0000-0000-000000000000 ; ;`,
+  **sem `196`/`0x02/0xB2` e sem `0x02/0xC4`**; probe viu `closed` em 1.52 s.
+- 2ª sessão no mesmo host (`canon-native8`): novo PID `476` recebeu nova
+  linha (`row 2`, `flags=6`, `chave=0x21fdf`, `ptr=0x700009830520`); D4
+  natural novamente `...3C` e `...3D`; `181` com `pid=476`; sem B2/C4.
+- Tabela observada em `/proc/<host-pid>/mem` após as duas sessões: `row 0`
+  (`vgc.exe`, `0x20122`), `row 1` (`pid 468`, `0x21fdf`), `row 2`
+  (`pid 476`, `0x21fdf`).
+- `build-unicorn` (`LWK_WITH_UNICORN=ON`) compilou com sucesso após as
+  mudanças; `test_sync_stubs` passou.
+
+`FATO` / `HIPÓTESE` — o que ainda falta para `0x65`/`0x09`: depois do `181`,
+com token/UUID placeholder do probe, o `vgc` não envia frame de resposta ao
+probe e registra `HB: E000013A` (sai com `286: 0xe000013a`); o tráfego de rede
+do `vgc` mostra chamadas HTTPS aos endpoints do gateway antes disso. Como o
+handshake local do `vgk` (`0x22C0D4`) passa nas duas chamadas e `vgc` já lê
+`0x64`/`0x65`, a hipótese é que o `HB` seja rejeição do gateway à identidade
+placeholder (token Riot inválido), não mais uma rejeição local do driver;
+confirmar com token/sessão Riot válidos no desktop (`Riot Client` logado) é o
+próximo passo para observar os frames `0x65`/`0x09` de resposta. Artefatos:
+`/tmp/opencode/canon-host.log`, `/tmp/opencode/case-canon-native7.out`,
+`/tmp/opencode/case-canon-native8.out`, `/tmp/opencode/goal-tests/canon-native7/`,
+`/tmp/opencode/goal-tests/canon-native8/`.
+
+---
+
+## Atualização 2026-12-24 — limpeza de disco e correção do diagnóstico do `HB`
+
+### Limpeza de disco/prefixos (`FATO`)
+
+- Em `/mnt/lwk/store/@snapshots` já existia apenas `S04`; os subvolumes
+  `S00..S03` não estavam mais presentes. Foram removidos os manifests
+  `S00..S03.txt` e mantido apenas `S04`.
+- Foram removidos os prefixos extras em `/tmp/opencode` (`e2e-run1`,
+  `e2e-en-run1`, `e2e-gh-run1`, `e2e-lutris-home*`, `lwk-clean-install*`,
+  `lutris-*-home`, `vgtest`, `pp-*`) e os subvolumes btrfs extras
+  `lwk-zero-test`/`vgk-flow-test`/`vgk-flow-final`.
+- O subagent removeu ainda logs/builds antigos não referenciados e
+  `/root/.wine`. Resultado: `/` passou de **110 GB livres para ~155 GB
+  livres**; `/tmp/opencode` de 20 GB para 14 GB. Mantidos intactos: `S04`,
+  `lwk-riot`, `lwk-prefix-iso` (sessão externa `iris-host`) e
+  `e2e-unicorn-run1` (login/token atuais).
+- `docs/` e `proxy.md` são locais/ignorados pelo git; nenhum token ou senha
+  foi gravado neles. O token real expirou durante a investigação e precisará
+  ser renovado no Riot Client/refresh para a próxima fase de gateway real.
+
+### O `HB: E000013A` não é rejeição do gateway (`FATO`/`OBSERVAÇÃO`)
+
+Correção da hipótese anterior (que atribuía o `HB` à rejeição do gateway ao
+token placeholder):
+
+1. **O tráfego HTTPS/TLS observado era do `vgtray.exe`, não do `vgc.exe`.**
+   - Em `realgw-capture3/realgw.pcap`, as conexões para
+     `na.vg.ac.pvp.net:8443` e `telemetry.vg.ac.pvp.net:443` enviaram
+     `TLS alert fatal unknown_ca (desc 48)`; a análise de posse de socket
+     (`goal-tests/stall-owner5/ss.txt`) mostrou o socket pertencendo a
+     `vgtray.exe` (PID separado), não ao `vgc.exe`.
+   - Com `vgtray` morto antes do probe e sem redirecionamento de rede, o
+     `vgc` não abre nenhum socket TCP/UDP e ainda assim registra
+     `HB: E000013A`.
+2. **O `HB` é disparado pelo `0x64` e é local, antes do token.**
+   - `only64-now`/`only64-mask200` (apenas `0x64`, sem `0x65`) registram
+     `141` e depois `HB: E000013A`.
+   - `generic-c65` (apenas `0x65`) registra `181` sem `HB`.
+   - `noprobe1` (serviço sem conexão/probe) não registra `HB`.
+   - Token placeholder, UUID real e token Riot real não mudam o `HB`.
+   - O `vgc` não chamou `WSAStartup`/`socket`/`getaddrinfo`/OpenSSL/CA,
+     `CoCreateInstance`/WMI ou `CryptQueryObject`/`WinVerifyTrust` no
+     intervalo entre `141` e o `HB`; o trace de APIs mostrou I/O de pipe/log,
+     enumeração de processos (`CreateToolhelp32Snapshot`,
+     `Process32First/Next`, `NtQuerySystemInformation`) e `GetModuleHandleW`.
+   - Ressalva: o trace de breakpoints cobre imports/APIs chamados via DLLs;
+     `vgc.exe` tem syscalls diretos em `.riot1` que podem escapar de
+     breakpoints de import, por isso a ausência de chamadas de rede é uma
+     observação forte, não prova absoluta.
+3. **Sequência de referência comparada.**
+   - Serviço saudável (notas Vanguard 1.19.x): após `90`, emite
+     `141 181 91 67 191 155 208×5 70 71 72 ...`.
+   - No lab atual: `141 91 181 HB: E000013A`, seguido de
+     `16 vgk / 27 vgm.exe / 28 0 / 286: 0xe000013a`, ou seja, morre antes de
+     `67/191/155/208/70/71/...`.
+   - Hipótese atual (`HIPÓTESE`): a etapa local pós-`0x64` (validação de
+     processo/imagem/estado do driver ou dependência de ambiente) retorna
+     `E000013A` antes de chegar ao cliente HTTPS do gateway. O SSL/CA do
+     `vgtray` é um problema separado e não deve ser tratado como causa do
+     handshake `0x65/0x09`.
+
+Artefatos: `/tmp/opencode/goal-tests/realgw-capture3/`,
+`/tmp/opencode/goal-tests/stall-owner5/`, `/tmp/opencode/goal-tests/only64-now/`,
+`/tmp/opencode/goal-tests/noprobe1/`, `/tmp/opencode/goal-tests/novgtray-ss2/`,
+`/tmp/opencode/goal-tests/fake-apitrace1/`.
+Estado diagnóstico atual do prefixo `e2e-unicorn-run1`: certificados do bundle
+foram importados nos stores `Root`/`CA` durante os testes de CA; a Run key do
+`vgtray` continua presente no `system.reg`; noVNC/websockify temporários ativos.
+
+### Topologia estática/runtime dos componentes (2026-12-24)
+
+O mapa com confidence por aresta e Evidence IDs do REA está em
+`docs/vanguard_component_topology.md`. Em resumo, o socket do gateway é de
+`vgtray.exe`, enquanto o `HB: E000013A` ocorre no caminho local do `vgc.exe`
+após o `0x64`; o log `27: vgm.exe` ainda não prova spawn/IPC. O cliente do jogo
+é identificado na documentação anterior como `GameShooter`/
+`VALORANT-Win64-Shipping`, fala com o `vgc` pelo named pipe e envia `0x64`/
+`0x65`. A função `0x14095735C0` é documentada, mas o probe só reproduz o
+protocolo: não executa literalmente essa função. Não foi encontrado um arquivo
+com o nome literal `gameShooter.exe` nos prefixos atuais. As consultas Ghidra
+do REA expiraram; foram usados apenas o inventory REA e janelas explícitas e
+pequenas do Griffin Fast.
+
+---
+
+## Atualização 2026-12-25 — HB isolado em emulação a partir do polling thread (`FATO`)
+
+- `FATO` — ordem nativa exata (GDB, `native-order2.sh`,
+  `/tmp/opencode/goal-tests/order2/gdb.out`): D4#1 (tid 440) às 0.859;
+  thread 514 loga `141` às 0.984; D4#2 (tid 514) às 1.035; thread 439 loga
+  `91` às 1.039, chama `22C00C` às 1.041, loga `HB` às 1.045 e só depois
+  (1.430) chama `22C034`; `181` é logado pela thread 514 às 1.044. Logo o
+  `HB: E000013A` é gerado pela thread 439 **depois do `91` e do `22C00C` e
+  antes do `22C034`**, não por rejeição de gateway nem por `vgm.exe`.
+- `FATO` — varredura de syscalls diretos do `vgc` (`native-directsys.sh`,
+  `/tmp/opencode/goal-tests/directsys/gdb.out`): a thread do `HB` (53792) só
+  executa `NtWriteFile`/`NtFlushBuffersFile` (log), um
+  `NtDeviceIoControlFile` (`0x22C00C`) e depois do HB `NtClose`/`22C034` +
+  writes de log. A thread do cliente (53948) só faz writes/flush de log e um
+  `22C034`/`22C0D4`; não há validação de arquivo/módulo/processo por API
+  importada ou stub direto entre `141`, `91` e `HB`.
+- `FATO` — snapshots novos:
+  - `/tmp/opencode/vgc_snap_poll/` (GDB parado no `ret` de
+    `NtDelayExecution` da thread do HB, armado após o FMT `141`);
+  - `/tmp/opencode/vgc_snap_idle/` (snapshot logo após `vgc=RUNNING`);
+  - `/tmp/opencode/uc_poll_fast4.py` / `uc_poll_scan.py` reproduzem em
+    Unicorn, a partir de `vgc_snap_poll`, o caminho `91` → `22C00C` →
+    `HB: E000013A` (`HIT_HB_STORE insn 1248722`), com contornos de emulação:
+    `xsavec64` em ntdll.so (skip), página `[vvar]` zero, `iretq` em
+    `0x7efaf94f2309` emulado, e patch do nível de features AVX em
+    `0x564dc21a0` (`5`→`2`) para o Unicorn não cair em `vmovdqu` AVX.
+- `OBSERVAÇÃO` — no caminho pós-snapshot só há 3 instruções `syscall`
+  (`NtWriteFile`, `NtFlushBuffersFile`, `NtDeviceIoControlFile 0x22C00C`),
+  65 `rdtsc` e nenhum `cpuid`/`rdmsr`/outro syscall. Mutar todos os 12 bytes
+  plaintext da resposta `22C00C` (snapshot `vgc_snap_22c00c_ret2`), o tick
+  KUSER (`0x7ffe0320`), RIP/regs iniciais da thread, ou o conteúdo do
+  `shared_ptr` de sessão (`0x564dcfc90` → `0x1cd5e4a0`, control block em
+  `0x1cd59b50`, objeto em `0x1cd59b60`) não altera o caminho até o HB; zerar
+  117 endereços globais/heap herdados ou 280 slots de stack lidos antes de
+  escrita produz apenas o mesmo `HB` ou crash/loop nos decodificadores VM/
+  logger. O único caminho que suprime `HB` é quebrar logger/VM (ex.:
+  `0x564dcfd78=0` ou `0x564dc2fb8=0`), não um caminho saudável.
+- `FATO` — o código de status bruto `0xE000013A` não aparece em `vgc.exe`
+  empacotado nem nos 2.706 logs de referência (`HB:` só aparece em 2 logs
+  antigos do lab); em `vgrl.dll`/`vgtray.exe` a tabela de descritores mapeia
+  `0xE000013A` para o campo `314` com formato `": %02x\n"`, consistente com
+  `286: 0xe000013a` no log final.
+- `HIPÓTESE` — a decisão que escolhe o caminho `HB` não depende de dados
+  externos lidos depois do wake do polling thread; ela já está codificada no
+  estado local (VM/stack/TLS) dessa thread antes do `NtDelayExecution` ou no
+  estado inicial da sessão. Próximo passo útil: capturar/inspecionar o estado
+  da thread do HB **antes do Sleep** (iteração anterior do polling) ou achar
+  o branch que escolhe o bloco `HB` nesse caminho VM, em vez de continuar
+  mutando dados externos.
+
+### Atualização 2026-12-25 (continuação) — snapshots pre/post no mesmo ponto e dispatch `HB` (`FATO`/`OBSERVAÇÃO`)
+
+- `FATO` — com os snapshots `vgc_snap_pre`/`vgc_snap_post` (mesmo posição
+  `rip=0x56d5536ba`, `rsp=0xca3ecb0`, `gs_base=0x31000`, mesmos registradores),
+  a emulação do snapshot `post` inicialmente falha porque o mutex em
+  `0x564dcfcb8` está com owner `0x22c`/count `1` (outra thread suspensa pelo
+  GDB); o wrapper `_Mtx_lock` em `0x564c4e01b` retorna `3`, o vgc lança
+  `std::system_error` (`resource deadlock would occur`) via `_CxxThrowException`
+  em `0x564c53c70` e `RaiseException` em `0x564c53d01`. Zerar/desbloquear o
+  mutex (`0x564dcfcc8=0`, `0x564dcfd00=0xffffffff`, `0x564dcfd04=0`) — estado
+  equivalente ao `Release` da outra thread — faz o `post` seguir
+  `FMT '91: '` → `22C00C` → `HBADDR r9=e000013a` em 1.248.396 instruções.
+- `FATO` — fluxos `pre` e `post` são idênticos até o índice 57213; a primeira
+  divergência é o dispatch `jmp rax` em `0x56d2c9bf5` (alvo `pre=0x565716d63`
+  → `0x56b3f9a1c` idle/`NtDelayExecution`, alvo `post=0x5690be03a`), coerente
+  com o `shared_ptr` de sessão não-nulo em `0x564dcfc90` no `post`. Restaurar
+  os 6 slots de stack da thread do HB que mudaram de `pre`→`post`
+  (`0xca3f0b0`, `0xca3f638`, `0xca3f678`, `0xca3f828`, `0xca3f840`,
+  `0xca3f928`) aos valores de `pre` dentro do `post` não altera o HB.
+- `FATO` — a resposta do IOCTL `22C00C` e o `RDTSC` não controlam o fluxo do
+  HB: com resposta em zero, com `out[4:8]=in[4:8]`+`3DC0D041`, ou com a
+  resposta padrão, o fluxo executado é idêntico (1.248.396 endereços) e termina
+  no mesmo `r9=0xe000013a`; o mesmo vale para `RDTSC` forçado a zero, constante
+  ou incremental nos 65 sites executados. O transform byte-a-byte em
+  `0x56bde205d/0x56bde2079` apenas converte os últimos 4 bytes `3D C0 D0 41`
+  em zero e os bytes 0..7 em outros valores; o `dword` lido em `0x8312e8` não
+  altera o dispatch até o HB.
+- `FATO` — logo após `FMT '91: '` o vgc aloca `0x82` bytes via
+  `RtlAllocateHeap` (`0x83a9f0`, flow 383041), zera ~`0x60` bytes e preenche
+  campos (qword inicial, 32 bytes gerados, 24 bytes gerados, etc.). No fim do
+  caminho lê o byte `[0x83a9f8]=0` em `0x569f5f8ce`; o dispatch da VM em
+  `0x569f61c64 jmp rdx` vai para `0x56607e8eb` quando o byte é 0 e para
+  `0x565714efa` quando é não-zero. Forçando o byte para 1, o caminho continua
+  e mais tarde lê `qword [0x83aa41]` em `0x56d903276`, terminando em
+  `HBADDR r9=e000013b` (outro status de falha, não caminho saudável). Isso
+  caracteriza uma cadeia de verificações com códigos `E000013A`/`E000013B`;
+  restaurar o qword `[0x83aa41]` ao valor anterior ao zero o faz sair do
+  13B imediato, mas o resultado depende do valor aleatório gerado na execução
+  (rodou >6M instruções numa execução e caiu em escrita a memória
+  write-protected em outra), não sendo um bypass determinístico.
+- `OBSERVAÇÃO` — a leitura externa da thread do HB no caminho pós-`91` se
+  limita a TEB/PEB (`0x31000`/`0x3d000`), `GetTickCount64`, refcount/primeiro
+  dword do objeto de sessão, buffers de log e o IOCTL `22C00C`; não há leitura
+  de payload de sessão, rede, arquivo ou módulo que explique o `HB`. A causa
+  raiz continua aberta; o próximo experimento deve identificar a verificação
+  de guest que produz `0x83a9f8=0` (ou o estado que deveria preencher esse
+  objeto), em vez de continuar variando IOCTL/RDTSC/estado externo.
+- `FATO` (continuação, nativo via GDB `native-hbcheck.sh`) — a execução nativa
+  (sem emulação Unicorn) confirma exatamente o mesmo caminho: em
+  `0x569f5f8ce` lê `rax=0x83a9f8` com `byte=0x00`; em `0x569f61c64` o dispatch
+  vai para `rdx=0x56607e8eb`; em `0x56c22a5bc` `r9=0xe000013a`. Portanto o
+  objeto/flag `0` não é artefato do Unicorn.
+- `FATO` — `0x56c228610` é uma função virtualizada nova (prólogo VM em
+  `0x56c228610`), alcançada pelo thunk `0x565719509` a partir de
+  `0x566ba31a2 jmp r8`; o bloco `0x56c22a540..` calcula `r9d=X` a partir do
+  estado da VM e o status `0xE000013A` só é gravado no global `0x564dcf910`
+  **pelo próprio thread do HB**, em `0x568cb62d3`, depois de formatar
+  `HB: %lX\n\n` (`W910 ... tid=HB rip=568cb62d3 val=e000013a`). Esse global
+  não é entrada da decisão.
+- `FATO` — mutações no conteúdo do objeto (zerar A `+0x09..+0x28`, B
+  `+0x29..+0x48`, C `+0x49..+0x60`, ou tudo) não alteram o caminho nem o
+  status `0xE000013A`; apenas forçar o byte `+0x08` para 1 muda o dispatch
+  para `0x565714efa` e leva mais tarde a `HB: E000013B`, ainda falha. O
+  caminho `+0x08=0` → `0xE000013A` é, portanto, o caminho observado também no
+  nativo, não um simples flag de sucesso que deveria ser 1.
+- `FATO` — a decriptação RC4 de `22C00C` usa o mesmo keystream do handler
+  `22C1B8` (`FB 59 E3 6F E6 FE 03 9F 3D C0 D0 41 ...`): os 12 bytes de saída
+  viram `[8 bytes de telemetria] + E1368` (LE); a cópia do dword `E1368`
+  decriptado em `0x564c908da` vai para `ca3fc40` e não é lida depois. Variar o
+  ciphertext (inclusive plaintext 12/12 zero) e o `RDTSC` não altera o fluxo
+  até o HB.
+- `OBSERVAÇÃO` — no nativo, o estado do objeto de sessão em `0x1cd59b60`
+  (`sval`) passa `0 → 1` (tid 125027, `rip=0x5676ea5ec`, 0.488 s), o thread
+  do HB loga `91` e `HB` com `sval=1` (0.532/0.540 s), e só depois o cliente
+  grava `sval=2` (`rip=0x566b024b5`, 0.642 s) e loga `181` (0.646 s). Snapshot
+  em `FMT 181` (`/tmp/opencode/goal-tests/snap181/dump/`) mostra os campos
+  novos do objeto, mas sobrepor o objeto inteiro do snapshot 181 sobre o
+  snapshot `post` não muda o HB. Probe com `0x64`+`0x65` imediatos
+  (`/tmp/opencode/probe-immediate.js`, `goal-tests/imm-now/`) também falha em
+  `91 → HB: E000013A → 181` e o probe não recebe `0x65`/`0x09` (fecha em
+  0.35 s). A causa raiz que faz o bloco de erro ser escolhido em vez do
+  caminho saudável continua aberta.
+- `FATO` (continuação) — checkpoint `fork` em `0x569f5f8ce` (`uc_f8fork.py`)
+  varreu os 256 valores do byte `0x83a9f8`: 0 e 2..255 levam a
+  `HB: E000013A`; somente 1 leva a `HB: E000013B`; nenhum valor produz o
+  caminho saudável. No caminho `1`, o qword `0x83aa41` é zerado pelo handler
+  `0x566567620` e lido em `0x56d903276` (`uc_q51fork.py`): 0 → `E000013B`,
+  1/0x20 → `E000013A`, valores grandes/aleatórios caem em loop VM longo
+  (2M–50M instruções sem HB, não comprovadamente saudável). O status
+  `E000013A/B` é calculado dentro de `0x56c228610`; a entrada dessa função
+  tem os mesmos registradores e a mesma pilha imediata para `f8=0` e `f8=1`.
+- `FATO` — a resposta `22C00C` é RC4-decriptada com keystream
+  `FB 59 E3 6F E6 FE 03 9F 3D C0 D0 41`; o plaintext tem 8 bytes de
+  telemetria/timestamp e os 4 bytes finais iguais a `E1368` (LE). A cópia do
+  dword `E1368` em `0x564c908da` termina em `ca3fc40` sem leitura posterior;
+  variar o ciphertext (inclusive plaintext 12/12 zero) e o `RDTSC` não altera
+  o fluxo até o HB. A verificação local que escolhe o bloco de erro não foi
+  localizada; o bloqueio permanece.
+- `FATO` — teste nativo de bypass diagnóstico (`native-bypassf8.sh`): em
+  `0x569f5f8ce` salva `q51=[0x83aa41]` e força `[0x83a9f8]=1`; em
+  `0x56d903276` restaura `q51` após o código zerá-lo. Resultado: o `HB` não é
+  formatado dentro dos ~4 s de observação, mas o processo entra no mesmo loop
+  VM longo observado no Unicorn (sem novas linhas de log e sem `0x65/0x09` no
+  probe, que fecha em 0.31 s). Não é caminho saudável. O bypass só com
+  `f8=1` sem restaurar `q51` leva a `HB: E000013B`; o caminho `f8=1` restante
+  não foi identificado.
+- `FATO` — checkpoint de leitura no chamador/entrada `0x56c228610`
+  (`uc_hbfn_reads.py`): em `f8=0` e `f8=1` a função de erro executa o mesmo
+  fluxo de 144 leituras; a primeira diferença de valor é na pilha
+  `0xca3f7f8` (e depois em slots VM correlatos), sem leitura de dado externo
+  novo entre `0x569f5f8ce` e o HB (após `0x569f5f8ce` só há leitura de stack
+  cookie `0x564dc2140` e do ponteiro VM `0x564dc2fb8`). O estado que escolhe
+  `E000013A` vs `E000013B` já chega no frame de `0x56c228610`; não há um
+  argumento/IOCTL externo novo a variar nesse trecho.
+- `BLOQUEIO` — sem uma execução saudável de referência (Windows real) no mesmo
+  estágio (`91`/thread do HB) para comparar o estado/VM/branch que evita o
+  bloco de erro, a condição local continua não identificada. O probe nativo
+  atual continua em `91 → HB: E000013A → 286: 0xe000013a` e não recebe
+  `0x65`/`0x09`.
+- `FATO` — enumeração completa das leituras externas da thread do HB a partir
+  do snapshot `post`/`after91b`: só TEB (`+0x18/+0x20/+0x30/+0x48/+0x60`),
+  PEB (`+0xef0/+0xef8`, internos do lock), leituras de tempo do Wine
+  (`GetTickCount64` em KUSER `0x7ffe0320..`; `GetSystemTimeAsFileTime`/
+  `NtQuerySystemTime` nos logs), heap do processo (`0x83a9f0`, wrapper de
+  sessão `0x1cd5e4a0`, control block `0x1cd59b50`, estado `0x1cd59b60`, e o
+  contexto VM `0x82cb00`/tabela `0x82cb70`) e os globais/constantes da vgc;
+  não há leitura de versão do OS, arquivo, módulo, processo ou rede.
+- `FATO` — mutações adicionais no estado de entrada não alteram o HB:
+  `TEB+0x20` (`0x1e00`→`0`/`1`/`0x1e01`), KUSER tick `0x7ffe0320..32b`
+  zerado, estado da sessão `0x1cd59b60` para `0`/`2`. A resposta `22C00C`
+  com eco consistente (`out[4:8]=in[4:8]`) e `E1368` = `0`, `0x400`,
+  `0x2000`, `0x2400`, `0x8`, `0x20`, `0x100000`, `0x80000`, `0x1000000`,
+  `0x1000` também produz sempre o mesmo caminho de 945.589 instruções até
+  `HBADDR r9=e000013a`; variar `out[0:4]` (fixo/zero/eco) mantém 945.589
+  instruções. Logo o eco/`E1368`/telemetria do `22C00C` não selecionam uma
+  branch diferente no trecho observado.
+- `FATO` — a partir do snapshot `after91b` o fluxo até `HBADDR` tem 429
+  endereços únicos de `jcc` (352 em `.grfn1`, 13 em `.text`, 64 em
+  bibliotecas Wine). Foram flipadas 149 entradas de `jcc` nas fases
+  `tblend1→22C00C`, `22C00C→tbl2`, `tbl2→f8read` e `f8read→hbfn`: nenhuma
+  produziu FMT novo/caminho saudável; as que não permaneceram em
+  `HBADDR r9=e000013a` terminaram em RIP fora do fluxo esperado/erro de
+  emulação. As branches de guest dentro do `.grfn1` são despachos indiretos
+  da VM, não `jcc` direto. Artefatos: `/tmp/opencode/ext_reads.log`,
+  `/tmp/opencode/heap_reads.log`, `/tmp/opencode/lowheap_reads.log`,
+  `/tmp/opencode/uc_events.py`, `/tmp/opencode/uc_resp_test.py`,
+  `/tmp/opencode/uc_branchflip.py`, `/tmp/opencode/phase_flip_results.txt`.
+- `BLOQUEIO` — o estado que decide o bloco HB já está no frame VM/thread no
+  estágio `91`; não restou variável externa observável para corrigir no host
+  ou no prefixo. Sem uma referência saudável de Windows real no mesmo estágio
+  ou devirtualização da branch indireta da VM, não há correção ambiental
+  identificada. O probe nativo atual continua em `91 → HB: E000013A → 286:
+  0xe000013a` e não recebe `0x65`/`0x09`.
+- `FATO` — checkpoint + trace-guided lifting Unicorn no caminho final do HB
+  (`griffin_fast.py --trace-json`, leitura da memória do snapshot `after91b`,
+  scripts `/tmp/opencode/uc_mktrace2.py`, `/tmp/opencode/lift_generic.py`):
+  - bloco `0x566ba1ab0..0x566ba31a2` (1426 insns): `jmp r8` tem alvo
+    `0x565719509` (thunk para `0x56c228610`) decodificado a partir de slots da
+    pilha VM; com os valores concretos, `r8=0x565719509` e os slots
+    `ctx_x38`/`ctx_x148` (valores 0x1e00/1) não alteram o alvo; variar os
+    slots de chave (`ctx_x130`/`ctx_x190`) só produz endereços inválidos.
+  - bloco `0x56be7f750..0x56be87052` (6627 insns): `jmp rax` para
+    `0x566ba1ab0` também é alvo codificado; com os 10 slots concretos o alvo é
+    constante `0x566BA1AB0`; variar `abs_xca3f8a8_64` muda o alvo por
+    `±1` e variar os slots de chave só gera endereços inválidos. Os blocos
+    anteriores `0x56841f7d4..0x568420aea` e `0x566ede09d..0x566edffd1` também
+    terminam em alvos fixos (`0x566ede09d`, `0x5657192c0`). O despacho
+    indireto que precede `0x56c228610` não é a branch de guest que escolhe o
+    bloco de erro; é apenas a resolução codificada do alvo da chamada.
+  - `0x564820210` e `0x564820220` (helpers em `.text` chamados nessa cadeia)
+    têm bytes diferentes no PE em disco e na memória do snapshot (código é
+    patchado/unpacked em runtime); o lifting com `--image vgc.exe` falha no
+    decode em `0x564820210`, e foi usado leitor direto dos mapas do snapshot.
+  - `r9=0xE000013A` no corpo `0x56c228610..0x56c22a5bc` (1812 insns) depende
+    dos slots `ctx[0xf0]`/`ctx[0xf8]` da entrada; esses slots são produzidos
+    pela cadeia VM anterior. A condição de guest que escolhe o bloco HB
+    permanece a montante dessa cadeia; os artefatos de lifting estão em
+    `/tmp/opencode/{vgc_hb_block_trace,vgc_err_block_trace,vgc_errchain_trace,vgc_blockA_trace,vgc_blockB_trace,vgc_blockC_trace}.json`,
+    `/tmp/opencode/{vgc_hb_lift.json,phase_flip_results.txt,lift_sens_blockD.py,lift_sens_C2.py}`.
+- `BLOQUEIO` — o despacho indireto imediatamente antes de `0x56c228610`
+  foi lifting-verificado como alvo constante codificado, não como branch
+  condicional de guest; a branch de guest que seleciona o bloco HB está mais
+  acima na VM e não foi localizada. Sem referência saudável (trace/estado de
+  Windows real no mesmo estágio) ou devirtualização adicional da cadeia VM
+  a montante, o probe nativo continua em `91 → HB: E000013A → 286:
+  0xe000013a` sem `0x65`/`0x09`.
+- `FATO` — lifting do prefixo `0x56841b303..0x56841f235` (3144 insns,
+  `/tmp/opencode/vgc_targetwrite_trace.json`): o slot `0xca3f140` que o bloco
+  A usa como alvo `0x566ede09d` é escrito em `0x56841f235` como produto de um
+  fator VM pelo valor anterior (`-0x436F5DE3DFCE7B1D * r15`; em concreto
+  `0xbc90a21c203184e3 * 0x81d3754585357c7f = 0x566ede09d`), e o lifting
+  simbólico da escrita depende apenas de `r15` (chave VM). O alvo do bloco C
+  (`0x56d7eed78..0x56d7f4b2c`) também é resolvido por chaves nos slots
+  `0xca3f900`/`0xca3f960` (`0x56571930b`). Portanto os despachos indiretos
+  dessa cadeia são resoluções de ponteiro codificadas pela VM, não a branch
+  condicional de guest.
+- `FATO` — referência saudável 1.19.4-11 localizada nos logs já
+  decriptados `out/logs/vgc_2026-12-21_18-35-55_decrypted.txt` e
+  `..._21-10-31_decrypted.txt` (sequência `141 → 91 → 181 → 67 → 191 →
+  155 → 208 → 70...`, com endpoints `la.vg...`). Teste nativo com o probe
+  usando os endpoints saudáveis `la.vg.ac.pvp.net:8443;la2.vg.ac.pvp.net:443`
+  (`/tmp/opencode/probe-la.js`, `goal-tests/la-endpoints/`): continua
+  `141 → 91 → HB: E000013A → 181 → 286: 0xe000013a`, probe fecha em 0.56 s
+  sem `0x65`/`0x09`. Portanto a região dos endpoints não seleciona o HB.
+
+### Atualização 2026-12-25 (fechamento da varredura CMOV e TSC nativo) — delta negativo, sem caminho saudável
+
+- `FATO` — foram enumerados 506 `cmovcc` do caminho `post → HB` cujos dois
+  operandos eram endereços válidos da imagem `vgc` (`/tmp/opencode/cmov_candidates.json`,
+  `/tmp/opencode/cmov_meta.json`, ocorrências em `/tmp/opencode/cmov_occ.json`).
+  Após deduplicação por `(addr, escolhido, alternativo)` sobraram 273
+  assinaturas únicas; todas foram testadas com flip do destino após a
+  instrução (`/tmp/opencode/trial_flip.py`, `/tmp/opencode/run_trials.py`;
+  resultados em `/tmp/opencode/trial_{chosen_app,either_rem,rem}.jsonl`).
+- `FATO` — apenas o candidato `idx=413` mudou o comportamento observado:
+  `0x56d77e76b cmovne rsi, qword ptr [rax]`, com `efl=0x202` (ZF=0) tomando
+  `[rax]=0x5702db7e0` em vez de `0x5652752b2`. O `test sil,1` em
+  `0x56d77e757` testa o bit 0 de `rsi` carregado de `[rsp+0xc8]=1` em
+  `0x56d77e5dd`. O alvo `0x5702db7e0` é o stub de `syscall 0x07`
+  (`NtDeviceIoControlFile`; tabela em `0x56e6a6788` = `0x0007`) usado pela
+  IOCTL `22C00C`; o alternativo `0x5652752b2` é `ret`.
+- `OBSERVAÇÃO` — o flip de `idx=413` para `0x5652752b2` **não** produz o
+  caminho saudável: ele pula a IOCTL `22C00C`, emite o log
+  `191: %08X ; %08x` (mesmo formato do log de falha de IOCTL visto nos logs
+  saudáveis, p.ex. `191: 0022C04C ; c0000002`) e depois cai em `ntdll` em
+  `0x6f24eb08ad52` (`mov [rdx+8],rax` com `rdx=0`, `rbx=0x1cd6f2d0`), no
+  unlink de uma lista. A IOCTL é, portanto, chamada obrigatória do caminho,
+  não o seletor HB vs saudável. A hipótese de um `cmovcc` com dois ponteiros
+  de código escolhendo o bloco HB está eliminada.
+- `OBSERVAÇÃO` — fuzzing de slots/registradores do bloco
+  `0x56a264cb8..0x56a269a16` (`/tmp/opencode/fuzz_block_target.py`, saída em
+  `/tmp/opencode/fuzz_block.out`): o slot `0xca3f7b8` altera o alvo de forma
+  linear, mas nenhum slot/registro testado produziu um alvo de código
+  alternativo válido; o bloco se comporta como resolução aritmética de alvo
+  da VM, não como branch condicional. O alvo final `0x5684195f3` continua
+  sendo resolvido em `0x56a2695d3`/`0x56a2699fe` e saltado em `0x56a269a16`.
+- `FATO` — medição nativa da IOCTL `22C00C` com `libtsc.so`
+  (`/tmp/opencode/e2e-unicorn-run1/native-tsccheck.sh`,
+  `/tmp/opencode/vgc_tsccheck.py`, saída em `/tmp/opencode/goal-tests/tsccheck/`):
+  a entrada `0x8312b0` é `RDTSC_local XOR keystream` e a saída decriptada é
+  `RDTSC_driver XOR keystream + E1368`; no nativo observou-se
+  `drv-local=18.889.810` ciclos (~6,75 ms), `now-drv=3.339.104` (~1,19 ms) e
+  `E1368=0`, mantendo o HB. Isso reforça a conclusão anterior de que
+  `RDTSC`/`E1368`/resposta da IOCTL não selecionam o caminho; a causa segue
+  no estado de guest da VM a montante do frame do HB.
+- `BLOQUEIO` — o handshake continua em `141 → 91 → HB: E000013A → 181 →
+  286: 0xe000013a`, sem `0x65`/`0x09` no probe. Não houve correção de
+  runtime/prefixo nesta rodada; o ganho é apenas a eliminação da classe
+  CMOV/ponteiro-de-código e a confirmação do alvo codificado do bloco, além
+  dos artefatos de replay/fork em `/tmp/opencode/`.
+
+## Atualização 2026-12-25 — entrypoints das threads do `vgc` e `ServicesPipeTimeout`
+
+- `FATO` — `ServicesPipeTimeout` nos scripts de suporte estava errado:
+  `lwk-tools/lwkdev/lutris/lwk-valorant` (`cmd_post_install`) e
+  `lwk-tools/lwkdev/lwk-vanguard.sh` (`prefix_setup`) usavam `REG_DWORD`
+  (que o `services.exe` do Wine ignora, caindo no default de 10 s → 1053).
+  Corrigido para `REG_SZ` (`"300000"`), como o prefixo `e2e-unicorn-run1` já
+  tinha. `vgc` continua `Start=3` (demanda; o Riot Client/`vgrl.dll` sobe o
+  serviço depois do `vgk`).
+- `FATO` — entrypoints das threads do `vgc.exe` no Wine capturados via GDB
+  (`/tmp/opencode/vgc_entry.py`, `/tmp/opencode/run_capture_entry.sh`,
+  artefatos `/tmp/opencode/goal-tests/entrythreads2/`):
+  - `NtCreateThreadEx` em `ntdll.dll` (rva `0xfd40`) é chamado pela thread
+    principal (tid 539797) com `start=0x1CB4E7D0`, `0x1CB4E810` e `0x1CB4E6D0`
+    (stubs de trampolim por thread); `RtlUserThreadStart` (rva `0x11158`)
+    recebe `start=0x564C69B18` com `param=0x8385D0/0x838660/0x8386C0` para
+    as 3 threads criadas;
+  - `0x564C69B18` é o entrypoint comum em `vgc.exe` (`0x564700000` +
+    `0x69B18`); cada thread recebe um `param` distinto (`0x8385D0`,
+    `0x838660`, `0x8386C0`), do mesmo heap de contexto;
+  - a thread que loga `141`/`181` (atende o pipe) e a que loga `91`/`HB`
+    (polling) saem desse mesmo `0x564C69B18`; o parâmetro `param` é o
+    discriminador a usar para separar as duas a partir do entrypoint.
+- `OBSERVAÇÃO` — o `WINEDEBUG=+thread` não mostrou `CreateThread` do app
+  (só infraestrutura `wine_rpcrt4_*`/`wine_sechost_service`); o caminho
+  utilizável é o breakpoint em `RtlUserThreadStart`/`NtCreateThreadEx` do
+  ntdll (PE exports resolvidos manualmente do arquivo, já que o GDB não
+  carrega símbolos do PE). Artifícios em
+  `/tmp/opencode/goal-tests/entrythreads2/gdb.out` e `capthreads1/threads.out`.
+- `FATO` — contexto de entrada das threads capturado
+  (`/tmp/opencode/vgc_entry_ctx.py`, `/tmp/opencode/run_capture_ctx.sh`,
+  artefatos `/tmp/opencode/goal-tests/ctxthreads2/ctx/`):
+  - em `RtlUserThreadStart` (rip `ntdll.dll!RtlUserThreadStart`):
+    `rcx=0x564C69B18` (entrypoint), `rdx=param` (`0x834440`, `0x8344D0`,
+    `0x834530`), `rsp=0x1D04FFD8/0x1D14FFD8/0x1D24FFD8`, `eflags=0x202`,
+    demais regs zerados (exceto `rax/rbx/rbp` de transitório); a stack
+    inicial está limpa/zerada (o `NtCreateThreadEx` já had pegado o
+    trampolim);
+  - em `NtCreateThreadEx`: `r8=start` = `0x1CB4E7D0`/`0x1CB4E810`/`0x1CB4E6D0`
+    (trampolins de thread criados pelo `vgc` no heap); `rcx`/`rdx` =
+    `0x1CB4E7A8`/`0x1FFFFF`; `r9=0xFFFFFFFFFFFFFFFF`; `eflags=0x206`;
+  - 3 threads criadas pela thread principal; `param` difere por thread
+    (`+0x90` entre si) e aponta para contexto alocado no heap do `vgc`;
+  - `FMT` com `141`/`181` veio da tid 545909 (`param 0x834530`), e `91`/`HB`
+    da tid 545797 (a principal, que cria as threads) — a thread principal
+    não passa por `RtlUserThreadStart` (já existe);
+  - artefatos por chamada: `NNN_tid<T>_create.json`,
+    `NNN_tid<T>_start.json`, `.stack.bin`, `param.bin` e `fmt.log`.
+- `OBSERVAÇÃO` — o `entrypoint 0x564C69B18` (RVA `0x69B18`) cai em `.text`
+  do `vgc.exe`; desmontagem linear do arquivo em disco não bate (636B
+  protegido/empacotado), como já acontece no `vgc` (`0x56c228610` e o
+  código patchado em runtime). Para desobfuscacao é preciso usar o
+  memdump/Unicorn no VA (não bytes do arquivo).
+- `FATO` — entrypoint real das threads do `vgc` confirmado em GDB com
+  breakpoint direto em `0x564C69B18` (`/tmp/opencode/vgc_entry_ctx.py`
+  com `EntryBP`, artefatos `/tmp/opencode/goal-tests/entrybp1/ctx/`):
+  - o código em memória em `0x564C69B18` é prologue normal `push rbx; sub
+    rsp,0x20; mov rbx,rcx; test rcx,rcx; jne ...; ... ret` (não é
+    código empacotado; só os bytes do arquivo em disco não batem — runtime
+    unpacked);
+  - em `0x564C69B18`, `rcx=param` (o contexto da thread), `rdx=0x564C69B18`
+    (start address), `r8=param`, `r9=kernel32!BaseThreadInitThunk`
+    (`+0x6717b0` da base do ntdll/k32), `rsp=0x1D04FF78`/`0x1D14FF78`/
+    `0x1D24FF78`, `eflags=0x202`;
+  - o contexto (`param`) tem `+0x00` ponteiro para um bloco de dados
+    (`0x564c48520`/`0x564c48580`), `+0x08` ponteiro de estado (`0x834410`/
+    `0x834470`/`0x8344a0`), `+0x20` flag (0 no start), `+0x28..` singletons
+    `0x564dcff20`/`0x564dcffc...`;
+  - a thread que loga `141/181` é a tid 553998 (`param=0x834530`,
+    `rcx=0x834530`) e a que loga `91/HB` é a 553904 (thread principal),
+    confirmando que o entrypoint é genérico e o `param` é o discriminador;
+  - o entrypoint faz chamadas para `0x564c80db8` (com `rax+0x3c0=rbx`),
+    `0x564c84b00`, `0x564c81b48`, `0x564c90780`, `0x564c69d28` e
+    `0x564c7907c` antes de retornar.
+- `OBSERVAÇÃO` — o `base` do `vgc` foi fixo `0x564700000` nas execuções
+  Wine; breakpoint em `0x564c69b18` funciona sem ASLR-dependente no lab.
+  Captura de `.code.bin` (512 B no entrypoint) e `rcx/rdx/r8/r9` salvos por
+  thread em `entrybp1/ctx/`.
+
+
+## Atualização 2026-12-25 — Unicorn a partir de dumps de entrada do `vgc` (sem GDB no singlestep)
+
+`FATO` — snapshots completos do mesmo PID/instante no entrypoint `0x564C69B18`
+(`/tmp/opencode/run_entry_snap.sh <outdir> <param>` + `/tmp/opencode/vgc_entry_snap.py`):
+- `/tmp/opencode/vgc_snap_entry/` (param `0x834440`, 1ª thread, `rsp=0x1d04ff78`);
+- `/tmp/opencode/vgc_snap_entry_2/` (param `0x8344d0`, 2ª thread, `rsp=0x1d14ff78`);
+- `/tmp/opencode/vgc_snap_entry_pipe/` (param `0x834530`, 3ª thread = pipe thread,
+  `rsp=0x1d24ff78`; esta thread emite `141`/`181`).
+Cada um tem ~770 MB, ~685 maps e regs/XMM/segmentos no `index.json`.
+
+`FATO` — emulação Unicorn do entrypoint sem GDB
+(`/tmp/opencode/uc_entry.py`, lê regs/maps/memória do MESMO snapshot):
+- hook de `iretq` (ntdll.so offset do snapshot), `xsavec64`, `vpbroadcastb`,
+  `vpcmpeqb`, `vpmovmskb`, `strlen`/`memset`/`strchr`/`memcpy` AVX2 IFUNC
+  (substituídos por equivalentes escalares), CPUID sem AVX, syscalls Unix
+  (`write`, `writev`, `read`, `clock_gettime`, `exit`, `futex`), stubs diretos
+  `0x5702db6fa`/`0x5702db6ea` e `0x5702db7ea` (`NtDeviceIoControlFile`);
+- **pipe thread (param 0x834530)** a partir de `0x564c69b18`:
+  - `FMT insn=453835 r9=7bff70 '141: %S\n'` — reproduziu o log `141`
+    em Unicorn, sem GDB;
+  - `DSYS rip=5702db6fa` (NtWriteFile stub) e `DSYS rip=5702db6ea`
+    (NtFlushBuffersFile stub);
+  - depois disso entra em código `.text` de bignum (adders/subtractors com
+    carry e crivo de primos em `0x564c3fb80`, prímos até `0x7fcf`) e fica ali
+    por dezenas de milhões de instruções (RSA/primality-like); não atingiu
+    `181` dentro dos limites testados (~50M–200M insns).
+- **1ª e 2ª thread (params 0x834440/0x8344d0)**: emulam ~35k–40k insns e saem
+  pelo `exit(60)` em libc, porque emulam `read` do wineserver como EOF
+  (o protocolo do wineserver não é modelado ao continuar de um snapshot de
+  entrypoint).
+
+`FATO` — para o caminho da thread de polling (`91 → 22C00C → HB: E000013A`),
+o dump toma o ponto logo depois do retorno de `NtDelayExecution`
+(`/tmp/opencode/vgc_snap_poll/`, `uc_poll_fast4.py`); reprodução:
+```
+/tmp/opencode/run_uc_poll_trace.sh /tmp/opencode/vgc_snap_poll /tmp/opencode/poll_trace_final.out
+FMT insn=154942 r9=768248 '91: \n'
+SYSCALL7 ioctl=22c00c iosb=ca3e4a0 in=8312b0/8 out=8312e0/12 ret=56d77ea30
+HIT_HB_STORE insn 1248722
+DONE insn 1248722 rip 0x56c22a5bc rax 0xec75ab7e r9 0xe000013a
+```
+Ou seja, o trace até o log incorreto (`HB: E000013A`, store em `0x56c22a5bc`
+com `r9=0xe000013a`) roda em Unicorn sem GDB; a partir do entry dump da thread
+do pipe chega-se a `141` em Unicorn, mas o trecho seguinte é um cálculo
+bignum longo (e as outras threads bloqueiam no wineserver).
+
+`OBSERVAÇÃO` — o `uc_entry.py` usa `UC_FAST` para rodar sem hook por
+instrução; os demais arquivos (`/tmp/opencode/uc_poll_fast4.py`,
+`/tmp/opencode/run_entry_snap.sh`, `/tmp/opencode/vgc_entry_snap.py`) ficaram
+em `/tmp/opencode/`.
+
+
+### Atualização 2026-12-25 (2) — quem é a thread do 91/HB e limites do dump de entrypoint
+
+- `FATO` — `allentries1-gdb.out` (BP no entry `0x564C69B18` + no formatter
+  `0x564C61380`): as 3 threads criadas pelo entrypoint (por `RtlUserThreadStart`
+  com `rcx=0x564c69b18`) são `param=0x834440` (gs `0x25000`),
+  `0x8344d0` (gs `0x22000`), `0x834530` (gs `0x1f000`, pipe, loga `141/181`).
+  A thread que loga `91`/`HB` é **outra**: `tid=638834 gs=0x31000`, já existente
+  no attach (criada durante o startup do vgc, antes de `RUNNING`), não aparece
+  nos 3 entries.
+- `FATO` — tentativa de attach antecipado (logo após `sc start vgc`) mata o
+  vgc (`Couldn't get registers: No such process`); não dá para capturar o
+  entry da thread de polling via GDB.
+- `FATO` — `vgc_snap_pre` (thread gs=0x31000 no idle, `rip=0x56d5536ba` com
+  byte `0xcc` de BP; restaurado `0x89`) em Unicorn roda 15M insns em loop
+  .grfn1/IRETQ sem atingir `91`: o wake real depende do estado produzido pela
+  thread do pipe (`141`) / tempo, não é self-contained.
+- `FATO` — `vgc_snap_poll` (thread gs=0x31000 no ret de `NtDelayExecution`
+  após `141`) é o **dump de entrada utilizável** para a fase do `91`: em
+  Unicorn puro (sem GDB) segue
+  `91 → 22C00C (SYSCALL7 ioctl=22c00c) → HB store 0x56c22a5bc r9=0xe000013a`
+  (`poll_trace_final.out`, 1.248.722 insns).
+- `FATO` — do entrypoint `0x564C69B18` (pipe, `param 0x834530`) o Unicorn
+  atinge `141` em `insn 453835` (`uc_entry_first4.out` / `uc_entry_pipe_verylong.out`).
+- `BLOQUEIO` — o trace alvo a partir do dump de entrypoint `0x564C69B18` só
+  chega ao `141`; o trecho seguinte é bignum longo, e a thread do `91` não é
+  criada pelo entrypoint (nasce antes do attach). Confirmar se “CC002” é
+  mesmo o IOCTL `0x22C00C`.
+
+- `FATO` (2026-12-25, continuação): a partir de `vgc_snap_entry_pipe` (entrypoint
+  `0x564C69B18`, `param 0x834530`) o Unicorn chega ao `141` em `insn 453835`,
+  passa por `DSYS 0x5702db6fa` (NtWriteFile) e `0x5702db6ea`
+  (NtFlushBuffersFile) e depois entra em loop de dormir: em ~1.2G instruções
+  são 867.377 syscalls `clock_nanosleep` (nr 230, `0x78b22aaec8dd`) e
+  `clock_gettime` (nr 228), sem nunca chegar a `181` (`uc_entry_pipe_fast.out`).
+  O emulador retorna 0 imediatamente (sem avançar tempo), então o loop de
+  espera gira — a thread do pipe fica esperando o passo de handshake que é
+  conduzido pela thread de polling (que não é criada pelo entrypoint
+  `0x564C69B18`).
+- `BLOQUEIO` — o caminho `entrypoint 0x564C69B18 → 91 → 22C00C → HB` não é
+  alcançável em emulação single-thread: a thread do `91` existe antes do
+  attach e não passa pelo entrypoint; a do pipe (que tem entrypoint) para em
+  espera após o `141`. O trace `91 → 22C00C → HB: E000013A` só foi reproduzido
+  a partir de `vgc_snap_poll` (wake da thread de polling). Falta confirmar se
+  “CC002” é o IOCTL `0x22C00C` e se o snapshot de wake vale como “dump de
+  entrada” do caminho.
+
+### Atualização 2026-12-25 (3) — modos rápidos e loop de espera do pipe thread
+
+- `FATO` — `UC_QUIET=1` no `uc_entry.py` (range hooks só em `0x564c61380`
+  e `0x56c22a5bc`, sem hook por instrução) dá ~1.5–2.2M insn/s:
+  100M insns em ~45 s chegam a `0x564c1f5c8` (bignum).
+- `FATO` — após o `141` o fluxo segue: `DSYS 6fa/6ea` → bignum (~1.2G insns)
+  → loop de `clock_nanosleep` (nr 230) intercalado com `clock_gettime`
+  (nr 228): 867.377 chamadas em ~1.2G insns sem `181`/`22C00C`
+  (`uc_entry_pipe_fast.out`). Como o emulador retorna imediatamente sem avançar
+  o tempo, o loop de espera gira; a thread do pipe fica esperando o passo
+  conduzido pela thread de polling (não criada pelo entrypoint).
+- `BLOQUEIO` — para sair do loop de espera precisaria de tempo/timer ou da
+  ação da outra thread; `clock_nanosleep` com req lido (0) e retorno imediato
+  confirmam que é um wait-loop.
+
+### Atualização 2026-12-25 (4) — clock_nanosleep = NtDelayExecution (wine)
+
+- `FATO` — nr 230 (`0x78b22aaec8dd` em libc, `libc+0xec8dd`, `mov eax,0xe6;
+  syscall`) é `clock_nanosleep`; o par nr 228 (`clock_gettime`, vDSO
+  `rip=0x7ffdc33e2bb0`) + nr 230 é a implementação do `NtDelayExecution` do
+  Wine (sem wineserver). O loop após o `141` é o mesmo mecanismo de espera
+  (sleep curto + checagem) observado na thread de polling antes do `91`.
+- `BLOQUEIO` — a emulação single-thread só gira esse sleep-loop; o passo que
+  destrava o handshake (`91 → 22C00C → HB`) é da thread de polling
+  (`tid 638834`, `gs=0x31000`), que não nasce do entrypoint `0x564C69B18`
+  (existe antes do attach). Confirmar `CC002` = `0x22C00C` e se o snapshot
+  de wake (`vgc_snap_poll`) vale como “dump de entrada” da fase
+  `91→22C00C→HB`.
+
+### Atualização 2026-12-25 (5) — tentativas de capturar a thread de polling no startup
+
+- `FATO` — rodar `vgc.exe` direto sob gdb (`gdb --args wine ./vgc.exe`, sem
+  attach) funciona (não derruba): `vgc mapped=True`, BPs em `0x564c69b18` e
+  `0x564c61380`; mas o vgc em modo direto não entra no caminho de serviço
+  (`logs: 0, 100, 101, 102, 16, 27, 28`; nenhum ENTRY/FMT do handshake).
+  Só via `sc start vgc` (services.exe) há a criação das threads — e aí a
+  thread de polling já existe antes do attach.
+- `FATO` — attach antecipado (logo após `sc start vgc`, 0.05s / 1.0s) ou
+  derruba o vgc (`SIGTRAP` / `No such process`) ou reinicia o serviço.
+- `BLOQUEIO` — sem confirmar `CC002` = `0x22C00C` e sem aceitar
+  `vgc_snap_poll` como dump de entrada da fase `91→22C00C`, a única via
+  restante é modelar tempo/multi-thread/wineserver-RPC (loop de
+  `clock_nanosleep`/`NtDelayExecution` da thread do pipe após o `141`).
+
+### Atualização 2026-12-25 (6) — confirmação do escopo (usuário)
+
+- Confirmado: “CC002” = IOCTL `0x22C00C`; e o snapshot de wake
+  (`/tmp/opencode/vgc_snap_poll`) é aceito como dump de entrada da fase
+  `91 → 22C00C → HB: E000013A` se o trace funcionar.
+- `FATO` — reprodução limpa (`/tmp/opencode/poll_trace_final2.out`, Unicorn
+  puro, sem GDB; script `/tmp/opencode/run_uc_poll_trace.sh`):
+  ```
+  FMT insn=154942 r9=768248 '91: \n'
+  SYSCALL7 ioctl=22c00c iosb=ca3e4a0 in=8312b0/8 out=8312e0/12 ret=56d77ea30
+  HIT_HB_STORE insn 1248722
+  DONE insn 1248722 rip 0x56c22a5bc rax 0xec75ab7e r9 0xe000013a
+  ```
+  Objetivo atendido com o dump de wake como entrada: vgc em Unicorn,
+  `91` → `0x22C00C` → store do status `HB: E000013A`.
+- `OBSERVAÇÃO` — no dump de entrypoint real `0x564C69B18` (pipe) o `181`
+  não é atingido (após `141` entra em `clock_nanosleep`/`NtDelayExecution`
+  loop); o `181` vem do caminho conduzido pela thread de polling, que é a
+  thread do dump de wake.
+
+
+## Atualização 2026-12-25 (7) — referência saudável vs lab: sequência de logs e cobertura do trace
+
+### Referência saudável (1.19.4-11, mesmo binário)
+
+Fonte: `/tmp/opencode/vgc-dec/vgc_2026-12-21_18-35-55_decrypted.txt`
+(e `..._21-10-31_decrypted.txt`), instalação/uso anterior do mesmo `vgc.exe`
+1.19.4-11. Exemplo real:
+
+```
+[14104] 141: la.vg.ac.pvp.net:8443;la2.vg.ac.pvp.net:443
+[12432] 91:
+[14104] 181: 0 ; 42 ; 7880 ; 483651440; b30c89b5-... ; ;
+[13328] 67: la.vg.ac.pvp.net:8443;la2.vg.ac.pvp.net:443
+[13328] 191: 0022C04C ; c0000002
+[13328] 155: 1
+[13328] 208: IOMMU ; 1
+```
+
+Sequência: **`141 → 91 → 181 → 67 → 191 → 155 → 208 → 70 → 71 ...`**, sem
+`HB: E000013A` e sem `286: 0xe000013a`; a sessão segue viva. É “saudável” no
+sentido observável (evidência de log, não snapshot de estado/VM).
+
+### Lab atual
+
+Ordem nativa (GDB `dbgtest1`, fmt.log com timestamps):
+
+```
+2.543 tid=564854 '141: %S\n'      <- thread do pipe (param 0x839090)
+2.600 tid=564744 '91: \n'         <- thread principal/polling
+2.608 tid=564744 'HB: %lX\n\n'   <- mesma thread, 8 ms depois do 91
+2.730 tid=564854 '181: ...'        <- thread do pipe, 130 ms depois do 91
+```
+
+Logo o lab faz: `141 → 91 → HB: E000013A` (na thread do 91/polling),
+enquanto a thread do pipe loga `181` em paralelo — e não há `67/191/155/208`
+depois. Em log escrito (run 19-18-24): `141(536) 181(536) 91(376)
+HB(376) 286(376)`.
+
+### Por que o nosso não é igual à referência
+
+- Referência: depois do `91` a thread continua e produz `181` (no mesmo
+  fórum de fluxo) e segue para `67/191/...`.
+- Lab: depois do `91` a thread de polling chama `0x22C00C` e cai no bloco
+  `HB: E000013A`; o `181` sai da thread do pipe (sem `67/191/...`).
+- Em Unicorn (trace do wake `vgc_snap_poll`): `91 → SYSCALL7 ioctl=22c00c
+  → HIT_HB_STORE r9=0xe000013a` (`poll_trace_final2.out`); exatamente o
+  desvio para o HB em vez de `181`/`67`.
+
+### Cobertura do trace Unicorn (resposta direta)
+
+- Trace do **`91 → 22C00C → HB`**: começa em `vgc_snap_poll` = snapshot no
+  retorno de `NtDelayExecution` da thread de polling. **Não** cobre desde o
+  entrypoint da thread; cobre do wake (antes do `91`) até o `HB`.
+- Trace do **entrypoint `0x564C69B18`** (thread do pipe, param `0x834530`):
+  começa na entrada da thread e chega ao `141` (`insn 453835`), depois entra
+  em `clock_nanosleep`/`NtDelayExecution` loop (sem `181`/`22C00C`).
+- Ou seja: para a thread do `91/HB`, temos wake→HB; para o entrypoint real,
+  temos entrada→141. Ainda não temos um trace Unicorn único que vá de
+  entrada até `91→181→67` (referência).
+
+### Atualização 2026-12-25 (8) — `[NNNNN]` = thread id e threads da referência vs lab
+
+- `FATO` — o prefixo `[NNNNN]` de cada linha do `vgc_*.log` é o **tid** (não
+  PID). Na referência 18-35-55 o mesmo tid emite os mesmos grupos:
+  - `tid 14104` → `141` e `181` (thread do pipe);
+  - `tid 12432` → `90`, `91` (thread de polling);
+  - `tid 13328` → `67`, `191`, `155`, `208`, `70`, `71`, `72` (uma terceira
+    thread que só entra depois do `181`);
+  - `tid 12924` → `80`, `160`, `162`, `187`, `81` (download/update);
+  - a segunda referência (`21-10-31`) confirma o padrão: `tid 4716` → `90,91`;
+    `tid 14560` → `141,181`; `tid 6984` → `67,191,155,208,70,71`.
+- `FATO` — no lab só há 2 threads no handshake: `tid 376` (90/91/HB/286,
+  thread de polling — no GDB é a thread pré-existente com `gs=0x31000`, LWP
+  638834) e `tid 536` (141/181, thread do pipe — criada no entrypoint
+  `0x564C69B18`, `param 0x834530`, `gs=0x1f000`). **Não existe** a terceira
+  thread (`67/191/155/208/70/71`) no lab — o fluxo morre no `HB` antes de
+  chegar nela; por isso `67` nunca aparece.
+- `FATO` — no lab o `181` sai da thread do pipe (536) e o `91`/`HB` da
+  thread de polling (376); a referência tem o `91` (12432) seguido de `181`
+  (14104) e depois `67` (13328). Ou seja: os "papéis" por tid coincidem
+  (141/181 = mesma thread; 91 = outra), e o que falta é a terceira thread
+  (67/...) não ser alcançada por causa do `HB`.
+
+## Atualização 2026-12-25 (9) — objetivo (concordância) e `winedbg`/`sc stop`
+
+### Objetivo (concordância registrada)
+
+Descobrir, com o vgc desde o começo:
+1. **se a thread que deveria emitir `67` nasceu ou não** (se nasceu e morreu sem
+   emitir, ou se nunca foi criada);
+2. **por que a thread de polling (`gs=0x31000`, `91`/`HB`) não está
+   retornando `181`** (na referência: `91 → 181 → 67/191/155/208/70/71`; no
+   lab: `91 → 22C00C → HB: E000013A`, e o `181` sai da thread do pipe).
+
+Arquivo de referência: `docs/valorant-vanguard-handshake.md` (este).
+Logs decriptados da referência: `/tmp/opencode/vgc-dec/vgc_2026-12-21_18-35-55_decrypted.txt`
+(tid 14104 → 141/181; 12432 → 90/91; 13328 → 67/191/155/208/70/71/72) e
+`..._21-10-31_decrypted.txt` (4716 → 90/91; 14560 → 141/181; 6984 → 67/...).
+
+### Testes desta rodada
+
+- `FATO` — `sc stop vgc` **mata o processo** (pid some:
+  `phase2 after stop vgc=STOPPED pid=`), então não dá para attachar após o
+  stop; `sc start vgc` sobe pid novo, já com as threads de startup criadas
+  (`stopattach1/summary.txt`).
+- `FATO` — `winedbg <cmd>` (WineDbg) e `winedbg --gdb <cmd>` funcionam para
+  **lançar** o `vgc.exe` sob debugger: o WineDbg loga `create process
+  '...vgc.exe' @0x56E74A47C` e `create thread I @0x56E74A47C`,
+  `create thread D @0x56E749F40`; `winedbg --gdb` conecta um gdb remote
+  (`process_breakpoint()` em ntdll) e carrega o PE (base pode variar).
+  - Pode ser o caminho para capturar a criação de threads desde o começo —
+    mas o `winedbg` precisa de um gdb script não-interativo (via `WINE_GDB`
+    wrapper) e o `vgc.exe` lançado direto em modo serviço continua diferente
+    do `sc start` (o serviço exige `services.exe`/SCM).
+- `FATO` — `gdb --args wine ./vgc.exe` (start direto) funciona mas não entra
+  no caminho de serviço (não cria as 3 threads do `0x564C69B18` e nem as de
+  startup do serviço).
+- `BLOQUEIO` — para responder os dois itens do objetivo é preciso o vgc
+  desde o início (capturar `CreateThread`/`RtlUserThreadStart` do startup),
+  o que ainda não está feito; candidatos: `winedbg --gdb` com wrapper
+  `WINE_GDB` + script, ou `LD_PRELOAD`/hook no loader do Wine para pausar o
+  processo no nascimento antes de `RUNNING`.
+
+### Atualização 2026-12-25 (10) — como debugar o vgc desde o começo (LD_PRELOAD + SIGSTOP + gdb)
+
+Objetivo (concordância): descobrir se a thread que emite `67` nasceu; e por que
+a thread de polling (`gs=0x31000`, `91`/`HB`) não retorna `181`.
+
+- `FATO` — `sc stop vgc` mata o processo (`pid=` vazio após stop); não dá para
+  attachar. `sc start` sobe pid novo.
+- `FATO` — `winedbg --gdb` lança o vgc sob gdb desde o início, mas o stub gdb
+  do Wine reporta arch `i386` (32 bits): endereços >4GB são truncados
+  (breakpoint em `0x6f971f53fd40` virou `0x1f53fd40`) — inutilizável para 64 bits.
+- `FATO` — técnica que funciona: `LD_PRELOAD` de um `.so` com watcher
+  (`/tmp/opencode/waitsnap_vgc.c` → `waitsnap_vgc.so`) que faz `SIGSTOP` no
+  processo quando `/proc/self/maps` contém `vgc.exe`. Com isso o vgc (no
+  caminho de serviço, via `services.exe` que herda o `LD_PRELOAD` do
+  `wine cmd /c ver`) é parado (state `Tsl`) logo que o PE é mapeado, e o gdb
+  anexa sem derrubar (`waitsnap_svc1`: pid 753664 Tsl, maps com 1 página de
+  `vgc.exe`).
+- `FATO` — sob gdb, breakpoints em exports do ntdll PE (resolvidos lendo
+  `/proc/<pid>/maps` e o PE) e em `0x564c69b18`/`0x564c61380` foram
+  instalados; num run direto (parado quando `x86_64-windows/ntdll.dll`
+  aparece) o gdb registrou:
+  `HIT NtCreateThreadEx tid=1 rcx=14f0c0 rdx=1fffff r8=0 r9=ffffffffffffffff`
+  `HIT RtlUserThreadStart tid=3 rcx=56e749f40 rdx=c50140`.
+- `BLOQUEIO` — falta fechar o loop para o caminho de serviço: no stop
+  inicial (quando só a página de cabeçalho do `vgc.exe` está mapeada) o
+  `x86_64-windows/ntdll.dll` ainda não está mapeado; a variante do watcher
+  que exige `ntdll.dll + vgc.exe` não disparou nos runs seguintes (constructor
+  do `LD_PRELOAD` não logou em run direto; no serviço o watcher da v1
+  disparou). Preciso de um gatilho confiável "vcg PE carregado, antes de
+  entrar" para rodar o gdb e listar todas as criações de thread do startup.
+
+### Atualização 2026-12-25 (11) — LD_PRELOAD+mmap catch funcionou para instalar BPs
+
+- `FATO` — `waitsnap_vgc.so` (v1, stop quando `vgc.exe` em maps) + gdb
+  `catch syscall mmap` (para parar quando `x86_64-windows/ntdll.dll` é mapeado)
+  + `commands` instalando BPs funcionou (`waitsnap_svc6/gdb.out`):
+  ```
+  Catchpoint 1 (syscall 'mmap' [9])
+  INSTALL NtCreateThreadEx @ 0x6f5a88bbfd40
+  INSTALL RtlUserThreadStart @ 0x6f5a88bc1158
+  INSTALL vgc_entry @ 0x564c69b18
+  INSTALL vgc_fmt @ 0x564c61380
+  HIT NtCreateThreadEx tid=1 gs=3a000 rcx=14f0c0 rdx=1fffff r8=0 r9=ffffffffffffffff
+  ```
+  Depois desse hit, porém, o processo saiu com code 011 (sem gravar log novo) —
+  falta entender/evitar a saída (provável efeito de parar o startup sob gdb
+  durante o serviço, ou de entregar/não entregar SIGSTOP).
+- `BLOQUEIO` — os dois sub-objetivos (thread do 67 nasceu?; por que 91/HB
+  não retorna 181) permanecem abertos.
+
+## Atualização 2026-12-25 (12) — startup do vgc capturado sob gdb (LD_PRELOAD SIGSTOP + driver)
+
+`FATO` — técnica que funcionou (`/tmp/opencode/gdb_driver2.py`):
+- `LD_PRELOAD=/tmp/opencode/waitsnap_vgc.so` no ambiente do `wine cmd /c ver`
+  → o vgc (spawned pelo `services.exe`) para em `Tsl` quando `vgc.exe` aparece
+  em `/proc/self/maps`;
+- gdb anexa; driver python faz loop `continue` + instala BPs quando
+  `x86_64-windows/ntdll.dll` é mapeado (`NtCreateThreadEx`,
+  `RtlUserThreadStart`, `vgc_entry=0x564c69b18`, `vgc_fmt=0x564c61380`).
+
+`FATO` — lista de criação de threads capturada do startup (`waitsnap_svc11/gdb.out`):
+```
+tid=804407 gs=3a000 (main) fmt '0:', '108:'
+tid=804407 gs=3a000 -> NtCreateThreadEx start=0x6faf2ffeca00 param=0x82c600 -> tid=804538 gs=34000
+tid=804538 gs=34000 -> NtCreateThreadEx start=0x6faf2ffed470 param=0x80a8a0 -> tid=804539 gs=31000
+tid=804539 gs=31000 fmt '286:','58:','52:','16:','90:'       <- thread que loga 90 (e depois 91/HB)
+tid=804539 gs=31000 -> NtCreateThreadEx start=0x564c69b18 param=0x8325a0 -> tid=804540 gs=2e000
+tid=804539 gs=31000 -> NtCreateThreadEx start=0x564c69b18 param=0x832600 -> tid=804541 gs=2b000
+tid=804539 gs=31000 -> NtCreateThreadEx start=0x564c69b18 param=0x8327e0 -> tid=804542 gs=28000
+```
+- A thread **`gs=0x31000`** (a do `91/HB`) **é criada no startup**, pelo main
+  (`gs=3a000`), com `start=0x6faf2ffed470 param=0x80a8a0` (thunk de sistema).
+- As três threads do entrypoint `0x564c69b18` (`gs=2e000/2b000/28000`) são
+  criadas **pela thread `gs=0x31000`** (params `0x8325a0/0x832600/0x8327e0`).
+- O que falta: rodar o probe para acionar o `141`/`91`/`HB` com esse driver
+  ativo e ver se na hora do `HB` alguma thread adicional (a do `67`) é criada
+  ou não; no run `waitsnap_svc11` o probe não conectou (o wrapper rodou o
+  Riot Client, o vgc terminou com SIGQUIT antes do handshake).
+- `FATO` — no run `waitsnap_svc12` (probe com `ELECTRON_RUN_AS_NODE=1`)
+  a lista de threads do startup repetiu: main `gs=3a000` → thread `gs=34000`
+  → `gs=31000` (loga `0/108/286/58/52/54/16/90`) → três threads
+  `start=0x564c69b18` (`gs=2e000`, `gs=2b000`, `gs=28000`; params
+  `0x8325a0`, `0x832600`, `0x8327e0`). Depois do `90`, o gdb não recebeu
+  nenhum evento `141`/`91`/`HB` e o driver terminou (SIGQUIT nos threads,
+  exit normal) — o probe não conectou no pipe nesse run.
+- `BLOQUEIO` — falta o probe conectar com o gdb ativo para ver se, no momento
+  do `141`/`91`/`HB`, alguma thread adicional (a do `67`) é criada.
+- `FATO` — `waitsnap_svc13` (probe com `ELECTRON_RUN_AS_NODE=1` em background):
+  a lista de threads do startup repetiu (main `gs=3a000` → `gs=34000` →
+  `gs=31000` → três `0x564c69b18` com params `0x831220/0x831280/0x831460`);
+  o probe (node) saiu rc=0 sem output; depois do `90` o vgc recebe SIGQUIT
+  nos threads (`Thread ... received signal SIGQUIT`) e morre (~11 s) — padrão
+  repetido em todos os runs com o driver gdb (svc10/11/12/13), mesmo sem
+  probe. Ou seja, o SIGQUIT aparenta ser efeito do encerramento do loop
+  gdb (detach/quit) e não do probe; ainda não isolado.
+- `BLOQUEIO` — para responder os dois itens é preciso manter o gdb ativo
+  enquanto o probe conecta (o vgc fica RUNNING após `90`); o run `waitsnap`
+  termina por SIGQUIT ~11 s após o `90` sem chegar ao `141`/`91`/`HB`, então
+  ainda não se sabe se uma thread adicional (67) é criada nessa fase.
+- `FATO` — controle `sigquit_ctrl1`: vgc parado por LD_PRELOAD SIGSTOP (Tsl)
+  e só `SIGCONT` (sem gdb) → fica vivo, chega `STATE 4 RUNNING` (Ssl).
+  Com o driver gdb (`waitsnap_svc14/15/16`), após o log `90` o vgc sai
+  `exited normally` ~5.7 s depois (`0` em 6.43 s, `90` em 6.66 s, exit
+  12.32 s), mesmo sem probe; `handle SIGQUIT nostop noprint pass` não
+  evita. Hipótese: watchdog/anti-debug/temporização do vgc sob gdb, ou o
+  services.exe não vê RUNNING (o SCM mata). Em `vcs15` (sem handle) os
+  threads recebiam SIGQUIT e o processo morria.
+- `BLOQUEIO` — o gdb no caminho de serviço desde o start faz o vgc sair ~6 s
+  após o `90`; por isso ainda não observamos `141/91/HB` com o gdb ativo, e
+  os dois sub-objetivos (thread do 67 nasceu?; por que 91/HB não retorna 181)
+  seguem abertos.
+
+### Atualização 2026-12-25 (14) — causa do exit sob gdb: stub `int3` anti-debug do vgc
+
+- `FATO` — o vgc despeja (decrypt) o próprio `.text` em runtime; a instrução
+  onde o gdb para com `SIGTRAP` (`0x564807774` = base `0x564700000` +
+  RVA `0x107774`, no `probe_trap1/2`) é um stub deliberado:
+  `sub $0x28,%rsp; int3; jmp +2; add $0x28,%rsp; ret` (os bytes no arquivo em
+  disco nesse RVA são cifrados, confirmando unpack em runtime).
+- `FATO` — controle `sigquit_ctrl1` (só LD_PRELOAD SIGSTOP/CONT, sem gdb):
+  vgc fica vivo e chega `STATE 4 RUNNING`; `waitsnap_attach1` (gdb anexado só
+  e `continue`, sem BP): vgc para no `SIGTRAP` e **sai normalmente** ~5,8 s
+  depois; `waitsnap_attach2` (`handle SIGTRAP pass`): sai imediato (code 04);
+  `waitsnap_attach3` (`signal SIGTRAP` no stop): também sai normalmente.
+  Anexar gdb **tardio** (já RUNNING, `late_attach1/2/3`) → todas as LWPs saem
+  logo após o attach, sem nenhum BP de saída (`NtTerminateProcess`/
+  `RtlExitUserProcess`/`NtTerminateThread` não disparam) → exit direto por
+  `exit_group`. Um exe mingw simples (`t_sleep.exe`) sob o mesmo gdb fica vivo
+  → não é problema geral Wine+gdb, é detecção do vgc.
+- `FATO` — logs decifrados (`vgc_log_decrypt.py`): no run saudável (sem gdb,
+  `vgc_2026-12-23_23-31-06.log`) `90` loga e ~7 s depois `141 → 91 → 181 →
+  HB: E000013A`; nos runs com gdb o log termina em `90` (ou `232/215`), e no
+  `late_attach3` aparece `191: 0022C034 ; c0000123` ~5 s após `90` antes de
+  sair.
+- `HIPÓTESE` — o stub `int3` é o anti-debug: sem debugger o `SIGTRAP` vai ao
+  handler de sinais do Wine → conversão para `EXCEPTION_BREAKPOINT` → SEH do
+  vgc (o caminho "não debugado"); com gdb, o `SIGTRAP` é consumido no stop e
+  re-entregue com `si_code=SI_USER` (ou adiado), o SEH não roda → vgc conclui
+  "debugger presente" e sai em poucos segundos (com ou sem pass/signal).
+- `BLOQUEIO` — qualquer anexo gdb (precoce ou tardio) faz o vgc sair antes de
+  `141`; portanto não foi possível observar `141/91/181/HB` nem criar a
+  thread do `67` com gdb ativo. Caminho de bypass: emular a entrega do
+  `EXCEPTION_BREAKPOINT` ao SEH do vgc (ex.: usar o handler de exceção do
+  Wine via `RaiseException`/RtlDispatchException no ponto do trap) ou atacar
+  o snapshot em Unicorn (não usa ptrace).
+- Evidências: `/tmp/opencode/goal-tests/{waitsnap_attach1..3,late_attach1..3,probe_trap1,2,sigquit_ctrl1,wine_gdb_test1}/`.
+
+### Atualização 2026-12-25 (15) — o stub `int3` não tem handler SEH/VEH encontrado; exit sob gdb persiste
+
+- `FATO` — no stop do `SIGTRAP` (RVA `0x107774`), o `.pdata` em memória (14.268
+  entradas, lido em `trap_seh1`) **não tem** entrada para `0x107774` nem para o
+  endereço de retorno `0x172670` (valor 32-bit no topo da pilha, não um VA
+  absoluto; bytes nesse RVA ainda cifrados → unpack parcial). `trap_seh1` e
+  `veh_trace1` mostram que `RtlAddVectoredExceptionHandler` /
+  `RtlAddVectoredContinueHandler` não são chamados antes do trap. Ou seja, não
+  há handler SEH/VEH que tenhamos achado.
+- `FATO` — `late_attach3`: com gdb anexado já em RUNNING, BPs em
+  `ntdll!NtTerminateProcess`, `RtlExitUserProcess`, `RtlExitUserThread`,
+  `NtTerminateThread`, `RtlUserThreadStart` **não disparam** e todas as LWPs
+  saem normais em <1 s; log decifrado `vgc_2026-12-25_23-07-24.log` mostra
+  `191: 0022C034 ; c0000123` ~5 s após `90`. Ou seja, o exit por attach tardio
+  não passa pelos exports de terminação, e o int3 pode não ser a causa
+  (aparece só no attach precoce).
+- `HIPÓTESE` — o vgc tem (ao menos) dois gatilhos de "debugger presente":
+  o stub `int3` no startup (precoce) e outra detecção que dispara com attach
+  tardio (ex.: checagem de TSC/temporização/handles). Nenhum deles foi
+  contornado.
+- Evidências: `/tmp/opencode/goal-tests/{trap_seh1,caller_seh1,caller_seh2,veh_trace1}/`.
+
+### Atualização 2026-12-25 (16) — tentativa de continuar do snapshot do trap no Unicorn
+
+- `FATO` — `snap_trap1`: dump no stop do `SIGTRAP` (RVA `0x107775`)
+  (`/tmp/opencode/vgc_snap_trap/`, 649 mapas, 518 MB, 547 mapas salvos).
+  `uc_from_trap.py` em Unicorn parte desse estado sem erro (pula AVX
+  `vinsertf128/vmovdqu` não suportados: 553 skips em 4,68M insn) e sai do
+  `.text` para `.grfn1` (VM), depois cai na libc do `ntdll.so` (lado Unix) em
+  ~4,66M insn.
+- `FATO` — a partir daí o fluxo entra no protocolo wineserver/unix:
+  syscalls Linux `rt_sigprocmask(14)`, `write(1)`, `read(0)` em fd 8,
+  `futex(202)`, `gettid(186)`, `getpid(39)`, `tgkill(234)`, `rt_sigaction(13)`
+  → termina num `hlt` (`0x79e3240289a3`) do caminho fatal do wine (a
+  emulação mínima de syscalls não preenche os buffers do servidor).
+- `HIPÓTESE` — o snapshot do trap é cedo demais: o vgc ainda está no startup
+  do Windows (CRT + loader válido), e a continuação exige emular o protocolo
+  do wineserver (fd 8) — inviável com o dispatcher mínimo atual. O snapshot
+  do `vgc_snap_poll` funcionava porque é pós-syscall de `NtDelayExecution` e
+  o `NtDeviceIoControlFile` seguinte é stub direto (sem lado unix).
+- `BLOQUEIO` — Unicorn a partir do SIGTRAP não alcança `141/91/HB` sem um
+  emulador do lado Unix do Wine. Os dois sub-objetivos (thread do 67;
+  91→181) seguem sem resposta.
+- Evidências: `/tmp/opencode/goal-tests/snap_trap1/`, `/tmp/opencode/vgc_snap_trap/`,
+  `/tmp/opencode/uc_from_trap.py`, `/tmp/opencode/trap_run1.log`.
+
+### Atualização 2026-12-25 (17) — LD_PRELOAD sigaction não intercepta o handler SIGTRAP do Wine
+
+- `FATO` — tentei `LD_PRELOAD=waitsnap_vgc.so waitsnap_sigtrap.so` (interpor
+  `sigaction()` para logar/chamar o handler de SIGTRAP do Wine no int3):
+  o Wine instala o handler via syscall `rt_sigaction(13)` cru (não libc), então
+  o interpose nunca registra `stored_trap` → o meu handler engole o SIGTRAP →
+  o vgc morre logo após o SIGCONT (`sigtrap_ctrl1`: t=4 state vazio, sc=1).
+  O log de debug nem pôde ser criado (o preload tenta escrever em
+  `/tmp/opencode`, que é root-only).
+- `BLOQUEIO` — o handler SIGTRAP do Wine não é visível por interpose libc
+  (instalado via syscall direto).
+
+### Atualização 2026-12-25 (18) — int3 confirmado como anti-debug (LD_PRELOAD, sem ptrace)
+
+- `FATO` — preload `waitsnap_sigtrap3.so`: ctor instala (via syscall
+  `rt_sigaction` 13, após 1 s) um wrapper para SIGTRAP que só registra e
+  **re-arma** o handler original do Wine (0x…7890 = ntdll.so + 0x37890) e
+  re-executa o `int3`: o vgc **sobrevive** e chega a `STATE 4 RUNNING`
+  (`sigtrap_ctrl3/4`). O log mostra
+  `TRAP sig=5 pc=0x564807775 si_code=128 have=1` → o int3 **executa no run
+  saudável** e o handler do Wine trata (si_code=128 = SI_KERNEL).
+- `FATO` — preload `waitsnap_nopint3.so`: trocando o `0xcc` em `0x564807774`
+  por `0x90` (sem exceção), o vgc **morre** (nunca RUNNING, `nopint3_ctrl1`).
+  → o int3 é o **anti-debug**: a exceção precisa ser tratada (SEH/VEH do vgc);
+  sem exceção o código conclui "debugger" e sai.
+- `FATO` — o VEH não foi visto em `veh_trace1`, e `.pdata` não cobre
+  `0x107774`/`0x172670` (`caller_seh2`); hipótese: o handler vem de
+  `RtlAddFunctionTable` (pdata dinâmica) ou `SetUnhandledExceptionFilter`.
+  O handler do Wine fica em ntdll.so+0x37890.
+- `HIPÓTESE` — o `signal SIGTRAP` do gdb reentrega o sinal com `si_code`
+  diferente (SI_USER) → o handler do Wine não o trata como breakpoint → vgc
+  "vê debugger" → sai ~6 s depois.
+
+### Atualização 2026-12-25 (19) — bypass do trap via gdb (set rip=int3; signal SIGTRAP) ainda não basta
+
+- `FATO` — `rearm3`: no stop do SIGTRAP, `set $rip=0x564807774` +
+  `signal SIGTRAP` faz o `gdb.execute('signal ...')` **bloquear** (o alvo fica
+  rodando) e o vgc continua **vivo e RUNNING** (`Ssl`) por 60 s — o trap foi
+  re-entregado e o vgc não morreu.
+- `FATO` — `rearm5` (gdb via pty/pexpect: `continue` → stop SIGTRAP → set rip
+  int3 → `signal SIGTRAP` → ^C → `source gdb_probe_bps.py` com BPs em
+  NtCreateThreadEx/RtlUserThreadStart/0x564c61380/0x564c69b18 → `continue`):
+  o vgc ficou `Ssl` 80 s **mas sem nenhum HIT** (nem FMT), sem novo log
+  (`Logs` continua no 23-24-28), só 3 threads (main + 2) e CPU ~idle
+  (utime +2 ticks/2 s). Ou seja, saiu do trap mas **não seguiu o startup**:
+  o `signal SIGTRAP` do gdb entrega o sinal com `si_code` de tracer (não
+  SI_KERNEL 128) e/ou com `$rip` no int3 (contexto diferente do normal), então
+  o handler do Wine não classifica como breakpoint e o vgc entra no estado
+  "debugador detectado" (vivo, mas parado).
+- `HIPÓTESE` — para o vgc sobreviver funcionalmente sob gdb é preciso que o
+  handler do Wine receba o SIGTRAP exatamente como no run saudável
+  (`si_code=128`, ucontext rip=0x…775, rip-1 = int3). Nenhum caminho gdb
+  testado até aqui (continue nopass / signal SIGTRAP / set rip int3+signal)
+  reproduz isso.
+
+### Atualização 2026-12-25 (20) — rearm sob gdb: vgc fica vivo mas dorme em libc; attach flaky
+
+- `FATO` — `rearm6`: após `set rip=0x564807774; signal SIGTRAP` + ^C, o
+  `thread apply all bt` mostra as threads paradas em libc (ex.
+  `0x7ab9e131b9aa`, `0x7ab9e12ec8df`) — espera em poll/wait do lado unix do
+  Wine. Depois de carregar os BPs e `continue`: vgc `Ssl` 80 s, **sem HIT
+  FMT/ENTRY/NEWTHREAD**, sem novo log em `Logs` — não segue o startup.
+- `FATO` — `rearm7/8/9` (attach já no T-stop) e `rearm10` (SIGCONT + 50 ms
+  antes do attach): o vgc **sai imediatamente** após o attach
+  (`[LWP … exited]` + `Couldn't get registers: No such process` na 1ª
+  resposta do gdb). Repetiu em 4 de 4 tentativas; `rearm5/6/11` (mesmo
+  script) funcionaram → attach no início do vgc é **flaky**.
+- `HIPÓTESE` — o `signal SIGTRAP` do gdb entrega o sinal com `si_code` de
+  tracer (não SI_KERNEL=128) e/ou com `$rip` no int3 → o handler do Wine não
+  reconhece o breakpoint → o vgc entra em "debugger presente" (vivo, dormindo
+  em libc). Falta um jeito de entregar o SIGTRAP exatamente como o kernel
+  fazia (`si_code=128`, ucontext rip=0x…775) com gdb anexado.
+
+### Atualização 2026-12-25 (21) — si_code 128 confirmado de novo; chamar handler do Wine direto não funciona
+
+- `FATO` — `sigtrap_ctrl7`: preload wrapper recebe o trap com `si_code=128`
+  (SI_KERNEL) e `pc=0x564807775` (como no run saudável). Chamar o handler
+  original do Wine diretamente (com o ucontext/siginfo) faz o vgc morrer
+  (`t=5 state vazio`) → o handler depende do frame de sinal do kernel
+  (rt_sigreturn), não dá para "forçar" si_code via preload.
+- `FATO` — `sigtrap_ctrl5/6`: o script de controle sem `kill -CONT` deixa o
+  vgc em T, e com `kill -CONT` o `sigtrap4` morre como esperado.
+- Estado: gdb (re-arm/`signal SIGTRAP`) deixa o vgc vivo mas dormindo em libc
+  (sem FMT/log); Unicorn do trap cai no protocolo wineserver; si_code não é
+  forçável por preload. Sub-objetivos (thread do 67; 91→181) seguem abertos.
+
+### Atualização 2026-12-25 (22) — Unicorn do trap: o fluxo cai no glibc host (abort)
+
+- `FATO` — os endereços do fluxo após o trap que eu atribuía ao "lado unix do
+  Wine" são **glibc host** (`/usr/lib/x86_64-linux-gnu/libc.so.6`, base
+  `0x79e324028000`): `rt_sigprocmask`, `write/read` em fd 7/8 (64 bytes
+  zeros), `futex(202)`, `gettid/getpid/tgkill(6)`/`rt_sigaction(6)` =
+  `raise(SIGABRT)` do `abort()`, terminando em `hlt` (`0x79e3240289a3`).
+  A pilha no hlt mostra retornos em libc (`0x79e3240a5574`,
+  `0x79e3240a5530`, `0x79e324129291`), sem código do vgc.
+- `FATO` — o `write(fd=7, 64 B zeros)` / `read(fd=8, 64 B)` não é o protocolo
+  wineserver (uma requisição válida não seria 64 zeros); continua não sendo
+  claro quem chama `abort()`.
+- `BLOQUEIO` — continuar do snapshot do trap no Unicorn exige entender por que
+  o fluxo chamou `abort()` (provavelmente um estado/syscall sintético nosso
+  inválido), ou emular o que o wineserver responderia. Sem isso, não se
+  alcançam 141/91/HB.
+
+### Atualização 2026-12-25 (23) — Unicorn do trap com AVX emulado: abort persiste; entrada é código glibc
+
+- `FATO` — `uc_from_trap.py` ganhou emulação de AVX (`vinsertf128`/`vmovdqu` com
+  XMM/YMM): o fluxo agora executa 16 AVX e só 9 SKIP (`xsavec64`,
+  `vpcmpeqb`/`vpmovmskb`) e **encurta** de 4,68M para 328k insns até o `hlt`,
+  mas chega ao mesmo `abort()` (`0x79e324028820`) + `hlt` (`0x79e3240289a3`).
+- `FATO` — o chamador do `abort` é `0x79e324028820` ← `0x79e3240a5574`
+  (função glibc `0x79e3240a5530`), que faz `fs:[0x670]=0; fs:[0x678]=…;
+  lea rsi,[0x79e3240a5390]; lea rdi,[rax+0x670]; call 0x79e32402a630; call
+  abort`; 9 call sites em libc (`mov rdi, fs:[0x300]; call 0x…5530`) — código
+  de exceção/cancelamento/call_main do glibc, nenhum deles no vgc.
+- `BLOQUEIO` — o `abort()` é do glibc host (provavelmente por estado/syscall
+  sintético invalidado pelo dispatcher mínimo); sem entender a razão do abort
+  ou emular o lado unix do Wine, o fluxo do trap no Unicorn não avança.
+
+### Atualização 2026-12-26 (1) — abort do glibc = "libgcc_s.so.1 must be installed for pthread_exit to work"
+
+- `FATO` — `uc_from_trap.py`: a mensagem do glibc antes do abort é
+  `0x79e3241d1100` = `"libgcc_s.so.1 must be installed for pthread_exit to
+  work"` → o fluxo do trap, emulado, acaba em **pthread_exit/thread-exit**
+  (o glibc tenta desenrolar `_Unwind_ForcedUnwind` e aborta sem libgcc_s).
+  Call chain: `0x79e32409dae0` (`mov rdi, fs:[0x300]; call 0x…5530` →
+  `__libc_message` → `abort`) e `0x79e3240a5530` (glibc).
+- `FATO` — hipótese ligada: no run real, o SIGTRAP é entregue ao handler do
+  Wine (→ dispatcher de exceção). Emulando só a partir do `rip=0x…775`
+  (pós-int3) sem a entrega do sinal, o fluxo segue como "debugger detected"
+  → caminho de thread exit (pthread_exit) → abort do glibc no emulador.
+- `FATO` — `RD8=eagain` (read(8) devolve -EAGAIN em vez de 0): o `abort` some
+  e o fluxo entra num loop de varredura da tabela de strings do libc
+  (strlen/memchr AVX2 em `0x79e32418b749..`; AVX2 implementado em
+  `uc_from_trap.py`), 9M+ insns sem chegar ao vgc. Caminho divergente.
+
+### Atualização 2026-12-26 (2) — round rápido de desobfuscação da entrada do branch (f8)
+
+- `FATO` — trace Unicorn do bloco de entrada a partir do `vgc_snap_after91b`
+  (`/tmp/opencode/vgc_entry_block_trace.json`, 2093 insns, de `0x569f5f8ce`
+  até `jmp r8` em `0x569f61c64`): o `loads` do step 0 é `movzx r14d,[rax]`
+  com `rax=0x83a9f8`, valor `0x0`; `events` → `ind_jmp r8 → 0x56607e8eb`.
+- `FATO` — lifting simbólico (`lift_prefix.py` + `griffin_fast.lower_trace_segment`,
+  `CONC=1`): o alvo do `jmp r8` é, em função de `f8`, um `If(f8==0,
+  abs_xca3ea70_64 (=0x56607e8eb), 23176761082 = 0x565714efa)` — o resto da
+  fórmula é multiplicação/rotação de slots de chave da VM (deterministicamente
+  0x56607e8eb para f8=0). Isto é o **seletor direto** da branch: `f8==0 →
+  0x56607e8eb (caminho HB)`, `f8!=0 → 0x565714efa (loop VM)`.
+- `FATO` — `obj_writes.log`: o objeto `0x83a9f0` (aloc `RtlAllocateHeap 0x82`
+  após o FMT `91`) é **zerado** em `0x56dc04e2a` e depois `0x83a9f9..` recebe
+  bytes; **`0x83a9f8` nunca é escrito com valor ≠ 0** em todo o trace →
+  `f8` fica 0 por construção. Nenhum writer de f8=1 existe no caminho.
+- `HIPÓTESE` — o "check" da entrada é `if (obj[+8] == 0) erro(HB); else
+  0x565714efa`; o caminho saudável exigiria `f8=1`, que nada no fluxo
+  escreve → o blob `0x83a9f0` deveria estar preenchido por um helper externo
+  que falta (ou o check é propositalmente "sempre erro").
+
+### Atualização 2026-12-26 (3) — despacho de threads (call site do CreateThread) localizado
+
+- `FATO` — `threaddisp8` (gdb, BP no export `kernel32!CreateThread`): a
+  thread `gs=0x31000` chama `CreateThread` 3× (n=1,2,3) com
+  `r8=0x564c69b18` (entry common), `r9=param` (`0x831220/0x831280/0x831460`)
+  e o **retorno de cada chamada é `0x56939aa21`** (RVA `0x4c9aa21`), sempre a
+  mesma: é o call site do despacho de threads do vgc (dentro do bloco `.grfn1`
+  `0x56939a869..0x56939aa21+`, código de VM desobfuscável em runtime).
+- `FATO` — no bloco, a chamada é `0x56939aa1a: call qword ptr [rsp+0x228]`
+  (indireto, via slot — o alvo é `CreateThread`), com os argumentos montados
+  nos slots: `r8=[rsp+0x438]` (start), `rcx=[rsp+0x428]`, `r9` (param),
+  `rdx`/flags nos slots `[rsp+0x208..0x220]`; o bloco tem `cmovne/cmove`
+  escolhendo entre dois conjuntos de slots (flag `byte [rsp+0x1f4] & 1`) —
+  é a seleção "qual thread criar".
+- `OBSERVAÇÃO` — este é o "despacho de threads" (a thread `gs=0x31000` =
+  polling/dispatcher, que cria as threads do entrypoint `0x564c69b18`). A
+  thread do `67` na referência (`tid 13328`) não aparece no lab: o despacho
+  só cria 3 threads no startup (params `0x831220/0x831280/0x831460`, `gs`
+  `2e000/2b000/28000`); não há uma 4ª chamada nesse ponto.
+- Artefatos: `/tmp/opencode/goal-tests/threaddisp8/`, `/tmp/opencode/gdb_createdisp.py`.
+
+### Atualização 2026-12-26 (4) — topologia do despacho de threads do vgc
+
+- `FATO` — bloco do despacho (`.grfn1`, VM) desobfuscado a partir do snapshot:
+  prologue `0x56939959a` (`push r15..rbx; sub rsp,0x468` em `0x5693995a6`),
+  `call [rsp+0x228]` (`CreateThread`) em `0x56939aa1a`, epílogo
+  `add rsp,0x468; pop..; jmp r9` (`0x56939b0c6`/`0x56939b0d9`) — bloco de
+  `0x56939959a..0x56939b0d9` (~6975 B).
+- `FATO` — 6 grupos de condição no bloco (`test byte [rsp+X],1`):
+  X = `0x88`(2×), `0x160`, `0x158`, `0xd0`, `0x118`, `0x1f4`; 57 `cmovcc`.
+  Valores por chamada (frame dump `threaddisp9/frame_{1,2,3}.bin`):
+  `0x88=1,1,1`; `0x160=0x68/0x98/0x08` (par → bit0=0); `0x158=0x00/0x30/0xa0`;
+  `0xd0=0xe8/0x18/0x88`; `0x118=0x18/0x48/0xb8`; `0x1f4=0x5d` (bit0=1).
+  → **as 3 chamadas seguem o mesmo caminho do `cmov`** (não há "opção
+  alternativa" tomada; o outro lado do `cmov` são valores não usados/VM-key).
+  "As opções" do `cmov` são a emulação de um `if` da VM (lado tomado vs não
+  tomado), não um segundo tipo de thread.
+- `FATO` — argumentos resolvidos no frame (caminho tomado): `rcx=[0x428]=0`
+  (lpThreadAttributes), `rdx=[0x3e8]=0` (stack size), `r8=[0x438]=0x564c69b18`
+  (start), `r9=[0x270]=param` (`0x831220 -> 0x831280 -> 0x831460`),
+  flags em `[0x208..0x220]` (ex. `[0x208]=0x500000000`), `[0x448]=0x56930725c`
+  (código vgc) e `[0x210]=0xca3dec0`, `[0x1f8]=0xca3e428`, `[0x218]=0xca3e498`
+  (ponteiros do frame). `f160` varia por chamada (`0x68/0x98/0x08`) mas o
+  bit0 é 0 nos 3 → mesmo ramo.
+- **Topologia (observado)**: a thread `gs=0x31000` (polling) executa o
+  despacho 3× no startup (params `0x831220`, `0x831280`, `0x831460`); cada
+  `CreateThread` cria uma thread `0x564c69b18` com `gs=2e000/2b000/28000`;
+  depois a polling loga `16`, `286`, `90` e as threads do entrypoint fazem
+  `141/181`. **Não há** 4ª chamada `CreateThread` no despacho observado (nem
+  ramo de `cmov` para outro tipo) → a thread do `67` não é criada aqui.
+
+### Atualização 2026-12-26 (5) — contagem de tids/threads do handshake (conferido nos logs)
+
+- `FATO` — varredura dos 488 logs do prefixo (`.../Riot Vanguard/Logs/`,
+  decifrados com `vgc_log_decrypt.py`):
+  - **319 logs têm estágio de handshake** (`91`/`141`/`181`);
+  - em **todos os 319**, o handshake tem **2 tids**: `90`+`91`+`HB`
+    (polling) e `141`+`181` (pipe); o main é `0`+`108` (fora da contagem).
+    **Nenhum** log do lab tem `67`, `191`, `155`, `208`, `70`, `71`, `72`
+    (0/488);
+  - os **25 logs mais recentes** (26/12, 01:38→03:39) são runs de gdb/rearm:
+    só **2 tids** (`0`+`108` main, `16/286/52/54/58/90` polling), **sem
+    handshake** (terminam em `90`; os de `02:38–02:42` param em `52:`).
+- `FATO` — **referência 1.19.4** (Logs.rar novo, 26/12, extraído em
+  `/tmp/opencode/logsrar119/`; decifrado com `vgc_log_decrypt.py`):
+  **4 threads no total = 1 main + 3 do handshake**:
+  main (`0`/`108`) + polling (`90`/`91`) + pipe (`141`/`181`) + 67-thread
+  (`67`/`191`/`155`/`208`/`70`/`71`/`72`/`69`/`164`/`79`).
+  - exemplo `vgc_2026-12-26_02-46-16.log`: main `7116`, polling `3736`,
+    pipe `7376`, 67 `7012`, housekeeping `11132` (`163`/`283`/`71`);
+  - os 5 logs 1.19.4 do rar repetem: `16-47`: 6888/4948/9604/7700;
+    `18-35-55`: 7368/12432/14104/13328; `21-10-31`: 10504/4716/14560/6984;
+    `22-48-41`: 10996/6548/1932/4964; `02-46-16`: 7116/3736/7376/7012;
+  - sequência: `141 → 91 → 181 → 67 → 191 (0022C04C;c0000002) → 155 →
+    208 (IOMMU;1) → 70 → 71 (200) → 72 → 71 → 69 → 164 → 79 → 80...`,
+    UUID real `b30c89b5-3750-5923-9a32-1241dcda01d0`.
+- `FATO` — **lab 1.19.4**: 3 tids (1 main + 2: polling `90/91/HB` +
+  pipe `141/181`) — falta a 3ª do handshake (67-thread) e há `HB: E000013A`.
+- `FATO` — 1.13.0.245 (Logs.rar antigo, 2023 — `/tmp/opencode/logsrar/`):
+  o `67` sai da **mesma** tid do `90` (polling); não há thread própria do 67.
+- `REGRA` — **1.19.4 = 4 threads (1 main + 3 handshake); lab 1.19.4 = 3
+  (1 main + 2; falta a do 67)**. Logs de referência:
+  `/tmp/opencode/logsrar119/` (decifrar) e
+  `/tmp/opencode/vgc-dec/vgc_2026-12-21_18-35-55_decrypted.txt`.
+
+### Atualização 2026-12-26 (6) — PONTO DE PARTIDA da desobfuscação (HB local, thread polling)
+
+- **NÃO é login/token** (`FATO`, já testado): `HB: E000013A` é local e
+  disparado pelo frame `0x64`; `only64` já gera HB; `generic-c65` gera 181
+  sem HB; `noprobe` não gera HB; token placeholder/UUID real/token Riot real
+  não mudam o HB; o vgc não faz rede entre `141` e `HB` (o HTTPS é do
+  `vgtray`). O token do prefixo `e2e-unicorn-run1`
+  (`RiotGamesPrivateSettings.yaml`) expirou em 24/12, mas isso é outro fio.
+- **ONDE OLHAR** (ponto de partida):
+  1. thread = polling `gs=0x31000` (a do `91`/`HB`), não a do pipe;
+  2. sequência por thread: `poll: 91 → 22C00C → HB: E000013A` (Unicorn
+     `vgc_snap_poll`, `poll_trace_final2.out`);
+  3. seletor já devirtualizado (lift `CONC=1`): em `0x569f5f8ce` lê
+     `byte [0x83a9f8]` (`f8`) → `0x569f61c64 jmp r8` =
+     `If(f8==0, 0x56607e8eb, 0x565714efa)` → `f8=0` → `0x56607e8eb` → HB
+     (`0x56c228610` → `0x56c22a5bc` r9=`0xe000013a`);
+  4. objeto `0x83a9f0` (0x82 B): aloc `RtlAllocateHeap` logo após `FMT 91`;
+     `0x56dc04e2a` (rep stosb) zera `0x83a9f0..0x83aa70`;
+     `0x56dc04f4b` grava qword `0x83a9f0=0x52873ab6a0a11000`; depois
+     `0x565d12583/8b` lê 4 qwords (`+0x09..+0x11`), `0x566567620` preenche
+     `+0x39..+0x50`, `0x56b0f1148/65/78` grava `+0x18` e `+0x49` e `+0x39`;
+     **`f8` (`+0x08`) fica 0** (nada escreve ≠0) — `obj_writes.log`.
+  5. antes do f8: `tblend1 → 22C00C → tbl2 → f8read → hbfn` — a resposta do
+     `22C00C`/RDTSC/objeto/TEB/KUSER **não** altera o caminho (mutação
+     exaustiva já registrada: `phase_flip_results.txt`, `uc_resp_test.py`,
+     `uc_objmod*.py`).
+- **PRÓXIMO PASSO DE DESOBFUSCAÇÃO**: devirtualizar os blocos do fluxo
+  montante que (a) criam/preenchem `0x83a9f0` (`0x56dc04e2a`, `0x56dc04f4b`,
+  `0x565d12583`, `0x566567620`, `0x56b0f1148`) e (b) o `f8read` (feito). O
+  `griffin_fast` (`lower_trace_segment`/`lower_block`) sobre os traces
+  `vgc_f8obj_trace.json` (0x56dc04e2a→0x56dc04f4b, 131 recs),
+  `vgc_entry_block_trace.json` (0x569f5f8ce→0x569f61c64, 2093 recs) e
+  `vgc_hb_block_trace.json` (0x566ba1ab0→0x566ba31a2, 1426 recs) é o
+  instrumento. Nome das threads: tabela em §(4)/(5) (main/boot/poll/entry-A/
+  entry-B/pipe/67-todo).
+
+### Atualização 2026-12-26 (7) — 6º thunk de thread (candidato ao corpo da 67-thread)
+
+- `FATO` — a série de **thunks de body de thread** em `.text`: `0x564c484c0`,
+  `0x564c484f0`, `0x564c48520`, `0x564c48550`, `0x564c48580` (parâmetros
+  `0x831220/0x831280/0x831460` e `0x834440/0x8344d0/0x834530`; 5 thunks +
+  `0x5649e32f0`), todos `e9 rel32` → `.grfn1`, com passo 0x30.
+  **Existe um 6º thunk em `0x564c485b0` → `0x564e2ff08`** (prologue
+  `mov [rsp+0x18],rbx`), **não referenciado por nenhum dos 6 descritores**
+  (scan qword no `after91b`/`snap181`: 0 refs) → candidato natural ao corpo da
+  67-thread (a que falta).
+- `FATO` — os 6 descritores (layout `{+0 body, +8 state, +0x10=0,
+  +0x18=0x564700000, +0x20 flag}`) identificados no heap `0x83xxxx`:
+  `0x831220/0x831280/0x831460` (startup dispatch) e
+  `0x834440/0x8344d0/0x834530` (entry A/B/pipe). Nenhum 7º descritor no lab.
+  State ptrs: `0x8311c0` (cmdline-like text), `0x831250`, `0x832120`
+  (log buffer UTF-16 `[3600][12/25/26…]`), `0x834410/0x8344a0/0x834470`.
+- **Busca estática a fazer**: (a) o construtor do descritor (quem escreve
+  `[p+0x18]=0x564700000` / `[p]=body`; base lida de global — `0x831238`,
+  `0x831298`, `0x831478`, `0x834458`, `0x8344e8`, `0x834548` são os campos
+  `+0x18`); (b) quem chama o thunk `0x564c485b0` (xrefs); (c) 4ª invocação do
+  bloco de despacho `0x56939959a..0x56939b0d9` com outro descritor em
+  `r9=[rsp+0x270]`.
+
+### Atualização 2026-12-26 (8) — o thunk 0x564c485b0 e como os bodies são referenciados
+
+- `FATO` — **o que é `0x564c485b0`**: entrada da mesma série de thunks `.text`
+  (`e9 rel32` → `.grfn1`) que os bodies das threads; alvo
+  `0x564e2ff08` cujo prologue é
+  `mov [rsp+0x18],rbx; mov [rsp+0x20],rsi; mov [rsp+8],rcx; push rdi;
+  sub rsp,0x20; call 0x56554da3e; jmp rax` (dispatcher VM → corpo). É a
+  **6ª** entrada da série (passo 0x30), depois `0x564c48580` (pipe,
+  param 0x834530); `0x564c485e0` já é lixo → fim da série.
+- `FATO` — **o cálculo dos outros é dinâmico também**: não há xref estático
+  (qword/`lea`/`e8`/`ff15`) para **nenhum** dos 6 thunks em código — todos
+  são codificados pela VM. O que existe são **valores em memória**:
+  - descritores (heap `0x83xxxx`): `+0` = body (thunk), `+8` = state,
+    `+0x10=0`, `+0x18=0x564700000`, `+0x20` flag:
+    `0x831220→0x564c484c0`, `0x831280→0x564c484f0`, `0x831460→0x5649e32f0`,
+    `0x834440→0x564c48520`, `0x8344d0→0x564c48550`, `0x834530→0x564c48580`;
+  - **stacks das threads**: o body aparece empilhado
+    (`0x1cb4f890…`/`0x1cc4fba0…`/`0x1d04f9d0…`/`0x1d14f938…`/`0x1d24f6f0…`)
+    — i.e. o endereço do body é empilhado, não é tabela global;
+  - **`0x564c485b0`**: 0 referências em todos os mapas (nem descritor, nem
+    stack) — a 6ª thread não existe no lab.
+- `FATO` — **parent**: os 3 descritores `0x831xxx` são criados/disparados pela
+  thread **polling** (`gs=0x31000`) via o bloco de despacho
+  `0x56939959a..0x56939b0d9` (`call [rsp+0x228]=CreateThread`, retorno
+  `0x56939aa21`), com `start=0x564c69b18`; os `0x834xxx` são as threads do
+  entrypoint `0x564c69b18` (A/B/pipe). O que **ninguém** ainda mostra é o
+  parent do descritor da `0x564c485b0`.
+- **O que procurar**: (a) o construtor do descritor (quem escreve
+  `[p+0x18]=0x564700000` e `[p]=body`) — no fluxo pós-181 (não percorrido no
+  lab); (b) um caller/param que use `0x564c485b0`; (c) no `.grfn1`, o bloco
+  que decodifica o body (o `call 0x56554da3e` + `jmp rax`).
+
+### Atualização 2026-12-26 (9) — trace Unicorn da main (snapshot do trap) até 16/27/28/286 (stubs de DLL + AVX2)
+
+- `FATO` — **ponto de partida**: `vgc_snap_trap` (thread main `gs=0x3a000`, `rip=0x564807775`
+  = logo após o `int3` anti-debug de `0x564807774`, `rsp=0x14e630`). Sem gdb; emulação
+  em Unicorn com a mesma base do `uc_from_trap.py` (mapas/mem do snapshot).
+- `FATO` — **AVX2 faltante no `uc_from_trap` quebrava strings do vgc**: o vgc usa
+  `vpcmpeqw`/`vpmaskmovd`/`vpand`/`vpandn`/`vpbroadcastb` (em `0x564c4fd20` etc., código
+  de `wcsicmp`-like) e o `on_invalid` os **pulava** (`SKIP_INSN`) → o caminho de log
+  virava `C:\Pr\Logs` (truncado). Implementados no `on_invalid` (32 bytes/ymm):
+  `vpcmpeqw`, `vpand`, `vpandn`, `vpmaskmovd` (load/store), `vpcmpeqd`,
+  `vpbroadcastb` → o `GetFileAttributesExW` passou a receber o path correto
+  `C:\Program Files\Riot Vanguard\Logs`.
+- `FATO` — **stubs de DLL implementados** (o fluxo sai do PE `ntdll`/`kernel32`/`advapi32`
+  e vai ao lado unix do Wine via `fd 7`/`fd 8` = protocolo wineserver; sem responder,
+  o `ntdll.so` cai no `abort` do glibc). Stubs por endereço de export (snapshot do trap):
+  `combase!CoInitializeEx`→0; `kernel32!GetTimeZoneInformation`→0+buf zerado;
+  `advapi32!OpenProcessToken`→handle 0x100; `advapi32!GetTokenInformation`→0;
+  `kernel32!CloseHandle`→1; `kernel32!GetFileAttributesExW`→1 + `FILE_ATTRIBUTE_DIRECTORY`;
+  `kernel32!CreateFileW`→handle 0x200; `advapi32!StartServiceCtrlDispatcherW`→chama o
+  `ServiceMain` da tabela (entry `'vgc'` → `proc=0x56485cea0`) com retorno-sentinela
+  `0x570300000`; `advapi32!RegisterServiceCtrlHandlerExW`→0x300;
+  `advapi32!OpenSCManagerW`→0x400; `advapi32!OpenServiceW`→0x500;
+  `advapi32!QueryServiceConfigW`→1 (+struct 0x10/2/1); `advapi32!CloseServiceHandle`→1;
+  `kernel32!CreateToolhelp32Snapshot`→0x600; `kernel32!Process32FirstW`→0;
+  `advapi32!SetServiceStatus`→1; `advapi32!RegOpenKeyExW`→0 (hkey 0x700, sub
+  `SYSTEM\CurrentControlSet\Services\vgc`); `advapi32!RegSetValueExW`→0
+  (`LastExitCode`, type 4); `advapi32!RegCloseKey`→0. Também: syscall Linux nr 20
+  (`writev`) devolve o total de bytes dos iovecs (antes devolvia 0 → loop infinito);
+  `iretq` do `ntdll.so` (`0x79e324385309`) emulado.
+- `FATO` — **fluxo emulado da main** (`/tmp/opencode/uc_trap_coinit.py`,
+  logs `/tmp/opencode/trap_coinit12..24.log`), em ordem:
+  `FMT '0: 1.19.4-11+...'` (insn 1613955) → `FMT '108: %s\n'` (1987878) →
+  `StartServiceCtrlDispatcherW` (2197831, → ServiceMain `0x56485cea0`) →
+  `FMT '280: %u ; %S ; %d\n'` (2259996) → `FMT '88: \n'` (2448802) →
+  `FMT '16: %s\n'` (2479181) → `FMT '27: %s\n'` (2958313) →
+  `CreateToolhelp32Snapshot`+`Process32FirstW` → `FMT '237: %u ; %S ; %d\n'` (3328289) →
+  `FMT '28: %zu\n'` (3642986) →
+  `SetServiceStatus` → `RegOpenKeyExW('...\Services\vgc')` →
+  `RegSetValueExW('LastExitCode')` → `RegCloseKey` → `FMT '286: 0x%08x\n'` (4098261)
+  → `kernel32!ExitProcess` (4280624) → loop `exit(60)`.
+- `FATO` — **não há NtCreateThreadEx em nenhum ponto do fluxo emulado** (0 transições
+  para exports "Thread"/"Create" além de `CreateFileW`/`CreateToolhelp32Snapshot`).
+  Ou seja: o caminho que a main emula (trap → 108 → SSD → ServiceMain → 16/27/28/286 →
+  ExitProcess) é o caminho de **erro/SAIR** por causa de a main-porta ter ido pelo
+  `StartServiceCtrlDispatcherW` (stub) direto — não reproduz a criação da thread
+  `gs=0x34000` que no run real sai de um `NtCreateThreadEx(start=0x6faf2ffeca00,
+  param=0x82c600)` feito pela main **depois do `108:`** (ver `waitsnap_svc11`).
+- `HIPÓTESE` — o `NtCreateThreadEx(start=0x6faf2ffeca00,param=0x82c600)` da main é
+  feito **dentro da implementação do `StartServiceCtrlDispatcherW` do Wine** (que
+  cria a thread que roda o ServiceMain); como o stub chama o ServiceMain direto, essa
+  thread (34000) não nasce na emulação. Do mesmo modo, a thread `gs=0x31000` (que no
+  real sai de `NtCreateThreadEx(start=0x6faf2ffed470,param=0x80a8a0)` feito pela
+  34000) também não nasce no fluxo emulado.
+- **Próximo**: (a) emular o comportamento da thread 34000 em vez de chamar o
+  ServiceMain direto (ou fazer o `NtCreateThreadEx` da main → 34000 → 31000);
+  (b) achar o `NtCreateThreadEx` que cria 31000 (quem, em ServiceMain, chama);
+  (c) registrar os logs que só a emulação mostra (`280/88/237` não estão nos logs
+  de referência nem do lab — conferir se são emits de nível/condição diferente).
+
+### Atualização 2026-12-26 (10) — caminho real do sechost (sem stub de SSD), `RaiseException(0x6ba)` e `FMT '7:'`
+
+- `FATO` — **desligar o stub de `StartServiceCtrlDispatcherW`** (`NO_SSD_STUB=1`)
+  leva a main para o **caminho real do `sechost!StartServiceCtrlDispatcherW`**
+  (wn dll, `0x6f8297608af0`), que **não** chama `CreateThread` diretamente:
+  abre `\pipe\svcctl` via `NtCreateFile` (`0x6f82983bf694`) e fala com o wineserver
+  (request `writev(fd7)` com header `2c000000 40000000 …`, `\pipe\svcctl`, e path
+  `/tmp/opencode/e2…`; reply `read(fd8, 0x79e3226ef800, 0x40)`).
+- `FATO` — **handler `R8REPLY=zero_status`**: `read(fd8)` devolve `len` zeros
+  (status=0 aceito, sem reply real) → o `sechost` **passa o abort** (em
+  `/tmp/opencode/trap_nossd3..5.log`: antes de responder, o `rt_sigprocmask(2)` →
+  `abort`; com zeros, continua).
+- `FATO` — **fluxo após o reply zero** (`trap_nossd5.log`, `MAXTRA=5000000`,
+  `NO_SSD_STUB=1 R8REPLY=zero_status`):
+  `R8 insn=2243925 len=40` → `IRETQ2 0x79e324385309 → 0x56e74a610` →
+  `ntdll!NtCreateFile` (`0x6f82983bf694`) → **`RaiseException(0x6ba)`**
+  (rcx=0x6ba, insn 2246084) → `INTR 13` (#GP) em `0x79e3243852df` (insn 2270087,
+  `iretq` do `ntdll.so` do Wine, `RtlRestoreContext`) → `IRETQ2 0x79e3243852df →
+  rip=0x6f829760322a` → `IRETQ2 0x79e324385309 → 0x56e74a610` (insn 2411670) →
+  **`FMT '7: %lu.\n'`** (insn 2430588, log novo nunca visto antes) → `R8 insn=3985173
+  len=40` (2º reply wineserver) → `IRETQ2 … 0x56e74a610` (insn 3986105) →
+  execução contínua até o cap de 5M (nenhum `NCTEX` ainda; para em
+  `rip=0x564c75007`). Também aparecem `AVX-ERR` em `0x79e324189449…` (vmovdqu/ymm
+  write-unmapped no `ntdll.so` — a tratar; pode ser o `RtlRestoreContext`/contexto
+  AVX do Wine).
+- `FATO` — **hooks `iretq`**: além de `0x79e324385309`, `0x79e3243852df` e
+  `0x79e3243852b8` são `iretq` do `ntdll.so` e estão hookados com `on_iretq2`
+  (sem eles o #GP de 2270087 parava a emulação).
+- `HIPÓTESE` — o `RaiseException(0x6ba)` (0x6BA = 1722 decimal) é o
+  `EXCEPTION_SERVICE_REQUEST` que o Wine/`sechost` emite (não-nativa) na troca de
+  conversa com o wineserver; após tratar, segue para `FMT '7:'` (próximo passo
+  do caminho real que o stub de SSD pulava).
+- **Próximo**: (a) tratar `AVX-ERR` do `ntdll.so` (emular/skip `vmovdqu`/`vmovdqa`
+  com endereço não mapeado); (b) responder o `read(fd8)` #2/#3 com reply mínimo e
+  ver `NCTEX #n` (threads 34000/31000); (c) continuar o budget (ainda sem NCTEX).
+
+### Atualização 2026-12-26 (11) — `AVX-ERR` era página não mapeada; `mprotect`/`munmap`; fluxo chega a `FMT '7:'` → `ExitProcess` → `NtTerminateProcess` → loop wineserver
+
+- `FATO` — os `AVX-ERR` em `0x79e324189449…` (vmovdqu/vmovdqa ymm) eram
+  **leitura/escrita em página não mapeada** (`ea=0x79e3223737b0…`, região
+  `rw-p` de 5MB `0x79e3221e0000–0x79e3226f0000` salva no snapshot, mas ainda não
+  mapeada no Unicorn: `uc.mem_write` direto do handler AVX falha antes do
+  `UC_HOOK_MEM_WRITE_UNMAPPED`). Correção: `map_page(uc, ea)` antes de write/read
+  nos handlers `vmovdqu/vmovdqa` (ymm e xmm) → `AVX-ERR` cai a **0**.
+- `FATO` — **syscalls host emuladas**: `mprotect` (nr 10) e `munmap` (nr 11)
+  (`uc.mem_protect`; `munmap` mantém páginas mapeadas). Sem elas o run parava em
+  `UC_ERR_WRITE_PROT` em `0x564c8122c` (página `0x564dfd000` que o wine protegeu
+  `3`→`1`).
+- `FATO` — **o fluxo emulado após `FMT '7:'` vai para `ExitProcess` de novo**
+  (`trap_nossd7.log`): `FMT '7: %lu.\n'` (2430588) → … → `mprotect`/`munmap`
+  (5022263/5023258) → `kernel32!ExitProcess` (5025405) → `ntdll!NtTerminateProcess`
+  (5025893) → `write(fd7, 40B)` op **0x7** → `read(fd8,40)` → reply zero →
+  req com `ffffffff` (offset 12) → **loop** (milhares de R8 de 40B até o cap
+  8M; cada iteração `0x6f82983bf174` = `NtTerminateProcess`).
+- `FATO` — **protocolo wineserver** (wine master `server_protocol.h`):
+  `request_header { int req; data_size_t request_size; data_size_t reply_size; }`,
+  `reply_header { unsigned int error; data_size_t reply_size; }`;
+  `0x2c = REQ_create_file` (confere com o request `2c000000 40000000 00000000
+  800010c0 00000000 01000000 40000000` = access=0x800010c0, create=1, options=0x40),
+  `0x7 = REQ_terminate_process`; reply de terminate é
+  `{reply_header; int self; int exit_code;}` → com reply zeros o cliente vê
+  `self=0` inválido e repete.
+- `OBSERVAÇÃO` — como o caminho real de `StartServiceCtrlDispatcherW` (sechost)
+  fala com `\pipe\svcctl` e o **SCM é o services.exe**, que não existe aqui, o
+  resultado é o erro de serviço (`FMT '7:'` → `ExitProcess`); a emulação ainda está
+  no **caminho de erro**, sem `NCTEX`. Para sair dele seria preciso emular o lado
+  SCM (responder o pipe) ou seguir pelo stub direto do ServiceMain.
+- `FATO` — **0x49 conferido**: o request `49000000 00000000 00000000 00000000
+  007b93826f000000` (W7, insn 3985093) casa exatamente com
+  `unmap_view_request { request_header; char pad[4]; client_ptr_t base; }` com
+  `base=0x6f82937b0000` (mesmo addr do `munmap` em 3985738) — o header do wine
+  master confere.
+- `FATO` — **`R8REPLY=term`** (reply de terminate `{error=0, reply_size=8,
+  self=1, exit_code=0xE000013A}` + zero nos demais): após o reply o fluxo vai a
+  `close(-1)`, `close(0xa)`, `close(0xb)` → glibc `abort()` (`0x79e3240a5530`,
+  `ABORT_CALLER` insn 5036944) → `futex` → loop `exit(60)` (`0x79e32402a1ec`).
+  No 1ª tentativa o pack `<IIii` falhou para `0xE000013A` (signed) → reply não
+  escrito; corrigido p/ `<IIiI`.
+- **Próximo**: (a) emular o SCM/svcctl (ou o lado SCM do pipe) para sair do
+  caminho de erro `7:`→`ExitProcess`; (b) alternativamente aceitar que sem SCM
+  não há ServiceMain real (o stub direto do ServiceMain é o caminho lab);
+  (c) o objetivo (threads 34000/31000, 67) segue sem `NCTEX`.
+
+### Atualização 2026-12-26 (12) — `SC_STUB`: stub de `sechost!OpenSCManagerW` + stubs kernelbase; chega ao control pipe `NtControlPipe0` e aborta
+
+- `FATO` — `sechost.dll` (base `0x6f8297600000`) exporta `OpenSCManagerW` em
+  `0x6f82976069e0`; `sechost!StartServiceCtrlDispatcherW` chama
+  `OpenSCManagerW` → `service_open_pipe()` → lê `ServiceCurrent` (`kernelbase!RegOpenKeyExW`)
+  → `CreateFileW('\\.\pipe\net\NtControlPipe0')` (control pipe daSVC) →
+  `CreateEventW` → `NtSetInformationProcess(ProcessWineMakeProcessSystem)` →
+  `CreateThread(service_control_dispatcher)` → espera `service_start_info` no pipe.
+- `FATO` — **`SC_STUB=1`** (novo em `/tmp/opencode/uc_trap_coinit.py`):
+  stub de `sechost!OpenSCManagerW`→0x400 + stubs kernelbase (`RegOpenKeyExW`→0,
+  `RegQueryValueExW`→type=4,data=0,cb=4, `RegCloseKey`→0, `CreateFileW`→0x200).
+  Com `NO_SSD_STUB=1 R8REPLY=zero_status SC_STUB=1` (`trap_sc2.log`):
+  `OPENSC-SECHOST` (2201582) → `KB-REGOPEN` `SYSTEM\CurrentControlSet\Control\ServiceCurrent`
+  (2201594) → `KB-REGQUERY` (2201608) → `KB-CFW '\\.\pipe\net\NtControlPipe0'`
+  (2202606) → `writev(fd7)` op **0x1e** (`REQ_create_event`, zero reply) →
+  `write(fd7,40)` op **0x104** (`handle=ffffffff`, zero reply) → `pipe2`/`sendmsg`
+  (wine envia fd ao wineserver) → `write(fd2)` → glibc `abort()` (2218224) →
+  `exit(60)` loop. Sem `NCTEX` ainda.
+- `OBSERVAÇÃO` — `R8REPLY=zero_status` para todas as outras operações do
+  wineserver continua sendo o limitante: `REQ_create_event` devolve handle 0
+  (inválido), e o `REQ_create_file` do pipe (`NtCreateFile` real do ntdll) também.
+  É a mesma causa-raiz do doc §(10)/(11): replies de objeto devem devolver handles
+  válidos (e replies com tamanho > 0) para o código do wine continuar.
+- **Próximo**: (a) dump do `write(fd2)` (mensagem do abort) para ler o assert;
+  (b) replies com handle não-zero para `create_event`/`create_file`/`get_handle_fd`;
+  (c) depois disso o `CreateThread(service_control_dispatcher)` deve cair no
+  `NCTEX` (syscall 0x8b).
+- `FATO` — **dump do `write(fd2)`** (`trap_sc3.log`): o abort é
+  `wine client error:130: partial write 0` — o `sendmsg` (nr 46, wine envia o fd
+  do event ao wineserver via SCM_RIGHTS) não emulado devolvia 0. Emulados
+  `sendmsg` (46, devolve total dos iovecs), `pipe2` (293, 2 fds falsos),
+  `sendto` (44) e `accept4` (43) → o abort sumiu (`trap_sc4.log`).
+- `FATO` — após isso (`SC_STUB`, `trap_sc4.log`): o 3º reply (op 0x02 =
+  `REQ_...`) leva a um loop de `NtAllocateVirtualMemory`/`NtFreeVirtualMemory`
+  (nr 9/11, `munmap(0, len)` de vários tamanhos) em `0x79e3243abfa4`
+  (`rdi=0, rsi=0x4000000`) — 2413 syscalls até 2.3M; sem `NCTEX` ainda.
+- **Próximo**: (a) ver o que é o loop `NtAllocateVirtualMemory`=`0x79e3243abfa4`
+  (provável `wine_server` de alocação/stack da thread `service_control_dispatcher`
+  → `CreateThread`); (b) run com MAXTRA > 5M; (c) replies de handle válidos p/ o
+  `REQ_create_event` e companhia.
+
+### Atualização 2026-12-26 (13) — por que o lab não cria a 4ª thread (67): o lab NÃO chama `CreateThread` nenhuma vez depois do handshake; pós-HB é memset+saída
+
+- `FATO` — **run de laboratório com o processo inteiro observado** (`threadwatch2`,
+  `/tmp/opencode/threadwatch_run.sh` + `/tmp/opencode/vgc_threadwatch.py`; prefixo
+  `e2e-unicorn-run1`, socket `goal-vgk.sock`, D4=zero, probe `probe-la.js` conectou:
+  `w64=103`, `w65=1330`, `read ok=0 err=109`): BPs em `kernel32.CreateThread`,
+  `ntdll.NtCreateThreadEx`, `ntdll.RtlUserThreadStart`, `ntdll.NtCreateThread`,
+  `CreateRemoteThread` + no formatter `0x564c61380`, com timestamps, do start ao exit do
+  `vgc` (`[Inferior 1 (process 1529673) exited normally]`, `gdb_rc=0`):
+  - **exatamente 3 criações de thread, todas no startup** (`tid=1529761 gs=0x2e000`,
+    `ret=0x56939aa21`, params `0x834440/0x8344d0/0x834530`), antes de `141`/`91`;
+  - `FMT 141` (tid 1529815 gs=0x1f000) 0.207 → `91` (tid 1529756 gs=0x31000) 0.286 →
+    `HB: E000013A` (mesma tid) 0.293 → `181` (tid 1529815) 0.413 → `16/27/28` (tid
+    1529756) 0.659/0.698/0.745 → processo sai;
+  - **zero `CreateThread`/`NtCreateThreadEx` depois de `141`/`91`** (nem da thread do pipe
+    depois do `181`, nem da polling depois do `HB`). Saída: `TW`/`FMT` em
+    `/tmp/opencode/goal-tests/threadwatch2/gdb.out`.
+- `FATO` — **log decifrado do mesmo run**: `[400] 90 → 91 → HB: E000013A → 181 → 16 → 27
+  → 28` e encerra; **sem `67/191/155/208/70/71/72/69/164/79`** — igual a todos os runs do
+  lab: o lab nunca cria a 67-thread.
+- `FATO` — **o caminho pós-HB da thread de polling, em Unicorn** (`/tmp/opencode/uc_poll_afterhb.py`,
+  a partir do wake `vgc_snap_poll`, `MAX_INSN=4M`, sem gdb): `91` (insn 154942) →
+  `22C00C` (850887) → `HBSTORE r9=e000013a` (1248717) → `FMT 'HB: %lX'` (1278463) →
+  `NtWriteFile` do log (1437424) → **`memset` AVX2 (`0x564c90f10..0x564c910a3`) com
+  `rcx=0xca40040`, `r8=0x10001400`** (chamado de `0x5671797c9`, retorno de `call r10` em
+  `0x5671797c6`) → loop de zeragem de 256 MB (lento, cortado em 2.5M). **Nenhum
+  `NtCreateThreadEx` (hook instalado no export `ntdll.NtCreateThreadEx`; 0 hits)**.
+  Saída: `/tmp/opencode/poll_afterhb.out`.
+- `OBSERVAÇÃO` — o `CreateThread` do despacho é sempre o mesmo callsite (`0x56939aa1a`,
+  retorno `0x56939aa21`, RVA `0x4c9aa21`); **não há 4ª chamada** no lab. Como a
+  referência 1.19.4 mostra `67` numa **tid própria** (13328) logo depois do `181`, a
+  67-thread (e portanto `67/191/155/208/70/71/72/69`) só pode nascer no caminho que a
+  polling **não** percorre no lab: o caminho sem `HB`.
+- `FATO` — **o desvio é o do §(6)/(2)**: após `FMT '91'` a polling aloca `0x83a9f0`
+  (0x82 B), zera e preenche o objeto; o byte `[0x83a9f8]` (`f8`) fica **0** e o
+  dispatch `0x569f61c64` vai para `0x56607e8eb` → `0x56c228610` → `E000013A`. Nenhum
+  writer de `f8=1` existe nesse caminho (o objeto é preenchido pela própria thread, logo
+  depois do `91`; não há outra thread que possa escrevê-lo antes do read). Logo: **no
+  lab o caminho metricamente observado (f8=0) é o de erro por construção**; o caminho
+  saudável (que criaria a 4ª thread) exige um estado que o lab não produz.
+- `HIPÓTESE` (aberta) — o spawn da 67-thread está nesse caminho saudável: é preciso
+  achar o que preenche o objeto `0x83a9f0` com `f8≠0` (helper externo / estado de
+  sessão vindo do pipe antes do `91`, ver §(11) `sval` 0→1→2) — a 67-thread é criada
+  depois que esse check passa, e o lab, por fazer `91` com `f8=0`, nunca chega lá.
+- **Próximo**: (a) achar o writer/helper de `[0x83a9f8]` no caminho saudável (xrefs
+  estática de `0x83a9f0` não existe — o objeto é do heap do processo; procurar no
+  `.grfn1` o construtor do objeto `0x83a9f0` e o que deveria gravar `+8`); (b) confirmar
+  na referência (ou em log de desktop) a ordem `181 → (spawn da 67) → 67 → 191 (0022C04C;
+  c0000002) → 155 → 208 (IOMMU;1) → 70 → 71 → 72 → 69`; (c) revisar diferenças
+  restantes (54/58/52/90 são da própria polling e já idênticos na referência; 139/199 da
+  polling só aparecem depois, no estado saudável).
+
+### Atualização 2026-12-26 (14) — o objeto `0x83a9f0` e o check `f8`: as DUAS saídas do check são erro (`E000013A` / `E000013B`), então o caminho saudável não passa por ele; superfície de leitura da polling pós-`91` (memlog)
+
+- `FATO` — **conteúdo do objeto `0x83a9f0` no instante da leitura de `f8`** (reconstruído do
+  `pollfull.memlog`, run diferente do `obj_writes.log` — bytes "aleatórios" mudam por run,
+  a estrutura não): `+0x00` qword cookie (`0x52873ab6a0a11000` no run do obj_writes;
+  `0x0010a1a0b63a8752` no pollfull); `+0x08` = **`f8=0`**; `+0x09..+0x18` 16 B; `+0x19..+0x28`
+  16 B; `+0x29..+0x38` zero; `+0x39..+0x50` 24 B; `+0x51..+0x81` zero. Só **um** read:
+  `R 569f5f8ce 83a9f8 1 0` (linha 339670 do memlog). Writes: 210 (106093…107021), todas da
+  própria polling logo depois do `FMT 91`. Hex do pollfull:
+  `0010a1a0b63a8752 00 a8efe03c5e2361f6 62 0b…` (hex completo em `/tmp/opencode/pollfull.memlog`).
+- `FATO` — **as duas saídas do check são erro**: `f8=0` → `E000013A`; `f8≠0` → segue e lê
+  `[0x83aa41]` → `E000013B` (ou loop VM). Nenhum valor de `f8` leva a caminho saudável (§(6)).
+  Logo: **o caminho saudável (que criaria a 67-thread) não é escolhido por `f8`** — a
+  referência 1.19.4 que não loga `HB` deve **não executar este check** (o desvio tem de
+  estar a montante de `0x569f5f8ce`, não em `f8`).
+- `FATO` — **superfície de leitura externa da polling entre o wake e o `f8`** (todo o
+  `pollfull.memlog`, 339670 linhas; classificado por região): `vgc_data` 632, `vgc_text` 257,
+  heap `0x83xxxx` 183, `stub/data 0x56e6a` 78, `0x82xxxx` 65, **TEB/PEB 55**, `0x10032xxxx`
+  (contexto/xsave do `RtlRestoreContext`) 49, `0x17xxxx` 45 (cabeçalho de heap `"HEAP"`),
+  `0x76xxxx` 38, `heap 0x18xxxx` 35, objeto `0x83a9f0` 28, `heap 0x1cdxxxxx` 21. **Nenhuma**
+  leitura de versão de OS, arquivo, módulo, processo ou rede; nenhum `cpuid`/`rdmsr`.
+  TEB: `+0x18`(=0), `+0x20`(`0x1e00`), `+0x30`(=0x31000), `+0x48`; PEB `+0xef0`=0, `+0xef8`=
+  `0xb50000` (timestamps); KUSER/tick; `22C00C`.
+- `OBSERVAÇÃO` — **no `threadwatch2` o attach acontece com 5 threads** (`1529679, 1529755,
+  1529756, 1529761, 1529762`; main e TEBs `0x3a000, 0x2e000, 0x2b000, 0x31000`), e as **3
+  criadas depois do attach** (`0x834440/0x8344d0/0x834530` → TEB `0x25000/0x22000/0x1f000`)
+  são criadas por `tid=1529761 gs=0x2e000` — **não** pela thread que loga `91` (`tid=1529756
+  gs=0x31000`). Ou seja, o "despacho 3×" e a polling são threads **diferentes** nesse run;
+  `ws11` (`3a000 → 34000 → 31000 → {2e000,2b000,28000}`) e `threadwatch2` mostram que os TEBs
+  descem por `0x3000` a cada thread criada (`3a000,34000,31000,2e000,2b000,28000,25000,22000,
+  1f000` = 9 threads no total no lab — 8 vivas + 1 já encerrada).
+- `FATO` — **`threadwatch4`** (mesmo `threadwatch_run.sh`, probe `probe-valid-uuid.js` com
+  player `b30c89b5-3750-5923-9a32-1241dcda01d0` e session `2222…`): 3 `CreateThread` no
+  startup (`0x838fa0/0x839030/0x839090` → TEB `0x25000/0x22000/0x1f000`), depois
+  `141 → 91 → HB: E000013A → 181 → 16/27/28/286` e exit; `181` ainda logou UUID zeros;
+  **0 thread nova depois de `91`**. Ou seja, nem UUID/player "real" no `0x65` muda o HB ou
+  provoca spawn. Saída: `/tmp/opencode/goal-tests/threadwatch4/gdb.out`.
+
+- `BLOQUEIO` — a pergunta "o que no ambiente Windows escolhe o caminho saudável (sem HB, que
+  cria a 67-thread)" segue: não é `f8` (ambos os valores → HB), não é `22C00C`/RDTSC/tick/
+  TEB/PEB/sessão/objeto (todos mutados, §(6)), nem `jcc` do trecho (§(6)). O que resta é o
+  estado da VM/thread **antes** do wake (a montante da entrada do check), que o lab e o
+  Windows podem diferir sem que ainda saibamos onde — o próximo instrumento é o trace
+  Unicorn do main (trap) até a thread de polling (ver §(12)/(9): o emulado para no control
+  pipe `NtControlPipe0`).
+
+### Atualização 2026-12-26 (15) — Unicorn: `REQ_init_thread` respondido → thread `service_control_dispatcher` (entry `0x6f829760ca00`) começa a rodar; create_event/select/NtContinue
+
+- `FATO` — **a escrita `06 00 00 00 …` (fd 101, 64 bytes) é `REQ_init_thread`** (não um
+  request qualquer): header `{req=6, request_size=0, reply_size=0}` + `unix_tid=0x1234`
+  (nosso `gettid`), `reply_fd=101`, `wait_fd=101`, `teb=0x34000`, `entry=0x6f829760ca00`
+  (= `sechost.dll+0xca00` = `service_control_dispatcher`). Antes dela a main já tinha
+  mandado `REQ_new_thread` (req=2: handle `-1`, access `0x1fffff`, flags=1, `0x64`...)
+  — o `CreateThread(service_control_dispatcher)` do `sechost`.
+- `FATO` — **reply correto** (em `uc_trap_coinit.py`): a leitura seguinte é `read(fd=100,
+  buf, 0x40)` (`wait_reply` lê `sizeof(union generic_reply)=64` bytes); responder `{error=0,
+  reply_size=0, suspend=0}` (64 B) → o código **sai do abort** e passa a:
+  `xrstor64 [rcx+0xc0]` → `INTR 13` (Unicorn não suporta) → **skip** (`on_intr` agora pula
+  `xrstor/xsave`) → `iretq 0x79e3243852df` → `0x56e74a610` (thunk `.riot1`: salva
+  contexto, `call 0x56e740a70`, restaura, `jmp r10`) → `ntdll.dll` (`0x6f82983bf454`) →
+  `REQ_create_event` (0x1e, nome `\wine_staging_warn_event`, handled 0x301) →
+  `REQ_select` (0x1d, flags=3 SELECT_SIGNAL_AND_WAIT, cookie `0x79e3226eec7c`) →
+  `wake_up_reply {cookie, signaled=1}` (16 B no fd 100) → `NtContinue` stub
+  `0x6f82983bf440` (syscall `0x43`) → `int3` em `0x6f82983c11a4` (`RtlUserThreadStart`).
+- `FATO` — **stubs de syscall do `ntdll.dll` PE** (base `0x6f82983b0000`): `NtContinue`
+  em `0x6f82983bf440` (`mov r10,rcx; mov eax,0x43; … syscall`); `NtContinue` foi
+  **pulado** no fluxo: a transição `riot1 -> other rip=0x6f82983bf454` é o `ret` após o
+  `syscall`, ou seja a `RIP` do contexto veio `0x6f82983bf454` (não a instrução `syscall`).
+  Em `uc_trap_coinit.py` foi adicionado: syscalls em `0x6f82983b0000..0x6f829842c000` =
+  **syscall Windows** (arg1 = `r10`), com `NtContinue` (0x43) implementado (aplica
+  `CONTEXT` em `r10`: RAX/RCX/RDX/RBX/RSP/RBP/RSI/RDI/R8..R15 @ +0x78..+0xf0, RIP @ +0xf8,
+  EFLAGS @ +0x44) e os demais devolvendo 0 (`WIN_SYSCALL`).
+- `OBSERVAÇÃO` — log `trap_sc20.log`: `INIT_THREAD_REQ` (2212494) → reply → `xrstor` skip
+  (2213536) → `REQ create_event` → reply → `IRCETQ` → `REQ select` → reply → `INTR 3` em
+  `0x6f82983c11a5` (`int3; ret` em `RtlUserThreadStart`) insn 2322335.- `FATO` — `0x6f82983c11a4` (`int3; ret`) está em `RtlUserThreadStart` (ntdll.dll, export
+  em `0x6f82983c1159`–`0x6f82983c11a5`): `lea rsp,[rbx-0x20]; mov rcx,rbx; mov edx,1;
+  call 0x6f82983bf440 (NtContinue); nop; int3; ret`. O `ret` em `0x6f82983bf454` (PÓS-
+  stub) é o que aparece na TRANS (`riot1 -> other rip=0x6f82983bf454`); ele pop
+  `0x6f82983c11a5` e cai no `int3` em `0x6f82983c11a4` — ou seja o `NtContinue` do
+  `RtlUserThreadStart` não foi executado (o thunk `0x56e74a610` saltou direto para o
+  `ret`). Nenhum `SYSCALL`/`NTCONTINUE` foi logado nesse ponto (syscall `0x43` no stub
+  `0x6f82983bf452` nunca disparou). Próximo: achar por que o `jmp r10` do thunk
+  (`0x56e74a713`) cai em `0x6f82983bf454` em vez de `0x6f82983bf440` (ou ao CONTEXT cuja
+  RIP é `0x6f82983bf454`).
+
+- **Próximo**: (a) `NtContinue` com RIP=`0x6f82983bf454` é suspeito — ver o `CONTEXT` que o
+  `RtlUserThreadStart` montou (o `ret` de `0x6f82983bf454` vai para `0x6f82983c11a5` =
+  `int3`); (b) emular `KiUserExceptionDispatcher`/SEH do `int3` ou corrigir o contexto;
+  (c) responder `REQ_new_thread` com `{tid, handle}` (hoje zero → `CreateThread` devolve 0).
+  Artefatos: `/tmp/opencode/trap_sc15.log` … `trap_sc20.log`.
+
+### Atualização 2026-12-26 (16) — o dispatcher 0x56e74a610 é o `__wine_syscall_dispatcher`; por que o NtContinue do `RtlUserThreadStart` não é executado
+
+- `FATO` — no emulador, o `iretq` (insn 2322218) vem de `RtlRestoreContext` do `ntdll.so`
+  (`0x79e324385240..0x79e324385309`): restaura os GPRs do `CONTEXT` em `rcx`; se
+  `EFLAGS & 0x10000` (RF) → `0x79e3243852e1`: `r10 = [gs:[0x330]] → [r10]` (endereço do
+  dispatcher), `xchg [rsp], r10` (troca a RIP do iretq pelo dispatcher) → `iretq` com
+  `r10` = RIP original do contexto (`0x6f82983bf454` = ret logo após o `syscall` do stub
+  `NtContinue` `0x6f82983bf440`). Isto é a convenção do "syscall interrompido/reiniciar"
+  do Wine.
+- `FATO` — o `0x56e74a610` é o `__wine_syscall_dispatcher`: salva regs, chama
+  `0x56e740a70` (que lê `[rdx-2]` = `0f 05`, `[rdi]` = byte em `0x6f82983bf454` = `c3`
+  (ret), `cl+=0x3c` → `>= 0xfe` → sai), depois `jmp r10` (`0x6f82983bf454`) = o `ret` do
+  stub → `0x6f82983c11a5` = `int3` do `RtlUserThreadStart` (após o `call NtContinue`).
+  Ou seja, o dispatcher **não executa** o `NtContinue` (o handler do syscall 0x43),
+  só devolve para o pós-syscall.
+- `OBSERVAÇÃO` — o emulador intercepta `0f 05` direto em `on_code2` (para os stubs do
+  `ntdll.dll` PE: syscall `0x43` = NtContinue, `0x44`...); mas o contexto restaurado pelo
+  `RtlRestoreContext` com RF aponta para o dispatcher, e o dispatcher neste wine tem
+  convenção própria (tabela de syscalls via `gs:[0x330]`/`KUSER`), que não é a mesma do
+  caminho direto que o emulador já emula.
+- `BLOQUEIO` (emulador): para o trace Unicorn seguir do `RtlUserThreadStart` até o
+  `service_control_dispatcher` (FMT 90 → dispatch 3 threads → 91), é preciso emular o
+  `__wine_syscall_dispatcher` do `lwk-wine-0.1.0` (ou o NtContinue do contexto restaurado
+  por RF) — subsistema grande.
+- `FATO` (o que a trilha do emulador já mostrou sobre o alvo real): do `FMT 0`, `108`,
+  sechost real → `REQ_new_thread` → `REQ_init_thread` (`teb=0x34000`,
+  `entry=0x6f829760ca00`) → thread criada → `create_event`/`select` → `NtContinue`.
+  Nada aqui ainda chegou a ServiceMain/90/dispatch/91; e o lab real já mostrou
+  `141→91→HB→181→16/27/28→exit` sem nenhum `CreateThread` após o `91` (§13/§14).
+
+### Atualização 2026-12-26 (17) — o "CONTEXT" do `RtlRestoreContext` é uma `syscall_frame` do Wine (RAX=0x43 etc.); o dispatcher lê `[gs:0x330]`
+
+- `FATO` — no `RtlRestoreContext` (`0x79e324385240`, ntdll.so), o `rcx` é um **`syscall_frame`**
+  do Wine, não um `CONTEXT`: em `0x79e3226efc00` (hit em `0x79e3243852e1`, insn 2322208):
+  `+0x68`=RIP `0x6f82983bf454`, `+0x78`=0x202, `+0x80`=RSP `0xc1cfad8`, `+0xa0`=0x43
+  (RAX = nº do syscall **NtContinue**) com `0x10000` (RF), `+0x98`=0x7ffcf3e4cc20,
+  `+0xb0`=0x27f, `+0xc0`=0x1f8000000000, `+0xc8`=0x2ffff. E o código lê
+  `mov r10, gs:[0x330]; mov r10, [r10]` = dispatcher `0x56e74a610`, `xchg [rsp], r10` →
+  iretq para o dispatcher com `r10`= RIP do frame.
+- `BLOQUEIO` — o dispatcher (`0x56e74a610`) + `syscall_frame` são o mecanismo próprio do
+  `lwk-wine-0.1.0` (não é o `NtContinue` via stub que o emulador já intercepta): o frame
+  tem RAX=0x43 (NtContinue) e os args (rcx = `0x0c1cfb00`?...) e o dispatcher deveria
+  chamar o handler (tabela `gs:[0x330]`→...). Emular isso é um subsistema à parte.
+- `OBSERVAÇÃO` — nada no emulador ainda chegou a `FMT 90`/dispatch/`91`; o lab real já
+  mostrou `141→91→HB→181→16/27/28→exit` sem `CreateThread` após `91`. Para achar o
+  caminho saudável que cria a 67-thread é preciso uma referência saudável do mesmo
+  estágio (Windows) — estado da thread de polling no ponto do `91`/`f8` (dump/trace), que
+  não existe nos artefatos atuais.
+
+### Atualização 2026-12-26 (18) — `0x56e74a610` é o **callback de instrumentação do vgc** (hook de syscall): `restore_flags=0x10000` = RESTORE_FLAGS_INSTRUMENTATION
+
+- `FATO` — layout do `struct syscall_frame` (wine `signal_x86_64.c`): `+0x70` rip,
+  `+0x88` rsp, `+0x98` rbp, `+0xa0` prev_frame, `+0xb0` syscall_id, `+0xb4` restore_flags,
+  `+0xc0` xsave. O frame em `0x79e3226efc00` (hit em `0x79e3243852e1`) tem
+  `+0xb0=0x43` (syscall NtContinue), `+0xb4=0x10000` = **RESTORE_FLAGS_INSTRUMENTATION**,
+  `+0x70=0x6f82983bf454`, `+0x80=0xc1cfad8`, `+0x98=0x7ffcf3e4cc20`. Com
+  `restore_flags & 0x10000` o dispatcher do wine faz
+  `r10 = *(gs:[0x330])` (= amd64_thread_data()->instrumentation_callback) e
+  `xchg [rsp], r10` → `iretq` para o callback em vez do RIP do frame.
+- `FATO` — `gs:[0x330]` → `0x56e74a610` — que é **dentro de `.riot1` do vgc**
+  (`0x56e6c2000..0x5702ec000`), não do ntdll: o **vgc registrou um callback de
+  instrumentação** (ProcessInstrumentationCallback do Wine/Windows) que é chamado em todo
+  retorno de syscall (o "syscall monitor"/hook do vgc). O callback salva regs, chama
+  `0x56e740a70`, restaura e `jmp r10` (= o rip pós-syscall `0x6f82983bf454`).
+- `OBSERVAÇÃO` — ou seja, no emulador o vgc está no meio do seu monitor de syscalls
+  (o callback foi invocado no retorno do dispatcher do Wine) e o `NtContinue` do
+  `RtlUserThreadStart` (syscall 0x43) continua "pendente": o dispatcher só devolveu para
+  `0x6f82983bf454` depois do callback. Não há aqui ainda um caminho para continuar a
+  emulação sem uma implementação de `instrumentation_callback` + `syscall_frame`
+  completos do lado do wine.
+- `HIPÓTESE` (para a pergunta do 4º thread) — o vgc usa o hook de syscall do Wine
+  (ProcessInstrumentationCallback) para monitorar todos os syscalls do processo; se esse
+  callback se comporta diferente no Wine do lab (ex.: syscalls que o callback vê/decide),
+  isso poderia mudar caminhos internos — mas não há evidência ligando isso ao `f8=0/HB`.
+
+### Atualização 2026-12-26 (19) — tracing via Unicorn promovido a `lwk-tools/unicorn_vgc/`; `arch_prctl` corrigido e CONTEXT do NtContinue aplicado
+
+- `FATO` — a ferramenta de trace (snapshot do processo Wine real + Unicorn;
+  **não** é emulador de jogo nem bypass) foi promovida de `/tmp/opencode/uc_trap_coinit.py`
+  para `lwk-tools/unicorn_vgc/vgc_unicorn_trace.py` (com `README.md`,
+  `protocol.def` = wine `server_protocol.h`, `server.c` = wine `dlls/ntdll/unix/server.c`,
+  `requirements-unicorn.txt` = unicorn 2.1.4 / capstone 5.0.7). Snapshot
+  (495 MB, 649 maps / 547 dumps) em `lwk-tools/out/unicorn_vgc/snap_trap/`
+  (local-only, ignorado pelo git como as outras capturas caras).
+  Run validado do novo path (`out/unicorn_vgc/snap_trap`):
+  `NO_SSD_STUB=1 R8REPLY=zero_status SC_STUB=1 MAXTRA=2400000 WALL=900`;
+  log de verificação `lwk-tools/unicorn_vgc/out_verify.log` — reproduz
+  exatamente o `trap_sc35.log` (`DONE insn 2388805`).
+- `FATO` — por que o `NtContinue` não aplicava o CONTEXT (o `int3` em
+  `0x6f82983c11a4`): `fn[0x43]` na tabela de syscalls do wine
+  (`0x79e3243d8560`, `lim=0x109`) = `0x79e324384580` → `0x79e32438a1f0`
+  (`NtContinue`: `NtSetContextThread(-2, ctx)` = `0x79e324389e50`). Este lê
+  `thread_data` via `get_thread_data()` = `pthread_getspecific` (TLS por FS)
+  → `teb` → frame em `[teb+0x378]` (`get_syscall_frame`). O script **não
+  emulava `arch_prctl` (syscall 158)**: `init_syscall_frame` (`signal_x86_64.c`)
+  faz `arch_prctl(ARCH_SET_GS, teb)` com `teb=0x34000`; sem isso o GS base
+  ficava `0x3a000` (TEB da main) e o frame do dispatcher (`gs:[0x378]` =
+  `0x79e3226efc00`) ≠ o frame do `thread_data` (`0x79e3226ef1c0`); o
+  `or [r12+0xb4], r13d` caía no frame errado e `restore_flags` que o
+  retorno do dispatcher via era só `0x10000` (sem CONTROL/INTEGER).
+  Correção: handler de `arch_prctl` (0x1001 SET_GS, 0x1002 SET_FS,
+  0x1003/0x1004 GET) — `ARCH_PRCTL insn=2212950 func=0x1001 arg=0x34000`.
+- `FATO` — com GS correto: `r12 = gs:[0x378] = 0x79e3226ef1c0`; CONTEXT em
+  `0xc1cfb00` (`flags=0x10000b`, `rip=0x6f82983c1158`, `rcx=0x6f829760ca00`,
+  `rsp=0xc1cffd8`); `NtSetContextThread` copia control+integer (`r13=0xb`,
+  restore_flags |= `0x9`) e o dispatcher retorna com
+  `IRETQ2 at 79e3243852df -> rip=6f82983c1158 rsp=0xc1cffd8` — sai do `int3`.
+- `FATO` — o thread novo entra em `0x6f829760ca00` (sechost
+  `service_control_dispatcher`), faz `sigprocmask`, manda
+  `WRITE fd=101 req=0x30 = REQ_get_handle_fd` (handle `0x200`, via `write`
+  nr=1 — o script só decodificava requests por `writev`), lê reply e pega o
+  `wake_up_reply` de 16 B que o script tinha enfileirado a mais no
+  `REQ_select` (`q100` poluído) → header inválido → fecha fds → `exit(0)`
+  (insn 2.388.805). Nada disso é falha do VGC: é o script ainda não
+  respondendo o wineserver direito.
+- `FATO` (formato de reply, de `server.c:wait_reply`): o client lê sempre
+  64 B fixos (`sizeof(union generic_reply)`, `request_max_size` pad[16]) e
+  só lê `reply_size` B extras se `reply_header.reply_size` ≠ 0; no
+  `server_select` com `signaled=1` não há leitura extra (o cookie de 16 B
+  não deve ser enfileirado).
+- `BLOQUEIO` (script, próximo): tirar o `wake_up_reply` extra do
+  `REQ_select`; tratar requests via `write` no fd 101 com replies de 64 B
+  (`get_handle_fd`: `type, cacheable, access, options`; fd via SCM_RIGHTS
+  se precisar); re-rodar até `FMT 90` → dispatch `0x56939aa1a: call [rsp+0x228]`
+  → `91/f8`. Só então comparar `141→91→181→67→191` e localizar onde a
+  67-thread nasce (a causa-raiz no Wine real continua aberta).
+
+### Atualização 2026-12-26 (20) — estado do trace Unicorn depois do fix VEX-128: thread do `service_control_dispatcher` morre em init glibc; assert do ntdll é artefato da stack reusada
+
+- `FATO` — fix VEX-128 (VEX-128/zera YMM alto, `vzeroupper`) em `lwk-tools/unicorn_vgc/vgc_unicorn_trace.py`:
+  `_set_ymm` zera o YMM alto quando o destino é `xmm`, e `on_code` limpa o YMM alto
+  após VEX-128 pendente e em `vzeroupper`/`vzeroall` (Unicorn não faz isso). Antes do fix,
+  `AVXDBG` mostrava `ymm0=0x6500000000000000000000000000000000` (alto sujo) e
+  `WRAP insn=2327520 rbx=0xffffffffffffffff`; o loop `strlen`/join de
+  `0x79e3240408c0` nunca terminava (40M insns). Depois do fix, o join termina
+  (`JOIN_ENTRY` em `0x79e3240407c0` com `rdx=0x12/0x1b`, sem WRAP) e o trace segue.
+- `FATO` — syscalls unix implementados: `openat` (257) serve arquivos reais do host
+  (`/usr/share/locale/locale.alias` → fd real), `-ENOENT` para ausentes (`libc.mo` de
+  `et_EE` etc.), `read`/`lseek`/`fstat` para os fds reais; `/proc/*` → ENOENT (maps do
+  host não é o processo Wine).
+- `FATO` — depois de ~2456000 insns o thread (iniciado em `0x6f829760ca00` =
+  sechost `service_control_dispatcher`, entry do `REQ_init_thread`) cai em
+  `dlls/ntdll/unix/server.c:1205: server_get_unix_fd: Assertion
+  'wine_server_ptr_handle(fd_handle) == handle' failed` (`out_t10.log`/`out_t11.log`).
+  Instrumentação (`RECVMSG_IOV`): o `iov_base` do `recvmsg` é `0x79e3226eed00` (stack)
+  e o slot é **reusado pela glibc** (o mesmo `0x79e3226eed00` aparece como destino do
+  join em `r8`/`rdi` 1000 insns depois) — o `assert` é avaliado depois de ~130k insns,
+  então o `fd_handle` lido já é lixo sobrescrito: **assert espúrio do emulador**, não
+  do Wine.
+- `FATO` — AVX2 ainda puladas em `out_t10`: `SKIPMN {'xsavec64': 9, 'vpaddb': 476,
+  'vpcmpgtb': 238}`; fallbacks `vpaddb`/`vpcmpgtb` recém-adicionados ao `on_invalid`
+  (não re-rodado até o assert ainda).
+- `BLOQUEIO` (para a pergunta do 67): o thread que o trace segue é o
+  `service_control_dispatcher` do sechost (o entry do `REQ_init_thread`), **não** a
+  thread do polling (entry `0x564c69b18` criada pelo dispatch `0x56939aa1a`). O trace
+  ainda não chegou ao `FMT 90`, ao dispatch nem a `91/f8`; sem um estado saudável do
+  `91/f8` (referência Windows) e sem o trace alcançar o dispatch do vgc, a causa-raiz
+  de por que o Wine não spawna a 67-thread continua aberta. Próximo passo real: o
+  trace precisa de um ponto de entrada/continuação que vá do `FMT 90` (ou do dispatch
+  `0x56939aa1a` na thread de polling `gs=0x31000`) até o `CreateThread` da 67 — o
+  caminho atual está na thread errada (sechost) depois do NtContinue.
+
+### Atualização 2026-12-26 (21) — BLOQUEIO: caminho do lab (f8=0/HB) não spawna thread; trace Unicorn só cobre esse caminho
+
+- `FATO` — polling thread pós-HB (`uc_poll_afterhb.py`, `MAX_INSN=30M`, `vgc_snap_poll`):
+  `91` (154942) → `ioctl 22C00C` (850887) → `HBSTORE r9=e000013a` (1248717) → `FMT
+  'HB: %lX'` (1278463) → `NtWriteFile` (1437424) → `memset` AVX2
+  `0x564c90f10..0x564c910a3` (chamado de `0x5671797c9`, `rcx=0xca40040`,
+  `r8=0x10001400`, retorno de `call r10` em `0x5671797c6`) → loop de zeragem de 256 MB
+  (`0x564c91054..0x564c91091`), lento (4.25M insns em 525s), **0 hits no hook de
+  `ntdll.NtCreateThreadEx`** (instalado no export). Nenhum `FMT 90`/dispatch
+  `0x56939aa1a`/`67` nesse caminho; run cortado.
+- `BLOQUEIO` — o desvio é o do §(6): após `FMT 91` a polling aloca `0x83a9f0`,
+  `[0x83a9f8]` (`f8`) = 0, dispatch `0x569f61c64` → `0x56607e8eb` → `0x56c228610` →
+  `E000013A`; não existe writer de `f8=1` nesse caminho. O caminho saudável (que na
+  referência 1.19.4 chega a `181 → 67 (tid própria) → 191 → 155 → 208 → 70/71/72/69`)
+  exige um estado que o lab não produz, e o trace Unicorn (sechost thread ou polling
+  pós-HB) só cobre o caminho de erro do lab. **Para avançar é necessário um estado
+  saudável do `f8`/`91` (Windows/referência): dump da polling no ponto do `91`/read do
+  `f8` ou um run de referência com trace.** Sem isso, a causa-raiz de por que o Wine não
+  spawna a 67-thread fica em aberto (não é um bug do trace Unicorn).
+- `FATO` — o trace Unicorn segue sem chegar a FMT 90/dispatch/91-f8-saudável: o thread
+  em `0x6f829760ca00` é o `service_control_dispatcher` do sechost (entry do
+  `REQ_init_thread`), não a polling; morre em assert espúrio do emulador (ver §20).
+
+### Atualização 2026-12-26 (22) — referência 1.19.4: `191: 0022C04C ; c0000002` é IOCTL 0x22C04C (falha) na 67-thread; flip 413 emite o 191 e crasha no heap do ntdll
+
+- `FATO` — nos **5 logs 1.19.4** decifrados (`/tmp/opencode/logsrar119_dec/`), a sequência após `181` é:
+  `67: la.vg.ac.pvp.net:8443;la2.vg.ac.pvp.net:443` → `191: 0022C04C ; c0000002` →
+  `155: 1` → `208: IOMMU ; 1` → `70 → 71(200) → 72 → 71(200) → 69…`, todas na **mesma
+  tid** (ex.: 7012 em `vgc_2026-12-26_02-46-16.txt`; 7700/13328/6984/4964 nos outros).
+  O `191` é `IOCTL 0x22C04C` com status `0xC0000002` (STATUS_NOT_IMPLEMENTED): a
+  67-thread é a que faz o `22C04C` de endgame; na referência o IOCTL **falha** e ainda
+  assim é o caminho "saudável" (não há HB).
+- `FATO` — o lab nunca tem essa tid: `141 → 91 → HB: E000013A → 181 (UUID zero) →
+  16/27/28 → exit`; a polling (`gs=0x31000`) faz `22C00C`+HB, não `22C04C`. O `141` da ref
+  é `la.vg.ac.pvp.net` (região `la`) e o do lab `eu.vg.ac.pvp.net` (região `eu`) —
+  diferença de endpoint regional, não do bug; o `181` da ref tem `9552 ; 485748592`+UUID
+  real, o do lab `508 ; 488959936`+UUID zero.
+- `FATO` — trace Unicorn com flip do `cmovne 0x56d77e76b` (`CAND_IDX=413`,
+  `UC_PATCH=0x564dcfcc8:0,0x564dcfd00:ffffffff00000000,0x564dc21a0:02`,
+  `UC_PRE_STACK=/tmp/opencode/vgc_snap_pre`): o thread emite `FMT '191: %08X ; %08x\n'`
+  (mesmo formato do `0022C04C ; c0000002` da referência) e em seguida **crasha no
+  ntdll.dll** (`0x6f24eb08ad52`, `mov [rdx+8],rax` com `rdx=[rbx]` = 8,
+  `rbx=0x1cd6f2d0`; free-list/heap corrompido, `rax=0x170888`, `r9=0xf98`), reproduzido
+  em 2 reruns (`trial413_rerun*.out` + `trial413_after191.flow`, 85505 endereços).
+  Ø O crash é artefato do `UC_PATCH`/skip do `22C00C` (heap/estado inconsistente), não
+  comportamento do Wine.
+- `BLOQUEIO` (resumo): no lab, o caminho do `91` termina em `f8=0`→HB (erro por
+  construção, sem writer de `f8≠0`); na referência, a 67-thread (que faz `22C04C`/191)
+  nasce do caminho que o lab não produz. Pergunta aberta: (a) destravar o heap do ntdll
+  no flip 413 para ver se o thread continua a 155/208/70, ou (b) achar no `91` do lab
+  quem deveria escrever `f8≠0` (o check que leva ao `CreateThread` da 67).
+
+### Atualização 2026-12-27 (23) — VGC em Unicorn: deadlock = reentrância indireta no `pthread_once` da win32u; causa raiz aberta
+
+- `FATO` — 776.830 instruções até o spin `futex_wait` (`libc+0xa1c27`); RKTRACE V2 do run até o deadlock
+  = 23,6 MB / 776.831 registros (`/tmp/opencode/vgc-until-deadlock.rktrace`, gerado com
+  `RunConfig(..., rktrace_path=...)` novo em `vgc_trace.py`). Cadeia: `NtUserRegisterClassExWOW →
+  fn_0x186f80 → fn_0x186e20 → NtUserGetObjectInformation → pthread_once(&once_win32u_bss+0x80, 0x6be50) →
+  0x6bce0 → LoadImageW → KeUserModeCallback(0xf) → user32 LoadImage → NtGdiOpenDCW → driver_check (user_driver
+  no placeholder) → load_user_driver → NtUserGetObjectInformation → pthread_once (estado 1) → deadlock`.
+- `FATO` — Wine nativo (gdb, mesmo bundle, fixture `gui_fixture`/`gui_load`) não cai em `load_user_driver` no
+  `driver_check` do `NtGdiOpenDCW` (driver já carregado); são programas diferentes — não demonstra
+  divergência do emulador. `HIPÓTESE`: estado USER/driver inconsistente no VGC sob Unicorn. `BLOQUEIO`:
+  captura limpa do mesmo fixture pendente.
+- Retrospectiva completa (recomendação de níveis de trace, rr/QEMU record-replay, lições) em `proxy.md`
+  §(19) 2026-12-27.
+
+### Atualização 2026-12-27 (24) — CAUSA do deadlock: `get_desktop_window` (req 0x91) respondido com top_window=0; fix + como teríamos achado antes
+
+- `FATO` (causa): o handler do wineserver `0x91` (`@REQ(get_desktop_window)`, reply
+  `{user_handle_t top_window; user_handle_t msg_window}`) no `WineBoundary` era hardcoded
+  `(0, 0)`.  Com `top_window=0`, `fn_186f80` lê `[rbx+0x20]` (resultado do 0x91) e toma o
+  caminho `[rbx+0x20]==0` → chama `pthread_once(&once_win32u_bss+0x80, 0x6be50)` **antes** do
+  `NtGdiOpenDCW`; no init → `LoadImageW` → `KeUserModeCallback(0xf)` → `NtGdiOpenDCW` →
+  `driver_check` (`user_driver` ainda no placeholder) → `load_user_driver` → `NtUserGetObjectInformation`
+  → `fn_186f80` de novo → `pthread_once` (estado 1) → deadlock.
+  No Wine nativo (`gui_register`, mesma ordem RegisterClass primeiro): o 0x91 devolve
+  `top_window=0x5c` (≠0) → `jne 0x18701b` → `call [rdx+0x400]` → uma única tomada do once → completa.
+  Trace: seq 311855 `NtUserRegisterClassExWOW` → 311873 `fn_186f80` → 739316 `wine_server_call 0x91` →
+  739614 `[rbx+0x20]=0` → 739624 `once_wrapper#1` → ... → 745574 `driver_check` (placeholder) →
+  745579 `load_user_driver` → 775912 `once_wrapper#2` → 775949 `futex_wait` spin (776.830 insn / 23,6 MB RKTRACE).
+- `FIX` em `lwk-tools/unicorn_vgc/vgc_trace.py`: 0x91 devolve `top_window` válido (`_desktop_window`,
+  alocado de `_srv_next_handle`, ocorrência com `self._desktop_window = None`); `msg_window=0`.
+  Após o fix o run **sai do deadlock**: passa do once, faz `get_window_property` (0xaa, data=0),
+  `open_key` (0x59) `HKLM\System\CurrentControlSet\Control\Video\{00000000-…}` (registry do prefixo),
+  `enum_key` (0x5c) e entra em código do `vgc.exe` (offset 0x9a69d30 / 0x20fe0d2).
+  Handlers adicionados no mesmo passo: 0xaa get_window_property, 0xab get_window_properties,
+  0x59 open_key (hkey), 0x5c enum_key (layout `i×6,q,I,I`), 0x5e get_key_value, 0x5f enum_key_value.
+- `FATO` (OOM / opencode morrendo 6×): journal mostra oom-killer matando `python3.10` com
+  anon-rss 4.8 GB (e `opencode` no mesmo cgroup tmux-spawn-*.scope junto). O processo `vgc_trace`
+  mapeia regiões anônimas `rw-p` de 256 MB via `uc.mem_map` em `_linux_mmap` **sem limite** (o
+  `munmap` só anota em `_vmfree` e não faz `uc.mem_unmap`): RSS subiu 500 MB → 2,1 GB em 38 s,
+  swap 1,3 GB. Mitigação: rodar SEMPRE com guardrail do AGENTS.md
+  `systemd-run --scope -p MemoryMax=2G -p MemorySwapMax=2G -p MemoryHigh=1500M` + timeout.
+  Correção pendente: `_linux_mmap`/`munmap` (unmap real + reciclagem/limite).
+- `COMO TERÍAMOS ACHADO ANTES` (lição):
+  1. **Ler o valor dos fields lidos do wineserver no trace**: o RKTRACE mostrou `fn_186f80` lendo
+     `[rbx+0x20]=0` (seq 739614) — a causa era um *dado de resposta* (0x91 → top_window) e não um
+     bug de controle; comparar **os argumentos de cada request/response modelados** com o Wine
+     nativo (um fixture `gui_register` nativo com gdb nos mesmos pontos mostrou `rdi=0x5c`).
+  2. **Diferencial mínimo nativo × engine no mesmo binário** (não fixture vs VGC): `gui_register`
+     nativo passa (0x5c), e no Unicorn o 0x91 devolvia 0 — o diff do *primeiro campo de reply*
+     teria apontado direto no handler.
+  3. **Investigar o primeiro request/resposta do boundary com valor zero** (0x91 devolvendo 0,0 era
+     um stub "vazio" — sinal de que todo campo hardcoded 0 é candidato a divergência).
+  4. **Logar request/response do wineserver com campos estruturados** (req id + campos do reply)
+     e comparar com a execução nativa — em vez de só `REQ_NAMES` sem valores.
+  5. **Guardrail de memória desde o começo** (systemd-run) e deduplicação de mapeamentos no
+     `_linux_mmap` — o OOM não foi do VGC, foi do harness.
+
+### Atualização 2026-12-27 (25) — troca do `WineBoundary` modelado pelo **wineserver real** (decisão)
+
+`FATO` — o VGC (PE) chama `ntdll.dll`/`win32u`/`gdi32` (DLLs do Wine, ELFs Linux) e essas DLLs
+falam com o wineserver pelo protocolo binário no socket Unix (`fd 7` no `snap_trap`).  No
+`vgc_trace` o Unicorn executa o PE **e** as DLLs do Wine em single-step; o `WineBoundary`
+intercepta os `write`/`writev`/`read`/`recvmsg` desse fd e responde com `_srv_reply` (modelo
+parcial em Python do protocolo).
+
+`FATO` — a modelagem parcial é a origem dos bloqueios recentes: cada request novo do VGC
+(`0x91 get_desktop_window`, `0xcd create_class`, `0x42 open_mapping`, `0x30 get_handle_fd`)
+exigiu um handler novo; respostas sem efeito (ex.: `0x43 get_mapping_info` com `shared_file=0`)
+deixam o Wine num estado que ele não esperava e o VGC não avança (`UNSUPPORTED_EXTERNAL_OPERATION`
+em `0x30` com payload vazio, `sys 1359`, 60 reqs).
+
+`FATO` — o Guest já envia os requests pelo socket: o `_srv_handle` recebe o buffer completo
+(header 12 B + payload) e a resposta é entregue via `_srv_replies`/`recvmsg`.  Encaminhar esses
+bytes a um **wineserver real do host** (socket Unix) e copiar a resposta real para a memória
+emulada é viável; sobra o transporte de fds (`SCM_RIGHTS`) e `mmap` de arquivos reais, que ficam
+no modelo atual (fd lógico → mapa do Guest).
+
+`DECISÃO` — próximos passos:
+1. probe mínimo: encaminhar os requests/`read` do fd do servidor para um wineserver real (prefixo
+   isolado / limpo por run) e validar o handshake (`get_new_process_info`/`set_thread_info`,
+   tid do cliente, versão do ntdll.so × wineserver);
+2. se o handshake casar, trocar `_srv_reply` por encaminhamento real nos syscalls do socket
+   (mantendo fds/mmap no modelo);
+3. rodar o VGC com guardrail (`MemoryMax=2G`) e comparar a sequência de requests com
+   `sc start vgc` nativo.
+
+`OBSERVAÇÃO` — limitações: o wineserver real tem estado persistente (handles/classes/janelas)
+→ usar prefixo descartável por run; `SCM_RIGHTS` não atravessa a fronteira → os fds de
+`get_handle_fd` continuam lógicos no Guest.
+
+`FATO` — snapshot do estado do trace Unicorn commitado: submodule `lwk-tools` commit
+`9e854f0` (`unicorn_vgc: Unicorn trace of vgc.exe/Wine (single-step, Wine boundary model)`),
+tag `unicorn-vgc-20261227`; 51 arquivos (vgc_trace.py 3500 l., tests/, fixtures, reports).
+Excluídos de propósito por tamanho/gerados: `tests/snapshots/` (113 MB), `tests/fixtures/build/`,
+`__pycache__/`, `baseline/*.jsonl`, `reports/vgc_real_run14.jsonl` (2.4 MB).
