@@ -2949,3 +2949,10 @@ ele que segura a conexão do wineserver; (b) o snapshot é do SIGTRAP no startup
 `0x107775`) e o trace só avança até onde o timeout permitir (~2M steps / 90 s);
 (c) fds com `SCM_RIGHTS` (arquivos) continuam modelados no Guest; (d) sem `--rktrace`
 não há contagem de instruções (opt-in).
+
+`FATO` — análise do RKTRACE (`/tmp/opencode/vgc_real.rktrace`, 638 blocos / 652.666 registros,
+2M steps cap, 90 s): amostra por bloco (FULL) rip → **47,5% região anônima r-xp**, 33,7%
+libfreetype.so.6.20.1, 7,7% libc.so.6, 5,8% ntdll.so, 3,1% win32u.so, 1,6% ntdll.dll;
+primeiro bloco rip `0x564807775` (SIGTRAP stub), último bloco rip `0x7eae355661b4`
+(libfreetype+0x511b4, loop de font-config; 67× entre as 638 amostras). Ou seja o VGC parou
+o capture na **inicialização de fontes do FreeType** — trabalho real de startup.
