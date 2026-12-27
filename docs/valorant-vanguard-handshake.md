@@ -3566,3 +3566,10 @@ aparentemente não executou o branch `'sock'` (sem print).  Teste unitário
 funcionando (`SENDMSG_SCM_RIGHTS guest_fds=[100] host_fds=[5]`, bytes entregues no
 socketpair) — então há algo a mais no run real (ex.: o msghdr real não casa, ou o
 caminho não é o mesmo); fresh54 com `SENDMSG_ENTER` no topo do branch para ver.
+
+`FATO` — fresh54 (`SENDMSG_ENTER`): `XSYSCALL nr=46 args=[fd=41 ('sock'), msghdr]`
+→ `SENDMSG_ENTER fd=41 a2=… fwd=('sock', 12)` — o branch entra, mas **não sai
+`SENDMSG_SCM_RIGHTS` nem `SENDMSG_ERR`/`SENDMSG_EXC`** → provavelmente o msghdr real
+tem `msg_control=0`/`msg_controllen<24` (sem cmsg SCM_RIGHTS) e o handler fez
+`sk.send(data)` (sem fd).  fresh55 imprime o msghdr (`SENDMSG_HDR` iov/ivn/ctl/
+ctllen/raw) e o control (`SENDMSG_CTL`).
