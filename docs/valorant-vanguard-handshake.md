@@ -3266,3 +3266,9 @@ O `TIMEOUT` interno não gerou RESULT (o `timeout` externo matou antes).
 `LWK_BLOCK_WATCH=N` novo no `_h_ring` (a cada N blocos imprime
 `WATCH blocks=… rip=<mod+RVA> sys=…`): fresh26 com `LWK_BLOCK_WATCH=2000000` +
 ring ON para ver o RIP do loop depois do `openat(Logs)`.
+
+`OBSERVAÇÃO` — fresh26 foi um flake de inicialização: o `WS_FWD` veio só com
+pipes `'other'`/`wait_r`/`wait_w` (`{7:'other',9:'other',10:'other',11:'wait_r',
+12:'wait_w',14:'other',17:'wait_r',18:'wait_w',56:'sock'}`) — a conexão
+req/reply do wineserver não foi capturada e o vgc saiu em 8 syscalls (`exit 60`).
+Repetido como fresh27 (mesmo `LWK_BLOCK_WATCH=2000000` + ring ON).
