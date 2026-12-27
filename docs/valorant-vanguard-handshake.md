@@ -3342,3 +3342,18 @@ re-mapeando e invalidando TBs no Unicorn → ~200 s (o WALL_WATCHDOG cortou).
 Fix: **uma** chamada `uc.mem_protect(addr, ln, p)` para o range inteiro
 (fallback página-a-página só se falhar).  Isso deve cortar ~200 s → ms.
 fresh35 em andamento.
+
+### Atualização 2026-12-27 (45) — sys 1114 continua lento: loop de collation/sort do kernelbase (NLS `sortdefault.nls`); fresh36 deixa rodar mais
+
+`FATO` — fresh35 (mprotect fix): 750 sys em 122 s (antes 160-330), mas ainda
+`TIMEOUT wall_watchdog` em **sys 1114** (200.1 s).  `STOP_RING` mostra o loop em
+`kernelbase.dll+0x74690/0x746a9/0x746ae/0x7464a/0x7493d/0x75db5..0x75e59/0x74830`
+e o registro aponta `[rip+0x4b281]` → **`share/wine/nls/sortdefault.nls`**
+(`0x3b0010`, tabela de pesos de collation 16-bit; `0x745a0` faz busca binária na
+tabela; `0x74690` = append byte num buffer `<Buffer>` com `[+0x18]` len/`[+0x14]`
+cap/`[+0x10]` cap/`[+0x00]` ptr, cresce via heap).  É o caminho
+`CompareString`/`RtlCompareUnicodeString`/`LCMapString` (collation) — loop
+O(n²) provavelmente de ordenação/comparação de strings grandes ou lista.  Não é
+loop infinito: é lento (~60 s nesse ponto).  fresh36: `LWK_UNICORN_RING=0`,
+`LWK_BLOCK_WATCH=0`, `WALL_WATCHDOG=480`, `TIMEOUT=600` para deixar passar e ver
+se continua (e se cria o log / chega ao handshake).
