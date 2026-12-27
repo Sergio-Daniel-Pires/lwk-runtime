@@ -3293,3 +3293,7 @@ onde o `emu_start(timeout=…)` do Unicorn não interrompe.  `WALL_WATCHDOG=N` n
 `trace_fwd.py`: uma thread de relógio chama `uc.emu_stop()` (thread-safe) após N s,
 para o `run()` retornar TIMEOUT e imprimir o `STOP_RING` (últimos blocos) + RIP.
 fresh29 com `WALL_WATCHDOG=340` + `LWK_BLOCK_WATCH=2000000` + ring ON.
+
+`FATO` — fresh29 repetiu o flake (órfãos `winedevice.exe`/`sc.exe start vgc` do
+fresh28 ainda vivos; `WS_FWD {}` → vgc exit em 8 syscalls).  `pkill` dos órfãos
+(inclusive o `vgc.exe` em estado `Tsl`) → fresh30.
