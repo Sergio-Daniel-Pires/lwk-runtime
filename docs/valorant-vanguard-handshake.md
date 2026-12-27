@@ -3249,3 +3249,12 @@ mais quentes.
 `services.exe` do Wine — strings `service_pipe_timeout`/`service_kill_timeout`).
 Subido para **3600000** (1 h) no prefixo descartável (`system.reg.bak` guardado).
 O wineserver/_services_ lê o valor ao iniciar → vale para o próximo fresh.
+
+`FATO` — fresh24 (ring OFF, `LWK_UNICORN_RING=0`): TIMING mostra o custo — sys
+0→750 leva **144.5 s** (loop de page-protection do Wine no 1º/2º map), depois
+750→3500 em **34 s**; sem EPIPE (ring off + registry ainda 300 s: chegou a
+`OPENAT_EV .../Logs ret 0x541` antes do timeout).  Depois do `openat(Logs)`
+ret 0x541 **nenhum syscall novo** (o `openat` do arquivo `.log` não aparece) e o
+Unicorn ficou girando até o timeout externo (`rc=124`, 750 s) — loop CPU-bound sem
+syscall (ou `TIMEOUT` interno não interrompeu).  fresh25 com ring ON +
+`ServicesPipeTimeout=3600000` para ver o `STOP_RING`/RIP do loop depois do openat(Logs).
