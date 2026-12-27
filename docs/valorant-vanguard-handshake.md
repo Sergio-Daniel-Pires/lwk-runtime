@@ -3121,3 +3121,12 @@ wineserver.  Causa provável: `( timeout 120 "$WINE" sc start vgc & )` no
 `map_view` depois disso.  Fix: timeout do `sc start` → 900 s (fresh12 em andamento).
 
 `FATO` — fresh12 (sc start timeout 900): EPIPE continua (`WS_WRITE_ERR fd=7 dup=4 err=[Errno 32] Broken pipe`), então não era o timeout.  **Causa**: o `_linux_recvmsg` real escrevia no cmsg o **número do fd host** do SCM_RIGHTS (ex. `13`), que colide com o fd 13 do **guest** (o vgc tem dois req pipes para o wineserver: `WS_FWD {13:'req'}`); o guest faz `mmap(fd=13)` e depois `close(13)` → `_linux_close` fecha o host fd 13 (que pode ser o dup de um pipe forwardado) e remove o ws_fwd 13 → pipe req quebrado → EPIPE no `map_view` (0x45) → `exit(60)`.  Fix: o cmsg leva um **fd sintético do guest** (alocado em `_ufdnext`, nunca colide com o namespace do guest), e `_ufdp[gfd] = host_fd` mantém o mapeamento para read/mmap/close.  fresh13 em andamento.
+
+`FATO` — fresh13 (fd sintético no cmsg): EPIPE **persiste** (`WS_WRITE_ERR fd=5 dup=4
+err=[Errno 32] Broken pipe`), então a colisão de número não era a causa (ou não só).
+A sequência é: `recvmsg` SCM_RIGHTS (fds sintéticos 1286..1289) → `mmap(0x100110000,
+fd=1289, copied=7585792)` → **EPIPE no `WREQ 0x45` no fd 5** (dup host 4) → `wine
+client error:130` → `exit(60)`.  O host dup 4 (req pipe) tem o read-end fechado no
+wineserver.  Agora o `WineBoundary` imprime `WS_WRITE_STATE`/`PROC_FD` no erro e o
+`trace_fwd.py` intercepta `os.close` de qualquer dup do `_ws_fwd` (`CLOSE_DUP` +
+stack) para ver quem fecha o dup — fresh14 em andamento.
