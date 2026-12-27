@@ -3508,3 +3508,12 @@ escreve nada) e a reply do `get_handle_fd (0x30)` após o `openat(Logs)` é
 `FD_TYPE_INVALID`, o cliente não recebe fd, não escreve o log → 0 bytes → exit).
 O fresh50 loga o **payload hex** dos requests `0x30`/`0x5c`/`0x8a` (`WREQ_HEX`) e
 `FSYNC_EV fd` para ver qual handle o `get_handle_fd` pediu (e se é o do `.log`).
+
+`FATO` — fresh50 (`WREQ_HEX`): os `get_handle_fd (0x30)` pediram handles `0x54, 0x58,
+0x68, 0x74, 0x68, 0x74, 0x68` (offset 12 do request) — o último (`0x68`, depois dos
+`STAT_LOGS`/FSYNC) é o que recebeu `0xC00000CB = STATUS_BAD_DEVICE_TYPE`.  `0x68` já
+tinha sido usado antes (`get_handle_fd(0x68)` → fd 1340) e realocado pelo wineserver.
+Os `FSYNC_EV` do fresh50 têm **fds lixo** (`0x68b0e7299cff5d69`, `0x38b0c2299cff7d69`,
+`0x14f069` = 1372265) — chamadas `fdatasync` do guest com fd inválido.  Próximo passo:
+rodar um fresh com `wineserver -f -d1` (uma vez, para ver o fluxo de handles/respostas
+no log do servidor: `create_file` do `.log`, `get_handle_fd` etc pelo texto do -d1).
