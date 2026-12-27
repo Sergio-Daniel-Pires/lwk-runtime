@@ -3297,3 +3297,10 @@ fresh29 com `WALL_WATCHDOG=340` + `LWK_BLOCK_WATCH=2000000` + ring ON.
 `FATO` — fresh29 repetiu o flake (órfãos `winedevice.exe`/`sc.exe start vgc` do
 fresh28 ainda vivos; `WS_FWD {}` → vgc exit em 8 syscalls).  `pkill` dos órfãos
 (inclusive o `vgc.exe` em estado `Tsl`) → fresh30.
+
+`FATO` — fresh30: `WALL_WATCHDOG=340` chamou `emu_stop` → `emu_start` retornou e o
+`run()` fez `StopReason.DONE {}` (sem `STOP_RING`, porque o branch TIMEOUT exige
+elapsed ≥ timeout_seconds=600).  Muito lento: 750 syscalls em 321 s (vs 144 s no
+fresh24) — a VM estava sob carga (wineserver -d1 logging + órfãos).  Fix: o watchdog
+agora seta `ctx.stop(TIMEOUT, timeout_seconds='wall_watchdog')` antes de
+`emu_stop()` e o `run()` imprime `STOP_RING` no DONE-por-emu_stop.  fresh31.
