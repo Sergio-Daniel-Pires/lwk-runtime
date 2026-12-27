@@ -3096,3 +3096,13 @@ bookkeeping de proteção por página do Wine (`ntdll.so+0x65c93..0x65d36`, 1851
 da view, sem syscalls) — legítimo, só lento em Unicorn.  fresh9 com `TIMEOUT=400`
 rodando.  Commits: lwk-tools `280f68d` (fcntl F_GETFL, getdents64, statfs/fstatfs,
 MAP_FIXED replace, PROT_READ large probe) + parent `9ec2bca`.
+
+`FATO` — fresh9 (`TIMEOUT=400`): o VGC chega a `map_view` (req `0x45`) e **morre em
+`exit(60)`** porque o `write` do request no fd 5 (pipe forwardado) devolveu **`EIO`
+(`ret=-5`)**: `_linux_close` do `WineBoundary` fazia `os.close(dup)` quando o guest
+fechava um fd que estava em `_ws_fwd` — matando o dup emprestado do vgc real
+(`pidfd_getfd`), quebrando o pipe do wineserver real.  Fix: no `close` de fd
+forwardado, **não** fechar o dup (o processo real continua usando o fd dele);
+remover do mapa e registrar em `_ws_fwd_closed`.  Antes disso: `MAP_FIXED` mapeou a
+view em `0x100110000` (7.4 MB, `copied=7585792`) e o loop de bookkeeping de páginas
+do Wine (`ntdll.so+0x65c93..0x65d36`, sem syscalls) completou — 616 syscalls em 287 s.
