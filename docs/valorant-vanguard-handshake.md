@@ -3663,3 +3663,16 @@ protocol.def).  O cookie real do select final (após `new_thread`+`resume_thread
 Fix: `_note_select_cookie` só aceita `data[0:4]==0x1d` e lê `struct.unpack_from("<Q", data, 16)`;
 removido o print `WRITEV_REQ`.  fresh63 em andamento para ver `WAKEUP_SYNTH` com cookie
 correto e se o cliente passa do read do wait pipe.
+
+### Atualização 2026-12-28 (70) — fresh63: `WAKEUP_SYNTH cookie=0x7f890daeeaec` **correto** (aceito, sem `wakeup read` fatal); avança → `WREQ req=0x7` (2×), depois `exit_group` (syscall 231) não tratado → handler
+
+`FATO` — fresh63: `SEL_COOKIE req=0x1d cookie=0x7f890daeeaec` → `WAKEUP_SYNTH
+cookie=0x7f890daeeaec` → cliente **aceita o wake_up** (16 B lidos em `fd=9`: `RREP
+fd=9 reqn=16 got=16 err=0xdaeeaec rsize=32649` = lixo da decodificação do header do
+reply, cookie=0x7f890daeeaec ✓), sem `wakeup read: Resource temporarily unavailable`.
+Depois: `WREQ req=0x7` (id 7, 2× com handle `0xffffffff` na 2ª) → `RREP err=0x0` →
+`CLOSE_EV fd=55` → **`UNSUPPORTED_EXTERNAL_OPERATION syscall 231`** em
+`libc.so.6 0xee01b` (`SYSHIST`: 231 ausente; último bloco `TAIL` tem
+`(435, ...)` = clone3 do pthread).  231 = `exit_group` (glibc pthread exit da
+thread inicial) — não estava no boundary.  Fix: tratar `nr == 231` como `EXIT`
+(`StopReason.DONE {'op':'exit','nr':231}`).  fresh64 em andamento.
