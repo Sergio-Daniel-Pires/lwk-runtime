@@ -3606,3 +3606,13 @@ não executa a thread filha (clone3 vira tid sintético), o wakeup nunca vem e o
 cliente dá erro fatal.  Plano: no `wait_r` com timeout, sintetizar o wake_up com o
 **cookie do select** (precisamos ler o cookie do request de select — fresh58 loga
 `WREQ_HEX` de todos os requests para achar o offset).
+
+`FATO` — fresh58 (todos os `WREQ_HEX`): depois do `SENDMSG_SCM_RIGHTS`/`new_thread`
+(reply `err=0`) o vgc manda **`req=0x12`** (`WREQ_HEX 12000000 00000000 00000000 7c000000 …`
+= handle `0x7c`, provavelmente `resume_thread`), e as replies seguintes são
+`err=0x0` e `err=0x103` (**STATUS_PENDING** = select) → o cliente faz a leitura
+bloqueante do **wait pipe** (`RREP fd=9 reqn=16 got=None`) e o wineserver não manda
+`wake_up` porque a thread nova (clone3 → tid sintético) **nunca roda** o
+`init_thread`.  Novo plano: rodar com `wineserver -f -d1` (fresh59) para ver o
+`select( cookie=…)` do servidor e depois sintetizar o `wake_up` 16 B `{cookie, 1}` no
+`wait_r` com timeout.
