@@ -3364,3 +3364,8 @@ com o `mprotect` fix o trace ficou **muito rápido**: 3500 sys em **37.3 s** (er
 `timeout 600` externo; rc=124, sem RESULT — o watchdog não retornou desta vez).
 O hang pós-`openat(Logs)` continua: fresh37 com ring ON + `WALL_WATCHDOG=90` para
 pegar o `STOP_RING` exato desse hang (em ~37 s já chega lá).
+
+`FATO` — fresh37 foi outro flake (`WS_FWD {}`, 11 syscalls).  O `snap_and_trace.sh`
+agora mata órfãos **no início** (`pkill -u debugger -f winedevice|sc.exe start vgc|wine sc start|vgc.exe`)
+antes de subir o wine, para não repetir o flake.  fresh38 em andamento (ring ON +
+WALL_WATCHDOG=90).
