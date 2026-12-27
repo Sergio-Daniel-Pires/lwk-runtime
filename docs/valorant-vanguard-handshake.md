@@ -3106,3 +3106,10 @@ forwardado, **não** fechar o dup (o processo real continua usando o fd dele);
 remover do mapa e registrar em `_ws_fwd_closed`.  Antes disso: `MAP_FIXED` mapeou a
 view em `0x100110000` (7.4 MB, `copied=7585792`) e o loop de bookkeeping de páginas
 do Wine (`ntdll.so+0x65c93..0x65d36`, sem syscalls) completou — 616 syscalls em 287 s.
+
+`OBSERVAÇÃO` — fresh10 (fix do close): `CLOSE_EV` só em fds 1281-1285 (openat) e 13
+(SCM_RIGHTS, handle do wineserver); o `WREQ 0x45` ainda dá `ret=-5` (EIO) no fd 6
+(request pipe forwardado).  Não era o pop do `_ws_fwd` — o `os.write` no dup falha
+com EIO de verdade (pipe do wineserver real quebrado antes do `map_view`).  O
+`WineBoundary` agora imprime `WS_WRITE_ERR fd= dup= err=` para ver o errno exato e
+qual dup (fresh11 em andamento).
