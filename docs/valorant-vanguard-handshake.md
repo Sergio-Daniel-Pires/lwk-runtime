@@ -3154,3 +3154,12 @@ A variabilidade entre runs (616 vs 3636) vem do estado/timing do snapshot (mesmo
 sempre depois de um `get_handle_fd (0x30)` → `recvmsg` SCM_RIGHTS → `mmap` do fd
 sintético.  fresh17 captura os payloads dos requests (`REQPAY`, 0x41..0x46, 0x30,
 0x15, 0x114) para ver qual request o wineserver rejeita/fecha antes do EPIPE.
+
+`FATO` — **fresh17: sem EPIPE** e **3691 syscalls**!  Passou do 3º `map_image_view`
+(0x46), fez `unmap_view` (0x49), `open_token` (0xde), `create_linked_token` (0x106),
+e **abriu o diretório `Program Files/Riot Vanguard/Logs`** (`OPENAT_EV .../Logs ret
+0x540/0x541`) — o VGC chegou ao ponto de abrir o Logs.  Parou em `brk` com
+`UC_ERR_MAP` (erro do nosso `_linux_brk`, não do VGC): `mem_map(lo, hi-lo)` conflita
+com página já mapeada (o Wine loader pode ter mapeado parte da região do break).
+Fix: `_linux_brk` mapeia só as páginas de `[lo, hi)` que não estão mapeadas (via
+`uc.mem_regions()`) + log `BRK_ERR`.  fresh18 em andamento.
