@@ -3284,3 +3284,12 @@ prefixo/wineserver; `find_vgc_pid` pegou um vgc errado.  Limpeza: `pkill` dos
 o interpretador canônico `/root/.pyenv/versions/3.10.14/bin/python3.10` (Triton/pydeps)
 ou o do venv quando o `source` estiver ativo; este shell não persiste o source entre
 tool calls.
+
+`FATO` — fresh28 (WATCH 2M, ring ON): depois de `openat(Logs) ret 0x541` (sys ~3500,
+t=294 s) **não houve mais nenhum WATCH de bloco** nem syscall — ou seja, o guest não
+está girando em blocos (o hook de bloco não dispara).  Hipótese: uma **única
+instrução/TB** com `rep movsb/stosb` de contagem gigante (ou loop dentro de um TB),
+onde o `emu_start(timeout=…)` do Unicorn não interrompe.  `WALL_WATCHDOG=N` novo no
+`trace_fwd.py`: uma thread de relógio chama `uc.emu_stop()` (thread-safe) após N s,
+para o `run()` retornar TIMEOUT e imprimir o `STOP_RING` (últimos blocos) + RIP.
+fresh29 com `WALL_WATCHDOG=340` + `LWK_BLOCK_WATCH=2000000` + ring ON.
