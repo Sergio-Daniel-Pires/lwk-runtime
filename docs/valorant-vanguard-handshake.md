@@ -3369,3 +3369,20 @@ pegar o `STOP_RING` exato desse hang (em ~37 s já chega lá).
 agora mata órfãos **no início** (`pkill -u debugger -f winedevice|sc.exe start vgc|wine sc start|vgc.exe`)
 antes de subir o wine, para não repetir o flake.  fresh38 em andamento (ring ON +
 WALL_WATCHDOG=90).
+
+### Atualização 2026-12-27 (47) — fresh39: o loop agora é `libfreetype` → `__strcmp_avx2` varrendo a reserva (0xc0d0000); `PY_DUMP_AFTER` (faulthandler) no trace_fwd
+
+`FATO` — fresh39 (ring ON, WALL_WATCHDOG=90): `TIMEOUT` em **sys 1078** (90 s); o
+`STOP_RING` é `libfreetype.so.6.20.1+0x77180..0x77194` → `+0xd630` →
+`libc.so.6+0x18af90` (**`__strcmp_avx2`**) em loop, com `rax` varrendo
+`0x2b200000 → 0x3b600000 → 0x3ba00000` (dentro da **reserva PROT_NONE**
+`0xc0d0000..0x6de40000` que foi parcialmente mapeada).  É o FreeType varrendo
+memória como se fosse um arquivo/fonte e chamando strcmp a cada passo (o
+`libfreetype+0x827b0` é o wrapper com `0x5d`/0x5b) — provável ponteiro/tamanho
+errado vindo do nosso side (a reserva 4 GiB do loader vs um ponteiro de string).
+O `fresh40` roda com `LWK_UNICORN_RING=0` + `PY_DUMP_AFTER=110` (novo: faulthandler
+do Python no `trace_fwd.py`, imprime a stack Python em 110 s) para ver se o hang é
+**dentro de um handler nosso em Python** (mmap/mprotect/getdents) ou no JIT do
+Unicorn.  (Nota: "bsort" não existe nos docs/git — o análogo de sort é o
+`[QSORT]`/`lwk_stub_qsort` em `src/nt/ntcrt_stubs.c`, stub de import do driver LWK,
+não este loop de kernelbase/libfreetype.)
