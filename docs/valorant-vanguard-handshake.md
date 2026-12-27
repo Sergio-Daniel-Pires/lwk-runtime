@@ -3196,3 +3196,10 @@ o fix anterior (fresh18) fazia `_brk = a1` no 1º `brk`, devolvendo `a1` como ol
 o old real é o **fim do `[heap]` do snapshot** (`0x555588e6a000`).  Fix: `_linux_brk`
 inicializa `_brk` com o fim da região `[heap]` do snapshot (fallback 1º a1), devolve
 o old break e mapeia só páginas não mapeadas.  fresh21 em andamento.
+
+`OBSERVAÇÃO` — o nome `vgc_1970-01-01_00-00-00.log` (fresh20) vem de `time()=0`:
+o `vvar_model` zera a página `[vvar]` e o glibc resolve `time()`/`clock_gettime`
+pelo **vDSO** (`__vdso_gettimeofday`), que lê `[vvar]` → `tv_sec=0` → epoch Unix
+1970-01-01.  (O `CLOCK_GETTIME` syscall modelado devolve `tv_sec=1000000` =
+1970-01-12; as syscalls 96/201/229 nem aparecem no SYSHIST — o caminho é o vDSO.)
+É cosmético (nome do arquivo de log); não bloqueia.
