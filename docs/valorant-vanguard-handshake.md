@@ -3130,3 +3130,11 @@ client error:130` → `exit(60)`.  O host dup 4 (req pipe) tem o read-end fechad
 wineserver.  Agora o `WineBoundary` imprime `WS_WRITE_STATE`/`PROC_FD` no erro e o
 `trace_fwd.py` intercepta `os.close` de qualquer dup do `_ws_fwd` (`CLOSE_DUP` +
 stack) para ver quem fecha o dup — fresh14 em andamento.
+
+`FATO` — fresh14: `CLOSE_DUP` = 0 (nós **não** fechamos o dup host 4; `PROC_FD`
+mostra `4: pipe:[91872341]` aberto no momento do EPIPE) → o read-end no wineserver
+que fechou.  `WS_WRITE_STATE`: `fwd={5:('req',4), 6:('reply',5), 9,10,11,12,14,15,66}`
+(note: **dois pares** req/reply no guest: `5/6` e `12/11` + `66:'sock'`) e depois do
+EPIPE o guest fecha 6,5 (cleanup do `wine client error:130` → `exit(60)`).  fresh15
+roda com um watcher (`fast/watch_ws.py` → `ws_watch.log`) para ver se o **wineserver
+real morre** durante o trace (e quando).
