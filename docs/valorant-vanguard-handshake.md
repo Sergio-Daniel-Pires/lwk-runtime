@@ -3210,3 +3210,11 @@ pelo **vDSO** (`__vdso_gettimeofday`), que lê `[vvar]` → `tv_sec=0` → epoch
 A causa do EPIPE (wineserver fecha a conexão do cliente) ainda não é determinística
 → rodar fresh22 para passar do brk com sorte; se o EPIPE repetir, capturar stderr do
 wineserver/ver qual request o derruba.
+
+`FATO` — fresh22: EPIPE **consistente** (3636 syscalls, `exit(60)`, sem Logs) no
+**4º `map_image_view (0x46)`** de `0x180000000`, depois de `get_mapping_info (0x43,
+rsize=162)` → `get_handle_fd (0x30)` → `recvmsg` SCM_RIGHTS (fd 1343) → `mmap(fd=1343)`.
+O fresh20 só não chegou nesse ponto porque o `sysmalloc`/brk o matou antes (brk já
+corrigido).  Para ver **por que o wineserver fecha a conexão do cliente**, o
+`snap_and_trace.sh` agora sobe o wineserver real em foreground
+(`wineserver -f -d1 > fast/ws_stderr.log`); fresh23 em andamento.
