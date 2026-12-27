@@ -3258,3 +3258,11 @@ ret 0x541 **nenhum syscall novo** (o `openat` do arquivo `.log` não aparece) e 
 Unicorn ficou girando até o timeout externo (`rc=124`, 750 s) — loop CPU-bound sem
 syscall (ou `TIMEOUT` interno não interrompeu).  fresh25 com ring ON +
 `ServicesPipeTimeout=3600000` para ver o `STOP_RING`/RIP do loop depois do openat(Logs).
+
+`FATO` — fresh25 (ring ON, registry 1 h): TIMING igual ao fresh24 — sys 0→750 =
+164 s, 750→3500 em 126 s, depois `openat(Logs) ret 0x541` (22:44:44→22:50:46 =
+362 s) sem mais syscalls → loop **user-space** (sem syscall) ou syscall não logado.
+O `TIMEOUT` interno não gerou RESULT (o `timeout` externo matou antes).
+`LWK_BLOCK_WATCH=N` novo no `_h_ring` (a cada N blocos imprime
+`WATCH blocks=… rip=<mod+RVA> sys=…`): fresh26 com `LWK_BLOCK_WATCH=2000000` +
+ring ON para ver o RIP do loop depois do `openat(Logs)`.
