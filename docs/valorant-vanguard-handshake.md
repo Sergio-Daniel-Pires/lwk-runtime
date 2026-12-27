@@ -3171,3 +3171,14 @@ unpack (expected 2)` — dois bugs no meu fix: `uc.mem_regions()` devolve tuplas
 `_linux_brk` com semântica Linux: base = primeiro `a1` (`_brk_base`), páginas já
 mapeadas puladas via `r[0], r[1]`.  fresh19 em andamento (também checa se surge
 arquivo novo em `Logs/`).
+
+`FATO` — fresh19: o `brk` passou (base 0x555585fde000), 3670 syscalls, mas o EPIPE
+voltou (`WS_WRITE_ERR fd=6 dup=4`) — desta vez no `close_handle (0x15)` logo após o
+`mmap(0x180000000, 0x84000, PROT_NONE, 0x4032)` (reserva) depois de `unmap_view
+(0x49)`.  A variabilidade entre runs (EPIPE no 1º/3º view) confirma que o wineserver
+**não rejeita uma request específica**: está fechando a conexão em algum ponto
+aleatório (timing/estado do snapshot).  A pista nova: em fresh17 **chegou a abrir
+`Program Files/Riot Vanguard/Logs`** (`OPENAT_EV .../Logs ret 0x540/0x541`) e o
+`brk` foi o único bloqueio; em fresh19 o mesmo caminho não chegou a Logs.  fresh20
+loga o `flags` nos `OPENAT_EV` e `STAT_LOGS` (newfstatat em Logs) para ver se o VGC
+abre/cria o arquivo de log.
