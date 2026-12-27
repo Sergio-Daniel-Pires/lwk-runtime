@@ -3412,3 +3412,9 @@ se o bulk falhar (`LWK_NO_BULK_MAP=1` desliga).  fresh41 em andamento.
 cada chunk de 64 KB; com milhares de páginas mapeadas (bulk) isso vira O(N·M).
 Fix: computar `regs` ordenada **uma vez** por `brk`, chunks de 1 MB.  fresh42 em
 andamento.
+
+`OBSERVAÇÃO` — fresh42: flake de inicialização (`WS_FWD {}`, 11 syscalls; provável
+órfão/timing do `sc start` vs `find_vgc_pid` mesmo com o pkill inicial — os
+`winedevice` do fresh40/41 ainda estavam vivos quando o pkill rodou? O pkill mata
+por nome `winedevice` com `-u debugger -f`; os `winedevice` têm cmdline
+`C:\windows\system32\winedevice.exe` → `-f winedevice` casa).  Repetido como fresh43.
