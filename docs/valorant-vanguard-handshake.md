@@ -3641,3 +3641,12 @@ houver cookie, EAGAIN como antes.  fresh60 em andamento.
 `WREQ` — só o wrapper de write loga; o writev em modo real chama o original do
 boundary).  Fix: `_note_select_cookie` só para kind `'req'` (não `'sock'`), e print
 `SEL_COOKIE req=… cookie=…` quando gravar; fresh61 em andamento.
+
+`FATO` — fresh61: `SEL_COOKIE req=0x2 cookie=0x6400000001` — **ainda errado**: o
+`req=0x2` é `new_thread` (payload: `flags=1` @20, `request_fd=100=0x64` @24 →
+não é select).  E **nenhum `req=0x1d` (select)** aparece em WREQ/WREQ_HEX porque o
+select vai por **writev** no req pipe — e os `WREQ_HEX` do writev: o `TAIL` mostra
+`(20, ['0x3', iov, 3])` writev fd 3 (req) com 3 iovecs.  fresh62 loga
+`WRITEV_REQ` (req id + 64 bytes) para req `0x1d/0x12/0x2` e o cookie guardado só
+quando `data[0:4]==0x1d` (select).  (Nota: o `select` do -d1 do fresh59 tem
+`cookie=7370126eeaec` — cliente pointer ~0x7370126xxxxx.)
