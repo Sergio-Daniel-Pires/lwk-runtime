@@ -3402,3 +3402,13 @@ Fix: `_map_pages_bulk` — no fault, quando a página está num slice de até 4 
 totalmente dentro da região (páginas completas), mapear o slice inteiro de uma vez
 (`mem_map(range)` + `mem_write(snapshot.read(range))`); fallback página-a-página
 se o bulk falhar (`LWK_NO_BULK_MAP=1` desliga).  fresh41 em andamento.
+
+### Atualização 2026-12-27 (49) — fresh41 faulthandler: agora em `_linux_brk` → `mem_map` (loop com `uc.mem_regions()` por chunk 64KB) — fix: regs uma vez, chunks 1 MB
+
+`FATO` — fresh41 com o bulk-map passou do `_map_page_for` e o faulthandler
+(`PY_DUMP_AFTER=110`) mostrou a thread principal em
+`vgc_trace.py:_linux_brk` ← `uc.mem_map` (unicorn.py:831) — o loop do `brk` chamava
+`uc.mem_regions()` (que **reconstrói a lista inteira de regiões a cada chamada**) por
+cada chunk de 64 KB; com milhares de páginas mapeadas (bulk) isso vira O(N·M).
+Fix: computar `regs` ordenada **uma vez** por `brk`, chunks de 1 MB.  fresh42 em
+andamento.
