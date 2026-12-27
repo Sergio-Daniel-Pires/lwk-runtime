@@ -3542,3 +3542,18 @@ o fd do `request_fd` por SCM_RIGHTS; no trace **não há `sendmsg`/`sendto`**
 (SYSHIST só mostra top-20).  fresh52 loga todo `sendmsg`/`sendto`/`pipe2`
 (`XSYSCALL nr=…`) para confirmar se o guest tenta enviar o fd e nosso handler o
 descarta (o `SENDMSG` no boundary é um stub que não encaminha ao socket real).
+
+### Atualização 2026-12-28 (59) — CONFIRMADO: `sendmsg(fd=0x3c=sock)` com SCM_RIGHTS era um **stub** (não encaminhava ao socket real) e `pipe2` devolvia fds sintéticos 100/101 → `new_thread(request_fd=100) INVALID_HANDLE` → exit 0x2712
+
+`FATO` — fresh52 (`XSYSCALL`): o vgc faz
+`pipe2(fds=0x…, 0x80000)` (nr 293) e em seguida **`sendmsg(fd=0x3c, msghdr=0x…, 0)`**
+(nr 46, fd `0x3c` = o `'sock'` forwardado) — **o guest TENTA enviar o fd por
+SCM_RIGHTS**.  No boundary o handler `SENDMSG` era um stub: somava os iovecs e
+devolvia `tot` **sem encaminhar ao socket real** → o wineserver nunca recebeu o fd →
+`new_thread` → `INVALID_HANDLE` → vgc termina com exit_code `0x2712` (10002).
+Fix (2 partes):
+1. `PIPE2`: criar **pipe real** (`os.pipe()`) e mapear os dois números no `_ufdp`
+   (100/101) — antes devolvia 100/101 sintéticos sem host fd;
+2. `SENDMSG`: para `fd in _ws_fwd` kind `'sock'`, parsear os cmsgs (SOL_SOCKET/
+   SCM_RIGHTS), mapear guest fd → host fd via `_ufdp`, e `sendmsg(data, anc)` no
+   socket real do wineserver.  fresh53 em andamento.
