@@ -3272,3 +3272,9 @@ pipes `'other'`/`wait_r`/`wait_w` (`{7:'other',9:'other',10:'other',11:'wait_r',
 12:'wait_w',14:'other',17:'wait_r',18:'wait_w',56:'sock'}`) — a conexão
 req/reply do wineserver não foi capturada e o vgc saiu em 8 syscalls (`exit 60`).
 Repetido como fresh27 (mesmo `LWK_BLOCK_WATCH=2000000` + ring ON).
+
+`FATO` — fresh26/27 foram flakes de inicialização: `WS_FWD {}` / só pipes `other` —
+porque haviam **processos wine órfãos** do fresh25 (`winedevice.exe`, `sc.exe start
+vgc`, `timeout 900 wine sc start vgc` do `sc start` timeout 900) segurando o
+prefixo/wineserver; `find_vgc_pid` pegou um vgc errado.  Limpeza: `pkill` dos
+órfãos; fresh28 em andamento.
