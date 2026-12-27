@@ -3113,3 +3113,9 @@ do Wine (`ntdll.so+0x65c93..0x65d36`, sem syscalls) completou — 616 syscalls e
 com EIO de verdade (pipe do wineserver real quebrado antes do `map_view`).  O
 `WineBoundary` agora imprime `WS_WRITE_ERR fd= dup= err=` para ver o errno exato e
 qual dup (fresh11 em andamento).
+
+`FATO` — fresh11: `WS_WRITE_ERR fd=5 dup=4 err=[Errno 32] Broken pipe` no `map_view`
+(req 0x45).  O dup (fd 4 do processo `trace_fwd.py`) é o **read-end fechado** no
+wineserver.  Causa provável: `( timeout 120 "$WINE" sc start vgc & )` no
+`snap_and_trace.sh` matava o cliente `sc start` aos 120 s; o trace (287 s) só chega ao
+`map_view` depois disso.  Fix: timeout do `sc start` → 900 s (fresh12 em andamento).
