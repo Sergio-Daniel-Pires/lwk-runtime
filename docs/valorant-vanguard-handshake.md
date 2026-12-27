@@ -3163,3 +3163,11 @@ e **abriu o diretório `Program Files/Riot Vanguard/Logs`** (`OPENAT_EV .../Logs
 com página já mapeada (o Wine loader pode ter mapeado parte da região do break).
 Fix: `_linux_brk` mapeia só as páginas de `[lo, hi)` que não estão mapeadas (via
 `uc.mem_regions()`) + log `BRK_ERR`.  fresh18 em andamento.
+
+`FATO` — fresh18: `BRK_ERR a1=0x555585fde000 brk=0x1d0000000000 err=too many values to
+unpack (expected 2)` — dois bugs no meu fix: `uc.mem_regions()` devolve tuplas de
+**3** elementos `(begin, end, perms)` (não 2), e o `brk` base é **`0x555585fde000`**
+(o fim do data segment que o loader definiu), não `0x1d0000000000`.  Fix:
+`_linux_brk` com semântica Linux: base = primeiro `a1` (`_brk_base`), páginas já
+mapeadas puladas via `r[0], r[1]`.  fresh19 em andamento (também checa se surge
+arquivo novo em `Logs/`).
