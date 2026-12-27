@@ -3634,3 +3634,10 @@ Fix: `_note_select_cookie` (guarda o cookie `data[20:28]` do request de select
 forwardado) e no `_linux_read` de `wait_r` com timeout → **sintetiza
 `wake_up_reply` 16 B `{cookie, signaled=1, 0}`** (`WAKEUP_SYNTH cookie=…`); se não
 houver cookie, EAGAIN como antes.  fresh60 em andamento.
+
+`FATO` — fresh60: `WAKEUP_SYNTH cookie=0x6400000001` — **cookie errado**: o
+`_note_select_cookie` pegou os bytes do **sendmsg** (cmsg: ...`01000000 64000000` →
+`0x6400000001`), não do select.  O select request vai por **`writev`** (não aparece em
+`WREQ` — só o wrapper de write loga; o writev em modo real chama o original do
+boundary).  Fix: `_note_select_cookie` só para kind `'req'` (não `'sock'`), e print
+`SEL_COOKIE req=… cookie=…` quando gravar; fresh61 em andamento.
