@@ -2888,3 +2888,64 @@ prefixo descartável `/tmp/opencode/wsprobe/prefix`):
   (`new_process`/`init_process_done`, o caminho do `sc start vgc`), ou o modelo
   de estado precisa ser reconstruído (winstation/desktop/handles) — o que é
   justamente a "modelagem" que se queria evitar.
+
+### Atualização 2026-12-27 (26) — inventário de formas de traçar o VGC (objetivo: RKTRACE da execução do VGC)
+
+`FATO` — contexto comum: o `vgc.exe` é um PE Windows que está sendo executado em
+userland Wine (ntdll.so/win32u/gdi32 ELFs + wineserver); há **anti-debug conhecido**
+(stub `int3` no startup, RVA `0x107774`; qualquer attach gdb precoce ou tardio faz o
+vgc sair em ~5 s sem chegar a `141/91/181/HB`; ver §(14)-(17) e `late_attach1..3`).
+Portanto técnicas que dependem de ptrace/debugger no processo vivo têm o mesmo risco.
+
+| # | Abordagem | Como | Prós | Contras / riscos | Estado |
+|---|---|---|---|---|---|
+| 1 | **WineBoundary modelando o protocolo** (atual) | Unicorn executa PE+ELF a partir do snapshot; `_srv_reply` responde cada request wineserver em Python | já funciona p/ 60+ requests; não precisa wineserver | cada request novo exige handler; "sucesso sem efeito" (ex. `0x43 shared_file=0`); estado do processo (winstation/desktop/handles) recriado à mão; `0x30 get_handle_fd` com payload vazio = bloqueio atual | **não termina** — bloqueado em `0x30` (sys 1359) |
+| 2 | **Wineserver real + Unicorn executando o VGC** (preferida) | Wine real lança `sc start vgc` (wineserver real, estado real) → para o vgc → snapshot → Unicorn executa; **syscalls do fd 7/8 encaminhados aos fds do vgc real** via `pidfd_getfd` (mesmo processo ainda parado, conexão viva) | respostas do wineserver são reais (winstation/desktop/handles/classes reais); Unicorn ainda executa/traça o VGC | handshake validado (§25.1); `pidfd_getfd` OK (root); exige manter vgc parado + wineserver vivo; fds `SCM_RIGHTS` de arquivos continuam lógicos | **em andamento**: host+snap nativo subindo; encaminhamento a implementar |
+| 3 | **gdb / ptrace single-step / breakpoints** | `set follow-fork`, `catch syscall`, HWBP, etc. | ferramentas prontas; HWBP já usados no LWK | **anti-debug**: o stub `int3` (RVA `0x107774`) faz o vgc sair sob qualquer attach (precoce/tardio, pass/signal, sem BP de saída); SEH/VEH não encontrado p/ `0x107774`; evidência §(14)-(17) | **inviável** sem emular a entrega do `EXCEPTION_BREAKPOINT` ao SEH do vgc |
+| 4 | **Intel PT (perf) / perf_event_open** | `perf record -e intel_pt//` no vgc nativo; trace de branches/HW sem parar o processo | não usa ptrace; HW trace de branch targets; o LWK já usa `perf_event_open` (Capstone/HWBP) | exige suporte `intel_pt` no host/VM; os PMU/PT ficam no **guest** para Wine (syscalls do Wine rodam no Linux host → PT cobre o vgc Linux-side e o userland Wine); **decodificação** precisa de perf/libipt + mapear 1,0M+ branches; anti-debug? PT não é debugger (sem ptrace) → **não dispara** o stub `int3` | **não testado** — hipótese promissora |
+| 5 | **rr (record/replay)** | `rr record` do `wine sc start vgc`; replay determinístico | replay navegável; grava tudo (syscalls, memória, branches) | rr usa ptrace/HW counters → **anti-debug** provável (mesmo problemas 3); stack de syscalls do Wine (multi-thread) — rr suporta; custo alto | **não testado** — risco alto pelo anti-debug |
+| 6 | **eBPF / uprobes / kprobes (trace só do VGC)** | uprobes em funções do vgc.exe (endereços fixos, ASLR off) ou `bpf_override_return`; `perf probe` | não é ptrace; baixo overhead; sem detecção via trap | só cobre pontos instrumentados (não instrução-a-instrução); precisa ASLR fixo (`checksec`: ASLR do PE é não-PIE? base 0x564700000 fixa nos snapshots); eBPF exige privileges (root ok) | **não testado** — bom para **eventos** (API/IOCTL/log), não para trace completo |
+| 7 | **Emulação completa do lado Unix do Wine no Unicorn** | implementar syscalls Linux do `ntdll.so` (socket wineserver, futex, mmap, pthread) dentro do Unicorn | trace total sem processo real | é a abordagem 1+2 misturada: muito trabalho (glibc/pthread/TLS/signal) | **rejeitada** (inviável custo) |
+| 8 | **Trace de hardware/emulador externo** (QEMU/KVM + gdbstub, Bochs, S2E, Intel VT-x) | rodar o vgc sob VM/QEMU com plugins de execução | sem ptrace no processo (VM) → anti-debug `int3` cai no handler real do Wine dentro da VM | QEMU user-mode do Wine inteiro é pesado; KVM + gdbstub é ptrace-like; alternativa: **qemu-user** com single-step pode não distinguir; plugin de trace QEMU (`-d in_asm`) dá trace de blocos | **não testado** — viável mas pesado |
+| 9 | **Snapshot + continuação Unicorn sem wineserver real** (híbrido) | snapshot no meio do caminho já com estado (ex. pós-`91`/HB) + WineBoundary só p/ o que aparece adiante | já usado (`vgc_snap_poll`/`vgc_snap_after91` etc.) | só segue até o próximo request não modelado | já tentado, limitado |
+| 10 | **Injeção no vgc (DLL / hook) p/ capturar API e memória** | `LD_PRELOAD` no wine (já feito p/ `waitsnap`), hook em exports do ntdll/win32u (só eventos) | simples; não é debugger | não dá trace de instruções; só eventos de API | **parcial** (logs `vgc_*.log` já capturados) |
+| 11 | **Trace via sinais do Wine (sigaltstack) / LD_PRELOAD do handler SIGTRAP** | interceptar a entrega do `SIGTRAP` ao handler do Wine e re-entregar ao SEH do vgc como EXCEPTION_BREAKPOINT | resolve o anti-debug do `int3` para técnicas ptrace | o handler SIGTRAP do Wine é instalado via `rt_sigaction` **depois** do LD_PRELOAD (tentativa §(17) falhou); precisaria de ptrace/process_vm_writev ou `sigaction` hook no ntdll.so | **parcial** (§17 falhou) |
+
+`AVALIAÇÃO` — para o objetivo "trace (RKTRACE) da execução do vgc":
+- **#2** é a via preferida e está em execução: o vgc roda **dentro do Wine real** (wineserver real com estado real) e o Unicorn executa a partir do snapshot traçando o vgc, com o tráfego fd 7/8 encaminhado ao processo real via `pidfd_getfd`.
+- **#4 (Intel PT)** e **#8 (QEMU/KVM)** são os únicos que **não usam ptrace** e portanto deveriam escapar do anti-debug do `int3`; #4 dá branch trace HW (não instrução-a-instrução) e #8 é pesado — candidatos de backup se #2 falhar.
+- **#3/#5** (gdb/rr) estão bloqueados pelo anti-debug (FATO das §(14)-(17)).
+- **#6/#10** dão eventos (não trace completo) — complementares.
+
+### Atualização 2026-12-27 (27) — abordagem #2 FUNCIONA: Unicorn executa o VGC com wineserver real + RKTRACE
+
+`FATO` — chain `/tmp/opencode/snap_and_trace.sh` (mesmo escopo systemd, guardrail 2G):
+1. Wine real `sc start vgc` + `waitsnap_vgc.so` → vgc parado (SIGSTOP) → gdb dump do
+   snapshot (`/tmp/opencode/vgc_snap_trace`, 650 mapas);
+2. o mesmo escopo (o wineserver e o vgc vivo **morrem quando o escopo termina** — por
+   isso a captura e o trace têm de rodar no mesmo escopo) roda `trace_fwd.py`;
+3. `WineBoundary(ws_real_pid=<vgc parado>)`: `pidfd_getfd` pega os dup das pipes
+   request/reply/wait do vgc parado (descobertas por inode ↔ `/proc/<wineserver>/comm`)
+   e **encaminha `write`/`writev` no fd request e `read`/reply e `read`/wait** ao
+   wineserver real — fd numbers mudam por execução (5/6, 6/7, ...), por isso a
+   descoberta é dinâmica; a classificação é por direção (O_ACCMODE do vgc × peer).
+
+`FATO` — com o forward o VGC **não** sai mais no request `0x30`; o wineserver real
+respondeu `0xb0`, `0xba`, `0x91` (err=0; `0xba` reply_size=48), e o VGC seguiu para o
+caminho de fonts (libfreetype) até o timeout de 90 s: `sys 122`, `RKTRACE 20.039.100 B`
+(`/tmp/opencode/vgc_real.rktrace`, RKTR v2, FULL interval 1024, cap 2M steps), último RIP
+`libfreetype.so.6.20.1+0x521b8` — **executando o VGC**.
+
+`FATO` — o bloqueio anterior (timeout de read na fd reply) era **`writev`**: o cliente
+Wine usa `writev` quando o request tem dados (request_size>0); o `_linux_write` forwardava
+só `write` → o wineserver nunca recebia esses requests → sem reply. Corrigido em
+`_linux_writev` (forwards para o fd real).
+
+`FATO` — tentativa sem o forward de `writev`: `sys 57` e `exit(1)` após timeout; com o
+forward de `writev`: `sys 133` (60 s) / `sys 122` (90 s), sem exit.
+
+`OBSERVAÇÃO` — limitações: (a) o processo real fica parado (T) durante todo o trace — é
+ele que segura a conexão do wineserver; (b) o snapshot é do SIGTRAP no startup (RVA
+`0x107775`) e o trace só avança até onde o timeout permitir (~2M steps / 90 s);
+(c) fds com `SCM_RIGHTS` (arquivos) continuam modelados no Guest; (d) sem `--rktrace`
+não há contagem de instruções (opt-in).
