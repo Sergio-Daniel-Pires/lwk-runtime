@@ -3328,3 +3328,17 @@ serviço; ou o `find_vgc_pid` pegou o processo errado).  O `pkill` anterior limp
 os órfãos mas o `sc start vgc` do fresh32 (timeout 900) continuava rodando e o
 `find_vgc_pid` achou o pid de outro processo.  fresh34 em andamento (limpar órfãos
 antes).
+
+### Atualização 2026-12-27 (44) — GARGALO do hang: `mprotect` do view (7.4 MB) fazia 1851 `uc.mem_protect` página-a-página em Python (~200 s); fix: 1 chamada de range
+
+`FATO` — fresh34 (WALL_WATCHDOG=200): `STOP_RING` saiu (ring impresso pelo watchdog)
+com o loop `ntdll.so+0x65c93..0x65d23` (page-protection bookkeeping do Wine) e a
+última syscall do TAIL é `mprotect(0x100110000, 0x73c000, PROT_READ)` → retornou 0.
+O `last RIP` ficou em `libc.so.6+0x125b2d` = epílogo de `__mprotect` (syscall).
+**Causa do tempo**: o handler `MPROTECT` fazia `for off in range(0, ln, 0x1000):
+ctx.machine._map_page_for(addr+off); uc.mem_protect(addr+off, 0x1000, p)` —
+1851 chamadas de `uc.mem_protect` em Python para o view de 7.4 MB, cada uma
+re-mapeando e invalidando TBs no Unicorn → ~200 s (o WALL_WATCHDOG cortou).
+Fix: **uma** chamada `uc.mem_protect(addr, ln, p)` para o range inteiro
+(fallback página-a-página só se falhar).  Isso deve cortar ~200 s → ms.
+fresh35 em andamento.
