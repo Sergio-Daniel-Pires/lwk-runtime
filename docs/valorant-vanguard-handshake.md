@@ -2983,3 +2983,56 @@ em `Program Files/Riot Vanguard/Logs/` (último 00:07).  Falta: (a) capturar RKT
 com o mmap file-backed (rktrace+caps) p/ comparar com `sc start vgc` nativo; (b) entender
 por que o VGC fez exit(1?) nesse ponto — é o mesmo comportamento do `sc start` com o
 `lwk-vgk` host ausente/registry?  Comparar com o nativo.
+
+### Atualização 2026-12-27 (29) — fixes de continuidade: mmap punch, readlink, ring e dump de exceção C++ (2980 syscalls → abort int 0x29)
+
+`FATO` — o `UNMAPPED_ACCESS` (591) visto depois do fix de `mmap` file-backed era o
+`_mmap_ours` **reusando a reserva inteira**: uma seção `MAP_FIXED` que cai dentro de
+uma reserva nossa de PE deve perfurar **só a janela pedida** (`mem_unmap(fb, ln)`) e
+manter os pedaços antes/depois registrados em `_mmap_ours` (as páginas de gap do
+reservation precisam continuar mapeadas; o loader lê os gaps). Fix em
+`_linux_mmap` (`fixed_ours`: split da reserva em `[ob, fb)` e `[fb+ln, ob+ol)`).
+Tentativas anteriores ("pop da reserva inteira" e `MAP_FIXED(0x10)=fixed`) foram
+revertidas — ambas erradas.
+
+`FATO` — `readlink`/`readlinkat` (89/267) passaram a ser tratados no `WineBoundary`:
+política de FS (`_fs_open`/allowlist), resolução de libc (`/etc/localtime` →
+`/usr/share/zoneinfo/Europe/Berlin`), `/proc/self/exe` modelado. Antes eram
+`UNHANDLED` e cortavam o trace. Com isso o trace foi de 729 → **2980 syscalls**
+(~66 s, `/tmp/opencode/goal-tests/snap_trace/trace.log`).
+
+`FATO` — **ring diagnóstico** default ON (opt-out `LWK_UNICORN_RING=0`):
+`UC_HOOK_BLOCK` guarda os últimos 512 blocos `(rip,size,rsp,rax,rcx,rdx,rsi,rdi)` em
+`deque`; impressos como `STOP_RING ...` em `_h_intr`, `_fault` e `EMU_ERROR` do
+`run()`. Custo medido: replay ~15 s → ~24 s (655 syscalls), fresh ~66 s (inalterado).
+`UC_HOOK_CODE` por instrução é **inviável** (~20× mais lento).
+
+`FATO` — o stop final (2980 syscalls) é `UNSUPPORTED_INTERRUPT int 0x29` em
+`0x564c69d6b` (vgc RVA `0x569d6b`): `abort()` via
+`IsProcessorFeaturePresent(0x17 = PF_FASTFAIL_AVAILABLE)` → 1 (kernel32+0xf4c4 →
+kernelbase+0x37500 → ntdll+0x2edb0) → `mov ecx,7; int 0x29`. É o caminho
+`FAST_FAIL_FATAL_APP_EXIT` do Wine/Windows: consequência de `terminate()` por
+exceção C++ não tratada, não a causa. `get_process_debug_info` (req 0xa) responder
+`0xC0000353 = STATUS_PORT_NOT_SET` é a resposta **normal** do wineserver.
+
+`FATO` — `_dump_cpp_exception` (em `_h_intr`, para `intno=41`) varre a stack atrás de
+um `EXCEPTION_RECORD` com `code=0xE06D7363` e imprime parâmetros + hex do objeto
+(`CPP_EXC_RECORD`/`CPP_EXC_OBJ_HEX`). Resultado do fresh:
+`code=0xE06D7363 addr=0x6fbbc63eb5ee (kernelbase RaiseException) npar=4
+params=[0x19930520, 0x14ec70, 0x564db8268 (ThrowInfo), 0x564700000]`.
+O objeto `0x14ec70` tem vtable `0x564d77450`, `+0x08 → 0x74ea90` → UTF-16
+**`"41: %04x\n"`**; `ThrowInfo 0x564db8268` tem 5 catchables: `filesystem_error`,
+`system_error`, `_System_error`, `runtime_error`, `exception` (TypeDescriptors
+`0x564dc37f8..0x564dc38f8`). A string é **format string** (tabela
+`"40: %04x"`, `"41: %04x"`, `"47: %04x"` em região heap rw-p `0x740000-0x810000`,
+junto de `"USERPROFILE"`, `"APPDA"`, `"Files"`), não um caminho → é o caminho de erro
+deliberado do Vanguard (ou teste anti-debug), não falha do nosso modelo de FS.
+Cadeia de chamada observada: `0x564c7843c → 0x564c782f0 → 0x564c7b70c → stubs
+VMProtect → ntdll → kernelbase+0x4a5ee (RaiseException) → … → 0x564c69d34 (abort)
+← 0x564c69af8 ← 0x564c52264` (handler C++ MSVC no `terminate`).
+
+`OBSERVAÇÃO` — o throw sai de código VGC ofuscado (VMProtect); o `WineBoundary`
+sintético morre em 11 syscalls, então só o run real/replay reproduz o caminho.
+O replay (`vgc_iter.sh`, ~12 s) só é confiável até o EOF do log gravado: o log
+`vgc_live_ws.jsonl` pertence a um fresh diferente e o replay para em
+`EMU_ERROR UC_ERR_WRITE_UNMAPPED` (655 syscalls) — não é regressão do engine.
