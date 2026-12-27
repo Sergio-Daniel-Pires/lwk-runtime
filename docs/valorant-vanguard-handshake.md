@@ -3218,3 +3218,27 @@ O fresh20 só não chegou nesse ponto porque o `sysmalloc`/brk o matou antes (br
 corrigido).  Para ver **por que o wineserver fecha a conexão do cliente**, o
 `snap_and_trace.sh` agora sobe o wineserver real em foreground
 (`wineserver -f -d1 > fast/ws_stderr.log`); fresh23 em andamento.
+
+### Atualização 2026-12-27 (37) — CAUSA do EPIPE: SCM (services.exe) time out de 300 s e mata o vgc (conn fechada); acelerar o trace
+
+`FATO` — stderr do wineserver em foreground (`wineserver -f -d1`, fresh23 →
+`/tmp/opencode/fast/ws_stderr.log`) mostra o evento: o **service control manager**
+(processo `0050`, `services.exe`) faz `ioctl(FSCTL_PIPE_LISTEN)` e
+`select( timeout=+299.9996899 … )` (300 s); no wakeup `TIMEOUT`:
+`terminate_process( handle=01a0, exit_code=0 )` → `012c: *killed* … *sent signal*
+SIGQUIT`.  `012c` é o **vgc** (a mesma conexão cujos fds forwardamos).  O wineserver
+fecha a conexão do 012c morto → o nosso `write` no req pipe dá **EPIPE**.
+O timeout de 300 s do SCM é fixo e começa no `sc start`; o trace leva ~290-310 s
+até o 4º `map_image_view` — colide com o limite.  O fresh20 (que não deu EPIPE)
+passou dos 300 s por causa do `sysmalloc`/brk, não do timeout (o SCM mata depois).
+
+`FATO` — no stderr (próximo do kill): `012c: get_handle_fd(handle=0074)` →
+`*fd* 0074 -> 205` → `get_mapping_info(handle=0074)` — o SCM timeout chegou entre o
+`get_handle_fd` e o `map_image_view` seguinte.  O 012c recebeu SIGQUIT do wineserver
+e a conexão fechou.
+
+**Estratégia**: o trace precisa terminar o handshake **antes dos 300 s** do SCM
+(timeout fixo).  fresh24 roda com `LWK_UNICORN_RING=0` (sem o hook de bloco; economiza
+~30-40%) e com marcadores `TIMING sys=N t=…` no `trace_fwd.py` para medir onde o
+tempo vai.  Se ainda não bastar: otimizar `_mmap_fill_file`/page-loop e as syscalls
+mais quentes.
