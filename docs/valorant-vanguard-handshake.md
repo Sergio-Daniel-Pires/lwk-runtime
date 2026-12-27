@@ -3182,3 +3182,17 @@ aleatório (timing/estado do snapshot).  A pista nova: em fresh17 **chegou a abr
 `brk` foi o único bloqueio; em fresh19 o mesmo caminho não chegou a Logs.  fresh20
 loga o `flags` nos `OPENAT_EV` e `STAT_LOGS` (newfstatat em Logs) para ver se o VGC
 abre/cria o arquivo de log.
+
+### Atualização 2026-12-27 (36) — fresh20: VGC abriu `Logs/` e tentou `vgc_1970-01-01_00-00-00.log`; `brk` devolvia o break errado (UNMAPPED_ACCESS no `sysmalloc`)
+
+`FATO` — fresh20 (`switch` sem EPIPE): **3691 syscalls**, `STAT_LOGS` em
+`.../Program Files/Riot Vanguard/Logs/vgc_1970-01-01_00-00-00.log` (relógio 1970 =
+`clock_gettime` modelado `{1,0}`), `OPENAT_EV .../Logs ret 0x540 flags 0x800`
+(O_DIRECTORY) e `ret 0x541 flags 0x0`.  O VGC **chegou ao ponto de abrir o arquivo
+de log** (ainda não criou: o `openat` do arquivo `.log` em si não aparece — só o
+stat).  Depois: `UNMAPPED_ACCESS` em `0x555588e6a9d8` (rip `libc.so.6+0xac512` =
+`sysmalloc`, `malloc/malloc.c:2935`) — o glibc `sbrk` recebeu o **brk antigo errado**:
+o fix anterior (fresh18) fazia `_brk = a1` no 1º `brk`, devolvendo `a1` como old;
+o old real é o **fim do `[heap]` do snapshot** (`0x555588e6a000`).  Fix: `_linux_brk`
+inicializa `_brk` com o fim da região `[heap]` do snapshot (fallback 1º a1), devolve
+o old break e mapeia só páginas não mapeadas.  fresh21 em andamento.
