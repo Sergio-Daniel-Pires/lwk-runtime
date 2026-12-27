@@ -3557,3 +3557,12 @@ Fix (2 partes):
 2. `SENDMSG`: para `fd in _ws_fwd` kind `'sock'`, parsear os cmsgs (SOL_SOCKET/
    SCM_RIGHTS), mapear guest fd → host fd via `_ufdp`, e `sendmsg(data, anc)` no
    socket real do wineserver.  fresh53 em andamento.
+
+`FATO` — fresh53 (com `SENDMSG` forwarding + `pipe2` real): o trace **não mostrou
+`SENDMSG_SCM_RIGHTS`** e o `RESULT` continua `exit_group (231)` em 3860 sys (46.2 s).
+O `XSYSCALL nr=46 args=[fd=0x3a (=58='sock'), msghdr=…]` aparece, mas o handler
+aparentemente não executou o branch `'sock'` (sem print).  Teste unitário
+(`fast/unit_sendmsg.py`, handler chamado com msghdr sintético) mostra o branch
+funcionando (`SENDMSG_SCM_RIGHTS guest_fds=[100] host_fds=[5]`, bytes entregues no
+socketpair) — então há algo a mais no run real (ex.: o msghdr real não casa, ou o
+caminho não é o mesmo); fresh54 com `SENDMSG_ENTER` no topo do branch para ver.
