@@ -3495,3 +3495,16 @@ no fd 5 foram requests: 0x15×117, 0x5c×52, 0x114×12, 0x43×11, 0x30×9, 0x41�
 O fresh49 roda com **strace no wineserver** (`-e trace=openat,open,write,rename` →
 `/tmp/opencode/fast/ws_strace.log`) para ver quem criou o `.log` e o que o wineserver
 fez.
+
+### Atualização 2026-12-28 (56) — strace do wineserver: **o wineserver abriu o `.log`** (`openat O_WRONLY|O_CREAT` → fd 203, `O_NONBLOCK`) e respondeu **`0xC00000CB = STATUS_BAD_DEVICE_TYPE`** ao `get_handle_fd`; nada escrito no fd 203
+
+`FATO` — fresh49 com `strace -f` no wineserver (`fast/ws_strace.log`):
+`openat(".../Logs/vgc_1970-01-01_00-00-00.log", O_WRONLY|O_CREAT|O_NONBLOCK, 0666)
+= 203` (linha 22243) — **o wineserver cria o arquivo** (o `create_file` do cliente
+é real; nos nossos WREQ a contagem de ids não bate com o `protocol.def` — ex. 0x5c×52
+= create_file real).  Depois disso: **nenhum `write(203)`** (o wineserver não
+escreve nada) e a reply do `get_handle_fd (0x30)` após o `openat(Logs)` é
+`0xC00000CB` = `STATUS_BAD_DEVICE_TYPE` (=> o wineserver devolveu
+`FD_TYPE_INVALID`, o cliente não recebe fd, não escreve o log → 0 bytes → exit).
+O fresh50 loga o **payload hex** dos requests `0x30`/`0x5c`/`0x8a` (`WREQ_HEX`) e
+`FSYNC_EV fd` para ver qual handle o `get_handle_fd` pediu (e se é o do `.log`).
