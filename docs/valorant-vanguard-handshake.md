@@ -3582,3 +3582,12 @@ ctllen/raw) e o control (`SENDMSG_CTL`).
 `pipe2`.  O meu código testava `if ctl and ctllen >= 24:` → **pulava o cmsg** (1 fd =
 16+hdr+4 = 20 bytes) e fazia só `sk.send(data)` (sem o fd).  Fix: `ctllen >= 20`.
 fresh56 em andamento (com o SCM_RIGHTS real → `new_thread` deve passar).
+
+### Atualização 2026-12-28 (63) — **SCM_RIGHTS funcionou** (`guest_fds=[100] host_fds=[13]`), `new_thread` respondeu `0`; próximo stop: `syscall 435 = clone3`
+
+`FATO` — fresh56: `SENDMSG_SCM_RIGHTS guest_fds=[100] host_fds=[13]` → o
+wineserver recebeu o fd → `new_thread` reply `err=0` (sucesso!) → `CLOSE_EV fd=100`
+(o pai fechou o end), `MMAP 0x100850000/0x100960000` (stack da thread nova) → stop em
+`UNSUPPORTED_EXTERNAL_OPERATION {'syscall': 435}` = **`clone3`** (x86_64
+`__NR_clone3=435`) — libc `libc.so.6+0x129afd` (clone3 wrapper).  Fix: tratar 435
+como `CLONE` (tid sintético 0x1235).  fresh57 em andamento.
