@@ -3573,3 +3573,12 @@ caminho não é o mesmo); fresh54 com `SENDMSG_ENTER` no topo do branch para ver
 tem `msg_control=0`/`msg_controllen<24` (sem cmsg SCM_RIGHTS) e o handler fez
 `sk.send(data)` (sem fd).  fresh55 imprime o msghdr (`SENDMSG_HDR` iov/ivn/ctl/
 ctllen/raw) e o control (`SENDMSG_CTL`).
+
+### Atualização 2026-12-28 (62) — ACHADO: cmsg SCM_RIGHTS de 1 fd tem `msg_controllen=20` (não 24); meu `if ctllen >= 24` pulava o cmsg inteiro; `SENDMSG_CTL` = cmsg_len=0x14 level=1 type=1 fd=100
+
+`FATO` — fresh55 (`SENDMSG_HDR`/`SENDMSG_CTL`): `iov=… ivn=1 ctl=… ctllen=20` →
+`SENDMSG_CTL 14000000 00000000 01000000 01000000 64000000` = `cmsg_len=0x14 (20)`,
+`level=SOL_SOCKET (1)`, `type=SCM_RIGHTS (1)`, **`fd=0x64 = 100`** — exatamente o fd do
+`pipe2`.  O meu código testava `if ctl and ctllen >= 24:` → **pulava o cmsg** (1 fd =
+16+hdr+4 = 20 bytes) e fazia só `sk.send(data)` (sem o fd).  Fix: `ctllen >= 20`.
+fresh56 em andamento (com o SCM_RIGHTS real → `new_thread` deve passar).
