@@ -3386,3 +3386,19 @@ do Python no `trace_fwd.py`, imprime a stack Python em 110 s) para ver se o hang
 Unicorn.  (Nota: "bsort" não existe nos docs/git — o análogo de sort é o
 `[QSORT]`/`lwk_stub_qsort` em `src/nt/ntcrt_stubs.c`, stub de import do driver LWK,
 não este loop de kernelbase/libfreetype.)
+
+### Atualização 2026-12-27 (48) — CAUSA do hang pós-`openat(Logs)`: lazy page mapping do snapshot (1 página por fault em Python) — bulk-map 4 MB
+
+`FATO` — fresh40 com `PY_DUMP_AFTER=110` (faulthandler): a thread principal está
+em `vgc_trace.py:1695 _map_page_for` ← `_h_mem` ← `unicorn.py mem_map` — ou seja, **não
+está travada: está mapeando páginas do snapshot uma a uma via `_h_mem` (strict lazy
+mapping)**.  A região rw-p de 151 MB (`0x29a0000..0xbec4000`) do snapshot precisa
+de ~38k faults em Python = dezenas de segundos/minutos; o `TIMEOUT wall_watchdog` de
+120 s ocorreu em sys 3672 com `last RIP 0x566984ba4` (vgc text).  O
+`libfreetype/__strcmp_avx2` que varria `0x3b600000` (reserva) no fresh39 é isso:
+o guest lê memória mapeada assim, fazendo strcmp.
+
+Fix: `_map_pages_bulk` — no fault, quando a página está num slice de até 4 MB
+totalmente dentro da região (páginas completas), mapear o slice inteiro de uma vez
+(`mem_map(range)` + `mem_write(snapshot.read(range))`); fallback página-a-página
+se o bulk falhar (`LWK_NO_BULK_MAP=1` desliga).  fresh41 em andamento.
