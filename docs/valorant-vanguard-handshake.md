@@ -3357,3 +3357,10 @@ O(n²) provavelmente de ordenação/comparação de strings grandes ou lista.  N
 loop infinito: é lento (~60 s nesse ponto).  fresh36: `LWK_UNICORN_RING=0`,
 `LWK_BLOCK_WATCH=0`, `WALL_WATCHDOG=480`, `TIMEOUT=600` para deixar passar e ver
 se continua (e se cria o log / chega ao handshake).
+
+`FATO` — fresh36 (`LWK_UNICORN_RING=0`, blockwatch 0, watchdog 480, TIMEOUT 600):
+com o `mprotect` fix o trace ficou **muito rápido**: 3500 sys em **37.3 s** (era
+~290 s).  Depois de `openat(Logs) ret 0x541` parsou de novo (sem syscalls até o
+`timeout 600` externo; rc=124, sem RESULT — o watchdog não retornou desta vez).
+O hang pós-`openat(Logs)` continua: fresh37 com ring ON + `WALL_WATCHDOG=90` para
+pegar o `STOP_RING` exato desse hang (em ~37 s já chega lá).
