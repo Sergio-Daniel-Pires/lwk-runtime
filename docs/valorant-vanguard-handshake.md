@@ -3650,3 +3650,16 @@ select vai por **writev** no req pipe — e os `WREQ_HEX` do writev: o `TAIL` mo
 `WRITEV_REQ` (req id + 64 bytes) para req `0x1d/0x12/0x2` e o cookie guardado só
 quando `data[0:4]==0x1d` (select).  (Nota: o `select` do -d1 do fresh59 tem
 `cookie=7370126eeaec` — cliente pointer ~0x7370126xxxxx.)
+
+### Atualização 2026-12-28 (69) — layout real do request `select` (req `0x1d`) achado no fresh62 (writev): cookie em offset 16, não 20; fix do `_note_select_cookie`
+
+`FATO` — fresh62 (`WRITEV_REQ req=0x1d len=120 data=1d000000 38000000 40000000 02000000
+ecea9e3f9a710000 ffffffffffffff7f 10000000 ...`): o request select é
+`id(4)=0x1d size(4)=0x38 reply_size(4)=0x40 flags(4)=2 cookie(8)@16 timeout(8)@24 size(4)@32 ...`
+→ o **cookie está em offset 16** (não 20 como eu tinha assumido pelo comentário do
+protocol.def).  O cookie real do select final (após `new_thread`+`resume_thread`) é
+`0x719a3f9eeaec` (ptr de cliente, igual padrão do `7370126eeaec` do -d1).
+
+Fix: `_note_select_cookie` só aceita `data[0:4]==0x1d` e lê `struct.unpack_from("<Q", data, 16)`;
+removido o print `WRITEV_REQ`.  fresh63 em andamento para ver `WAKEUP_SYNTH` com cookie
+correto e se o cliente passa do read do wait pipe.
