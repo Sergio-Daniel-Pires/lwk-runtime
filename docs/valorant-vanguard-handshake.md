@@ -3304,3 +3304,13 @@ elapsed ≥ timeout_seconds=600).  Muito lento: 750 syscalls em 321 s (vs 144 s 
 fresh24) — a VM estava sob carga (wineserver -d1 logging + órfãos).  Fix: o watchdog
 agora seta `ctx.stop(TIMEOUT, timeout_seconds='wall_watchdog')` antes de
 `emu_stop()` e o `run()` imprime `STOP_RING` no DONE-por-emu_stop.  fresh31.
+
+`FATO` — fresh31: watchdog disparou → `StopReason.TIMEOUT {'timeout_seconds':
+'wall_watchdog'}` em sys **1114** (t=340 s), **sem `STOP_RING`** (o `run()` só
+imprime ring no branch RUNNING; como o watchdog já setou TIMEOUT, pula o branch).
+`last RIP kernelbase.dll+0x84f65`.  O hang em **sys 1114** apareceu nos fresh30 e
+fresh31 (último evento: RREP 4-byte `err=0x31`, depois `close_handle (0x15)` →
+RREP rsize=0 → hang) — **mas a máquina está carregada** (load avg 8-10, 4 cores) e
+os fresh30/31 ficaram ~2× mais lentos (750 sys em 330 s vs 144 s).  Fix: o watchdog
+imprime `STOP_RING` antes do `emu_stop`; fresh32 com `WALL_WATCHDOG=150` +
+`LWK_BLOCK_WATCH=500000` para pegar o ring do hang de sys 1114 rápido.
