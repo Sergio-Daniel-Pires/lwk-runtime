@@ -2855,3 +2855,36 @@ no modelo atual (fd lógico → mapa do Guest).
 tag `unicorn-vgc-20261227`; 51 arquivos (vgc_trace.py 3500 l., tests/, fixtures, reports).
 Excluídos de propósito por tamanho/gerados: `tests/snapshots/` (113 MB), `tests/fixtures/build/`,
 `__pycache__/`, `baseline/*.jsonl`, `reports/vgc_real_run14.jsonl` (2.4 MB).
+
+#### (25.1) Handshake com o wineserver real — validado (`FATO`, 2026-12-27)
+
+Probe em `/tmp/opencode/wsprobe/` contra o wineserver real do mesmo build
+(`lwk-engine-build/lwk-engine-0.2.3/bin/wineserver`, protocolo `0x3dd` = 989,
+prefixo descartável `/tmp/opencode/wsprobe/prefix`):
+
+- `FATO` — o protocolo do cliente é o de `dlls/ntdll/unix/server.c`:
+  1. `connect()` no Unix socket `server-<uid>-<hex>/socket`;
+  2. o servidor manda 4 bytes (versão `0x3dd`) **+ um fd** (pipe em que o cliente
+     escreve os requests) via `SCM_RIGHTS`;
+  3. o cliente manda **2 fds** (lado de escrita do reply pipe e do wait pipe) como
+     `struct send_fd { int tid; int fd; }` (8 B + SCM_RIGHTS) — `tid=0` (usa a
+     primeira thread do processo; tid de servidor inválido → fd fechado);
+  4. request `init_first_thread` (0x05) no pipe: buffer de **64 B** (union
+     `generic_request`), campos em `unix_pid`, `unix_tid`, `debug_level`,
+     `reply_fd`, `wait_fd` (números de fd do cliente = aos passados no `send_fd`),
+     `page_size=0x1000`, `request_size=0`;
+  5. a resposta (64 B: `error`, `reply_size`, `pid`, `tid`, `server_start`,
+     `session_id`, ...) chega no reply pipe (lido pelo `rp_a`).
+- `FATO` — requests seguintes na mesma conexão responderam:
+  `0xb0 get_process_winstation` → `error=0`; `0x91 get_desktop_window` →
+  `0xC0000022 (ACCESS_DENIED)`; `0xba set_user_object_info` → `0xC0000022` —
+  porque o processo recém-inicializado **não tem winstation/desktop** (o
+  `new_process` do pai é que conecta winstation/desktop e herda handles).
+- `CONSEQUÊNCIA` — o handshake funciona, mas o estado do processo (handle table,
+  winstation/desktop, classes, mapeamentos) do `snap_trap` vive no wineserver
+  antigo; num wineserver novo um `init_first_thread` solto não tem esse estado
+  (`0x91` → ACCESS_DENIED em vez de `top_window=0x5c`).  Para usar o wineserver
+  real de forma coerente o processo precisa ser **criado por ele**
+  (`new_process`/`init_process_done`, o caminho do `sc start vgc`), ou o modelo
+  de estado precisa ser reconstruído (winstation/desktop/handles) — o que é
+  justamente a "modelagem" que se queria evitar.
