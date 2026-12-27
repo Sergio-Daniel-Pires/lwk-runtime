@@ -3062,3 +3062,29 @@ caminho nativo; o trace Unicorn (2980 syscalls) não chega a escrever `Logs/` e 
 (o `trace_fwd.py` usava `['/usr','/etc','/mnt/lwk','/sys']`, sem o prefixo
 `/tmp/opencode/e2e-unicorn-run1`), então o VGC não consegue abrir/criar o arquivo de log em
 `Program Files/Riot Vanguard/Logs` — e o erro vira `filesystem_error("41: 0000")`/etc.
+
+### Atualização 2026-12-27 (31) — destrava o access a `Program Files/Riot Vanguard`; loop de base do loader = `MAP_FIXED (0x10)` não tratado
+
+`FATO` — a allowlist do `trace_fwd.py` (usada no run de 2980 syscalls) era
+`['/usr','/etc','/mnt/lwk','/sys']` — **sem o prefixo**
+`/tmp/opencode/e2e-unicorn-run1`.  Com o prefixo na allowlist, o VGC (glibc/ntdll.so
+via syscalls Linux) passa a `openat`/`newfstatat` em
+`.../dosdevices/c:/Program Files/Riot Vanguard` e precisa de:
+- `fcntl(F_GETFL=3)` (libstdc++ `std::filesystem` — retorna `O_RDONLY`); `F_SETFL=4` → 0;
+- `getdents64(217)` (enumeração do diretório; `d_name` + `d_type`);
+- `statfs(137)`/`fstatfs(138)` (`std::filesystem` — `f_type=0xEF53`, campos reais via `os.statvfs`);
+- `mmap` PROT_READ-only grande (> cap de 1.5 GB) não deve virar `ENOMEM`: o
+  VGC faz `mmap(hint, 0x73c000, PROT_READ, MAP_FIXED|PRIVATE|ANON)` (0x32) como
+  probe/backing de view de 7.4 MB; antes o cap respondia `ENOMEM (probe=True)` e
+  o loader repetia em loop (1341 probes, TIMEOUT 150 s).
+
+`FATO` — o loop de 4 GiB (`mmap(a1, 0x100000000, PROT_NONE, 0x104022)` em
+`0x200000000, 0x300000000, …` intercalado com `mmap(0x571010000, 0x73c000, PROT_READ,
+0x32)`) é a busca de base do loader de PE do Wine.  A causa: `flags 0x32` é
+`MAP_ANONYMOUS(0x20)|MAP_FIXED(0x10)|MAP_PRIVATE(0x2)` — **MAP_FIXED de verdade**.
+O `_linux_mmap` só tratava `MAP_FIXED_NOREPLACE (0x100000)` como fixed; um
+`MAP_FIXED` que sobrepõe mapeamento nosso caía no `_vmnext` (base errada) →
+loader rejeitava e procurava outra base.  Fix: tratar `flags & 0x10` como
+`MAP_FIXED` (split da reserva `_mmap_ours` + `mem_unmap` da janela + `mem_map`
+exato em `a1`), mantendo o caso `MAP_FIXED_NOREPLACE` (EEXIST).  O comit do fix e
+o resultado do fresh seguinte estão no log de commits.
