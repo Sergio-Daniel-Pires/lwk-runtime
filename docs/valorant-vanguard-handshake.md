@@ -3482,3 +3482,16 @@ prefixo).  Como está **0 bytes**: o vgc escreve o log pelo fd do handle
 `_linux_writev` **não tinha branch para `_ufdp`** — devolvia sucesso n (dados
 descartados!).  Fix: `write`/`writev` em fd com host fd em `_ufdp` → `os.write`
 real.  fresh48 em andamento.
+
+### Atualização 2026-12-28 (55) — fresh48: log criado de novo (0 bytes) e `exit_group`; `get_handle_fd` devolveu `0xc00000cb`; strace no wineserver para ver quem cria o `.log`
+
+`FATO` — fresh48 (write host-fd fix): 3500 sys em 36.5 s, 3880 sys total, mesmo
+`exit_group (231)`.  O `Logs/vgc_1970-01-01_00-00-00.log` foi criado de novo (0 bytes,
+00:24:34) — mas **nenhum `create_file (0x2c)`** apareceu nos WREQ (todos os 237 writes
+no fd 5 foram requests: 0x15×117, 0x5c×52, 0x114×12, 0x43×11, 0x30×9, 0x41×7, 0x8a×6,
+…) e **nenhum write ao fd do log** (o `_ufdp` branch não foi exercitado).  O
+`get_handle_fd (0x30)` depois do `openat(Logs)` devolveu `0xc00000cb`
+(STATUS_INVALID_PIPE_HANDLE/invalid handle) — o vgc não conseguiu o fd do log.
+O fresh49 roda com **strace no wineserver** (`-e trace=openat,open,write,rename` →
+`/tmp/opencode/fast/ws_strace.log`) para ver quem criou o `.log` e o que o wineserver
+fez.
