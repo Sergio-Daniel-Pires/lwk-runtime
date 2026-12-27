@@ -2956,3 +2956,30 @@ libfreetype.so.6.20.1, 7,7% libc.so.6, 5,8% ntdll.so, 3,1% win32u.so, 1,6% ntdll
 primeiro bloco rip `0x564807775` (SIGTRAP stub), último bloco rip `0x7eae355661b4`
 (libfreetype+0x511b4, loop de font-config; 67× entre as 638 amostras). Ou seja o VGC parou
 o capture na **inicialização de fontes do FreeType** — trabalho real de startup.
+
+### Atualização 2026-12-27 (28) — mmap file-backed destrava o VGC; VGC sai limpo (DONE) em 439 syscalls
+
+`FATO` — a causa do "loop de font-config" no `libfreetype+0x521b4` era **mmap file-backed
+ignorado**: `_linux_mmap` não lia `fd`/`offset` (R8/R9) e mapeava páginas zero.  O VGC
+chama `mmap(fd_of_vgasys.fon, 6512=0x1970, PROT_READ, MAP_PRIVATE, fd, 0)` (o `r13=0x1970`
+visto no scan é o tamanho do arquivo); recebia zeros → FreeType reabria `vgasys.fon` 12×.
+Fix: `_linux_mmap(..., fd, off)` + `_mmap_fill_file` (os.pread do fd real em `_ufdp` → copia
+para a região) quando `fd` é host fd e MAP_ANONYMOUS (0x20) não está setado.
+
+`FATO` — após o fix (chain `/tmp/opencode/snap_and_trace.sh`, guardrail 2G, sem rktrace,
+TIMEOUT=90): `RESULT StopReason.DONE {} sys 439 elapsed 59.9` — o VGC **chama exit(60)**
+de forma limpa (último RIP `libc+0x289a3` = `exit`), vgasys.fon 4×, depois `tahomabd.ttf`,
+`uxtheme.dll` (procura em c:/windows/system32, c:/windows/system, c:/windows, Program Files,
+z:/mnt/lwk/.../wine/x86_64-windows), locale `.mo` e `/proc/self/maps` (policies).
+
+`FATO` — syscalls novos tratados no `WineBoundary`: `tgkill` (234 → 0), `rt_sigaction` (13 →
+0, zera oldact), `sigaltstack` (131 → 0), `rt_sigqueueinfo` (129 → 0), `rt_sigsuspend` (130 →
+-EINTR), `rt_sigreturn` (15 → 0).
+
+`FATO` — antes do fix de sinais: 435 sys (U), tgkill → 436 sys, rt_sigaction → 439 sys, DONE.
+
+`OBSERVAÇÃO` — o `exit` do VGC aqui vem cedo (470/500 syscalls) e não há arquivo de log novo
+em `Program Files/Riot Vanguard/Logs/` (último 00:07).  Falta: (a) capturar RKTRACE do run
+com o mmap file-backed (rktrace+caps) p/ comparar com `sc start vgc` nativo; (b) entender
+por que o VGC fez exit(1?) nesse ponto — é o mesmo comportamento do `sc start` com o
+`lwk-vgk` host ausente/registry?  Comparar com o nativo.
