@@ -3467,3 +3467,18 @@ em 51.1 s** (2× mais rápido que fresh45/44).  Chegou ao `STAT_LOGS` do
 `UNSUPPORTED_EXTERNAL_OPERATION {'syscall': 75}` = **`fdatasync`** (x86_64
 `__NR_fdatasync=75`).  Fix: `fsync`(74)/`fdatasync`(75) → sucesso no-op
 (`cw`-style).  fresh47 em andamento.
+
+### Atualização 2026-12-28 (54) — **O LOG FOI CRIADO** (`Logs/vgc_1970-01-01_00-00-00.log`, 0 bytes); VGC fez `fdatasync`×4 e `exit_group` (syscall 231); `write` em fd de `_ufdp` era descartado
+
+`FATO` — fresh47 (fsync no-op, limpo, sem -d1): 3500 sys em 36.6 s, 3860 sys total,
+`RESULT UNSUPPORTED_EXTERNAL_OPERATION {'syscall': 231}` = **`exit_group`** (libc
+`exit_group` wrapper `libc.so.6+0xee01d`) — o vgc chamou `exit()` depois de:
+`WREQ 0x8a read`(async)×6, `0x88 get_async_result`, `0x5e get_key_value`, `0x104
+grant_process_admin_token`, `0x49 unmap_view`, `0x7 terminate_process`×2,
+`close_handle`...  E **o arquivo `Program Files/Riot Vanguard/Logs/vgc_1970-01-01_00-00-00.log`
+existe** (0 bytes, mtime 00:22:40) — criado via wineserver `create_file` (real, no
+prefixo).  Como está **0 bytes**: o vgc escreve o log pelo fd do handle
+(`get_handle_fd` → SCM_RIGHTS → fd sintético em `_ufdp`), e o `_linux_write`/
+`_linux_writev` **não tinha branch para `_ufdp`** — devolvia sucesso n (dados
+descartados!).  Fix: `write`/`writev` em fd com host fd em `_ufdp` → `os.write`
+real.  fresh48 em andamento.
