@@ -3319,3 +3319,12 @@ imprime `STOP_RING` antes do `emu_stop`; fresh32 com `WALL_WATCHDOG=150` +
 momento da checagem (trace em 31 KB, 23:22:59; WS_FWD ok `{5:'req',8:'reply',...}`).
 Como o `WALL_WATCHDOG=150` está curto, alterado para `WALL_WATCHDOG=200` +
 `LWK_BLOCK_WATCH=1000000` (fresh33) para pegar o `STOP_RING` do hang de sys 1114.
+
+`FATO` — fresh32/33: **flakes de inicialização** (`WS_FWD {}` / `WS_FWD` sem
+req/reply): o fresh33 saiu em 9.8 s com 583 syscalls lendo `/sys/devices/...` (o
+`wine`/`waitsnap` rodou outro vgc? — o trace leu só sysfs: `openat` em
+`/sys/devices/system/cpu/...` — o vgc do **wineboot/system** não o vgc do
+serviço; ou o `find_vgc_pid` pegou o processo errado).  O `pkill` anterior limpou
+os órfãos mas o `sc start vgc` do fresh32 (timeout 900) continuava rodando e o
+`find_vgc_pid` achou o pid de outro processo.  fresh34 em andamento (limpar órfãos
+antes).
