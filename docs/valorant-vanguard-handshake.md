@@ -3591,3 +3591,18 @@ wineserver recebeu o fd → `new_thread` reply `err=0` (sucesso!) → `CLOSE_EV 
 `UNSUPPORTED_EXTERNAL_OPERATION {'syscall': 435}` = **`clone3`** (x86_64
 `__NR_clone3=435`) — libc `libc.so.6+0x129afd` (clone3 wrapper).  Fix: tratar 435
 como `CLONE` (tid sintético 0x1235).  fresh57 em andamento.
+
+### Atualização 2026-12-28 (64) — fresh57: `clone3` tratado, mas depois `wakeup read: Resource temporarily unavailable` → exit; a nova thread não roda (não há wakeup do wineserver para o wait pipe do pai)
+
+`FATO` — fresh57: `SENDMSG_SCM_RIGHTS guest_fds=[100] host_fds=[13]` →
+`new_thread` reply `err=0` → `CLOSE_EV fd=100` → `MMAP 0x100850000/0x100960000` →
+`WREQ fd=5 req=0x12` → RREP `err=0x103` (PENDING) → `RREP fd=8 reqn=16 got=None`
+(leitura do **wait pipe** `wait_r` com EAGAIN) → `STDERR: wine client error:12c:
+wakeup read: Resource temporarily unavailable` → `RESULT DONE {'op':'exit'}` (exit
+limpo).  Ou seja: depois de `new_thread` + `clone3` o cliente faz `select` (PENDING) e
+espera o **wake_up** no wait pipe (16 bytes `{cookie, signaled}`) — o wineserver real
+só manda esse wakeup quando a **nova thread** roda `init_thread`/start; como o Unicorn
+não executa a thread filha (clone3 vira tid sintético), o wakeup nunca vem e o
+cliente dá erro fatal.  Plano: no `wait_r` com timeout, sintetizar o wake_up com o
+**cookie do select** (precisamos ler o cookie do request de select — fresh58 loga
+`WREQ_HEX` de todos os requests para achar o offset).
