@@ -3418,3 +3418,19 @@ andamento.
 `winedevice` do fresh40/41 ainda estavam vivos quando o pkill rodou? O pkill mata
 por nome `winedevice` com `-u debugger -f`; os `winedevice` têm cmdline
 `C:\windows\system32\winedevice.exe` → `-f winedevice` casa).  Repetido como fresh43.
+
+`FATO` — sobre o nome do log: **já vimos**, em fresh20/24/25/36/41/43, o VGC
+estatando `.../Logs/vgc_1970-01-01_00-00-00.log` e abrindo o diretório `Logs`
+(`openat .../Logs ret 0x540 flags 0x800` = O_DIRECTORY e `ret 0x541 flags 0x0`), ou
+seja, o **nome já está definido** (o `1970-01-01_00-00-00` vem do vDSO `[vvar]`
+zerado → `time()=0`).  O que ainda **não** aparece é o `openat` **do arquivo
+`.log` em si** (criar/abrir para escrita) — o trace para logo depois do `openat`
+do diretório.
+
+`FATO` — fresh43 (bulk-map + brk-fast): 3500 sys em 99.8 s, chega ao `openat(Logs)
+ret 0x541` e o faulthandler (110 s) mostra a thread principal **ainda em
+`_linux_brk` → `uc.mem_map`** (vgc_trace.py:3695) — o `brk` após o `openat(Logs)` está
+mapeando um **span enorme** em chunks (loop Python que o `emu_stop` do watchdog não
+interrompe).  Instrumentação: `BRK_REQ a1=… cur=… span=…` e **cap**: se o span >
+64 MB, retorna o `cur` (não mapeia — como Linux faria se `brk` excedesse o limite).
+fresh44 para ver o `a1` real.
