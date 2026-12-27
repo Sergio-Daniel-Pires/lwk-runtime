@@ -3616,3 +3616,21 @@ bloqueante do **wait pipe** (`RREP fd=9 reqn=16 got=None`) e o wineserver não m
 `init_thread`.  Novo plano: rodar com `wineserver -f -d1` (fresh59) para ver o
 `select( cookie=…)` do servidor e depois sintetizar o `wake_up` 16 B `{cookie, 1}` no
 `wait_r` com timeout.
+
+### Atualização 2026-12-28 (66) — `-d1` do fresh59: `new_thread … = 0 { tid=0138, handle=007c }`, `resume_thread(007c)`, `select( flags=2, cookie=7370126eeaec, handles={0078,007c,0074} ) = PENDING`; a thread nova nunca roda (`0138: *killed* exit_code=0` só no shutdown) → wakeup sintético com o cookie do select
+
+`FATO` — fresh59 (`wineserver -f -d1`): a sequência real do servidor é
+```
+0128: new_thread( ... request_fd=100 ... ) = 0 { tid=0138, handle=007c }
+0128: resume_thread( handle=007c ) = 0 { count=1 }
+0128: select( flags=2, cookie=7370126eeaec, timeout=infinite, size=16, data={WAIT,handles={0078,007c,0074}} )
+0128: select() = PENDING { apc_handle=0000, signaled=0, ... }
+```
+→ o cliente faz read bloqueante no **wait pipe** (`wait_r`); nosso `_linux_read`
+devolvia **EAGAIN** após `ws_fwd_timeout` (3 s) → wine: `wakeup read: Resource
+temporarily unavailable` → fatal → exit.  O servidor só manda o wakeup quando a
+thread 0138 sinaliza (init_thread), e ela **nunca roda** (clone3 → tid sintético).
+Fix: `_note_select_cookie` (guarda o cookie `data[20:28]` do request de select
+forwardado) e no `_linux_read` de `wait_r` com timeout → **sintetiza
+`wake_up_reply` 16 B `{cookie, signaled=1, 0}`** (`WAKEUP_SYNTH cookie=…`); se não
+houver cookie, EAGAIN como antes.  fresh60 em andamento.
