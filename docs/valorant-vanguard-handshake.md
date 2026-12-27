@@ -3458,3 +3458,12 @@ girando).  `snap_and_trace.sh` agora: `wineserver -f` **sem** `-d1`; novo
 `fast/run_fresh_clean.sh` mata os órfãos (`services.exe`/`svchost.exe`/`plugplay.exe`/
 `explorer.exe`/`rpcss.exe`/`winedevice`/`wineserver`/`vgc.exe`/`sc.exe`) antes de
 rodar.  fresh46 em andamento.
+
+### Atualização 2026-12-28 (53) — fresh46 (limpo, sem -d1): 3500 sys em 51 s (era 100-120 s); novo stop: `syscall 75` = `fdatasync` → no-op
+
+`FATO` — fresh46 (após limpeza dos órfãos e `wineserver -f` sem `-d1`): **3500 sys
+em 51.1 s** (2× mais rápido que fresh45/44).  Chegou ao `STAT_LOGS` do
+`vgc_1970-01-01_00-00-00.log` e parou em
+`UNSUPPORTED_EXTERNAL_OPERATION {'syscall': 75}` = **`fdatasync`** (x86_64
+`__NR_fdatasync=75`).  Fix: `fsync`(74)/`fdatasync`(75) → sucesso no-op
+(`cw`-style).  fresh47 em andamento.
