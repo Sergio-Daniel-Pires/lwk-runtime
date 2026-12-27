@@ -3138,3 +3138,19 @@ que fechou.  `WS_WRITE_STATE`: `fwd={5:('req',4), 6:('reply',5), 9,10,11,12,14,1
 EPIPE o guest fecha 6,5 (cleanup do `wine client error:130` → `exit(60)`).  fresh15
 roda com um watcher (`fast/watch_ws.py` → `ws_watch.log`) para ver se o **wineserver
 real morre** durante o trace (e quando).
+
+`FATO` — **fresh16 = 3636 syscalls** (vs 616 dos anteriores): o trace passou do
+`map_view` (0x45), carregou vários módulos (`map_image_view 0x46` 2× ok, ex.
+`0x180000000` len `0x84000`, `fd 1343` via SCM_RIGHTS, `copied=536576`) e acumulou
+215 requests no wineserver; o **EPIPE só veio no 3º `map_image_view`** (req 0x46,
+`ret=-5`).  O watcher (`ws_watch.log`) mostra o **wineserver vivo** até o script
+terminar (`[2.1] pgrep: 3049441 …`, `[312.7] pgrep: (none)` = o `wineserver -k` do
+fim) → o wineserver **não morre**: ele fecha **a conexão desse cliente** (o vgc).
+A variabilidade entre runs (616 vs 3636) vem do estado/timing do snapshot (mesmo
+`rip=0x564807775`, mas fds do `ws_fwd` e ponto de parada variam).
+
+`OBSERVAÇÃO` — o cliente vgc tem **duas** conexões (fds 5/6 e 11/10 + wait pipe
+8/9 e 13/14) + socket SCM_RIGHTS (61/66); o EPIPE acontece no req-pipe **5**
+sempre depois de um `get_handle_fd (0x30)` → `recvmsg` SCM_RIGHTS → `mmap` do fd
+sintético.  fresh17 captura os payloads dos requests (`REQPAY`, 0x41..0x46, 0x30,
+0x15, 0x114) para ver qual request o wineserver rejeita/fecha antes do EPIPE.
