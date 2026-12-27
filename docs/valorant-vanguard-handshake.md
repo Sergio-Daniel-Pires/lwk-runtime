@@ -3517,3 +3517,28 @@ Os `FSYNC_EV` do fresh50 têm **fds lixo** (`0x68b0e7299cff5d69`, `0x38b0c2299cf
 `0x14f069` = 1372265) — chamadas `fdatasync` do guest com fd inválido.  Próximo passo:
 rodar um fresh com `wineserver -f -d1` (uma vez, para ver o fluxo de handles/respostas
 no log do servidor: `create_file` do `.log`, `get_handle_fd` etc pelo texto do -d1).
+
+### Atualização 2026-12-28 (58) — **CAUSA DO `exit_group`**: o vgc faz `pipe2 → new_thread(request_fd=100)` e o wineserver responde **`INVALID_HANDLE`**; o vgc termina com `exit_code=0x2712 (=10002)`
+
+`FATO` — fresh51 com `wineserver -f -d1` (stderr `fast/ws_stderr.log` 21 MB): no
+processo `0128` (vgc), perto do fim:
+
+```
+0128: open_key ... ServiceCurrent = 5 ; open_file_object "\\??\\pipe\\net\..." (handle 0070)
+0128: create_event ... handle=0074 ; make_process_system( handle=ffffffff ) = 0 { event=0078 }
+0128: new_thread( process=ffffffff, access=001fffff, flags=00000001, request_fd=100, ... )
+0128: new_thread() = INVALID_HANDLE { tid=0000, handle=0000 }
+0128: select(..., handles={0078,0000,0074}) = INVALID_HANDLE
+0128: unmap_view( base=6f1ecd9e0000 ) ; close_handle(0064)
+0128: terminate_process( handle=0000, exit_code=10002 ) ... terminate_process(ffffffff, exit_code=10002) → *killed*
+```
+
+E no trace: `CLOSE_EV fd=100/101` (pipe2) e o `exit_group` final tem arg
+`0x2712` = **10002**.  Ou seja: o vgc chama `CreateThread` → `new_thread` com
+`request_fd=100` (o `pipe2` que o **nosso boundary** devolve como fds sintéticos
+100/101, sem host fd) — o wineserver nunca recebeu um fd para o `request_fd` →
+`INVALID_HANDLE` → o vgc **termina com exit_code 0x2712**.  Em wine o cliente passa
+o fd do `request_fd` por SCM_RIGHTS; no trace **não há `sendmsg`/`sendto`**
+(SYSHIST só mostra top-20).  fresh52 loga todo `sendmsg`/`sendto`/`pipe2`
+(`XSYSCALL nr=…`) para confirmar se o guest tenta enviar o fd e nosso handler o
+descarta (o `SENDMSG` no boundary é um stub que não encaminha ao socket real).
