@@ -3278,3 +3278,9 @@ porque haviam **processos wine órfãos** do fresh25 (`winedevice.exe`, `sc.exe 
 vgc`, `timeout 900 wine sc start vgc` do `sc start` timeout 900) segurando o
 prefixo/wineserver; `find_vgc_pid` pegou um vgc errado.  Limpeza: `pkill` dos
 órfãos; fresh28 em andamento.
+
+`NOTA` — ambiente: o usuário rodou `source /root/workplace/lwk-runtime/.venv-griffin/bin/activate`
+(python3 3.10.14 do venv griffin).  Para comandos Python desta investigação manter
+o interpretador canônico `/root/.pyenv/versions/3.10.14/bin/python3.10` (Triton/pydeps)
+ou o do venv quando o `source` estiver ativo; este shell não persiste o source entre
+tool calls.
