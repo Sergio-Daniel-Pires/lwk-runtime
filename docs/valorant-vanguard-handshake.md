@@ -3972,3 +3972,10 @@ nenhum sinal de entrada (só `rt_sigaction` no boot e seus próprios
 persistente — sai quando "acaba" o último processo/sessão) — o `-f` não o
 torna persistente.  Fix: `wineserver -f -p0` nos scripts
 (`snap_and_trace.sh`, `snap_and_trace_d1_sig.sh`).  fresh108.
+
+`FATO` (continuação §97) — fresh109 (`-d1 -p0`): o shutdown ainda acontece no
+mesmo ponto: logo depois de `0024/0020 *process killed` (processo 0020 =
+wineboot, **ppid=0000**, o "init process" que iniciou o wineserver) →
+`wineserver: shutting down` → kill_all.  Ou seja `-p0` = persistir **0
+segundos** (default 3 s), não "para sempre" — o servidor sai quando o último
+processo (aqui o wineboot) termina.  Fix: `-p3600`.  fresh110.
