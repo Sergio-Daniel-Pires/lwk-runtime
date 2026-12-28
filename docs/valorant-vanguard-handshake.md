@@ -3676,3 +3676,24 @@ Depois: `WREQ req=0x7` (id 7, 2× com handle `0xffffffff` na 2ª) → `RREP err=
 `(435, ...)` = clone3 do pthread).  231 = `exit_group` (glibc pthread exit da
 thread inicial) — não estava no boundary.  Fix: tratar `nr == 231` como `EXIT`
 (`StopReason.DONE {'op':'exit','nr':231}`).  fresh64 em andamento.
+
+### Atualização 2026-12-28 (71) — fresh64/fresh65 (`-d1`): wake_up real aceito → vgc chega a `terminate_process` (0x7) 2× e `exit_group`; a thread 0138 nunca inicia (`init_thread` não vem); tentativa `WAKEUP_SIGNALED=3` (evento 0074) em andamento
+
+`FATO` — fresh64: `WAKEUP_SYNTH cookie=0x7ae5062eeaec` → `WREQ req=0x7` (terminate_process
+handle=0000/ffffffff, exit_code=0) → `RESULT StopReason.DONE {'op':'exit','nr':231}`
+(exit_group).  fresh65 (`-d1`):
+```
+0128: create_event() = 0 { handle=0074 }
+0128: make_process_system() = 0 { event=0078 }
+0128: new_thread(...) = 0 { tid=0138, handle=007c }
+0128: resume_thread( 007c ) = 0
+0128: select( flags=2, cookie=7a47d2aeeaec, size=16, data={WAIT,handles={0078,007c,0074}} ) = PENDING
+0128: terminate_process( handle=0000, exit_code=0 )   ← após o wake_up sintético
+0128: terminate_process( handle=ffffffff, exit_code=0 )
+```
+`select().signaled` no wineserver é índice **1-based** do handle sinalizado; `signaled=1`
+= handle 0078 (evento de `make_process_system`).  Hipótese: o vgc esperava o evento 0074
+(thread start) → tenta `WAKEUP_SIGNALED=3` (novo env `WAKEUP_SIGNALED` no `vgc_trace.py`,
+default 1); fresh66 em andamento.  A causa raiz permanece: a thread nova (clone3/tid
+sintético) nunca executa `init_thread` — o vgc interpreta o wake_up como thread terminada
+e chama `TerminateProcess`.
