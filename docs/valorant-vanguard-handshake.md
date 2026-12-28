@@ -3777,3 +3777,15 @@ fresh75: `CLONE3_THREAD`, `THR_SWITCH to 0x1235`, a thread **roda de fato**:
 `THR_EXIT tid=0x1235 -> switch to 0x1234`; depois o main faz `write(2,...)=
 "wine client error:128: partial wakeup read 0"` e `exit(0x3c)`.
 `VGC_THREAD_TRACE=1` instrumenta cada syscall das threads (THR_SYS) — fresh76.
+
+`FATO` (continuação §78) — fresh76-79: a thread 0x1235 executa glibc
+`start_thread` (libc 0x9c4f0) → `call *0x638(pd)` = `start_routine`
+`ntdll.so 0x3c3a0` (wine `start_thread`: `pthread_self`, `pthread_setspecific`,
+`3b610` = 2×`pipe()` + `wine_server_send_fd` (SCM_RIGHTS) + `close` + `gettid`,
+`wine_server_call` com req id `0x6` = `init_thread` — conforme disasm de
+ntdll.so).  Mas os syscalls observados da thread são só:
+`rseq(334)`, `write(2, b"\xb0", 1)` (rip libc 0x9075f), `mmap(0x1000)`,
+`rt_sigprocmask(1,...)`, `gettid`, `getpid`, `tgkill(SIGABRT)`, `exit_group(0x7f)`.
+Nenhum `pipe`/`sendmsg` → a thread aborta **antes** de entrar no `start_routine`
+do wine (glibc `start_thread` ou `malloc` do glibc).  ABORT_RBPCHAIN em fresh80
+para pegar a cadeia de chamadas do abort.
