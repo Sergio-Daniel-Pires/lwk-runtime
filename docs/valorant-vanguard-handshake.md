@@ -3962,3 +3962,13 @@ tid do cliente que abre o shutdown), não uma decisão do SCM.  Logo antes:
 Suposição: o wineserver `-f` sai quando os processos que o iniciaram (wineboot
 /session) terminam.  fresh107 com `strace -e trace=signal` no wineserver para
 ver o sinal/evento que dispara o shutdown.
+
+### Atualização 2026-12-28 (97) — causa do shutdown do wineserver: `wineserver -f` sem `-p0`; fresh107 (strace signals) não mostra sinal de entrada (servidor decide sair sozinho)
+
+`FATO` — fresh107 com `strace -t -f -e trace=signal,exit_group` no wineserver:
+nenhum sinal de entrada (só `rt_sigaction` no boot e seus próprios
+`tgkill(...SIGQUIT)` matando os processos).  O servidor sai por conta própria:
+é o **`-p` (persistent) default** do wineserver (sem `-p0` ele não é
+persistente — sai quando "acaba" o último processo/sessão) — o `-f` não o
+torna persistente.  Fix: `wineserver -f -p0` nos scripts
+(`snap_and_trace.sh`, `snap_and_trace_d1_sig.sh`).  fresh108.
