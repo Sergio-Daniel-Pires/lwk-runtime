@@ -3719,3 +3719,22 @@ O `select` request id 0x1d: `id(4) size(4) reply_size(4) flags(4) cookie(8)@16
 timeout(8)@24 size(4)@32 data@36`; `signaled` no reply é índice 1-based do
 handle sinalizado (1=0078, 2=007c, 3=0074) — confirmado empiricamente pelos
 três caminhos distintos.
+
+### Atualização 2026-12-28 (74) — plano para destravar: executar a thread nova (clone3) no mesmo Unicorn (threads cooperativas)
+
+`HIPÓTESE/PLANO` — o bloqueio real é a thread 0138 (clone3 no `libc.so.6`
+`pthread_create`): o vgc espera por ela (`select {0078,007c,0074}`), o
+servidor só sinaliza quando ela roda `init_thread`/termina, e o wake_up
+sintético não a substitui (fresh66/68: `signaled=1/3` → `TerminateProcess`;
+`signaled=2` → loop de re-select).  Implementar threads cooperativas no
+`vgc_trace.py`:
+1. `clone3(clone_args)`: ler `flags, stack, stack_size, parent_tid, tls, ctid`,
+   salvar contexto do pai (todo o estado do register file via `uc.context_save()`),
+   e criar contexto filho: `RSP = stack+stack_size` (ou `stack`), `RAX = 0`,
+   `RIP` = point de retorno do clone3 (mesmo RIP após syscall), `FS_BASE = tls`.
+2. Scheduler: no clone3 retornar ao pai só quando o filho bloquear (futex/read
+   em pipe sem dados/select pending/nanosleep) ou terminar (`exit` no filho).
+3. `gettid`/`getpid`: por thread (`tid` real do clone_args ou 0x1235+k).
+4. `futex`: FUTEX_WAIT → trocar para outra thread; FUTEX_WAKE → acordar.
+5. `read` em `wait_r`/`reply`: se sem dados e há thread pronta → trocar.
+6. `mmap`/`mprotect`/`brk` do filho: já compartilham a mesma memória.
