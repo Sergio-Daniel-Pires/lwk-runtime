@@ -4057,3 +4057,19 @@ tratava como **sucesso sem efeito** (stub `self._advance(0)`) — no modo antigo
 (fill sintético de zero) isso passava batido.  Fix: implementar as 4 syscalls
 no `_nt_syscall` (aloca/mapeia/protege/desmapeia no mesmo espaço Unicorn
 usando o mesmo `_mmap_ours`/`_mapped`).  strict9 em andamento.
+
+### Atualização 2026-12-28 (103) — strict-024612 (modelo tagueado `MODEL_NOT_CAPTURED`): 0x1236 termina normal, 0x1235 sai por `wakeup read` (seu read do wait pipe já tinha sido resolvido com EAGAIN antes da troca), main pega `WREQ 0x15 ret=-5` (EPIPE: o servidor morreu durante o bloqueio: `-p3600` não impede o SCM/`003c: terminate_process(01ac)`), depois spin de futex
+
+`FATO` — strict-024612 (`RUN_ID` strict `runs/strict-024612`): com o modelo
+explícito `LWK_MODEL_NOTCAPTURED=1` (tag `MODEL_NOT_CAPTURED`, nunca zero
+silencioso), o run passou do `MEMORY_UNAVAILABLE 0x81010c`: thread 0x1235
+(`start_thread`), 0x1236 (stub Vanguard: NtCreateFile/WriteFile/ReadFile)
+terminam normal (`THR_EXIT 0x1236`, `exit(0x3c)`), e o main retoma.  Mas:
+(a) a 0x1235 morre com `wakeup read: Resource temporarily unavailable` —
+`_thr_block_retry` só foi ligado ao `wait_r` do main? (o 0x1235 usa outo
+fd/outro kind); (b) o main faz `WREQ 0x15 ret=-5` (EPIPE: servidor morto —
+o shutdown/`terminate_process(01ac)` do SCM §89-§98 ocorreu durante o sleep);
+(c) depois, spin de futex (`_thr_advance_then_block` devolve 0 spurious em
+loop).  `-p3600` só mantém o wineserver vivo quando **nenhum** processo
+sai; o SCM continua matando o vgc (o pkill/clean do script? ou o
+`terminate_process(01ac)` do shutdown).
