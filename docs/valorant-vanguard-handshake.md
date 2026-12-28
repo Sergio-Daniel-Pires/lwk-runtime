@@ -4614,3 +4614,15 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - `OBSERVACAO`: o `vgc` no prefixo **so com `sc start vgc`** (servico) nao recebe o 1o D4 antes do probe (o D4 chega quando o cliente conecta ao pipe); `D4_OVERRIDE` precisa da 1a linha `…3C` (o handler real devolve `raw=0`/`3D` na 1a chamada → B2).
 
 `FATO` (evidencia de quebrou-sim/nao): `vgc_2026-12-28_23-15-56.log` (141/91/181/HB) e `/tmp/opencode/qv/final/` (`execlog_head5MB.gz`, `vgc_run.err`).
+
+### Atualização 2026-12-28 (140) — RKTRACE V2 validado do `vgc.exe` (handshake 141/91/181/HB) **sob QEMU**, só o vgc no trace
+
+`FATO` (run `rk3`, 23:22, `librktrace.so` + `LWK_RK_NOSYS=1`, `LWK_RK_MAXSTEPS=8M`, `TIMEOUT=45`, scope guardrail 2G/4G):
+- `librktrace.so` corrigido para **trocar de arquivo por pid no primeiro write** (o filho forked do qemu, vgm.exe/`C:\...vgm.exe`, herdava o `FILE*` do pai e intercalava streams com `seq` repetido -> 5,48M seq jumps no run rk2; agora 0 jumps) e `LWK_RK_MAXSTEPS` (capa o `.rkq`).
+- `qemu_steps_to_rktrace.py` corrigido: `seq = n` (falta que quebrava o bloco 2), para no primeiro `seq` não contínuo, opcode clampado em 15 B.
+- **RKTRACE**: `/tmp/opencode/qv/rk3/vgc_handshake.rktrace` — 6.152.960 records, 6.009 blocos, 32.955 RIPs distintos, header V2 `x64`/`full_interval=1024`; lido por `RKTraceV2Reader` (`records 6152960`) e `iter_rktrace_light` (`6152960`); nenhum seq jump. `.rkq` fonte apagado (246 MB); log do run `vgc_handshake_log.bin/.txt` em `/tmp/opencode/qv/rk3/`.
+- Log decifrado do mesmo run: `90`, `141: la.vg.ac.pvp.net:8443;la2.vg.ac.pvp.net:443`, `91:`, `HB: E000013A`, `181: 0 ; 42 ; 32 ; 488959936; 00000000-0000-0000-0000-000000000000`, `16 vgk`, `27 vgm.exe`, `28 0`, `286 e000013a`.
+- Guest vgc sob QEMU (`qemu-x86_64 -qemu-children`, `exe=qemu-x86_64`, `comm=vgc.exe`); wineserver/winedevice nativos (sem plugin). `librktrace` nao captura GPRs (QEMU 8.2 sem `qemu_plugin_read_register`): `metadata = RK_META_NO_REGS|NO_FLAGS`; `kind=1` (insn) em todos os 6.15M records (syscall cbs desligados: o `vcpu_syscall_ret` do 8.2 derruba o guest — SIGSEGV deterministico em 5.5M insns; com `NOSYS` fica estavel).
+- `OBSERVACAO`: o execlog de 90 s do mesmo vgc = 27,5M linhas / 84k RIPs / 1,55 GB (amostra 5 MB gz em `/tmp/opencode/qv/final/`); `librktrace` 8M steps = 246 MB `.rkq` -> 127 MB `.rktrace`. Custo aceitavel com `MAXSTEPS` + `ulimit -f`.
+
+`FATO` (guardrail): `run_trace_vgc.sh` agora roda em `systemd-run --scope -p MemoryMax=2G -p MemorySwapMax=2G -p MemoryHigh=1500M` + `ulimit -f 3000000` + `timeout`.
