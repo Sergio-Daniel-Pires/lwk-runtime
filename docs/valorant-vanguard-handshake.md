@@ -4037,3 +4037,12 @@ a thread 0x1236 executou ~950 syscalls (wineserver + stub Vanguard: NtCreateFile
 0x55 / NtWriteFile 8 / NtReadFile 6) e o run passou do ponto anterior; parou
 no probe `post_exit_probe` (sys 6800).  `wakeup read: Resource temporarily
 unavailable` ainda aparece para 0x1235.
+
+### Atualização 2026-12-28 (101) — pipeline estrito (auditoria §100 remediado): `gdb_dump_at_trap.py` / `trace_fwd.py` / `snap_and_trace.sh` reescritos; 1ª execução estrita: `SNAPDUMP done … strict=1` (547/649 regiões com sha256), e o modo estrito para em `MEMORY_UNAVAILABLE 0x81010c NOT_CAPTURED` (página `---p` lida por ntdll 0x4f05c) — antes era zero-filled silenciosamente
+
+`FATO` — implementação:
+- `gdb_dump_at_trap.py` (lwk-tools/unicorn_vgc/real): leitura parcial → per-page fallback; página ilegível = região `saved=False, not_captured=partial_pages:N` (NUNCA zeros); sem cap de 512 MiB; regs de **todas as threads** (`threads`); `stop_info`/`state_before_dump`; exige estado `T`; sha256 por região + `strict:true`.
+- `trace_fwd.py`: replay **estrito** (next answer deve casar op+fd; requisições write/writev validadas contra o stream gravado; divergência = `REPLAY_DIVERGENCE` rc=3); **sem** `/dev/null`/vvar sintético (vvar_model=False)/monkey-patch `os.close`; `finally` fecha `_rec`; `main()`; `WS_RECORD` grava requests também.
+- `snap_and_trace.sh`: `set -euo pipefail`, `trap cleanup EXIT/INT/TERM`, `RUN_ID` + diretórios únicos por run (`/tmp/opencode/goal-tests/runs/<RUN_ID>/{trace,snap}`), cleanup só do próprio prefixo/PGID, aborta se gdb falhar (`SNAPDUMP_ABORT` ou sem `SNAPDUMP done`), valida RKTRACE com `rktrace.py`.
+- `vgc_trace.py`: `Snapshot` recusa manifesto sem `strict:true` (fresh `strict8`: `SNAPDUMP done … threads=2 dumped=517894144 strict=1`).
+- Execução estrita `strict-023958`: 1114 syscalls até `MEMORY_UNAVAILABLE {'address': '0x81010c', 'state': 'NOT_CAPTURED'}` — a página `0x810000-0x840000` é `---p` (guard) no manifesto; com o dump antigo o acesso era zero-filled silencioso.  Escolha: manter estrito (sem zeros) e modelar explicitamente o que for página não-legível (ou reclassificar a fault) — decisão de política.
