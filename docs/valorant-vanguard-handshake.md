@@ -4625,4 +4625,6 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - Guest vgc sob QEMU (`qemu-x86_64 -qemu-children`, `exe=qemu-x86_64`, `comm=vgc.exe`); wineserver/winedevice nativos (sem plugin). `librktrace` nao captura GPRs (QEMU 8.2 sem `qemu_plugin_read_register`): `metadata = RK_META_NO_REGS|NO_FLAGS`; `kind=1` (insn) em todos os 6.15M records (syscall cbs desligados: o `vcpu_syscall_ret` do 8.2 derruba o guest — SIGSEGV deterministico em 5.5M insns; com `NOSYS` fica estavel).
 - `OBSERVACAO`: o execlog de 90 s do mesmo vgc = 27,5M linhas / 84k RIPs / 1,55 GB (amostra 5 MB gz em `/tmp/opencode/qv/final/`); `librktrace` 8M steps = 246 MB `.rkq` -> 127 MB `.rktrace`. Custo aceitavel com `MAXSTEPS` + `ulimit -f`.
 
+`FATO` (artefatos copiados para durar): `lwk-tools/out/qemu-vgc-handshake/vgc_handshake.rktrace` (+ `vgc_handshake_log.txt/.bin`, copia do log decifrado), fora do git (`out/*` ignorado).
+
 `FATO` (guardrail): `run_trace_vgc.sh` agora roda em `systemd-run --scope -p MemoryMax=2G -p MemorySwapMax=2G -p MemoryHigh=1500M` + `ulimit -f 3000000` + `timeout`.
