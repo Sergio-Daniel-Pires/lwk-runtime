@@ -3814,3 +3814,11 @@ precedido de `movaps 0x220(%rcx),%xmm4...` e `cmpb $0, 0x7ffe0285`; o UDS page
 mas `xrstor` com bv=7 funciona no Unicorn em isolamento).  `INTR_DETAIL` em
 fresh83 imprime rcx/rax/rdx e os dados do contexto para ver a causa (#GP =
 buffer não alinhado a 64 B ou XSTATE_BV inválido?).
+
+`FATO` (continuação §82) — fresh83/84: `INTR_DETAIL rcx=0x10085fa40 rax=0x7 rdx=0x0`
+→ estado no `rcx+0xc0`: `fcw=0x27f`, `mxcsr=0x1f80`, `XSTATE_BV=3`,
+`XCOMP_BV=0x8000000000000007` (formato compactado).  Em isolamento o Unicorn
+2.1.4 dá **#GP(13)** sempre que `XCOMP_BV != 0` (e `xgetbv` no Unicorn retorna
+`XCR0=0x3`, sem bit AVX 2).  Fix: hook de código em `xrstor64` (`48 0f ae a9`
+em ntdll.so/ntdll.dll) que restaura `MXCSR`/`XMM0..15` da área legada e pula
+8 bytes (`stats.xrstor_emulated`); fresh85.
