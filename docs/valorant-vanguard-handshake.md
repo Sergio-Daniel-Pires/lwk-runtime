@@ -3914,3 +3914,12 @@ re-tenta em loop.  Fix: `op in (0, 9)` compara `*uaddr==val` (EAGAIN se mudou),
 bloqueia/troca para outra thread (`_thr_advance_then_block("futex_wait")`), e se
 não há thread pronta devolve 0 (spurious) para o caller re-tentar; `op in (1,10)`
 acorda `r10` threads.  fresh100.
+
+`FATO` (continuação §91) — fresh100: com futex corrigido, as duas threads
+0x1236 e 0x1235 **terminam normalmente** (`THR_EXIT 0x1235 → switch 0x1234`,
+main retoma em `rip=...898a07`) e o main faz `write(2, "wakeup read: Resource
+temporarily unavailable\n")` → fecha fds → `exit(0x3c)`.  Motivo: o cookie do
+select (`_sel_cookie`) era **global** — sobrescrito pelo select das threads
+filhas — e o main perdeu o próprio cookie para o `WAKEUP_SYNTH`, caindo no
+EAGAIN.  Fix: `_sel_cookies` **por thread** (`tid → cookie`), `SEL_COOKIE
+tid=... cookie=...`, `_note_select_cookie(data, uc)`.  fresh101.
