@@ -3873,3 +3873,22 @@ guest=(100,102) host=(13,15)` e `(103,104) host=(16,17)` (thread 0x1235),
 depois de o wineserver iniciar **"wineserver: shutting down"** (visto no -d1 do
 fresh91 logo após `0140: create_mutex() = 0 { handle=008c }`), que derruba os
 pipes.  fresh93 com `-d1` para pegar o contexto exato do shutdown.
+
+### Atualização 2026-12-28 (89) — fresh91/93 (`-d1`): o EPIPE da thread 0x1236 é **cascata**
+
+`FATO` — no `-d1` do fresh93 (wineserver real), o `wineserver: shutting down`
+acontece **no fim** do run (é o `wineserver -k` do script) — não é a causa.  A
+causa do EPIPE é: **`003c: terminate_process( handle=01ac, exit_code=0 )`** —
+`003c` = services.exe do prefixo, `01ac` = handle do processo do **vgc**
+(pid 0128, `new_process` de 0050) — o SCM mata o vgc (e todos os seus tid 012c
+(main emulado), 013c (0x1235), 0140 (0x1236), 0130) → os pipes da thread
+fecham → o `writev` 0x2c recebe EPIPE.  Antes: `0050: write( handle=0158 →
+PIPE_CLOSING )` (thread de serviço do SCM tentando escrever no pipe svcctl do
+vgc → `PIPE_CLOSING`).  Ou seja o SCM considera o serviço vgc "morto" e
+termina o processo.  Em seguida `THR_EXIT 0x1236 → switch 0x1234` e o main
+emulado dá `INVALID_INSTRUCTION 0x...1b9ae` (RIP no meio de `test rax,rax`:
+o main entrou no `guard` do `__clone3` com o **registro rax** errado — mesmo
+padrão do §77, agora no retorno ao main após troca; a origem é o ctx salvo do
+main no `thr_block_if_ready`: `RIP` salvo é o do **hook** (pós-syscall) mas
+o `_h_syscall_insn` depois faz `emu_stop` e o `run()` reentra com `RIP` do
+ctx... investigar `_thr_do_switch` no retorno `0x1236 → 0x1234`).
