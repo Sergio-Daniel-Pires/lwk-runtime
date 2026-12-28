@@ -3944,3 +3944,10 @@ de 30 s do `ws_fwd_timeout` do read bloqueante.  Fix próximo: `select([dup],
 timeout)` em `_linux_read` deve acordar quando o fd/pipe fica pronto (ou
 receber EOF) em vez de dormir o timeout inteiro — usar timeout curto (ex.
 0.05 s) no select para o loop de bloqueio/troca ser responsivo.
+
+`FATO` (continuação §94) — fix do select responsivo (slices de 0.2 s com troca
+de thread entre slices e EOF no wait pipe → 0).  fresh104: o slice chamou
+`_thr_pick_next()` (que **popa** o ctx pronto) só para testar → descartou a
+0x1235 → caiu no `WAKEUP_SYNTH` σ1 e `terminate_process`×2 (exit_group 231).
+Fix: peek não-destrutivo (`any(not c.get("dead") for c in _mm._thr_ready)`).
+fresh105.
