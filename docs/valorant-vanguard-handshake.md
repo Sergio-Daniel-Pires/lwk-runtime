@@ -4083,3 +4083,19 @@ spin).  Ainda: 0x1236 termina normal (`exit(0x3c)`), o main retoma com o
 wake_up real (`fd=10, 16 B`) e o `WREQ 0x15` volta `-5` (**EPIPE**: o
 wineserver morreu durante a espera apesar de `-p3600` — resta descobrir qual
 processo/`terminate_process(01ac)` o SCM ou o shutdown mata).
+
+### Atualização 2026-12-28 (105) — `-d1` strict-025302: o vgc sai sozinho — `013c` (thread 0x1236/0x1235 do serviço) escreve `Services\vgc\LastExitCode=0x3b`, faz `terminate_process(handle=0000, exit_code=1) self=1` e mata o processo (0128/012c/0138 `*killed* exit_code=1`) — não é o SCM
+
+`FATO` — strict-025302 (`WS_FLAGS=-f -p3600 -d1`): sem shutdown do wineserver,
+sem `terminate_process(01ac)` do SCM.  A sequência final do 013c = a thread do
+vgc (0x1235) que, após o `svcctl`/`init` (read `handle=0068` 0 bytes → event
+0074 → `open_key Services\vgc` → `set_key_value LastExitCode=0x3b`) chama
+`terminate_process(0000, exit_code=1)` self=1 → 01ac/0128/012c/0138 `*killed*
+exit_code=1` → o servidor fica vivo (0050 termina a thread de serviço).  Ou
+seja o exit do vgc (e o EPIPE no main `WREQ 0x15`) é consequência de a thread
+do serviço ter chamado `terminate_process` após `LastExitCode=0x3b` (o
+`0x3b` = 59 = STATUS? 말 — o código de saída que ela mesma grava).  Causa:
+o `svcctl` leu 0 bytes (`read() = 0 {data={00,00,00,00}}`) ou o event 0074 —
+i.e., a máquina do SCM/svcctl devolveu EOF e a thread decide encerrar.
+Próximo: instrumentar o request/response svcctl (por que read 0) e ver o
+caminho do 0x3b.
