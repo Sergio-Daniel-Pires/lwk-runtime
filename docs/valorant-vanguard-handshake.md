@@ -3933,3 +3933,14 @@ unavailable` (e a 0x1235 igualmente).  Fix: `_thr_block_retry` — no bloqueio d
 (a instrução `syscall`) e RAX inalterado; ao retomar a thread **re-executa o
 read** (agora o servidor real pode ter escrito o wakeup, ou o synth com o
 cookie da própria thread entra).  fresh102.
+
+`FATO` (continuação §93) — fresh102: com `_thr_block_retry` o main re-executa
+`read(8, ..., 16)` ao retomar e recebe os 16 B **reais** do servidor
+(`RREP fd=8 reqn=16 got=16 err=0xb9feeaec` = wake_up do thread 007c) ✓; então
+re-envia `select` (writev req 0x1d, cookie …eaec) → SIGPIPE no pipe da main
+(WS_WRITEV_ERR fd=6 err=32 Broken pipe) porque o wineserver já foi **encerrado
+pelo SCM** (services.exe killed vgc §89) — o servidor morreu durante o sleep
+de 30 s do `ws_fwd_timeout` do read bloqueante.  Fix próximo: `select([dup],
+timeout)` em `_linux_read` deve acordar quando o fd/pipe fica pronto (ou
+receber EOF) em vez de dormir o timeout inteiro — usar timeout curto (ex.
+0.05 s) no select para o loop de bloqueio/troca ser responsivo.
