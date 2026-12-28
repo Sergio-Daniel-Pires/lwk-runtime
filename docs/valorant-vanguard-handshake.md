@@ -4073,3 +4073,13 @@ o shutdown/`terminate_process(01ac)` do SCM §89-§98 ocorreu durante o sleep);
 loop).  `-p3600` só mantém o wineserver vivo quando **nenhum** processo
 sai; o SCM continua matando o vgc (o pkill/clean do script? ou o
 `terminate_process(01ac)` do shutdown).
+
+### Atualização 2026-12-28 (104) — strict-024952: `ufdp` read do 0x1235 agora com `_thr_block_retry`; futex spurious→EAGAIN; falta ainda o servidor vivo
+
+`FATO` — strict-024952: o `ufdp` read retorna EAGAIN antes da troca e foi
+trocado por `_thr_block_retry` (retry ao retomar); futex `WAIT/WAIT_BITSET`
+quando não há thread pronta devolve `-EAGAIN` (não mais 0 spurious → fim do
+spin).  Ainda: 0x1236 termina normal (`exit(0x3c)`), o main retoma com o
+wake_up real (`fd=10, 16 B`) e o `WREQ 0x15` volta `-5` (**EPIPE**: o
+wineserver morreu durante a espera apesar de `-p3600` — resta descobrir qual
+processo/`terminate_process(01ac)` o SCM ou o shutdown mata).
