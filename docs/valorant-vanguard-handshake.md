@@ -3789,3 +3789,11 @@ ntdll.so).  Mas os syscalls observados da thread são só:
 Nenhum `pipe`/`sendmsg` → a thread aborta **antes** de entrar no `start_routine`
 do wine (glibc `start_thread` ou `malloc` do glibc).  ABORT_RBPCHAIN em fresh80
 para pegar a cadeia de chamadas do abort.
+
+`FATO` (continuação §79) — fresh80 `ABORT_RBPCHAIN` da thread 0x1235: `raise` ←
+`abort` ← `__libc_message` ← `__libc_fatal` (libc 0x90849) ← glibc `start_thread`
+(0x9c7cf, retorno do `call __libc_fatal` em 0x9c7ca com string
+`0x1d10b0` = **"Fatal glibc error: rseq registration failed"**) ← `__clone3`.
+coder: o `rseq` (334) devolvendo `-ENOSYS` fez o glibc 2.39 chamar `__libc_fatal`
+antes do `start_routine` (`write(2, "\xb0", 1)` = 1º byte da mensagem "Fatal
+glibc error: ..." antes do abort).  Fix: `rseq` → 0 (sucesso).  fresh81.
