@@ -3979,3 +3979,14 @@ wineboot, **ppid=0000**, o "init process" que iniciou o wineserver) →
 `wineserver: shutting down` → kill_all.  Ou seja `-p0` = persistir **0
 segundos** (default 3 s), não "para sempre" — o servidor sai quando o último
 processo (aqui o wineboot) termina.  Fix: `-p3600`.  fresh110.
+
+### Atualização 2026-12-28 (99) — `-p3600` mantém o wineserver vivo: o run agora passa do EPIPE; a thread 0x1236 executa o stub empacotado da Vanguard (região anônima `0x56e6c2000..0x5702ec000`, string `C:\jenkins\vanguardian\...\packer\stub\stub.*`) e faz **syscalls Windows diretas** (`mov r10,rcx; movzx eax,word [table]; syscall; ret`: tabela em `0x56e6a677a` = NtWriteFile 8, NtCreateFile 0x55, NtReadFile 6)
+
+`FATO` — fresh111 (`wineserver -f -p3600`): sem EPIPE; thread 0x1236 passa do
+create_mutex/create_file e o run para em `syscall 85` (`0x55`) não tratado.
+A região `0x564dd3000..0x5702ec000` (r--/r-x/rw/r-x, sem nome) tem a string do
+stub empacotado da Vanguard e thunks `mov r10,rcx; movzx eax,word [rip-…];
+syscall; ret` cuja tabela (`0x56e6a677a`) contém `8, 85, 6` = NtWriteFile,
+NtCreateFile, NtReadFile (Windows x64).  Fix: `handle()` → quando
+`module_of(address)` é None e `nr in (0x06,0x08,0x55)` (mais números a
+confirmar), rotear para `_nt_syscall` (ABI Windows: R10=arg0).  fresh112.
