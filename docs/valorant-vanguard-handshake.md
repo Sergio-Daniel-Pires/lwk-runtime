@@ -3706,3 +3706,16 @@ o índice do handle sinalizado **importa**: com 3 o vgc tenta desmontar a imagem
 e sai com código 10002; com 1 sai com 0.  Próximo teste: `signaled=2`
 (thread 007c) e `-d1` com signaled=3 (fresh67) para ver o que o vgc faz antes
 e depois do select.
+
+`FATO` — fresh68 (`WAKEUP_SIGNALED=2`, thread 007c): loop infinito —
+a cada 4 syscalls o cliente re-envia `select` (mesmo cookie `0x7389cd1eeaec`,
+via writev) e recebe `PENDING`; o servidor real nunca sinaliza porque a
+thread 007c nunca termina.  Ou seja: com `signaled=2` o vgc interpreta "thread
+sinalizada" e fica em `WaitForMultipleObjects` esperando algo a mais (loop de
+espera); com 1/3 ele desiste e chama `TerminateProcess`.  **Conclusão**: o
+wake_up sintético não substitui a thread 0138 — é preciso **executar a thread
+nova** (clone3) para o servidor real sinalizar 0074/007c de verdade.
+O `select` request id 0x1d: `id(4) size(4) reply_size(4) flags(4) cookie(8)@16
+timeout(8)@24 size(4)@32 data@36`; `signaled` no reply é índice 1-based do
+handle sinalizado (1=0078, 2=007c, 3=0074) — confirmado empiricamente pelos
+três caminhos distintos.
