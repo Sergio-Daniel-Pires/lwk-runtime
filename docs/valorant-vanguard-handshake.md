@@ -3697,3 +3697,12 @@ handle=0000/ffffffff, exit_code=0) → `RESULT StopReason.DONE {'op':'exit','nr'
 default 1); fresh66 em andamento.  A causa raiz permanece: a thread nova (clone3/tid
 sintético) nunca executa `init_thread` — o vgc interpreta o wake_up como thread terminada
 e chama `TerminateProcess`.
+
+`FATO` — fresh66 (`WAKEUP_SIGNALED=3`, evento 0074): o fluxo muda —
+`unmap_view(0x6f1128890000, 0x1f5000)` (0x49), `close_handle(0x64)` (0x15),
+`terminate_process(exit_code=0x2712)` 2× → `exit_group(0x2712)`.
+Com `signaled=1` (evento 0078): `terminate_process(exit_code=0)` ×2.  Ou seja
+o índice do handle sinalizado **importa**: com 3 o vgc tenta desmontar a imagem
+e sai com código 10002; com 1 sai com 0.  Próximo teste: `signaled=2`
+(thread 007c) e `-d1` com signaled=3 (fresh67) para ver o que o vgc faz antes
+e depois do select.
