@@ -3923,3 +3923,13 @@ select (`_sel_cookie`) era **global** — sobrescrito pelo select das threads
 filhas — e o main perdeu o próprio cookie para o `WAKEUP_SYNTH`, caindo no
 EAGAIN.  Fix: `_sel_cookies` **por thread** (`tid → cookie`), `SEL_COOKIE
 tid=... cookie=...`, `_note_select_cookie(data, uc)`.  fresh101.
+
+`FATO` (continuação §92) — fresh101: com `_sel_cookies` por thread, o main
+ainda recebe `-EAGAIN` no read do wait pipe: o read já tinha sido **resolvido
+com EAGAIN** no momento do bloqueio (antes da troca); ao retomar (após THR_EXIT
+0x1236/0x1235) o wine vê EAGAIN e morre com `wakeup read: Resource temporarily
+unavailable` (e a 0x1235 igualmente).  Fix: `_thr_block_retry` — no bloqueio do
+`wait_r` (kind wait_r, timeout ou EAGAIN) o contexto é salvo com `RIP=address`
+(a instrução `syscall`) e RAX inalterado; ao retomar a thread **re-executa o
+read** (agora o servidor real pode ter escrito o wakeup, ou o synth com o
+cookie da própria thread entra).  fresh102.
