@@ -3738,3 +3738,16 @@ sintético não a substitui (fresh66/68: `signaled=1/3` → `TerminateProcess`;
 4. `futex`: FUTEX_WAIT → trocar para outra thread; FUTEX_WAKE → acordar.
 5. `read` em `wait_r`/`reply`: se sem dados e há thread pronta → trocar.
 6. `mmap`/`mprotect`/`brk` do filho: já compartilham a mesma memória.
+
+### Atualização 2026-12-28 (75) — threads cooperativas implementadas no `vgc_trace.py` (clone3/clone → contexto filho; futex/read bloqueante → troca; gettid por thread; exit da thread → wake + switch)
+
+`FATO (implementação)` — `Machine`: `_ctx_regs/_ctx_apply` (GPRs, EFLAGS,
+FS_BASE/GS_BASE, MXCSR), `thr_block_if_ready`, `thr_wake`, `thr_on_exit`,
+`_thr_do_switch`; `_h_syscall_insn` aplica o contexto pendente e chama
+`emu_stop()` quando há troca (o `run()` reentra no RIP da nova thread).
+Boundary: `clone/clone3` cria contexto filho (RAX=0, RSP=stack/clone3.stack,
+FS_BASE=tls) e o enfileira em `_thr_ready`; `futex` WAIT bloqueia (e checa
+`*uaddr != val` → EAGAIN), WAKE acorda; `gettid` devolve o tid atual; `read`/
+`write` com EAGAIN e `wait_r` timeout dão chance à thread nova antes do
+wake_up sintético; `exit/exit_group` de thread ≠ 0x1234 → `thr_on_exit`
+(acorda bloqueadas e troca).  fresh70 em andamento.
