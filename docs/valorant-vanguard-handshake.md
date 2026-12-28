@@ -3990,3 +3990,50 @@ syscall; ret` cuja tabela (`0x56e6a677a`) contém `8, 85, 6` = NtWriteFile,
 NtCreateFile, NtReadFile (Windows x64).  Fix: `handle()` → quando
 `module_of(address)` é None e `nr in (0x06,0x08,0x55)` (mais números a
 confirmar), rotear para `_nt_syscall` (ABI Windows: R10=arg0).  fresh112.
+
+### Atualização 2026-12-28 (100) — auditoria independente (leitura estática dos scripts): snapshot/record-replay não têm garantias de integridade; plano de remediação
+
+`OBSERVAÇÃO` — revisão estática externa do pipeline (`snap_and_trace.sh`,
+`trace_fwd.py`, `snapshot`): os pontos P0 são procedentes e limitam a
+interpretação de **qualquer** divergência como comportamento do binário:
+
+1. **Snapshot** (`snap_dump.py`/gdb dump): leitura parcial preenchida com zeros
+   (`data += b'\x00' * (chunk - len(data))`) contradiz o *strict memory*;
+   só registradores da thread selecionada; sem verificação explícita do evento
+   de parada; pipeline segue se o GDB falhar (já visto em fresh73/fresh110:
+   `gdb.cmd` erro `The program is not being run` e o trace rodou com snapshot
+   antigo!); sem validação pós-GDB de que o processo continua parado; regiões
+   >512 MiB ignoradas; sem hash dos arquivos de memória; exceções silenciadas.
+2. **`trace_fwd.py`**: replay procura a próxima resposta compatível (pode
+   pular eventos); escritas em replay retornam sucesso sem validação; ausência
+   de resposta gravada → EOF; fds reais trocados por `/dev/null` no replay;
+   `--vvar-model` sintético incondicional; monkey patches globais
+   (`os.close`, métodos privados do boundary); arquivo de gravação sem
+   `finally`; caminhos absolutos hardcoded; logging misturado com lógica.
+3. **Orquestração**: `set -u` sem `set -e`; `pkill` abrangente (atinge outros
+   experimentos); diretório de saída compartilhado (`goal-tests/snap_trace`)
+   entre runs; sem ID único por execução; dependência de temporários
+   preexistentes; cleanup não garantido; **`RKSTEPS` limita registros, não a
+   execução** (um RKTRACE de N steps não significa fim da execução).
+
+`PLANO` (ordem proposta, antes de interpretar novos resultados):
+(a) `snap_dump.py`: falhar em leitura parcial/região > limite (ou registrar
+`NOT_CAPTURED` explícito, nunca zeros), capturar registradores de todas as
+threads, verificar o stop event e que o PID continua `T` após o GDB, `set -e`
+com cleanup no script, hash sha256 por arquivo de memória no `index.json`;
+(b) `trace_fwd.py`: replay estrito (valida a requisição contra a captura,
+divergência = erro explícito), sem `/dev/null`/vvar sintético no replay,
+remover monkey patches, `finally` para fechar arquivos, logging em módulo
+separado;
+(c) orquestração: run dir único (`RUN_ID`), `pkill` por cgroup/scope próprio,
+documentar comando real.
+Enquanto (a)-(c) não existirem, resultados de RKTRACE/replay são
+`INDETERMINADO (integridade)`; os achados do wineserver real + Unicorn
+(fresh1-112) são observações de depuração, não evidência para afirmações sobre
+vgc.exe.
+
+`FATO` (continuação, fresh112): com `-p3600` + roteamento NT direct-syscalls,
+a thread 0x1236 executou ~950 syscalls (wineserver + stub Vanguard: NtCreateFile
+0x55 / NtWriteFile 8 / NtReadFile 6) e o run passou do ponto anterior; parou
+no probe `post_exit_probe` (sys 6800).  `wakeup read: Resource temporarily
+unavailable` ainda aparece para 0x1235.
