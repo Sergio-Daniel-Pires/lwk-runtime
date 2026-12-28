@@ -3751,3 +3751,12 @@ FS_BASE=tls) e o enfileira em `_thr_ready`; `futex` WAIT bloqueia (e checa
 `write` com EAGAIN e `wait_r` timeout dão chance à thread nova antes do
 wake_up sintético; `exit/exit_group` de thread ≠ 0x1234 → `thr_on_exit`
 (acorda bloqueadas e troca).  fresh70 em andamento.
+
+`FATO` (continuação §75) — fresh71: `CLONE3_THREAD new_tid=0x1235` e troca
+`from=0x1234 to=0x1235` ocorreram; `INVALID_INSTRUCTION` em `libc.so.6 0x11b9ae`
+(meio de um `cmp`) pq `_ctx_apply` **não restaurava RIP** → fix: RIP incluído em
+`_ctx_regs/_ctx_apply`.  fresh72: troca ok → `UNMAPPED_ACCESS` em
+`0x7ee9805fbef4` (RIP `libc.so.6 0x129aff`): cause = layout do `clone_args`
+lido errado (`<6Q`; campos reais: flags@0, pidfd@8, child_tid@16, parent_tid@24,
+exit_signal@32, stack@40, stack_size@48, tls@56) → RSP/TLS do filho errados
+(FS_BASE copiado do pai).  Fix: ler 11×u64 e usar stack/tls corretos; fresh73.
