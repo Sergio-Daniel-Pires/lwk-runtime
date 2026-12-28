@@ -3805,3 +3805,12 @@ wine (`ntdll.so 0x3c3a0`): `rseq=0`, `set_robust_list(273)`, `rt_sigprocmask`,
 (init_thread request no pipe criado pela própria thread!), `read(100, 64B)`,
 `arch_prctl(158, ARCH_SET_FS=0x1001, 0x34000)`, `prctl(157, 0x3b, ...)` →
 UNSUPPORTED (prctl).  Fix: prctl → 0.  fresh82.
+
+`FATO` (continuação §81) — fresh82: após prctl, a thread 0x1235 faz
+`rt_sigprocmask(1)` → **`UNSUPPORTED_INTERRUPT` intno=13 (#GP)** em
+`ntdll.so 0x3e23c` = **`xrstor64 0xc0(%rcx)`** (restore de contexto Win32;
+precedido de `movaps 0x220(%rcx),%xmm4...` e `cmpb $0, 0x7ffe0285`; o UDS page
+`0x7ffe0000` do snapshot tem EAX=0x7 (`XSTATE_BV` bits 0,1,2 = x87/SSE/AVX),
+mas `xrstor` com bv=7 funciona no Unicorn em isolamento).  `INTR_DETAIL` em
+fresh83 imprime rcx/rax/rdx e os dados do contexto para ver a causa (#GP =
+buffer não alinhado a 64 B ou XSTATE_BV inválido?).
