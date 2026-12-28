@@ -4479,3 +4479,25 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - Ainda **sem `91`/`HB`** no log decifrado; `141`/`181` só em runs antigos (com `D4_LAST/D4_LAST2`). O `RESULT` do staging ainda imprime `rktrace None` — causa: no `trace_fwd.py`, a variável `rk` é `os.environ.get('RKTRACE','') or None`, mas o print usa `os.path.getsize(rk) if rk and os.path.exists(rk) else None`; com `RKTRACE` setado deveria imprimir o tamanho — **verificar a ordem (print antes do close?)** na próxima passada.
 
 `PRÓXIMO`: (1) rodar **sem RKTRACE** (`RKTRACE=`) + probe com watchdog maior para ver se 91/HB saem no log decifrado (o RKTRACE não é necessário para o handshake; é para o artefato); (2) com RKTRACE, só gravar a janela relevante (probe-start / `EXEC_PROBE_RIP`) para reduzir custo; (3) investigar por que 3M steps = 1.4k/s (custo cresce: `_prev` lista, `self._opc` dict por RIP com 65536 entradas) e otimizar o `_h_rktrace`; (4) corrigir o `rktrace None` do `trace_fwd.py` (staging).
+
+### Atualização 2026-12-28 (133) — RKTRACE viável: hook C (`uc_fast_hook.c`) + encoder C (`fast_rk_encode`) + VEXFAST → **~1,0M steps/s no run real** (119,7M records em 120 s, 3,9 GB, `rktrace.py` rc=0)
+
+`FATO` (gargalos medidos, culpa do hook Python — confirmado):
+- Unicorn puro (sem hook) ~200M insn/s; `UC_HOOK_CODE` Python no-op ~1,9M/s; hook Python + sink `put` ~106k/s; run real com hook Python 1,4k–22k/s.
+- Profile do `_fast_drain` (Python): 475 712 records em 3,14 s, 2,6 s no loop Python (`struct.pack`/`unpack_from`/listcomp) → ~150k rec/s. **Era o encode Python o gargalo**, não só o callback.
+
+`FATO` (código, `lwk-tools` `7d09eba`, `33dcb61`, `ee98824`, `1a3bce8`):
+- **`uc_fast_hook.c`** (`libuc_fast_hook.so`, gcc -O2): `UC_HOOK_CODE` em C grava no ring `(rip, size, 16 GPRs, eflags, opcode[16])` — layout do `uc_context_save` verificado: GPRs u64 5..20 (rax,rcx,rdx,rbx,rsp,rbp,rsi,rdi,r8..r15), eflags u64 22; opcode via `uc_mem_read` em C. Símbolos do libunicorn injetados por `fast_hook_set_syms` (binding Python carrega `RTLD_LOCAL`); contexto via `uc_context_alloc`.
+- **`fast_rk_encode`** (encoder C, RKTRACE V2): FULL a cada 1024 e no início de bloco, DELTA com mask/meta/flags/tid, header de bloco `<IIQ>`; **43,8M rec/s** (475 712 records em 0,011 s); saída decodificada por `RKTraceV2Reader` e `iter_rktrace_light` (**corrigido**: todo bloco começa com FULL; antes o `iter_rktrace_light` recusava).
+- **`_RKTraceSink` modo `RKTRACE_FAST=1`** (+ `RKTRACE_RING_RECORDS`, default 1 048 576): flush em ring/2 via callback C→Python; drain usa `ctypes.string_at` + `unpack_from` (evita indexação ctypes ~0,3 µs/elemento) — fallback Python mantido.
+- **VEXFAST (`fast_vex_set`/`fast_vex_add`)**: os **8 047** hooks `UC_HOOK_CODE begin=a end=a` para `_h_vex128` tornavam a emulação O(n_hooks)/instrução: com `aux_simd=True` 42 416 steps em 1,62 s (**26k/s**) vs 0,19 s (**226k/s**) com 1 hook C + busca binária (callback Python só nos 0,02% VEX executados). Substitui os 8k hooks quando `libuc_fast_hook.so` existe.
+- Impacto do RKTRACE fast: `boot-173906` (300 s, sem VEXFAST) 8 780 100 records/300,8 s = 29k/s; **`boot-185945`** (120 s, com VEXFAST + RKTRACE_FAST): **119 743 234 records / 120,1 s = 997k steps/s** (3,9 GB, 122 088 blocos, `rktrace.py` rc=0), `VEXFAST dispatcher n=8047 (single C hook)` e `RKFAST enabled ring=1048576 records` no trace.
+- Micro-teste sintético: 2M steps em 1,27 s = **1,57M steps/s** com **1 572 864 records** gravados antes do watchdog (2 000 000 no close), `rktrace.py` rc=0.
+
+`OBSERVAÇÃO`/`BLOQUEIO` (estado real, honesto):
+- **Ainda não houve `141/181/91/HB`** no log decifrado; o run `boot-185945` (o único com RKTRACE fast + VEXFAST completo, 120 s) ficou no **ping-pong de `clock_nanosleep` (230: 2769) / `clock_gettime` (228: 1378)** entre as threads 0x1234/0x1236 (92 `THR_SWITCH`, 5 143 syscalls), log decifrado com `90: 583926937`, `232: 87 ; ; 413`, `215:` — **sem D4**. A D4 (que em runs sem RKTRACE apareceu em `boot-165826`/`boot-172249`) exige o thread 0x1235 sair do `wakeup_again_block`/esperar o evento real do wineserver.
+- `boot-172724` (sem synth, `WAKEUP_SYNTH_CHILD=0`) terminou em watchdog 240 s com 389 353 syscalls (quase tudo nanosleep) — o synth é necessário acordar o 0x1235; o gate 1×/cookie (`4725699`) evita o loop de 43 wakeups mas deixa o 0x1235 parado na 2ª espera.
+- `rktrace None` no RESULT: quando `RKTRACE` não é setado; com RKTRACE setado o RESULT mostra o tamanho (`rktrace 3908560782`).
+- Disco: o trace de 120 s ocupa 3,9 GB (`/` em 95%, 22 GB livres) — apagar após validar; para rodar até o FIM (handshake) com RKTRACE usar `RKTRACE_RING_RECORDS` menor e/ou `RKSTEPS` limite.
+
+`PRÓXIMO`: (1) dar "evento real" ao 0x1235 após o gate (deixar o select re-armado responder pelo wineserver real quando o probe escrever, ou liberar 1 wake por nova armação de select com `0x1d` re-enviado) para chegar à 2ª D4 → `141/181/91/HB` **com** RKTRACE_FAST ligado (1M/s permite); (2) apagar `/tmp/opencode/vgc.rktrace` (3,9 GB) e validar o do run do handshake; (3) registrar os números finais e a evidência no doc.
