@@ -3904,3 +3904,13 @@ ctx... investigar `_thr_do_switch` no retorno `0x1236 → 0x1234`).
 `RIP = ctx.RIP - 2` (e o filho do clone3 passa a guardar `RIP = address+2`,
 pós-syscall, como todos os contextos); o `+2` do Unicorn devolve o pós-syscall.
 fresh95 em andamento.
+
+`FATO` (continuação §90) — fresh95-99: com `RIP-2`, o main retoma em `b9aa`
+(correto, sem INVALID) e imprime o 1º pedaço de `wine client error:12c:`; depois
+entra em **loop de `futex(202, op=0x189 = FUTEX_WAIT_BITSET|PRIVATE|CLOCK_REALTIME,
+uaddr=0x...4928, val=3)`** (`POSTEXIT` ×950k).  Nosso `futex` só tratava
+`op==0 (WAIT)`; `op==9 (WAIT_BITSET)` caía no `return 0` imediato → glibc
+re-tenta em loop.  Fix: `op in (0, 9)` compara `*uaddr==val` (EAGAIN se mudou),
+bloqueia/troca para outra thread (`_thr_advance_then_block("futex_wait")`), e se
+não há thread pronta devolve 0 (spurious) para o caller re-tentar; `op in (1,10)`
+acorda `r10` threads.  fresh100.
