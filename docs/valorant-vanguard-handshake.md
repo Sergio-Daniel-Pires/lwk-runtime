@@ -3892,3 +3892,15 @@ padrão do §77, agora no retorno ao main após troca; a origem é o ctx salvo d
 main no `thr_block_if_ready`: `RIP` salvo é o do **hook** (pós-syscall) mas
 o `_h_syscall_insn` depois faz `emu_stop` e o `run()` reentra com `RIP` do
 ctx... investigar `_thr_do_switch` no retorno `0x1236 → 0x1234`).
+
+### Atualização 2026-12-28 (90) — causa do `INVALID_INSTRUCTION 0x...1b9ae` no retorno ao main: Unicorn avança RIP +2 após o hook SYSCALL quando o hook troca o contexto
+
+`FATO` — teste isolado no Unicorn 2.1.4: no `UC_HOOK_INSN(SYSCALL)`, escrever
+`RIP=0x2000` e chamar `emu_stop()` → depois de `emu_start` retornar, o RIP é
+`0x2002` (Unicorn soma +2 do `syscall` mesmo depois do hook/emu_stop), pulando a
+1ª instrução da thread retomada.  No retorno `0x1236→0x1234` (fresh94:
+`THR_EXIT ... rip=0x77aee4d1b9aa`), o main retomava em `b9aa+2=b9ac` (meio do
+`cmp rax,-0x1000`) → `INVALID` em `b9ae`.  Fix: `_thr_do_switch` escreve
+`RIP = ctx.RIP - 2` (e o filho do clone3 passa a guardar `RIP = address+2`,
+pós-syscall, como todos os contextos); o `+2` do Unicorn devolve o pós-syscall.
+fresh95 em andamento.
