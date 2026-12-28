@@ -4046,3 +4046,14 @@ unavailable` ainda aparece para 0x1235.
 - `snap_and_trace.sh`: `set -euo pipefail`, `trap cleanup EXIT/INT/TERM`, `RUN_ID` + diretórios únicos por run (`/tmp/opencode/goal-tests/runs/<RUN_ID>/{trace,snap}`), cleanup só do próprio prefixo/PGID, aborta se gdb falhar (`SNAPDUMP_ABORT` ou sem `SNAPDUMP done`), valida RKTRACE com `rktrace.py`.
 - `vgc_trace.py`: `Snapshot` recusa manifesto sem `strict:true` (fresh `strict8`: `SNAPDUMP done … threads=2 dumped=517894144 strict=1`).
 - Execução estrita `strict-023958`: 1114 syscalls até `MEMORY_UNAVAILABLE {'address': '0x81010c', 'state': 'NOT_CAPTURED'}` — a página `0x810000-0x840000` é `---p` (guard) no manifesto; com o dump antigo o acesso era zero-filled silencioso.  Escolha: manter estrito (sem zeros) e modelar explicitamente o que for página não-legível (ou reclassificar a fault) — decisão de política.
+
+`FATO` (continuação §101) — a parada `MEMORY_UNAVAILABLE 0x81010c` em modo
+estrito: o RIP é `0x564807775` (texto do próprio `vgc.exe`, thunk `jmp +0; add
+rsp,0x28; ret`) e o endereço é **escrita de 2 B** a `0x81010c` na região
+`0x810000-0x840000` (`---p` no snapshot).  Causa: o vgc usa syscalls Windows
+de memória (`NtAllocateVirtualMemory` 0x18, `NtProtectVirtualMemory` 0x50,
+`NtFreeVirtualMemory` 0x1E, `NtQueryVirtualMemory` 0x23) que o `_nt_syscall`
+tratava como **sucesso sem efeito** (stub `self._advance(0)`) — no modo antigo
+(fill sintético de zero) isso passava batido.  Fix: implementar as 4 syscalls
+no `_nt_syscall` (aloca/mapeia/protege/desmapeia no mesmo espaço Unicorn
+usando o mesmo `_mmap_ours`/`_mapped`).  strict9 em andamento.
