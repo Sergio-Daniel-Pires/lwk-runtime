@@ -3850,3 +3850,15 @@ main volta com `STDERR_WRITE: wine client error:128: partial wakeup read 0` e
 `-EAGAIN` → read devolve 0 → "partial wakeup read 0".  Fix:
 `_thr_advance_then_block` (faz `_advance` primeiro, depois bloqueia) em todos
 os pontos de bloqueio.  fresh88.
+
+`FATO` (continuação §86) — fresh88-90: a 2ª thread 0x1236 (thread wine real,
+via `start_thread`) agora faz chamadas reais ao wineserver pelos seus pipes
+(0x66/0x69; reqs `0x5e get_key_value`, `0x8b write`, `0x1d select` ×3,
+`0xf1 open_directory`, `0x24 create_mutex`) e recebe respostas — mas no
+request `0x2c create_file` o writev de 226 B dá **EPIPE** (`UFDP_WRITEV_ERR fd=105
+real=18 err=[Errno 32] Broken pipe`) → wine: `wine client error:13c: write:
+Input/output error` → exit; depois `THR_EXIT 0x1236 → switch to 0x1234` e o main
+`RESULT INVALID_INSTRUCTION 0x...1b9ae` (o mesmo padrão de ctx do main com
+RIP+2 no meio de `test rax,rax` — verificar ctx salvo do main ao bloquear).
+fresh91 com wineserver `-d1` para ver por que o servidor fechou o pipe da
+thread.
