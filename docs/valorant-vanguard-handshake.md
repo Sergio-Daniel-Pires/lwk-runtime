@@ -3822,3 +3822,13 @@ buffer não alinhado a 64 B ou XSTATE_BV inválido?).
 `XCR0=0x3`, sem bit AVX 2).  Fix: hook de código em `xrstor64` (`48 0f ae a9`
 em ntdll.so/ntdll.dll) que restaura `MXCSR`/`XMM0..15` da área legada e pula
 8 bytes (`stats.xrstor_emulated`); fresh85.
+
+`FATO` (continuação §83) — fresh85: com o hook de `xrstor64`, a thread 0x1235
+segue no `start_thread` do wine e faz `wine_server_call` (write 64 B em fd 101,
+read fd 100 — os pipes que o próprio `start_thread` criou, presentes em
+`_ufdp`) repetidamente; o boundary tratava esses fds pelo modelo
+(`_srv_handle` → `{'op': 'wineserver', 'req': '0x8b', 'name': None}` →
+UNSUPPORTED).  Fix: com wineserver real ativo (`_ws_fwd`), só os fds da
+conexão principal (100/101/modelo) vão ao servidor modelado; fds em `_ufdp`
+de thread (e os forwardados) vão ao **wineserver real** via os pipes do host
+(`os.read`/`os.write`, com bloqueio/troca de thread quando vazios).  fresh86.
