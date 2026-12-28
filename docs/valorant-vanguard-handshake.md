@@ -3862,3 +3862,14 @@ Input/output error` → exit; depois `THR_EXIT 0x1236 → switch to 0x1234` e o 
 RIP+2 no meio de `test rax,rax` — verificar ctx salvo do main ao bloquear).
 fresh91 com wineserver `-d1` para ver por que o servidor fechou o pipe da
 thread.
+
+`FATO` (continuação §87) — fresh92 (`PIPE2` log): o descompasso de fds é
+claro — `PIPE2 guest=(100,101) host=(13,14)` (main), depois `PIPE2
+guest=(100,102) host=(13,15)` e `(103,104) host=(16,17)` (thread 0x1235),
+`(102,105) host=(15,18)` (thread 0x1235 2ª conexão), `(102,106) host=(15,19)` e
+`(107,108) host=(20,21)` (thread 0x1236); os `SENDMSG_SCM_RIGHTS` correspondem
+(`guest 102→host 15`, `104→17`, `106→19`, `108→21`) e as requisições da thread
+(105/18) chegam ao wineserver real.  O EPIPE no request `0x2c create_file` vem
+depois de o wineserver iniciar **"wineserver: shutting down"** (visto no -d1 do
+fresh91 logo após `0140: create_mutex() = 0 { handle=008c }`), que derruba os
+pipes.  fresh93 com `-d1` para pegar o contexto exato do shutdown.
