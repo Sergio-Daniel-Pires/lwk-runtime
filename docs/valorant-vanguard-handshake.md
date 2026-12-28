@@ -4099,3 +4099,13 @@ o `svcctl` leu 0 bytes (`read() = 0 {data={00,00,00,00}}`) ou o event 0074 —
 i.e., a máquina do SCM/svcctl devolveu EOF e a thread decide encerrar.
 Próximo: instrumentar o request/response svcctl (por que read 0) e ver o
 caminho do 0x3b.
+
+### Atualização 2026-12-28 (106) — `-d1` strict-025302 (parte 2): o svcctl NÃO está em EOF — o exchange RPC está completo (bind → resposta 240 B → request de 72 B com opnum 0x0b + estado 0x3b → resposta 28 B `04 00..`) e então o serviço grava `LastExitCode=0x3b` e se termina
+
+`FATO` — detalhe do svcctl (013c, handle 0068):
+1. bind (`05 00 00 03 … 44`) → resposta 240 B (`05 00 02 03 … f0`);
+2. request 72 B: `… opnum=0x0b (??) … 01 00 00 00 05 01 00 00 01 00 00 00 3b 00 00 00 …` — inclui `0x3b` no payload;
+3. resposta 28 B (`05 00 02 03 10 00 00 00 1c 00 00 00 01 00 00 00` + `04 00 00 00 00 00 00 00 00 00 00 00`);
+4. `read() = 0 {data={00,00,00,00}}` = fim do reply RPC (normal, não EOF do pipe);
+5. `event_op(handle=0074, op=1)` → dirt=0x0; `open_key Services\vgc` → `set_key_value LastExitCode=0x3b` → `terminate_process(0000, exit_code=1)` self=1.
+Ou seja: o `LastExitCode=0x3b` NO É o argumento que o próprio serviço enviou no opnum 0x0b (o `3b` dentro do request).  Provável RPC `RSetServiceStatus`/`SetServiceStatus` (opnum 0x0b) com `dwWin32ExitCode` = 0x3b (ERROR_? / código do serviço) — e o serviço acha que falhou e encerra.  Próximo: decodificar o opnum 0x0b e o payload (32/44 bytes) e ver por que o vgc reporta 0x3b (o status do serviço que ele decide).  (Não é mais o SCM nem o wineserver.)
