@@ -3768,3 +3768,12 @@ stack_size=0xfef80 tls=0x10095f6c0 flags=0x3d0f00`), mas `UNMAPPED_ACCESS` em
 mov rdi,r8; call rdx`).  Causa: em `UC_HOOK_INSN(SYSCALL)` o `address` do hook
 **já é** o RIP pós-syscall; o child herdava `RIP=address+2` (meio do `test`).
 Fix: `child["RIP"] = address` (clone e clone3).  fresh74 em andamento.
+
+`FATO` (continuação §77) — fresh74: depois do child RIP fix, a thread nova
+executa o wrapper `__clone3` → `call rdx` → `rseq` (334) → tratado (-ENOSYS) →
+fresh75: `CLONE3_THREAD`, `THR_SWITCH to 0x1235`, a thread **roda de fato**:
+`mmap 0x200000389000 (0x1000)`, `rt_sigprocmask`, `gettid=0x1235`, `getpid=0x1200`,
+`tgkill(0x1235,0x1235,SIGABRT=6)` (glibc `abort()`), `exit_group(0x7f)` →
+`THR_EXIT tid=0x1235 -> switch to 0x1234`; depois o main faz `write(2,...)=
+"wine client error:128: partial wakeup read 0"` e `exit(0x3c)`.
+`VGC_THREAD_TRACE=1` instrumenta cada syscall das threads (THR_SYS) — fresh76.
