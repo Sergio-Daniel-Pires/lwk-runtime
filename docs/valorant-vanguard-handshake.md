@@ -3951,3 +3951,14 @@ de thread entre slices e EOF no wait pipe → 0).  fresh104: o slice chamou
 0x1235 → caiu no `WAKEUP_SYNTH` σ1 e `terminate_process`×2 (exit_group 231).
 Fix: peek não-destrutivo (`any(not c.get("dead") for c in _mm._thr_ready)`).
 fresh105.
+
+`FATO` (continuação §94) — fresh106 (`-d1`): o `wineserver: shutting down`
+acontece **antes** do `terminate_process(01ac)` (linha 54193 vs 54447) — o
+servidor é que inicia o encerramento (mata os processos, incluindo o vgc
+01ac).  O `terminate_process(01ac)` é o kill_all do servidor (impresso sob o
+tid do cliente que abre o shutdown), não uma decisão do SCM.  Logo antes:
+`0124: terminate_process(handle=0000) self=1` (thread do processo 00b4),
+`011c` (`wine sc start vgc`/sc.exe) self-terminate, `0128` (services) PIPE_BROKEN.
+Suposição: o wineserver `-f` sai quando os processos que o iniciaram (wineboot
+/session) terminam.  fresh107 com `strace -e trace=signal` no wineserver para
+ver o sinal/evento que dispara o shutdown.
