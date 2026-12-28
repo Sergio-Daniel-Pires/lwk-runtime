@@ -3841,3 +3841,12 @@ nosso `_linux_munmap` desmapeava o **região inteira** (0x8000000) quando o
 pedido era parcial → `UNMAPPED_ACCESS 0x200004000020` (libc 0xa9e64).
 Fix: munmap parcial desmapeia só `(nb, nb+nl)` e mantém `_mmap_ours`
 (sobra esquerda/direita).  fresh87.
+
+`FATO` (continuação §85) — fresh87: a 2ª thread (0x1236) termina normal
+(`futex(202,0x81)` wake → `exit(60,0)` → `THR_EXIT → switch to 0x1234`) e o
+main volta com `STDERR_WRITE: wine client error:128: partial wakeup read 0` e
+`exit(0x3c)`.  Causa: `thr_block_if_ready` capturava o contexto **antes** do
+`_advance` do retorno → o main retomava com `RAX=0` (nr de read!) em vez de
+`-EAGAIN` → read devolve 0 → "partial wakeup read 0".  Fix:
+`_thr_advance_then_block` (faz `_advance` primeiro, depois bloqueia) em todos
+os pontos de bloqueio.  fresh88.
