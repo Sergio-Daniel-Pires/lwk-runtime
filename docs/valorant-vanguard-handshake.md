@@ -3832,3 +3832,12 @@ UNSUPPORTED).  Fix: com wineserver real ativo (`_ws_fwd`), só os fds da
 conexão principal (100/101/modelo) vão ao servidor modelado; fds em `_ufdp`
 de thread (e os forwardados) vão ao **wineserver real** via os pipes do host
 (`os.read`/`os.write`, com bloqueio/troca de thread quando vazios).  fresh86.
+
+`FATO` (continuação §84) — fresh86: a thread 0x1235 passa a falar com o
+**wineserver real** pelos pipes próprios (writes em 0x65/0x64 com respostas
+reais; `THR_SWITCH to 0x1236` para outra thread criada por clone3).  Em seguida
+`MMAP 0x8000000 → 0x200000389000`, `MUNMAP(0x200000389000, 0x3c77000)` →
+nosso `_linux_munmap` desmapeava o **região inteira** (0x8000000) quando o
+pedido era parcial → `UNMAPPED_ACCESS 0x200004000020` (libc 0xa9e64).
+Fix: munmap parcial desmapeia só `(nb, nb+nl)` e mantém `_mmap_ours`
+(sobra esquerda/direita).  fresh87.
