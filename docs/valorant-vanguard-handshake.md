@@ -3760,3 +3760,11 @@ wake_up sintético; `exit/exit_group` de thread ≠ 0x1234 → `thr_on_exit`
 lido errado (`<6Q`; campos reais: flags@0, pidfd@8, child_tid@16, parent_tid@24,
 exit_signal@32, stack@40, stack_size@48, tls@56) → RSP/TLS do filho errados
 (FS_BASE copiado do pai).  Fix: ler 11×u64 e usar stack/tls corretos; fresh73.
+
+`FATO` (continuação §76) — fresh73: `clone_args` correto (`stack=0x100860000
+stack_size=0xfef80 tls=0x10095f6c0 flags=0x3d0f00`), mas `UNMAPPED_ACCESS` em
+`0x7dfa76efc564` com RIP `libc.so.6 0x129aff` = `test rax,rax`+2 no wrapper
+`__clone3` (libc: `mov eax,0x1b3; syscall; test rax,rax; jl; je; xor ebp,ebp;
+mov rdi,r8; call rdx`).  Causa: em `UC_HOOK_INSN(SYSCALL)` o `address` do hook
+**já é** o RIP pós-syscall; o child herdava `RIP=address+2` (meio do `test`).
+Fix: `child["RIP"] = address` (clone e clone3).  fresh74 em andamento.
