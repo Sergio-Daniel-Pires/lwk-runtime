@@ -3797,3 +3797,11 @@ para pegar a cadeia de chamadas do abort.
 coder: o `rseq` (334) devolvendo `-ENOSYS` fez o glibc 2.39 chamar `__libc_fatal`
 antes do `start_routine` (`write(2, "\xb0", 1)` = 1º byte da mensagem "Fatal
 glibc error: ..." antes do abort).  Fix: `rseq` → 0 (sucesso).  fresh81.
+
+`FATO` (continuação §80) — fresh81: child agora executa o `start_thread` do
+wine (`ntdll.so 0x3c3a0`): `rseq=0`, `set_robust_list(273)`, `rt_sigprocmask`,
+`sigaltstack(131)`, `mmap(293=pipe2)` 2× + `sendmsg(46)` SCM_RIGHTS 2×
+(fds 102→15 e 104→17 no wineserver), `close(102)`, `gettid`, `write(101, 64B)`
+(init_thread request no pipe criado pela própria thread!), `read(100, 64B)`,
+`arch_prctl(158, ARCH_SET_FS=0x1001, 0x34000)`, `prctl(157, 0x3b, ...)` →
+UNSUPPORTED (prctl).  Fix: prctl → 0.  fresh82.
