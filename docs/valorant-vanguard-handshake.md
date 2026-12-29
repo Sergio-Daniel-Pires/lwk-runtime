@@ -4905,3 +4905,14 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - Ou seja, `28: 0` é só o resultado da enumeração (0 processos com nome vgm.exe); o `vgm.exe` rioc não consegue rodar sob Wine (c0000409 = STATUS_STACK_BUFFER_OVERRUN no Wine). Registrar serviço (§163) e lançar o exe (§165) não produzem um vgm.exe vivo → `28` não sobe.
 
 `PRÓXIMO` (por ordem de custo): (a) `winemenubuilder`/`vgtray`/`vgm` no Wine — por que o vgm.exe crasha (c0000409) — se for falta de arg (`--service`?) ou versão de Wine; (b) se algum outro caminho do vgc usa o nome vgm.exe (ex.: pipe); (c) no HB-path o código `0xe000013a` é o `286` de falha pós `28: 0`; sem um vgm.exe vivo não há como passar de `28: 0` nessa etapa — a menos que o `28: 0` seja aceitável e o `0xe000013a` venha do HB (já isolado no §"HB isolated": branch interna da VM pós-91/22C00C).
+
+### Atualização 2026-12-29 (166) — por que `vgm.exe` crasha: `NtRaiseException Unhandled exception code c0000409 flags 1 addr` = base vgm + **0x149b71** (`.grfn1`, virtualizado), **imediatamente após** `NtSetInformationProcess(ProcessInstrumentationCallback=0x28)` + `NtCreateThreadEx(start=0x7ff777ecdf40)` — é o mesmo anti-debug/guard do vgc (TLS callback → RtlAddVectoredExceptionHandler → NtCreateThreadEx → crash); sem args (`--service`, `-service`, `--resident`, `/service`) muda nada (todos rc=9, 0 mensagem)
+
+`FATO` (runs `vgm4`, WINEDEBUG `+seh,+loaddll`/`+relay`):
+- `wine ...\vgm.exe` com qualquer arg → rc=9, `err:seh:NtRaiseException Unhandled exception code c0000409 flags 1 addr <base+0x149b71>` em todos (base 0x7FF6A2AD0000 no b.log → 0x7ff6a2c19b71; base 0x7FF774FB0000 no c.log → 0x7ff7750f9b71). **0x149b71 ∈ `.grfn1`** (disasm: `lea/and/imul` = bloco VM), não em `.text`.
+- Sequência antes do crash (c.log, 0024): `TLS callback (PROCESS_ATTACH)` → `RtlAddVectoredExceptionHandler(1, 0x7ff777ea8c90)` → `NtSetInformationProcess(-1, 0x28 /*ProcessInstrumentationCallback*/, …, 8)` → `NtCreateThreadEx(start=0x7ff777ecdf40, arg=0x8500920140)` → (thread 0108 em `NtDelayExecution` loop) → `0x149b71` c0000409. Sem `NtQueryInformationProcess(ProcessDebug*)`, sem `NtDeviceIoControlFile`/vgk, sem `WSAStartup`/socket antes do crash.
+- `c0000409` = STATUS_STACK_BUFFER_OVERRUN (fast-fail típico de anti-debug/guard ou stack cookie). O vgm não abre o device `vgk` nem rede; só a inicialização (TLS callback + callback de instrumentação + thread) e já cai — é o mesmo padrão do vgc int3 (`0x564807774`), mas aqui a VM decide o fast-fail.
+
+`IMPLICAÇÃO`: não dá para ter `vgm.exe` vivo no Wine sem resolver o guard do vgm (VM); `28: 0` persiste; o HB-path (`0x64`) segue `27: vgm.exe → 28: 0 → 286: 0xe000013a`. Para a sequência saudável o caminho continua sendo o estado VM do HB pós-91/22C00C (branch interna; §"HB isolated") — o vgm.exe não é pré-requisito para `141/91/181` (o c64b/sn4/sn8 já os produzem).
+
+`Limpeza`: `vgm4` removido; `guard_vgc.sh stop-all` OK; 0 qemu/vgc.
