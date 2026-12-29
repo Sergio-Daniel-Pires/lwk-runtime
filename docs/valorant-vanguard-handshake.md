@@ -5059,3 +5059,14 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - Log decifrado `vgc_2026-12-29_20-32-28.log`: 2 registros (`0: 1.19.4…`, `108: …vgc.exe`) — só os dois primeiros foram flushed antes do exit (o `vgc_1970-01-01_00-00-00.log` ficou vazio: nome do vDSO com `time()=0`, `[vvar]` zerado).
 - O `snap_and_trace.sh` do repo (com o allowlist de FS do `trace_fwd.py`, o SCM STOP pós-gdb e sem SIGSTOP do vgc) funciona de ponta a ponta → o port está validado (submódulo `b28f231`, parent `51caf6c`).
 - `OBSERVAÇÃO` — o rk184 confirma que o `0xce`/`exit 10002` é determinístico no fluxo Unicorn (nativo idem): o problema não é do script nem do snapshot.
+
+### Atualização 2026-12-29 (181) — rk183: as 4 escritas de log via `NtWriteFile` (handle 0x84) decifradas: `0`, `108`, `7: 1726.` — e o `286: 0xe00000ce` vem pelo caminho de host fd (não pelo stub NtWriteFile)
+
+`FATO` (rk183 `trace.log` `NT_WRITEFILE_PIPE` ×4 + decrypt com `vgc_log_decrypt.py`, salt/RC4 por record):
+- 1539: len 40 = header `pvpv` + record `0: 1.19.4…`
+- 1545: len 190 = `108: "C:\Program Files\Riot Vanguard\vgc.exe"`
+- 1548: len 158 = `7: 1726.` (log id 7 = warning, thread 156)
+- 1588: len 84 (em ~6,9M records, t=78 s) — 4º record escrito pelo stub NT
+- As escritas restantes do log (16/27/28/286) **não passam por `NtWriteFile`/`NT_WRITEFILE_PIPE`**: vão pelo host fd direto (`get_handle_fd` 0060→160, `_ufdp`), por isso não aparecem no `NT_WRITEFILE_PIPE` nem no `WRITE` do boundary (o `SYSHIST` nr=1 tem 219 writes). A `286: 0xe00000ce` é uma dessas.
+- `OBSERVAÇÃO` — o rk184 (script do repo) parou com exit(231) depois de 2 records no arquivo; o rk183 teve 6 records — a diferença é o momento do exit; o `286: 0xe00000ce` é sempre o último.
+- `PRÓXIMO`: no `vgc_trace.py` logar as escritas em `_ufdp` `write` (fd 160) com o RIP do guest para pegar o callsite da `286` (o stub NT do vgc 0x55/`NtWriteFile` 0x8 é chamado de código VMProtect 0x56c…); ou localizar via `gf_blocks150.txt` o bloco que produz `0xce`.
