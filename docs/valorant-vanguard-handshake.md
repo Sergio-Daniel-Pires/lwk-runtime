@@ -5400,3 +5400,12 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - `vgkbootstatus`: 0 ocorrências no `native_svcdeb2/ws_stderr.log` e nos traces atuais → o fluxo `sc start` não passa por `vgkbootstatus`; o snapshot pré-int3 do §126 era de outro fluxo (boot do driver), não reproduzível no `sc start`.
 
 `ESTADO`: objetivo não atingido; sem o snapshot pré-int3 do fluxo §126 (que não existe no `sc start`) e com a decisão do 0xce encoberta por wrappers/VMProtect, o caminho viável restante é reconstruir o valor 0xce a partir de onde é composto (ex.: achar quem escreve 0xce=206 no struct de log no 6,3–6,8M).
+
+### Atualização 2026-12-30 (213) — rk183 log auditado: as 4 escritas do trace (header 40 + records 182/150/76 = `0: 0; 108; 16: vgk`) casam com o `vgc_2026-12-29_19-31-35.log` (6 records, todos com timestamp real 18:31:35) — os records `27/28/286: 0xe00000ce` do rk183 são do vgc real (pré-snapshot), não do trace; o `vgc_1970-01-01_00-00-00.log` (clock emulado do trace) foi truncado a 0 B por runs posteriores. Em rk218 o log decifrado tem records com `01/01/70 00:00:00` (do trace): `237: 18 ; ; 665`, `28: 0`, `279: 1726 ; ; 82`, **`286: 0xe00000ce`** — ou seja o trace rk218 escreveu o 286 com 0xce (o vgc emulado decide o 0xce). `0xe00000ce` não é imediato nem registrador observável na janela 6–7M do rk183 → composição em runtime; bloqueio mantém-se
+
+`FATO`:
+- Record format (`vgc_log_decrypt.py`): 8-byte LE length + UTF-16LE RC4 (key = salt XOR XOR_MASK); header `pvpv` 40 B. rk183 writes (via stub `NT_WRITEFILE_PIPE h=0x84`): 40 (header), 190 (len 182 = record `0`), 158 (len 150 = `108`), 84 (len 76 = `16: vgk`) — 472 B; o arquivo 19-31-35 tem 736 B (6 records: 182/150/74/82/70/90).
+- Os records restantes do 19-31-35 (`16/27/28`, `279`, `286: 0xe00000ce`) têm timestamp real 18:31:35 (vgc nativo pré-snapshot); o log do clock emulado (1970) ficou 0 B. Em rk218 o log tem records 1970 (do trace) incluindo `286: 0xe00000ce` → o vgc emulado decide o 0xce.
+- `0xe00000ce`: sem imediato nos opcodes da janela (índice 200.325 endereços), sem registrador em FULL records (1/1024) → composto em runtime (provavelmente `0xe0000000 | 0xce`, enum 206).
+
+`ESTADO`: objetivo não atingido; a sequência saudável `58/52/54/16/90/141/91/181/67/HB` não foi reproduzida em nenhum run; causa do 0xce não identificada (decisão em código VMProtect descriptografado em memória, wrappers de import, valor composto).
