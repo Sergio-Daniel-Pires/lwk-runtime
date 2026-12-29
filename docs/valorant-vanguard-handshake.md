@@ -4700,3 +4700,21 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 `OBSERVAÇÃO`: durante esses runs **não há `vgc_*.log`** novo no prefixo (o vgc não chega ao `NtWriteFile` do log) — o log continua sendo só do vgc nativo.
 
 `GUARDRAIL`: **nunca** deixar `strace`/`timeout` matarem só o wrapper do `systemd-run`: os filhos `qemu-x86_64 -qemu-children` ficam **órfãos (ppid=1) e se multiplicam** (~150 `vgc.exe` de 370 MB), como em 14:12–14:15 (`q3`); `guard_vgc.sh stop-all` só mata se rodar em loop até zerar (ver `systemd-run --scope` + `stop-all` repetido; `pkill -9 -x vgc.exe` matou todos).
+
+### Atualização 2026-12-29 (148) — EMULADO `PR_SET_SYSCALL_USER_DISPATCH` no QEMU → o loop SEH/`int 0x29` do vgc ACABA; vgc agora roda o dispatcher do Wine (`handle_syscall_opcode` em `0x5702db6cc/b6dc`) e não morre mais
+
+`FATO` (causa raiz do loop §147): QEMU `linux-user` rejeitava `prctl(PR_SET_SYSCALL_USER_DISPATCH=59)` com `-EINVAL` (`syscall.c` lista `case PR_SET_SYSCALL_USER_DISPATCH: return -TARGET_EINVAL;`). O Wine (`warn:seh:init_syscall_frame could not enable syscall user dispatch`) não conseguia armar o USD, e o stub `.riot1` `push rax; int 0x29; pop rax; ret` do vgc (`0x56ef7949f`) caía em `EXCEPTION_ILLEGAL_INSTRUCTION` → SEH recursivo (342 SIGSEGV) → `stack overflow`.
+
+`FIX` (QEMU local `/tmp/opencode/qv/qemu-8.2.2`, patch fora do repo):
+- `linux-user/qemu.h`: `TaskState` ganha `usd_selector/usd_start/usd_end/usd_enabled`.
+- `linux-user/syscall.c`: `PR_SET_SYSCALL_USER_DISPATCH` (op=0 OFF → desarma; op=1 ON → guarda selector/range; outro → EINVAL).
+- `linux-user/i386/cpu_loop.c` `case EXCP_SYSCALL` (x86-64): se `usd_enabled` e o byte em `usd_selector` != 0 → como no kernel: syscall **não executa**, `rax=-ENOSYS`, `queue_signal(SIGSYS, QEMU_SI_FAULT)` e `ret=-QEMU_ESIGRETURN` (handler retoma depois do syscall).
+- `linux-user/signal.c`: x86-64 usa sempre `setup_rt_frame` (removeu o ramo `TARGET_ARCH_HAS_SETUP_FRAME` que não definia em x86-64 — `setup_frame` não existe lá); e log `[QSIG]` com `-d plugin`.
+- Teste unitário (`usd`: `prctl ON` + `syscall(getpid)`): nativo `syscall` executa; QEMU: handler SIGSYS roda com `hits=1`, `rax=-1 (-ENOSYS)` e retoma após o syscall; handler que faz outro syscall com `sel=1` mata (igual ao kernel) — `t21`/`t22` OK.
+
+`FATO` (run `q6`, 60 s, WINEDEBUG `se:+process,+thread,+loaddll,+seh`, sem plugin):
+- `warn:seh:init_syscall_frame could not enable syscall user dispatch` = **0** (antes 2).
+- `segv_handler`/`dispatch_exception` = **0** (antes 342 SIGSEGV).
+- `Load ... vgc.exe at 0x564700000`; depois **11.806×** `trace:seh:handle_syscall_opcode rax 0xffffffffffffffda, rip 0x5702db6cc / 0x5702db6dc` (loop quente do dispatcher do Wine no vgc, `rax=-ENOSYS` = a syscall está sendo interceptada e retomada como no kernel) — o vgc passa do `.grfn1`/`.riot1` e executa o stub do dispatcher.
+- Ainda **sem `vgc_*.log`** novo (mtime 02:45) e sem `90/141/91/181/67/...` em 60 s; o loop `0x5702db6cc/b6dc` (5908+5897 iterações) domina. 0 processos `qemu/vgc/wineserver` restantes após `guard_vgc.sh stop-all`.
+- `PRÓXIMO`: (1) ver o que é o loop `0x5702db6cc/b6dc` (offsets no PE `vgc.exe`: RVA `0x5702db6cc - 0x564700000`? — o range `0x5702db6xx` é a região r-xp anônima `.text`/stub do vgc; pegar RVA pela base e disassemblar; é provável spin de retry do dispatcher / await de algo do wineserver); (2) ligar `librktrace` (≤40M passos) para ver o RIP do loop e a sequência `90/141/91`.
