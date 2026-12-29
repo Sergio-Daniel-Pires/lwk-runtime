@@ -5319,3 +5319,13 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - Conclusão do caminho “snapshot mais cedo”: `WAITSNAP_TASKS=1` (ld.so, `pread64` não tratado), `WAITSNAP_TASKS=2` (trava/`PERMISSION_VIOLATION` transitória) não são utilizáveis como estão; o waiter `vgkbootstatus` não dispara (rk230/rk231 int3) e o stub NT só aparece depois do int3 (log writes via `NT_WRITEFILE_PIPE` h=0x84).
 
 `ESTADO`: objetivo não atingido; a pista §126 (`NT_CREATEFILE(\??\vgk)`/`NT_IOCTL` → `58:0`) continua exigindo um snapshot antes do int3 que o runner atual não produz.
+
+### Atualização 2026-12-30 (205) — `WAITSNAP_TASKS=2` (rk232/rk233, rip `0x56e76f53f`/`0x56e76ec3b`): o trace congela dentro de um hook C do Unicorn após `SNAP_THREADS` (nem `faulthandler`/`PY_DUMP_AFTER=12` ou `TIMEOUT=30` imprimem — o processo fica em `uc.emu_start` sem retornar ao Python); `vgkbootstatus` não aparece no fluxo de serviço atual (`native_svcdeb2/ws_stderr.log` 0 hits; o waiter só disparava no fluxo boot/§118) → o caminho "snapshot antes do int3" está bloqueado nos três mecanismos testados (waiter libc, TASKS=1/2)
+
+`FATO`:
+- rk232 (rip `0x56e76f53f`) e rk233 (rip `0x56e76ec3b`, `PY_DUMP_AFTER=12`, `TIMEOUT=30`): ambos param após `SNAP_THREADS blocked=[…]` sem `RESULT`, sem dump do faulthandler, sem `TIMEOUT` — presos dentro do hook C do Unicorn (`uc.emu_start` não retorna ao loop Python); abortados após ~3 min.
+- `vgkbootstatus`: 0 ocorrências em `native_svcdeb2/ws_stderr.log` e em `v119_vgc_clientonly_dbg2.log` — o serviço `vgc` atual não toca `vgkbootstatus`; o waiter `ws_wait_vgc.so` (que fazia o SIGSTOP em §118/§122) não tem gatilho no fluxo `sc start` (por isso rk230/rk231 param no int3).
+- `WAITSNAP_TASKS=1` (rk228) = ld.so (`pread64`); `WAITSNAP_TASKS=2` = hot-loop no init do vgc que congela o emulador.
+- `ESTADO`: objetivo não atingido; sem um snapshot anterior ao int3 viável, o ramo `58:0` (§126, que dependia do `vgkbootstatus` → `NtCreateFile(\??\vgk)`/`NT_IOCTL`) não é reproduzível com o runner atual.
+
+`PRÓXIMO`: (a) diagnosticar o congelamento do TASKS=2: o RIP `0x56e76ec3b`/`0x56e76f53f` no vgc é um loop onde algum hook (fastscan/memcpy/intr) não retorna — rodar com `VGC_FAST_SCAN=0`/`NT_MEMCPY_HOOK=0` p/ isolar; (b) alternativa: capturar o snapshot por HWBP no stub NT (0x5702db6ea) quando o handle fôr o log (0x84) e antes do int3 não é possível — a ordem do fluxo é int3 primeiro; (c) para o 0xce a única janela é o rk183 6–7M (VMProtect).
