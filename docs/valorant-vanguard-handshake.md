@@ -5409,3 +5409,13 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - `0xe00000ce`: sem imediato nos opcodes da janela (índice 200.325 endereços), sem registrador em FULL records (1/1024) → composto em runtime (provavelmente `0xe0000000 | 0xce`, enum 206).
 
 `ESTADO`: objetivo não atingido; a sequência saudável `58/52/54/16/90/141/91/181/67/HB` não foi reproduzida em nenhum run; causa do 0xce não identificada (decisão em código VMProtect descriptografado em memória, wrappers de import, valor composto).
+
+### Atualização 2026-12-30 (214) — rk218: a 4ª escrita (`NT_WRITEFILE h=0x60 len=98`, trace.log L2678, `NT_WRITEFILE_ARGS … 0xca3def0 0x8324e0 0x62`) é o record `286: 0xe00000ce` (98 = 8 + 90 B, plain 44 chars UTF-16) — o trace rk218 escreveu o 286 (timestamp 1970); rk183 escreveu só 0/108/16 (4 escritas 40/190/158/84) e seu `286` veio do vgc real; ou seja: **só o rk218 tem o 286 do trace, e não há RKTRACE do rk218** (rk226 com RKTRACE não chegou ao 286 em 240 s: log `0/108/252/21/27/237/28`). Rastrear a origem do valor `0xce` exige RKTRACE longo do fluxo rk218 (≈8–15M steps ≈ 3–5 h a ~850–1000 steps/s) ou o import Ghidra do vgc.exe
+
+`FATO`:
+- rk218 trace.log L2676–2679: `THR_SYS nr=8 a1=0x248 a2=0x250 rip=0x5702db6fa` → `NT_WRITEFILE_ARGS rsp=0xca3d908 q=… 0xca3def0 0x8324e0 0x62` → `NT_WRITEFILE h=0x60 len=98` → `THR_SYS nr=75 … rip=0x5702db6ea` (stub NT). 98 B = 8 (length) + 90 = record `286: 0xe00000ce` (44 UTF-16 chars); `0x62`=98.
+- rk183: 4 escritas (40/190/158/84) = header + `0`(182) + `108`(150) + `16: vgk`(76); os records `27/28/279/286` do log 19-31-35 são do vgc real (timestamp real). O `vgc_1970-01-01_00-00-00.log` (clock emulado) está 0 B.
+- rk226 (RKTRACE, 240 s, 3436 syscalls): log 23-33-54 = `0/108/252/21/27/237/28` — não chegou ao 286 (faltou tempo; o 286 vem bem depois do 28).
+- ⇒ Não existe RKTRACE que contenha a escrita do record `286: 0xe00000ce` do trace; para a origem do `0xce` seria preciso um RKTRACE do fluxo rk218 completo (≈3–5 h com RKTRACE_FAST) ou Ghidra import longo.
+
+`ESTADO`: objetivo não atingido; causa do 0xce não identificada; nenhuma via curta restante (todas as vias práticas foram tentadas: snapshot inicial/waiter/TASKS=1/2, REA curto, análise da janela 6–7M, provenance do valor).
