@@ -5140,3 +5140,10 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - Em ws_stderr (nat5): `00ac` (ServiceMain) faz `event_op(0070)` → `open_key Services\vgc` → `set_key_value LastExitCode=0xce` → `close`; `009c` fecha `0060`; `00ac` `get_handle_fd(0060)=INVALID_HANDLE`; `*killed* exit_code=0`.
 - `OBSERVAÇÃO`: o `286: 0xe00000ce` **não** foi escrito no nat5 (só 5 records; o SCM matou o vgc antes de logar o 286 — nos nat3/nat4 o vgc logou o 286 antes do SIGQUIT). O log `write(12, …)` mostra o encadeamento: `0`/`108` (main 300870) → `16`/`27`/`28` (ServiceMain 301090) → (`286` se o timing deixar) → SIGQUIT do SCM.
 - `PRÓXIMO`: analisar no bloco lowerado / código do vgc a decisão entre `28: 0` e o `LastExitCode=0xce` (o vgc decide 0xce quando não encontra o `vgm.exe` vivo, ou em função do `Process32` retornar 0 — ver §164/§165); a alternativa é fazer o `vgm.exe` aparecer (Process32 com nome `vgm.exe`), p.ex. registrando um processo que o wine enumere como `vgm.exe` (o `wine` lê `/proc/<pid>/stat` comm — poderia ser um processo nativo com comm `vgm.exe`).
+
+### Atualização 2026-12-29 (189) — teste: processo fake com `comm=vgm.exe` no /proc **não** muda o `28: 0` (a enumeração do vgc é via wineserver/list_processes, não /proc comm)
+
+`FATO` (run `vgmfake`, 22:07: `cp /bin/sleep vgm.exe; ./vgm.exe 300` → `/proc/<pid>/comm = vgm.exe`; vgc nativo `Start=2` via SCM):
+- Log `vgc_2026-12-29_22-07-57.log` (6 records): `0, 108, 16: vgk, 27: vgm.exe, 28: 0, 286: 0xe00000ce` — **`28:` continua 0**.
+- O strace do nat5 mostrava `openat(/proc/<pid>/stat|status)` (o wine relê o comm de processos **do wineserver**), mas um processo Linux fora do wineserver com comm `vgm.exe` não aparece na `Process32FirstW/NextW` do vgc (que vem do `list_processes` do wineserver — `process_count=7`).
+- `CONCLUSÃO`: para `28:` virar ≥1 seria preciso um **processo Wine** com nome `vgm.exe` (o `vgm.exe` nativo crasha `c0000409`, §166; o vgm2 §163 mostrou que registrar o serviço não sobe) — ou seja, o `0xce` provavelmente **não** depende só do `28:` (o §164 já mostrava que `27/28` é contagem).
