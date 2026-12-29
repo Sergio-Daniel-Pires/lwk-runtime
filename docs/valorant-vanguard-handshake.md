@@ -4663,3 +4663,16 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - `run_trace_vgc.sh` (`lwk-tools/unicorn_vgc/qemu/run_trace_vgc.sh`) agora: **pre-flight** que recusa rodar se `MemAvailable + SwapFree < 3 GB` (override `LWK_MIN_HEADROOM_KB`), avisa se já existe `qemu-children` vivo, grava `runner.log`; escopo `MemoryMax=1500M MemorySwapMax=1500M MemoryHigh=1000M TasksMax=256` (antes 2G/2G/1500M); `ulimit -f 2000000` (2 GB); `timeout 90`.
 - Prefixo de trabalho: `/tmp/opencode/pfx` = cópia de 2.7 GB (sem `Riot Games`, symlink para o principal read-only), dono `debugger`, `chmod 755 /tmp/opencode /tmp/opencode/pfx`.
 - Regra operacional: **nunca** `cp -a` do prefixo inteiro (39 GB); **um run por vez**; checar `free -m` antes; matar `wine-preloader`/`qemu-x86_64` órfãos do prefixo descartável antes de começar; não deixar `wineserver` de runs antigos.
+
+### Atualização 2026-12-29 (145) — guardrail de enxame `vgc.exe` (causa do OOM de 03:48–03:54) e `guard_vgc.sh`
+
+`FATO` (journal do boot atual):
+- 03:48:35 OOM-kill no cgroup `/user.slice` mata o `python` do qdrant; 03:49:13 e 03:53:39 **`vgc.exe` invoca o oom-killer** e a tabela do OOM lista **~1.900 processos `vgc.exe`** (cada `total-vm 2.247.597 kB ≈ 2,2 GB`, `rss ≈ 82 MB`, PIDs 72368..80848); o kernel mata `systemd` do user (56754) e depois dois `vgc.exe` (72376, 72422). Causa: o serviço `vgc` com `Start=2` no prefixo + `services.exe` nativo + o lançamento qemu dispararam um enxame de instâncias de `vgc.exe` (e o host reiniciou às 03:48 / 03:47 no mesmo padrão).
+- O `lwk-runtime`/vgk-host (68538, RSS 113 MB) foi vítima (SIGKILL do systemd do user), não a causa.
+
+`FATO` (novo guardrail `lwk-tools/unicorn_vgc/qemu/guard_vgc.sh`, commit próprio):
+- `guard_vgc.sh preflight`: exige `MemAvailable ≥ 2 GB`, `SwapFree ≥ 1 GB`, `MemAvailable+SwapFree ≥ 3 GB`, `vgc.exe ≤ 2`, `qemu-children == 0`.
+- `guard_vgc.sh stop-all`: mata só os leftovers do prefixo descartável (`VGC_PREFIX=/tmp/opencode/pfx`): `qemu-x86_64 -qemu-children`, `vgc.exe`, `wine-preloader` com vgc/vgm, e `wineserver`/`services.exe`/`winedevice.exe`/`svchost`/`plugplay`/`rpcss` cujo `environ` tem `WINEPREFIX=$VGC_PREFIX`.
+- `guard_vgc.sh watch [max_vgc] [secs]`: watchdog de 1 s; se `vgc.exe > max` (default 8), `qemu > 4` ou `wine-preloader > 40` → `stop-all` e exit 99.
+- `run_trace_vgc.sh` agora chama `guard_vgc.sh preflight` (exit 98 se falhar), `stop-all`, e sobe o `watch 8 900` em background (`$OUT/guard_watch.pid`); `QEMU` default = `/tmp/opencode/qv/build/qemu-x86_64`; escopo `MemoryMax=1500M MemorySwapMax=1500M MemoryHigh=1000M TasksMax=256`; `ulimit -f 2000000`.
+- Prefixo de teste `/tmp/opencode/pfx`: registry `Services\vgc Start=3` (demand) — o `services.exe` nativo não sobe o vgc sozinho.
