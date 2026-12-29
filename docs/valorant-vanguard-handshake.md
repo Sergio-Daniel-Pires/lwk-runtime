@@ -4896,3 +4896,12 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 `PRÓXIMO` (barato): subir `vgm.exe` nativo no prefixo (`wine 'C:\Program Files\Riot Vanguard\vgm.exe'` como o vgc nativo, `WINEPREFIX=pfx`) **antes** do probe 0x64+0x65, para o `Process32FirstW` ver um `vgm.exe` (28≥1) — ver se o HB-path troca `27: vgm.exe/28: 0`→`28: 1` e se `286: 0xe000013a` vira sucesso/67; (alternativa: o `vgm.exe` precisa ser o processo com quem o vgc fala via `\\.\pipe\…` — ver nome do pipe nos strings do vgm/vgc). Depois: trace do vgc nativo no caminho escolhido (§"HB isolated" já mapeou o HB; falta o ramo pós-28).
 
 `Limpeza`: `c64/`, `c64*`, `vgm2/` removidos; `system.reg` restaurado (sem vgm); `guard_vgc.sh stop-all` OK; 0 qemu/vgc.
+
+### Atualização 2026-12-29 (165) — subir `vgm.exe` nativo NÃO funciona: `vgm.exe` crasha no Wine (`Unhandled exception code c0000409 flags 1 addr 0x7ff74cd69b71`, rc=9) → nunca há processo vgm.exe vivo → `Process32FirstW` vê 0 → `28: 0` → `286: 0xe000013a`; o probe 0x64+0x65 viu `28: 0` mesmo com o vgm lançado (18:44:58) como irmão
+
+`FATO` (run `vgm3`, 18:44–18:47):
+- `wine 'C:\Program Files\Riot Vanguard\vgm.exe'` (nativo, `WINEPREFIX=pfx`): `vgm.log` só tem a linha de lançamento; o processo morre em <2 s com `011c:err:seh:NtRaiseException Unhandled exception code c0000409 flags 1 addr 0x7ff74cd69b71` (rc=9). Consequência: nenhum `vgm.exe` aparece em `ps`.
+- Probe 0x64+0x65 com o vgm lançado 16 s antes: log `vgc_2026-12-29_18-44-48.log` (16 linhas): `141 (tid 540) → 91 → 181 → HB: E000013A → 16 vgk → 27: vgm.exe → 28: 0` — **idêntico ao §162** (28 continua 0).
+- Ou seja, `28: 0` é só o resultado da enumeração (0 processos com nome vgm.exe); o `vgm.exe` rioc não consegue rodar sob Wine (c0000409 = STATUS_STACK_BUFFER_OVERRUN no Wine). Registrar serviço (§163) e lançar o exe (§165) não produzem um vgm.exe vivo → `28` não sobe.
+
+`PRÓXIMO` (por ordem de custo): (a) `winemenubuilder`/`vgtray`/`vgm` no Wine — por que o vgm.exe crasha (c0000409) — se for falta de arg (`--service`?) ou versão de Wine; (b) se algum outro caminho do vgc usa o nome vgm.exe (ex.: pipe); (c) no HB-path o código `0xe000013a` é o `286` de falha pós `28: 0`; sem um vgm.exe vivo não há como passar de `28: 0` nessa etapa — a menos que o `28: 0` seja aceitável e o `0xe000013a` venha do HB (já isolado no §"HB isolated": branch interna da VM pós-91/22C00C).
