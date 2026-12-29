@@ -4687,3 +4687,16 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 
 `FIX` (runner): `run_trace_vgc.sh` agora faz `pkill -f 'guard_vgc\.sh watch'` antes de subir o `watch` novo (runs anteriores deixavam watchdogs órfãos vivos).
 `PRÓXIMO`: (1) rodar com timeout maior só até o PE (o entry fica após o loader); (2) o `wineserver` 20 s de init é pré-requisito: com `vgc` `Start=3` e `wineboot --init`/`winemenubuilder` saindo por `exit_group(1)`, o prefixo fica sem `vgkbootstatus`/`Services\vgc` pronto; ver se com o wineserver já "quente" (prefixo pré-inicializado, sem wineboot) o QEMU vgc chega ao PE em <10 s.
+
+### Atualização 2026-12-29 (147) — o QEMU vgc CHEGA ao PE (`.grfn1`/`.riot1`) e falha com `SIGSEGV` em loop de signal handler (Wine SEH recursivo) — `WINEDEBUG=+seh` + `[QSIG]` trace
+
+`FATO` (run `q2`, `WINEDEBUG=+process,+thread,+loaddll,+seh`, 40 s, com host vgk):
+- O `vgc.exe` é carregado **de verdade** sob QEMU: `0024:trace:loaddll:... Loaded L"C:\Program Files\Riot Vanguard\vgc.exe" at 0000000564700000: native` + `ntdll.dll/kernelbase/kernel32` etc. (base `0x564700000` digitada pelo loader do Wine — ligeiramente diferente de `0x564700000` exata).
+- Logo após carregar `imm32.dll`, começa `0024:err:seh:segv_handler Got unexpected trap -1` → `dispatch_exception code=c000001d (EXCEPTION_ILLEGAL_INSTRUCTION)` em `rip=0x567172851` (vgc.exe+0x2a72851, seção `.grfn1`) **2 vezes** e depois 336 vezes em `rip=0x56ef7949f` (RVA `0xa87949f`, seção `.riot1`; bytes no arquivo: `50 cd 29 58 c3` = `push rax; int 0x29; pop rax; ret` — `__wine_syscall_dispatcher` / thunk; outro hit `0x56e796a60` = RVA `0xa978a60`) com `rsp` subindo ~0x1c90 a cada par (recursão, `stack overflow 3328 bytes` em `0x56e74a620`).
+- `QSIG` (instrumentação em `linux-user/signal.c`, `-d plugin`: `[QSIG] sig=11 handler=2aaaab55ab60 rip=… rsp=… addr=…`): 342 sinais SIGSEGV no processo, todos entregues ao handler `0x2aaaab55ab60` (ntdll.so `segv_handler`); `addr=0` em 336; os primeiros em `rip=0x567172851` têm `addr=8`.
+- RIPs dentro do PE: `0x567172851` (`vgc.exe+0x2a72851`, `.grfn1`), `0x56ef7949f`/`0x56e796a60` (`+0xa87949f`/`+0xa978a60`, `.riot1`) — **o PE executa** (`0x5647…` está na faixa correta). O `0x56e74a610` é o `__wine_syscall_dispatcher` (callback de instrumentação registrado pelo vgc).
+
+`HIPÓTESE`: o vgc registra um callback de instrumentação de syscall (`.riot1 0x56e74a610`, `push rax; int 0x29; …` = stub de syscall do Wine) e o Wine sob QEMU entrega `EXCEPTION_ILLEGAL_INSTRUCTION` no `int 0x29`/`syscall` dispatch → o SEH do vgc re-entra (handler `0x2aaaab55ab60` → dispatcher → novo `int` → sinal) sem nunca retornar ao código normal; o QEMU entrega o SIGSEGV ao handler do Wine, que restaura o contexto e re-executa o mesmo `int 0x29` (loop).
+`OBSERVAÇÃO`: durante esses runs **não há `vgc_*.log`** novo no prefixo (o vgc não chega ao `NtWriteFile` do log) — o log continua sendo só do vgc nativo.
+
+`GUARDRAIL`: **nunca** deixar `strace`/`timeout` matarem só o wrapper do `systemd-run`: os filhos `qemu-x86_64 -qemu-children` ficam **órfãos (ppid=1) e se multiplicam** (~150 `vgc.exe` de 370 MB), como em 14:12–14:15 (`q3`); `guard_vgc.sh stop-all` só mata se rodar em loop até zerar (ver `systemd-run --scope` + `stop-all` repetido; `pkill -9 -x vgc.exe` matou todos).
