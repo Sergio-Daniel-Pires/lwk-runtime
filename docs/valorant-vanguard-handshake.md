@@ -5376,3 +5376,17 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - Script auxiliar de disasm linear sobre `ops[rip]` do slice rodou lentamente (decodifica 1M registros) — foi abortado; a leitura por bloco (1º rec de cada bloco) é rápida e já mostrou o código.
 
 `PRÓXIMO`: estender o disasm a partir do RKTRACE (opcodes por endereço, sem decode linear de 1M regs → indexar 1º registro de cada bloco + seguir o fluxo) para reconstruir as funções `0x564820E20`/`0x56CB64208` e achar o branch que decide `286: 0xe00000ce` vs `58:0` (valor em `[r8+0x19]`/`[rbx+0x10]`); comparação com `0x564c80930 test rcx,rcx` (null-check).
+
+### Atualização 2026-12-30 (211) — reconstrução do código da janela 6–7M a partir dos opcodes do RKTRACE (parse rápido dos blocos: 200.325 endereços distintos): `0x564820E20` = destrutor/liberação de árvore (loop `cmp byte [r8+0x19],0`, recursa `[rbx+0x10]`, chama `0x5648212A0(rcx=rbx+0x28)` e `0x564c51230(rcx,edx=0x48)`→`0x564c80930: test rcx,rcx/je; mov rcx,[rip+0x14df2a]; call [rip+0x1bb2c]` = wrapper null-check → API importada); `0x56CB64158..64191` = loop de hash/tabela com save/restore de FLAGS (`0x564FAFB72 push rbx; popfq; ret` / `0x56528BA11 pushfq; pop rbx; ret`) e `mov byte [r14+0x150],al`; `0x56E740A70` = prologue com `test byte [r9+rcx+0x98],1` (checagem de tipo/flag, exceção-ish); `0x56CB64208` = aritmética obfuscada (shifts/not/and/or)
+
+`FATO`:
+- Índice rápido do slice (`rktrace.py block_index` + parse cru de `<BBH>` + rip/opcode por registro, sem decode completo): 977 blocos → **200.325 endereços distintos** com opcode em ~5 s (o decode completo via `iter_records_from_offset` era o que deixava o scan lento).
+- Funções reconstruídas (`vgc_rk183_6to7m.rktrace`, opcodes PRE_STATE = código em memória descriptografado):
+  - `0x564820E20` (destrutor/tree-free): `push rbx/rbp/rsi; sub rsp,0x20; cmp byte [r8+0x19],0; jne 0xE79; …; mov r8,[rbx+0x10]; call 0x564820E20; mov rcx,rbx+0x28; call 0x5648212A0; mov edx,0x48; mov rcx,rdi; call 0x564c51230; cmp byte [rbx+0x19],0; je …; add rsp,0x20; pop/ret` — chamado de `0x564C90780` (frame 70542) em 6,825M–6,87M, logo após a 4ª escrita de log (6,80M, frame 70486).
+  - `0x564C51230`→ chain `0x564C28794`→`0x564C60B10`→`0x564C80930` (`test rcx,rcx; je 0x564C8096B; push rbx; sub rsp,0x20; mov r8,rcx; xor edx,edx; mov rcx,[rip+0x14df2a]; call [rip+0x1bb2c]; test eax,eax; jne …`) — wrapper de null-check para uma API importada (IAT); 8 chamadas no 6,38–6,80M.
+  - `0x56CB64158/64161/64191` (76× repetido): loop de hash/tabela (`mov [r14+0x150],al`, `add r10b,[rax]`, swaps em `[r14+0x50]`) com save/restore de FLAGS em thunks (`push rbx; popfq; ret` = `0x564FAFB72`; `pushfq; pop rbx; ret` = `0x56528BA11`).
+  - `0x56E740A70` (chamado de `0x56E74A6A7`, 10×): prologue que testa `byte [r9+rcx+0x98] & 1` e salva regs; `0x56CB64208`: aritmética obfuscada (shift/not/and/or).
+- Frames-chave no 6,38–6,80M: `0x564c80946→0x5702DCE90` (8×), `0x564c6944c→0x564c67f54` (6×), `0x56539cbee→0x56557a5a5` (6×), `0x564c80fae→0x5702DCCD0` (5×).
+- `ESTADO`: objetivo não atingido; a decisão do `0xce` não está no destrutor (pós-escrita) — deve estar entre a 3ª escrita (16/27/28, 6,38M) e a 4ª (6,80M) nesse loop de hash/wrappers.
+
+`PRÓXIMO`: disassem os loops `0x56CB64158..` / `0x56E740A70` e os frames `0x564c6944c`/`0x56539cbee` do 6,38–6,80M a partir dos opcodes do RKTRACE (indexação rápida já feita) para achar o branch/valor que decide o `286: 0xe00000ce`.
