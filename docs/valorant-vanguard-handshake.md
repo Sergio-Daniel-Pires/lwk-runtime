@@ -4884,3 +4884,15 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - `system.reg` do pfx restaurado do `bak-vgm` (sem serviço vgm) e `vgm2`/probes removidos.
 
 `CONCLUSÃO`: o `27: vgm.exe / 28: 0` do §158/§162 é do caminho pós-HB (após o `0x64`/HB) e não do 0x65-only; registrar `vgm` não muda o 0x65-only (181+48, vivo, 6 threads) nem cria a 67-thread. A 67-thread e `67/191/155/208/70/71` seguem ausentes em ambos os caminhos do lab (HB ou 0x65-only). `PRÓXIMO` real: capturar trace do vgc **nativo** no caminho 0x65-only (thread do 181, tid 532) e comparar com o v119; e na parte do HB, investigar `27: vgm.exe/28: 0` pós-HB (o que o vgc procura em vgm.exe — `sc query vgm`/service/pipe?).
+
+### Atualização 2026-12-29 (164) — `27: vgm.exe / 28: %zu` no fluxo emulado = `CreateToolhelp32Snapshot` + `Process32FirstW` (contagem de processos por nome, não spawn/pipe); no 0x65-only (vgc vivo) `27/28` não saem; `28: 0` = nenhum vgm.exe vivo na lista de processos (não é serviço/pipe) → `286: 0xe000013a`
+
+`FATO` (docs §"fluxo emulado da main", `/tmp/opencode/uc_trap_coinit.py` / `trap_coinit12..24.log`, insns):
+- Ordem: `16: %s` (2479181) → **`27: %s`** (2958313) → `CreateToolhelp32Snapshot` + `Process32FirstW` → `237: %u ; %S ; %d` (3328289) → **`28: %zu`** (3642986) → `SetServiceStatus` → `RegSetValueExW(LastExitCode)` → `286: 0x%08x` → `ExitProcess`.
+- Ou seja: `27: vgm.exe` é o **nome procurado** e `28: <n>` é o **número de processos** com esse nome na enumeração (Process32First/Next) — `28: 0` = **nenhum `vgm.exe` vivo**; não é `sc query`/serviço/pipe. Consequente: criar o serviço `vgm` no registro (§163) não muda nada (o vgc não consulta o SCM do vgm; procuraria um **processo** vgm.exe em execução) e no 0x65-only o caminho nem chega ao `27/28` (fica vivo em `181`+`48`).
+- No HB-path (`0x64`, §158/§162) `27: vgm.exe → 28: 0` → `286: 0xe000013a`: o vgc procura um **processo** `vgm.exe` vivo; se houver (ex.: `C:\Program Files\Riot Vanguard\vgm.exe` rodando nativo no mesmo prefixo), `28:` seria ≥1 e o caminho pode mudar.
+- `237: %u ; %S ; %d` (entre `27` e `28`) = o nome do processo casado na enumeração (emulação: `280/88/237` não aparecem nos logs normais; são emits de nível/condição diferente).
+
+`PRÓXIMO` (barato): subir `vgm.exe` nativo no prefixo (`wine 'C:\Program Files\Riot Vanguard\vgm.exe'` como o vgc nativo, `WINEPREFIX=pfx`) **antes** do probe 0x64+0x65, para o `Process32FirstW` ver um `vgm.exe` (28≥1) — ver se o HB-path troca `27: vgm.exe/28: 0`→`28: 1` e se `286: 0xe000013a` vira sucesso/67; (alternativa: o `vgm.exe` precisa ser o processo com quem o vgc fala via `\\.\pipe\…` — ver nome do pipe nos strings do vgm/vgc). Depois: trace do vgc nativo no caminho escolhido (§"HB isolated" já mapeou o HB; falta o ramo pós-28).
+
+`Limpeza`: `c64/`, `c64*`, `vgm2/` removidos; `system.reg` restaurado (sem vgm); `guard_vgc.sh stop-all` OK; 0 qemu/vgc.
