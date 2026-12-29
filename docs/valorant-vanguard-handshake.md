@@ -5155,3 +5155,29 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - Antes do 0x07: `list_processes` ×2 (process_count=7) → `create_mapping(size=0x0faf, file_handle=0, name=L"")` **anônimo** → `map_view(access=2 read-only)` / `unmap_view` ×2 — o vgc **lê zeros** (ninguém escreve nesse mapping) → `close_handle` → `write 0x07 STOPPED specific=0xce`.
 - `OBSERVAÇÃO`: no verbose saudável (`v119_vgc_verbose_trace_20261221.log`) **não há** `create_mapping` de 0xfaf — o mapping `0xfaf` é do caminho de falha (o vgc monta a estrutura de erro/status depois de decidir). A decisão do 0xce ocorre antes, entre `list_processes` e o mapping.
 - `PRÓXIMO`: no bloco lowerado/código do vgc, achar a condição que faz `dwServiceSpecificExitCode=0xce` (provável `GetLastError()` ou status do `Process32`/`list_processes`/`QueryServiceConfigW`); com o griffin fast (`gf_blocks150.txt`) fazer lifting dos blocos que precedem o 0x07; alternativamente rodar o vgc nativo com `WINEDEBUG=+service,+thread` para ver a ordem exata das chamadas Win32 (SetServiceStatus/QueryServiceStatusEx/Process32) antes do 0x07.
+
+### Atualização 2026-12-29 (191) — WINEDEBUG `+service` do vgc nativo × lab saudável: no lab o vgc (00f4) após `QueryServiceConfigW(vgk)` faz `SetServiceStatus START_PENDING (0x2)` → `ExpandEnvironmentStringsW(vgk.sys)` → `Loaded vgk.sys builtin` → `cfgmgr32/setupapi` → `SetServiceStatus RUNNING (0x4)`; o nosso vgc (00a8) vai direto para `SetServiceStatus STOPPED specific=0xce`
+
+`FATO` (run `svcdeb2`, 22:09, `WINEDEBUG=+service,+thread`, nativo `Start=2` via SCM; `wine.log` 672 linhas; thread vgc `00a8`):
+```
+0098 StartServiceCtrlDispatcherW
+00a8 RegisterServiceCtrlHandlerExW L"vgc"
+00a8 OpenSCManagerW(null,null,1)
+00a8 OpenServiceW L"vgk" 0x5
+00a8 QueryServiceConfigW (0) -> QueryServiceConfigW 178 B: Image path=C:\Program Files\Riot Vanguard\vgk.sys; Group=""; Dependencies=""; Service account name=LocalSystem; Display name=vgk
+00a8 CloseServiceHandle ×2
+00a8 SetServiceStatus 0x00000000008002D0 0x10 0x1 0x105 0x1 0xce 0 0   ← STOPPED, win32Exit=1, specific=0xce
+003c service_start returning 1053 (Auto-start service L"vgc" failed to start: 1053)
+```
+- **Referência saudável** (`v119_vgc_clientonly_dbg2.log`, lab com `start_vgk` e `vgk=RUNNING`), thread `00f4`:
+```
+00f4 QueryServiceConfigW(vgk): mesmo Image path/Group/Dependencies/LocalSystem/Display name=vgk
+00f4 SetServiceStatus 0x30 0x2 0 0 0 0 0x2710        ← START_PENDING
+00f4 ExpandEnvironmentStringsW "C:\Program Files\Riot Vanguard\vgk.sys"
+00f4 Loaded vgk.sys at 0000000140000000: builtin
+00f4 Loaded cfgmgr32.dll, setupapi.dll
+00f4 SetServiceStatus 0x30 0x4 0x5 0 0 0 0         ← RUNNING
+```
+- **Divergência**: o nosso vgc **não chama `SetServiceStatus(START_PENDING)`** nem `ExpandEnvironmentStringsW`/`LoadLibrary(vgk.sys)`/`cfgmgr32`/`setupapi` — ele decide o **STOPPED/0xce** logo após o `QueryServiceConfigW(vgk)` (e os `CloseServiceHandle`), sem nunca tentar carregar o vgk.sys. O `0xce` (dwServiceSpecificExitCode) é a decisão do vgc nesse ponto (provável falha de uma verificação interna sobre o resultado do QueryServiceConfigW ou de um passo imediatamente após).
+- `OBSERVAÇÃO` — o `OpenServiceW("vgk", 0x5)` (SERVICE_QUERY_CONFIG|SERVICE_QUERY_STATUS) é o mesmo nos dois; o `QueryServiceConfigW` devolve os mesmos 5 campos nos dois. A diferença real é o próximo passo: `SetServiceStatus(START_PENDING)` só acontece no lab.
+- `PRÓXIMO`: no código do vgc (blocos lowerados do `gf_blocks150.txt` / REA) localizar o callsite do `SetServiceStatus` (o que passa `0x2` = START_PENDING no lab e `0xce` no nosso) e a condição que o desvia — a comparação QueryServiceConfigW→START_PENDING deve ser a chave; também ver se o `0xce` = `ERROR_FILENAME_EXCED_RANGE` vem de `ExpandEnvironmentStringsW` (o buffer 39 chars ok) ou de uma chamada logo após o QueryServiceConfig.
