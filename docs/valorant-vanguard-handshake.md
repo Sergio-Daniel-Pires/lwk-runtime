@@ -5197,3 +5197,10 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - O vgc no dbg2 (`013c` = `NtCreateUserProcess vgc.exe` → `Loaded vgc.exe at 564700000: native`, `0050: process_send_start_message L"vgc"`) **não** tem `SetServiceStatus` no log `+service` (as 42 linhas `SetServiceStatus` são de winedevice/mountmgr/etc., todas `0x30`/`0x2`/`0x4`; nenhuma `0x10`). Ou seja: no lab o vgc **não** fez a chamada `SetServiceStatus(0x10, STOPPED specific=0xce)` — o caminho saudável do vgc não passa por esses 0xce.
 - O `0x8001` vs `0x5` da OpenServiceW(vgk) do §192 era do winedevice × vgc, não duas branches do vgc.
 - `IMPLICAÇÃO`: a divergência do nosso vgc é ele **chamar** `SetServiceStatus(0x10, 0x1, 0x105, 0x1, 0xce)` (o ramo de falha) — o caminho saudável (que loga `58/52/54/16/286:0/90`) **não passa** por esse ramo. Precisa-se achar, no código do vgc, a condição que o leva ao ramo `0xce` (por que ele não segue o caminho que no lab não chama SetServiceStatus).
+
+### Atualização 2026-12-29 (194) — tentativa de lifting dos blocos finais do rk183 (`0x564c80c04..0x564c80c8f`, frame 136968): são snippets VMProtect minúsculos (3–16 bytes) com gaps/junk (`rax ^ 0xD`, `fnstcw`); griffin_fast não extrai semântica útil sem o contexto da VM
+
+`FATO`:
+- Os `CALL` da frame 136968 (`0x564c80c04..0x564c80c65` → `0x564c80930`, `0x564c80a50`, `0x564c809c8`) são blocos de 2–16 bytes do código VMProtect do vgc; griffin_fast (`--block`) devolve `gaps` (instruções de FPU/priviledge) e outputs junk (`rax ^ 0xD`, `rsp = 0xC9 + entry_rsp`, `jcc_taken = 0x564C80992`).
+- Nenhum dado novo sobre a condição do `0xce`: o lifting desses snippets não é conclusivo sem acompanhar o contexto da VM (frame/VMcontext) — o mesmo bloqueio já registrado no §30/§116.
+- `ESTADO`: objetivo não atingido (bloqueio no ramo `0xce`); U nicos rktraces (rk183/184/187/190/192/193 + snap rk183 + logs nativos nat5/svcdeb2/vgmfake) em `lwk-tools/out/vgc_unicorn_runs/`; docs §176–§194 commitados.
