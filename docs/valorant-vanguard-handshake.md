@@ -5655,3 +5655,10 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - `dumps/` vazio (v3 não tinha rawdump/SYSTEM fix). `traces\vgc_direct.out`/`vgm_direct.out` idem erro 5.
 `FIX` já em v4 (commit `925a33c`): async `sc start` + `RawDumpProcess` + SYSTEM fallback corrigido + tails do TTD no report.
 `PRÓXIMO`: rodar v4: (a) dump cru no vgc saudável durante a janela (para pegar páginas descriptografadas); (b) opcional `-HoldSeconds 120 -DumpTimes "2,7,15,40,80" -NoDirect` para o log saudável completo (141/67/191/208...) sob demanda.
+
+### Atualização 2026-12-30 (237) — v4: dump SYSTEM também barrado pelo vgk (mini dumpErr 0x80070005, raw ReadProcessMemory rawErr=5 com openErr=0)
+
+`FATO` (log v4 do usuário, pid vgc 9732):
+- `system-dump result: mini_ok=False openErr=0 dumpErr=-2147024891 raw_ok=False rawBytes=0 rawErr=5` — mesmo como SYSTEM: `OpenProcess` abre (openErr=0), mas `MiniDumpWriteDump` nega (0x80070005) e `ReadProcessMemory` cru nega (`rawErr=5`). `dmp_exists/raw_exists=True` eram arquivos criados antes da falha (0 B/header) — v4.1 passa a apagá-los e usar `/st` futuro (o aviso do schtasks `/ST anterior à hora atual` era só do `/st 00:00`, a task rodou ok).
+- Conclusão: o `vgk.sys` bloqueia leitura de memória/debug do `vgc.exe` por design também para SYSTEM; dump/TTD user-mode do vgc saudável está fora. O que dá para capturar no Windows: logs (vgc + vgk, saudáveis e reproduzíveis via `sc start vgc` normal) + `wpr.etl` (ETW) — o `wpr.etl` do run saudável `042337` está no zip em `lwk-tools/out/` (388 MB).
+`PRÓXIMO`: usar o `wpr.etl` do run saudável (ETW: eventos de processo/arquivo/registro/IO do `vgc` no start) + logs saudáveis/vgk para derivar o contrato com `\Device\vgk`; no lab, localizar a checagem que produz 206 comparando com a sequência saudável `286:0 → 58:0 → 52 → 54 → 16 vgk → 286:0 → 90`.
