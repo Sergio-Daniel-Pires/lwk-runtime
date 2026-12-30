@@ -5487,3 +5487,13 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - ⇒ o valor é montado em heap por volta do t=4 s (antes do 286) — não é constante de `.data`; a global `0x564dcf910` do rk240 (0xe00000ce) é uma das cópias/outro fluxo.
 
 `PRÓXIMO`: capturar no vgc nativo a escrita nesses endereços de heap (HWBP perf nos 10 endereços `0x147d50`… — ou watch no primeiro) para achar o IP que grava `0xe00000ce` e a condição; e achar o que leva o vgc de `16 vgk` a esse código (o healthy tem `286: 0x0`).
+
+### Atualização 2026-12-30 (222) — HWBP (perf root, multi-endereço) nos heaps onde `0xe00000ce` aparece: `0x755600`/`0x75f790`/`0x76abc0` são escritos **só** por `0x56482098b` (`mov [rsi],eax` — push de elemento de 0x48 B num container, loop com `call 0x564820310`, malloc 0x48, `mov eax,[rbx]; mov [rsi+0x20],eax`); `0x147d50` é campo compartilhado escrito por ~17 IPs (`0x566aa9aa7`, `0x56602847b`, `0x565f0c3e5` …). O código nativo em memória em `0x564820980..` é C++ limpo (vector/optional: `cmp byte [rsp+0x58],0`, `movabs r12, 0x38e38e38e38e38e` = /9, alloc 0x48, helpers `0x564820290`/`0x564820310`) — `0x56482098b` não está nos ops do rk240/rk183 (é código só do fluxo nativo, pré-snapshot)
+
+`FATO`:
+- Heap addresses determinísticos entre runs (`0x147d50`, `0x755600`, `0x75f790`, `0x76abc0`, `0x775350`, …) com `0xe00000ce` em t≈4,0 s (logo após a criação do log).
+- `hwbp_watch_multi` (root, 4 endereços): hits: `0x755600/0x75f790/0x76abc0` ← IP único `0x56482098b`; `0x147d50` ← 17 IPs diferentes (campo compartilhado).
+- Disasm do código nativo lido de `/proc/pid/mem` (`0x564820900..`): loop de push_back de elemento de `0x48` B (malloc via `0x564c51238`, `mov eax,[rbx]; mov [rsi+0x20],eax`, `mov [rsi],eax` em `0x56482098b`, checagem `cmp byte [rsp+0x58],0`, magic `/9` `0x38e38e38e38e38e`).
+- ⇒ o `0xe00000ce` é copiado para dentro de um **registro/container** em `0x56482098b` a partir de `[rbx]`; a origem última (quem produziu o valor) é a etapa anterior (não capturada).
+
+`ESTADO`: objetivo não atingido; a via do valor no nativo agora tem endereços determinísticos e o código C++ limpo do container; falta a origem (quem gera `0xe00000ce` antes do push).
