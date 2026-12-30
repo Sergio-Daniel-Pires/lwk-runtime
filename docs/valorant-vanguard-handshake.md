@@ -5497,3 +5497,12 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - ⇒ o `0xe00000ce` é copiado para dentro de um **registro/container** em `0x56482098b` a partir de `[rbx]`; a origem última (quem produziu o valor) é a etapa anterior (não capturada).
 
 `ESTADO`: objetivo não atingido; a via do valor no nativo agora tem endereços determinísticos e o código C++ limpo do container; falta a origem (quem gera `0xe00000ce` antes do push).
+
+### Atualização 2026-12-30 (223) — dump dos elementos no heap (0x755600, t=4,21 s): cada elemento ~0x48–0x50 B tem layout `{dword code, …, UTF-16 text}`, exemplos: `0xe00000ce` + `'206: '`, `0xe00000cf` + `'207: '`, `0xd0000000|0xd0` … → são **registros de códigos de erro do próprio vgc** (o texto começa com o decimal do low 12 bits: 0xce=206 → `206: `, 0xcf=207 → `207: `) — o `0xe00000ce` do log `286: 0xe00000ce` é o código de erro 206 (não 'linha 286'); a origem do código 206 (por que a checagem falhou) segue não identificada; o elemento é empurrado no vector em `0x56482098b`
+
+`FATO`:
+- natw15: no instante da criação do log, `0x755600`: `ce 00 00 e0 … 32 00 30 00 36 00 3a 00 20 00 0a 00` = dword `0xe00000ce` + texto UTF-16 `'206: '`; elemento seguinte em `0x755650`: `0xe00000cf` + `'207: '`; depois `0x…d0` etc.
+- ⇒ o valor `0xe00000ce` é **código de erro 206 do vgc** (`0xe0000000 | 206`), cujo texto descritivo começa em `'206: '`; o log `286: 0xe00000ce` = linha id 286 cujo valor é o código 206. A questão = qual checagem do vgc produz o código 206 (vs 0 no caminho saudável `286: 0x00000000`).
+- O elemento é empurrado no vector em `0x56482098b` (loop de push_back C++ visto em §222).
+
+`ESTADO`: objetivo não atingido; a fonte do código 206 (checagem que falha) segue não identificada; agora sabe-se que é um código de erro do vgc com tabela de descrição (`206: `) e não um número arbitrário.
