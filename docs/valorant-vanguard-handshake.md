@@ -5581,3 +5581,17 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - 2º smoke: `harness rc=0`, bundle completo (`system/processes_before|after.txt`, `logs_before/after`, `hashes/services/registry/os`, `traces/vgc_direct.run` + `vgm_direct.run` com fake TTTracer, `manifest.sha256.tsv`, `summary.txt`, `report.txt`); `sc start vgc` → `process appeared: vgc.exe pid=...` → watcher/dumps (dumps desabilitados no Linux porque P/Invoke `dbghelp` não existe; no Windows usa `CaptureNative.DumpProcess`); IFEO/HKLM falha no Linux é esperada.
 - Parse OK (`Parser::ParseFile`), C# `Add-Type` compila OK, wrappers parseiam OK.
 `PRÓXIMO`: usuário roda `capture-vgc-windows.cmd` no Windows; resultado devolve `vgc.run`/`vgm.run` + dumps + logs + etl.
+
+### Atualização 2026-12-30 (231) — kit Windows: logs de diagnóstico se quebrar (report/console/ps_errors/error.txt + exit codes)
+
+`FATO`:
+- `lwk-tools/windows/capture-vgc-windows.ps1` agora:
+  - bootstrap de log **antes da elevação**: `Log()` grava sempre em `%TEMP%\vgc_capture_console_<HOST>_<stamp>.log` (via `-ConsoleLog`, herdado pelo processo elevado) e em `report.txt` quando o bundle existe; o processo pai autoelevado repassa e devolve o `ExitCode` do filho;
+  - `trap` global: erro fatal → `Log-ErrorInfo` (exceção + `ScriptStackTrace` + posição) no console log + `report.txt`, e grava `error.txt` (ou `<console>.log.error.txt` se nem o bundle existiu); sai rc=1;
+  - `Dump-PsErrors` → `system\ps_errors.txt` (últimos 100 erros do `$Error` com stack), chamado no fim e antes do `DONE`; cópia do console log no bundle (`console.log`);
+  - códigos de saída logados: `sc stop/start`, `wpr start/stop` (`wpr start` só marca `$wprStarted` se exit=0);
+  - `-ErrorAction Ignore` nas checagens de `Get-Process`/`Get-Command` esperadas ausentes (menos ruído no ps_errors);
+  - `.cmd`: imprime `exit code`, avisa e aponta `report.txt` + `%TEMP%\vgc_capture_console_*.log` se != 0; `exit /b %RC%`.
+- `README.md` ganhou seção "Se algo quebrar / não gerar artefato".
+- Smoke test pwsh7 (mocks): bundle tem `console.log`, `system\ps_errors.txt`, `report.txt`; `report.txt` mostra `console log: /tmp/.../tmp/vgc_capture_console_*.log`; rc=0. Parse OK.
+`PRÓXIMO`: usuário roda no Windows; se falhar, devolver `report.txt` + `system\ps_errors.txt` + `%TEMP%\vgc_capture_console_*.log`.
