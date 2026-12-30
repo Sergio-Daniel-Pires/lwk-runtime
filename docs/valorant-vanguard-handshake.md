@@ -5468,3 +5468,13 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - .data dump nativo (§218): o `0xe00000ce` do log nativo não vem da global `0x564dcf910`; no rk240 (4 threads) o trace lê a global (seq 12.326.683) e escreve o 286 (12.517.392).
 
 `ESTADO`: objetivo não atingido; causa do 0xce indeterminada; cadeia do write do 286 mapeada (VMProtect) e topologia rk240 no repo (411 MB, calltrees grandes removidos).
+
+### Atualização 2026-12-30 (220) — scand de memória do vgc nativo (60 MB anon rw, loop de 0,2 s por 5 s até a morte do processo) buscando `0xe00000ce` (dword) e `'e00000ce'`: **0 hits** — o `0xe00000ce` do log nativo não existe como dword em memória anon rw do vgc em nenhum instante do fluxo nativo com waiter no map (a variável é local/registrador ou o log nativo é escrito por outro caminho, e o `.data` não tem o valor)
+
+`FATO`:
+- natw10/natw11: vgc nativo (waiter map → `SIGCONT`), loop de leitura de `/proc/pid/mem` nos mapas anon rw (≈60 MB) a cada 0,2 s até o vgc morrer (~5 s): **nenhum hit** de `0xe00000ce` (dword) nem de `'e00000ce'`; o log do run (natw8) tem `286: 0xe00000ce`.
+- `.data` dump (natw8, §218): 0 hits; `[0x564dcf910]=0` até o fim.
+- ⇒ o valor `0xe00000ce` do log do vgc nativo não reside nem em `.data` nem em memória anon rw observável durante o fluxo — ou é montado em registrador/local só no instante do format, ou o `286` nativo é escrito por outro caminho (ex.: o valor chega por `GetLastError()`/`0xce` direto no format com `0xe0000000|`).
+- `ESTADO`: objetivo não atingido; causa do 0xce indeterminada; vias de memória nativa esgotadas (data, anon rw, perf HWBP).
+
+`PRÓXIMO`: o valor `0xe00000ce` nativo deve ser `0xe0000000 | 0xce` onde `0xce`=206 vem de uma chamada (ex.: `GetLastError()`/NTSTATUS); no rk240 o trace lê a global `0x564dcf910` (que contém o valor final) — a diferença entre nativo e rk240 é o momento do snapshot (4 threads); investigar quem escreve `0x564dcf910` no fluxo do rk240 (fora do trace, pre-snapshot) via nativo `0x564dcf910` com HWBP não deu hit (não escrito no nativo) — a escrita deve ocorrer em outro fluxo do vgc (talvez com 4 threads, e.g. ServiceMain apos o snapshot do rk240).
