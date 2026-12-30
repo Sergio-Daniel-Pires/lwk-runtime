@@ -5524,3 +5524,12 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - A origem do código 206 (quem o gera antes do push) segue não capturada: sem regs no HWBP, sem código estável no arquivo/imagem.
 
 `ESTADO`: objetivo não atingido; causa do 0xce (código 206) não identificada; a via HWBP sem registradores + código self-modifying bloqueia a rastreabilidade nativa.
+
+### Atualização 2026-12-30 (226) — reconstrução do QEMU Linux User iniciada: baixado `qemu-8.2.2` (129 MB) em `/tmp/opencode/qv/qemu-8.2.2`, `configure --target-list=x86_64-linux-user` + `ninja` OK em ~40 s (binário `build/qemu-x86_64` 23 MB, sem patch); falta reaplicar o patch USD (§150–§153: `cpu_loop.c` entrega SIGSYS em `EXCP_SYSCALL` com RAX=nº intacto + `prctl(PR_SET_SYSCALL_USER_DISPATCH)` e faixa EXCLUSIVE; `-qemu-children`/`LWK_QCHILD_MATCH`; `rktrace`/`-strace`); o QEMU antigo com o patch foi perdido no restart de 19:27 (§5002)
+
+`FATO`:
+- `/tmp/opencode/qv` não existia mais (restart apagou /tmp/opencode, §5002); `qemu-x86_64` do sistema = 8.2.2 (Debian, sem USD).
+- Baixado `https://download.qemu.org/qemu-8.2.2.tar.xz` (129 MB) → extraído em `/tmp/opencode/qv/qemu-8.2.2`; `configure` + `ninja qemu-x86_64`: rc=0 (367/367), binário de 23 MB.
+- O patch do §151 (USD em `cpu_loop.c`/`syscall.c`) e os extras (`-qemu-children`, `LWK_QCHILD_MATCH`, emitter RKTRACE em `target/i386`?) não existem no 8.2.2 upstream — precisam ser reescritos; o `linux-user/i386/cpu_loop.c` 8.2.2 tem `case EXCP_SYSCALL` → `do_syscall(...)` sem qualquer USD.
+
+`ESTADO`: objetivo não atingido; QEMU upstream compilado pronto para receber o patch USD; a via nativa (HWBP sem regs, código self-modifying) esgotada; próximo passo é reaplicar o patch USD e usar `-strace`/RKTRACE para achar a origem do código 206.
