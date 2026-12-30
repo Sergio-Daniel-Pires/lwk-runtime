@@ -5449,3 +5449,12 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - ⇒ a global `0x564dcf910` é escrita em outro ponto do fluxo (o do rk240, depois de 4 threads) e não é necessariamente a fonte do 286 nativo; o `0xce` do log nativo vem de outro lugar (a global `0x564dcf910` permanece 0 no nativo até o processo terminar).
 
 `ESTADO`: objetivo não atingido; `hwbp_watch` funciona (perf root), mas o watch na global não captura a decisão do 0xce nativo; o caminho que escreve `0xe00000ce` no log nativo segue não identificado.
+
+### Atualização 2026-12-30 (218) — dump da `.data` do vgc nativo (0x564dbb000..0x564dd3000, 1,5 MB) em t=1,2,3 s após `SIGCONT` (fluxo nativo com log `0/108/16 vgk/27 vgm.exe/28 0/286: 0xe00000ce` escrito): **0 hits de `0xe00000ce`** (e nenhum `0x??0000ce`/`0x800000ce`) na `.data` durante a vida do vgc — confirmado que o `0xe00000ce` do log nativo **não** vem da global `0x564dcf910` (nem de outra `.data`) no fluxo nativo; a global só vale `0xe00000ce` no snapshot de 4 threads do rk240 (ponto de fluxo diferente: o vgc real com 4 threads).
+
+`FATO`:
+- natw8/natw9: `vgc` nativo parado no map-waiter → `SIGCONT` → leitura de `/proc/<pid>/mem` range `0x564dbb000..0x564dd3000` em t=1,2,3 s: `0xe00000ce hits: []` (todos os 3), enquanto o log desse mesmo fluxo sai com `286: 0xe00000ce` (nb: natw9 abortado por luta de scripts; natw8 confirmou).
+- No rk240 (snap 4 threads), a `.data` tem `[0x564dcf910]=0xe00000ce` — ponto pós-4-threads; o fluxo nativo (parado no map, 4-5 s) nunca escreve ali.
+- ⇒ Existem dois caminhos para o `0xce`: (i) fluxo nativo (log `286: 0xe00000ce` sem passar pela global), (ii) fluxo do rk240 (pós-4-threads, lê a global e escreve o 286). O valor `0xe00000ce` no log nativo vem de outra fonte (local/heap/stack, ou tabela) — não das globais `.data` testadas.
+
+`ESTADO`: objetivo não atingido; causa do 0xce indeterminada; o watch na global `0x564dcf910` provou-se irrelevante para o fluxo nativo.
