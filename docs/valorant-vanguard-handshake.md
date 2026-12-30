@@ -5478,3 +5478,12 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - `ESTADO`: objetivo não atingido; causa do 0xce indeterminada; vias de memória nativa esgotadas (data, anon rw, perf HWBP).
 
 `PRÓXIMO`: o valor `0xe00000ce` nativo deve ser `0xe0000000 | 0xce` onde `0xce`=206 vem de uma chamada (ex.: `GetLastError()`/NTSTATUS); no rk240 o trace lê a global `0x564dcf910` (que contém o valor final) — a diferença entre nativo e rk240 é o momento do snapshot (4 threads); investigar quem escreve `0x564dcf910` no fluxo do rk240 (fora do trace, pre-snapshot) via nativo `0x564dcf910` com HWBP não deu hit (não escrito no nativo) — a escrita deve ocorrer em outro fluxo do vgc (talvez com 4 threads, e.g. ServiceMain apos o snapshot do rk240).
+
+### Atualização 2026-12-30 (221) — o `0xe00000ce` do log nativo existe sim em memória **no instante do write** (t=4,02 s, quando o arquivo `vgc_*.log` é criado): scan de todos os mapas rw do vgc (23 MB) achou 10+ hits do dword `0xe00000ce` em heap (endereços baixos `0x147d50`, `0x755600`, `0x75f790`, …) — antes (t≤3 s, §218/§220) não havia (o valor só é montado perto do write do 286); a hipótese `0xe0000000 | 0xce` com 0xce=206 (ERROR_FILENAME_EXCED_RANGE) ou enum do vgc continua
+
+`FATO`:
+- natw12: poll do diretório Logs → novo log `vgc_2026-12-30_01-21-57.log` em t=4,02 s; scan imediato (t=4,16 s) de todos os mapas rw (incl. file-backed) → `hits: [0x147d50, 0x755600, 0x75f790, 0x76abc0, 0x775350, 0x77f3e0, 0x789d50, 0x7949a0, 0x79f8b0, 0x7aa140, 0x7b53…]` (heap, anon rw) → o dword `0xe00000ce` existe em memória do vgc nativo só perto do write do 286 (não em `.data`/stack antes).
+- O log 01-21-57 decifrado: `0/108/16 vgk/27 vgm.exe/28 0/286: 0xe00000ce` (mesmo de sempre).
+- ⇒ o valor é montado em heap por volta do t=4 s (antes do 286) — não é constante de `.data`; a global `0x564dcf910` do rk240 (0xe00000ce) é uma das cópias/outro fluxo.
+
+`PRÓXIMO`: capturar no vgc nativo a escrita nesses endereços de heap (HWBP perf nos 10 endereços `0x147d50`… — ou watch no primeiro) para achar o IP que grava `0xe00000ce` e a condição; e achar o que leva o vgc de `16 vgk` a esse código (o healthy tem `286: 0x0`).
