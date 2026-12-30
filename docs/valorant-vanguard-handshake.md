@@ -5458,3 +5458,13 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - ⇒ Existem dois caminhos para o `0xce`: (i) fluxo nativo (log `286: 0xe00000ce` sem passar pela global), (ii) fluxo do rk240 (pós-4-threads, lê a global e escreve o 286). O valor `0xe00000ce` no log nativo vem de outra fonte (local/heap/stack, ou tabela) — não das globais `.data` testadas.
 
 `ESTADO`: objetivo não atingido; causa do 0xce indeterminada; o watch na global `0x564dcf910` provou-se irrelevante para o fluxo nativo.
+
+### Atualização 2026-12-30 (219) — topologia do rk240 (`collapse_jumps_callstack.py --allow-mixed-tids`, 30.179 frames): cadeia de chamadas do write do `286` (frame 28519, seq 12.517.391, callsite `0x56810E95A` → stub `0x5702DB6F0`): ← frame 28136 `0x565550440` → `0x5653FD578` ← 28134 `0x565AC639F` → `0x5655503FC` ← 27957 `0x565443FEE` → `0x5655ED6B0` ← 27845 `0x565443BB8` → `0x564FAB6A6` ← 27844 `0x5664ECC25` → `0x564821A20` ← loop de 0x56E978249 → ntdll (0x6F026D08F260) ~2.000×; os frames vgc do caminho são dispatchers VMProtect (`call; jmp rax`), sem semântica legível via opcode (o `0x564FAB6A6` é o controller chamado de `0x565443BB8`)
+
+`FATO`:
+- `lwk-tools/out/vgc_rk240_topology/` (frames.csv, blocks.csv, unique_edges.csv, summary, rounds): 30.179 frames; os 5 writes de log nos frames 4267/12557/21535/26582/28519 (sequências 2.35M/5.42M/8.85M/11.46M/12.517M).
+- Cadeia de chamadas do 286 (28519 → pais): `0x56810E95A` (log helper) ← `0x565550440` (call `0x5653FD578`) ← `0x565AC639F` (call `[rsp+0xc0]`; helper VMProtect) ← `0x565443FEE` (call `0x5655ED6B0`) ← `0x565443BB8` (call `0x564FAB6A6`) ← `0x5664ECC25` (call `0x564821A20`) ← loop `0x56E978249` → ntdll `0x6F026D08F260` (mensagem/janela) ×~2000.
+- As funções do caminho são dispatchers VMProtect (`call rel; jmp rax`), sem condição legível diretamente.
+- .data dump nativo (§218): o `0xe00000ce` do log nativo não vem da global `0x564dcf910`; no rk240 (4 threads) o trace lê a global (seq 12.326.683) e escreve o 286 (12.517.392).
+
+`ESTADO`: objetivo não atingido; causa do 0xce indeterminada; cadeia do write do 286 mapeada (VMProtect) e topologia rk240 no repo (411 MB, calltrees grandes removidos).
