@@ -5629,3 +5629,19 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - **Log saudável completo da própria máquina** (`vgc_2026-12-30_03-29-59.log`, 52.870 B → 380 records decifrados, rodando antes do capture, até 07:11:08): sequência exata do alvo: `0 … 108 … 286:0x00000000 → 58:0 → 52 → 54 → 16:vgk → 286:0 → 90:40745406 → 141:la.vg.ac.pvp.net:8443;la2.vg.ac.pvp.net:443 → 91 → 181 → 67 → 191:0022C04C;c0000002 → 155:1 → 208:IOMMU;1 → 69/70/71/72/79/80/81/160/187/162/… → shutdown 139:0..5 → 16/27/28/286:0`. Salvo em `lwk-tools/out/vgc_unicorn_runs/decrypted_logs/vgc_2026-12-30_03-29-59_healthy_decrypted.txt` (+ `vgk_2026-12-29_16-11-00_healthy_decrypted.txt`).
 - `system\ps_errors.txt`: erros de `wpr -cancel` (sem profile ativo antes) e `Error code 0xc5583000` no início; `sc start` 1053 só por causa do IFEO antigo (já removido). `wpr.etl` 388 MB salvo.
 `PRÓXIMO`: rodar o kit v3 (sem IFEO) na mesma máquina: `sc start vgc` normal deve gerar novo log saudável + wpr.etl + diff do vgk log; dumps tentam SYSTEM via schtasks (se vgk bloquear SYSTEM também, ficamos com o log saudável+vgk log p/ derivar o contrato `\Device\vgk` que falta no modelo LWK).
+
+### Atualização 2026-12-30 (235) — 2º run Windows (kit v3, 04:23): serviço sobe normal (exit=0), attach TTD acha vgc em 37 ms mas TTDRecord falha; MiniDumpWriteDump E_ACCESSDENIED (openErr=0); v4 (async sc start + rawdump + SYSTEM fix)
+
+`FATO` (log do run `vgc_capture_DESKTOP-5O8PL2V_20261230-042337`, pastado pelo usuário):
+- TTD: `C:\Windows\System32\tttracer.exe` version `10.0.19041.4355`, sha256 `2C85AED3…`; `-?`/`-help` imprimem o EULA (sem help de CLI). Watcher attach vgc achou `pid=1936` **37 ms** após `sc start` (04:24:11.872) e lançou `tttracer -attach 1936 -out traces\vgc.run`; o TTDRecord criou `traces\vgc.out` (6227 B) + `vgc.run.err` (0 B) (padrão já visto) e nenhum `vgc.run`; `ttd_attach_vgc.err.txt` 524 B / `.out.txt` 19 B. vgm não subiu (timeout do watcher; vgc concomitante?).
+- `sc start vgc` **normal** (sem IFEO) exit=0, mas o `sc.exe` síncrono bloqueou 12,4 s (`ESTADO START_PENDING` retornado); o loop de watch só começou depois → `process appeared vgc pid=1936` em `elapsed=12,4s`, dumps em t=2/7/15 (reais ~14/19/27 s).
+- Dumps: `openErr=0` (OpenProcess OK!), mas `MiniDumpWriteDump` interno falhou `dumpErr=-2147024891` (`0x80070005`) nos 3 instantes. **O retry SYSTEM não disparou** (bug: comparava `$dumpErr -eq 5` com o HRESULT negativo; só em v4).
+- Direct TTD após `needDirect`: vgc pid 12872 apareceu em 0,3 s (idem TTD direto anterior; bloqueado no init).
+
+`FIX` (kit v4):
+- `sc.exe start vgc` agora é assíncrono (`Start-Process -PassThru` com stdout/stderr em `system\sc_start.*.txt`); `Invoke-CaptureWatch` roda imediatamente (smoke: `process appeared elapsed=0.1s`) e o exit do `sc` é logado após a janela.
+- `CaptureNative.RawDumpProcess(pid,path,out total,out err)`: dump cru (`VirtualQueryEx` + `ReadProcessMemory` em chunks de 1 MB, header por chunk: addr/size/prot/bytes) para contornar falha interna do `MiniDumpWriteDump` quando `OpenProcess` funciona; chamado automaticamente se o minidump falhar (admin), gravando `dumps\<n>_<pid>_t<N>s.mem`.
+- Fallback SYSTEM via `schtasks` após a janela para PIDs vgc vivos sem dump: helper tenta `DumpProcessEx` **e** `RawDumpProcess`, status no report; condição corrigida (dispara sempre que admin mini+raw falharam).
+- `report.txt` agora inclui tail de `ttd_attach_<tag>.err/out.txt`, `<tag>.out` e `<tag>.run.err` (o texto do TTDRecord como `vgc.out` aparece direto no log).
+- Smoke pwsh7: PARSE OK, C# compila (`RawDumpProcess`), `sc start async` ok, attach `vgc.run` ok, rc=0.
+`PRÓXIMO`: pedir `traces\vgc.out` (6227 B) do run 2 (erro do attach TTD) e rodar v4 no Windows; se `RawDumpProcess`/SYSTEM funcionar, temos dump do vgc saudável (páginas descriptografadas) + log saudável da execução normal.
