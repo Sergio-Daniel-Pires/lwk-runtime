@@ -5419,3 +5419,14 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - ⇒ Não existe RKTRACE que contenha a escrita do record `286: 0xe00000ce` do trace; para a origem do `0xce` seria preciso um RKTRACE do fluxo rk218 completo (≈3–5 h com RKTRACE_FAST) ou Ghidra import longo.
 
 `ESTADO`: objetivo não atingido; causa do 0xce não identificada; nenhuma via curta restante (todas as vias práticas foram tentadas: snapshot inicial/waiter/TASKS=1/2, REA curto, análise da janela 6–7M, provenance do valor).
+
+### Atualização 2026-12-30 (215) — **rk240 (RKTRACE_FAST=1, 4 threads, `TASKS=3`)**: RKTRACE 12.851.773 records validado `ok:true`; o value `0xe00000ce` vem de uma **global `[0x564dcf910]`** (`.rdata` RVA 0x5df910) lida por `mov r10d,[rcx]` (seq 11.471.700) / `mov ecx,[rcx]` (12.326.683) antes do record 286 (5ª escrita, seq 12.517.392); no snapshot rk240 (4 threads) a global já contém `0xe00000ce`; no snapshot rk183 (int3, cedo) contém `0` → a decisão (gravar `0xe00000ce` na global) acontece no **vgc real (nativo) entre o int3 e o ponto de 4 threads**, não no modelo emulado
+
+`FATO` (rk240: `lwk-tools/out/vgc_long_rk/{rk240.rktrace,summary.txt,trace.log}`; `lwk-tools/rktrace.py` → `ok:true`, 14.632 blocos, 12.851.773 registros, 61 s; `RESULT StopReason.DONE exit(231) sys 2071 elapsed 19.9 thr_switches 203`):
+- 5 escritas de log do stub (`NT_WRITEFILE h=0x60`): 90, 100, 78, 102, 98 (len) nos seqs 2.35M, 5.42M, 8.85M, 11.46M, 12.517M (stub `0x5702db6fa`/`0x5702db6ea`); a última (98 = `286: 0xe00000ce`) é o seq 12.517.392.
+- Varredura dos registros (regs por registro) 11.46M–12.52M: primeiro valor completo `0xe00000ce` em **seq 11.471.701** (`0x56600b5d8`, `r10`), vindo de `mov r10d, dword ptr [0x564dcf910]` (seq 11.471.700, `rcx=0x564dcf910`), e de novo em 12.326.683 (`0x569cf3063 mov ecx, dword ptr [0x564dcf910]`) — a global é lida e passada ao formatador do `286`.
+- Memória da global `0x564dcf910`: **rk240 snap (4 threads)** = `ce 00 00 e0` (`0xe00000ce`); **rk183 snap (int3, cedo)** = `0x00000000`; no arquivo `vgc.exe` (RVA 0x5df910, `.rdata`) bytes aleatórios (inicializada em runtime).
+- ⇒ A gravação de `0xe00000ce` na global ocorre no **vgc real** entre o int3 e o 4-thread point (fluxo nativo, mesmo resultado do `native_svcdeb2`/`nat5`); o modelo só lê a global e escreve o 286. Para mudar o desfecho é preciso mudar o que o vgc nativo vê antes desse ponto (não o Unicorn).
+- `0xe00000ce` também não é imediato/reg em rk183 (0 hits, count do pattern `ce 00 00 e0` no rk183 = 0; em rk240 = 168) — coerente com a global só ser escrita no nativo.
+
+`PRÓXIMO`: no fluxo nativo (real vgc, ex. `native_svcdeb2`/`nat5`), achar quando `[0x564dcf910]` recebe `0xe00000ce` (ex.: LP/varredura por `mov [0x564dcf910], eax` em memória, ou HWBP de escrita nessa global no vgc nativo) → a condição que o vgc nativo avalia (vgk? checks) antes de gravar o código; sem isso, o Unicorn reproduz apenas o pós-decisão.
