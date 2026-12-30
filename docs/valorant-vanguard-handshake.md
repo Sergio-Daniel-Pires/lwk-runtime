@@ -5430,3 +5430,12 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - `0xe00000ce` também não é imediato/reg em rk183 (0 hits, count do pattern `ce 00 00 e0` no rk183 = 0; em rk240 = 168) — coerente com a global só ser escrita no nativo.
 
 `PRÓXIMO`: no fluxo nativo (real vgc, ex. `native_svcdeb2`/`nat5`), achar quando `[0x564dcf910]` recebe `0xe00000ce` (ex.: LP/varredura por `mov [0x564dcf910], eax` em memória, ou HWBP de escrita nessa global no vgc nativo) → a condição que o vgc nativo avalia (vgk? checks) antes de gravar o código; sem isso, o Unicorn reproduz apenas o pós-decisão.
+
+### Atualização 2026-12-30 (216) — tentativa de HW watchpoint nativo na global `0x564dcf910` (vgc base `0x564700000`, mesmo em nativo): gdb `watch *(u32*)0x564dcf910` + SIGTRAP passado → o vgc rodou (4 threads, `00a8` ServiceMain) e terminou com `exit_code=-2147483644` (`0x80000004`) **sem** escrever a global (o watchpoint não disparou) — o gdb perturbou o fluxo (o int3/anti-debug) e o resultado não é comparável ao nativo normal; sem debugger, a escrita da global só dá para observar via perf_event_open/HWBP externo
+
+`FATO`:
+- Nativo com `LD_PRELOAD=waitsnap_map.so WAITSNAP_MODE=map` (parou o vgc no primeiro mapeamento, `state=Tsl`, rip `0x73…fa295` libc), gdb com `handle SIGTRAP nostop noprint pass` + `watch *(unsigned int *)0x564dcf910` + `continue`: o vgc passou do int3 `0x564807775` (SIGTRAP passado), criou threads (`00a8` = ServiceMain, `0098` main), fez `create_file` (log), `open_key vgc.exe` etc.; o watchpoint **não** disparou; `00a8: terminate_process(exit_code=-2147483644 = 0x80000004)` e `0098 exit_code=-2147483644`; gdb: `exited with code 04`.
+- Comparação: no fluxo nativo normal (nat5/svcdeb2) o vgc termina com `SetServiceStatus(0x10,1,0x105,1,0xce)`/exit(10002) e a global `0x564dcf910` fica `0xe00000ce` (visto no snap rk240) — com gdb o valor `0x80000004` substitui e a global não é escrita ⇒ o debugger (SIGTRAP/SIGSTOP) altera o caminho do vgc; watchpoint via ptrace não serve para este fluxo.
+- A escrita `0xe00000ce` na global ocorre no vgc nativo entre o int3 e o ponto de 4 threads (não observável por gdb/ptrace sem perturbar) — precisa de observação externa sem ptrace (perf_event_open HW breakpoint) ou de LP.
+
+`ESTADO`: objetivo não atingido; causa do `0xce` ainda não identificada (agora sabe-se que é um global `0x564dcf910` escrito pelo vgc nativo antes do snapshot de 4 threads; no rk183 (int3) a global ainda é 0 → a escrita ocorre depois do int3 no fluxo nativo).
