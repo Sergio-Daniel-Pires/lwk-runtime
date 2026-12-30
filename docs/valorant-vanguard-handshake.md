@@ -5595,3 +5595,19 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - `README.md` ganhou seção "Se algo quebrar / não gerar artefato".
 - Smoke test pwsh7 (mocks): bundle tem `console.log`, `system\ps_errors.txt`, `report.txt`; `report.txt` mostra `console log: /tmp/.../tmp/vgc_capture_console_*.log`; rc=0. Parse OK.
 `PRÓXIMO`: usuário roda no Windows; se falhar, devolver `report.txt` + `system\ps_errors.txt` + `%TEMP%\vgc_capture_console_*.log`.
+
+### Atualização 2026-12-30 (232) — 1º run Windows (DESKTOP-5O8PL2V): IFEO quebrou o SCM (1053), dump E_ACCESSDENIED (0x80070005), TTD direto rodou mas `run_exists` checado cedo; kit v3 (attach + SYSTEM dump + `C:\`)
+
+`FATO` (log do 1º run Windows do usuário, `vgc_capture_DESKTOP-5O8PL2V_20261230-041313` em `C:\Users\Sergio\OneDrive\Área de Trabalho\...`):
+- `TTD tracer: C:\Windows\System32\tttracer.exe` encontrado (WinDbg/TTD instalado); IFEO `Debugger` de vgc.exe/vgm.exe apontando p/ wrapper powershell → `sc start vgc` retornou **1053 em 0,3 s** (SCM iniciou o wrapper, que saiu sem conectar ao SCM; o serviço não subiu). IFEO removido no `finally` (`sc stop exit=1062` = serviço não estava iniciado).
+- Fallback `TTTracer -out ...vgc_direct.run -launch "...\vgc.exe"`: **`process appeared: vgc.exe pid=14056`** 0,5 s depois (o TTTracer realmente iniciou o vgc como filho); dump `vgc_14056_t2s.dmp` **falhou `err=-2147024891` (0x80070005 E_ACCESSDENIED)** → `dumps: 0 file(s)`; `direct TTD vgc: exited=True run_exists=False` (checado imediatamente após `WaitForExit`); idem vgm (pid 1404). Contudo o resumo final mostrou **`traces: 29 file(s), 445,4 MB`** — o TTD provavelmente finalizou/escreveu arquivos depois (barra de progresso estilo tqdm no console) e/ou há `.run`/artefatos TTD na pasta; precisamos do listing de `traces\` e do `ttd_vgc.log`/`ttd_vgm.log` do bundle p/ confirmar.
+- `wpr stop` levou ~70 s e salvou `wpr.etl` (`exit=0`, "trace was successfully saved"); `logs_before/after`: 2732 arquivos/163 MB cada (a pasta de Logs do Vanguard tem muitos arquivos).
+- Bundle caiu em OneDrive com caminho acentuado (`Área de Trabalho`) — evitar.
+
+`FIX` (kit v3, `lwk-tools/windows/capture-vgc-windows.ps1`):
+- **Sem IFEO**: `Clear-OldIfeo` remove restos nossos (`ttd_wrap_|vgc_capture_`) e o serviço sobe **normal** via `sc start vgc`; TTD via **attach watcher** (`bin\ttd_attach_watch.ps1`, polling 5 ms por `vgc`/`vgm`, `TTTracer -attach <pid> -out traces\<tag>.run`, stdout/err em `ttd_attach_<tag>.out/.err.txt`, log `ttd_attach_<tag>.log`) iniciado antes do `sc start`.
+- `DumpProcessEx` retorna `openErr`/`dumpErr` separados e loga hex; se `openErr==5` ou `dumpErr==5` → **retry como SYSTEM** via `schtasks` (`/ru SYSTEM /rl HIGHEST`, helper em `C:\Windows\Temp`, task removida), loga resultado.
+- `Wait-FileExists` (poll até 60 s) depois do `WaitForExit` do TTTracer (attach e direct) — evita falso `run_exists=False` antes da finalização.
+- Bundle default agora `C:\vgc_capture_<host>_<stamp>` (sem espaços/acentos/OneDrive).
+- `-NoDirect` adicionado; smoke test pwsh7 (mocks): attach vgc→`vgc.run` e direct fallback vgm→`vgm_direct.run`, rc=0, PARSE OK.
+`PRÓXIMO`: pedir ao usuário o listing de `traces\` + `report.txt`/`ttd_vgc.log` do run 1 (pode já ter `.run` do TTD) e rodar o kit v3 (attach no serviço normal + dumps/SYSTEM + `C:\`).
