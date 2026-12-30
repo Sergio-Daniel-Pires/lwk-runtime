@@ -5533,3 +5533,13 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - O patch do §151 (USD em `cpu_loop.c`/`syscall.c`) e os extras (`-qemu-children`, `LWK_QCHILD_MATCH`, emitter RKTRACE em `target/i386`?) não existem no 8.2.2 upstream — precisam ser reescritos; o `linux-user/i386/cpu_loop.c` 8.2.2 tem `case EXCP_SYSCALL` → `do_syscall(...)` sem qualquer USD.
 
 `ESTADO`: objetivo não atingido; QEMU upstream compilado pronto para receber o patch USD; a via nativa (HWBP sem regs, código self-modifying) esgotada; próximo passo é reaplicar o patch USD e usar `-strace`/RKTRACE para achar a origem do código 206.
+
+### Atualização 2026-12-30 (227) — patch USD reaplicado no `qemu-8.2.2` (upstream, `/tmp/opencode/qv/build/qemu-x86_64`): `do_prctl` aceita `PR_SET_SYSCALL_USER_DISPATCH` (59: off/on, disp range, selector ptr; estado per-TaskState herdado no clone), `cpu_loop.c` `EXCP_SYSCALL` entrega `SIGSYS` com `si_code=2 (SYS_USER_DISPATCH)`, `si_syscall=eax`, `si_call_addr=eip-2`, `si_arch=0xc000003e`, RAX intacto quando selector==1 (BLOCK) e fora de `[disp,disp+len)`; teste próprio `usd_test` (static, handler zera selector) → **`SIGSYS code=2 syscall=5 addr=0x41fcb9 arch=c000003e`** ✓ (funciona!)
+
+`FATO`:
+- Patch (5 arquivos em `/tmp/opencode/qv/qemu-8.2.2/linux-user`: `qemu.h` TaskState+USD, `syscall_defs.h` QEMU_SI_SIGSYS+`_sigsys`+`TARGET_SYS_USER_DISPATCH`, `signal.c` conversão + `force_sig_sys_user_dispatch`, `signal-common.h`, `syscall.c` `do_prctl` + herança no clone, `i386/cpu_loop.c` EXCP_SYSCALL) → `ninja qemu-x86_64` rc=0; `-strace` ainda precisa de case `QEMU_SI_SIGSYS` em `strace.c` (não feito; `-strace` aborta no print).
+- `usd_test`: `prctl(59, 1, disp, len, &sel)` → `sel=1` → syscall de `printf` (fstat, nr 5) dispara `SIGSYS code=2 syscall=5 addr=0x41fcb9 arch=c000003e`; handler zera `sel=0` → pode logar. (Nota: handler que faz syscalls sem zerar selector re-faults e o QEMU força SIGSYS bloqueado → DFL.)
+- `USD_ON disp=… len=… sel=…` / `USD_SIGSYS addr=… nr=…` com `LWK_USD_DBG=1`.
+- Falta: `-qemu-children`/`LWK_QCHILD_MATCH` (para rodar o vgc do SCM sob qemu, §152–§156) e o emitter RKTRACE; o `qemu-x86_64` upstream+USD já permite rodar o vgc sob qemu se ele for exec'd como filho qemu (ou direto) — testar.
+
+`ESTADO`: objetivo não atingido; QEMU upstream com USD emulado funciona (probe) e está pronto para re-testar o vgc sob qemu; falta o wrapper `-qemu-children` e o trace.
