@@ -5611,3 +5611,12 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - Bundle default agora `C:\vgc_capture_<host>_<stamp>` (sem espaços/acentos/OneDrive).
 - `-NoDirect` adicionado; smoke test pwsh7 (mocks): attach vgc→`vgc.run` e direct fallback vgm→`vgm_direct.run`, rc=0, PARSE OK.
 `PRÓXIMO`: pedir ao usuário o listing de `traces\` + `report.txt`/`ttd_vgc.log` do run 1 (pode já ter `.run` do TTD) e rodar o kit v3 (attach no serviço normal + dumps/SYSTEM + `C:\`).
+
+### Atualização 2026-12-30 (233) — listing do 1º bundle: TTD não gerou `.run` (só `*_direct.out` 790 B e `*_direct.run.err` 0 B), `wpr.etl` 388 MB; kit v3 ganha probe do TTTracer
+
+`FATO` (listing de `traces\` do run 1 do usuário):
+- `traces\`: `wpr.etl` 387.973.120 B + `wpr.etl.NGENPDB`, `vgc_direct.out` 790 B, `vgc_direct.run.err` 0 B, `vgm_direct.out` 790 B, `vgm_direct.run.err` 0 B. **Nenhum `.run`** e **nenhum `ttd_vgc.log`** (o wrapper IFEO nunca rodou por causa do 1053).
+- Ou seja, o `tttracer.exe` achado em `C:\Windows\System32\tttracer.exe` (invocado como `-out <...\vgc_direct.run> -launch "...\vgc.exe"`) criou `vgc_direct.out` (790 B — provavelmente texto de erro/log do TTD) e `vgc_direct.run.err` (0 B) em vez de `vgc_direct.run`; o `process appeared: vgc.exe pid=14056` mostra que o alvo chegou a iniciar, mas o trace `.run` não foi produzido/foi para outro lugar. Conteúdo de `vgc_direct.out` (790 B) é a pista direta (pedido ao usuário); barra estilo tqdm no console provavelmente é do TTD/driver.
+- `FIX` kit v3: `Probe-Tttracer` loga no `report.txt` caminho/tamanho/versão/sha256 do `tttracer.exe` e roda `-?`/`-help` (stdout/stderr em `traces\ttd_help*.txt`); `List-TracesFiles` lista nome+tamanho de `traces\*` após attach e após cada direct launch (detecta nomes inesperados tipo `.out`).
+- Smoke pwsh7: probe+help+listing ok, rc=0.
+`PRÓXIMO`: pedir `Get-Content vgc_direct.out` / `vgm_direct.out` e o log `vgc_*.log` mais novo de `logs_after`; rodar o kit v3 (`Probe-Tttracer` deve revelar a sintaxe/versão do TTTracer).
