@@ -5439,3 +5439,13 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - A escrita `0xe00000ce` na global ocorre no vgc nativo entre o int3 e o ponto de 4 threads (não observável por gdb/ptrace sem perturbar) — precisa de observação externa sem ptrace (perf_event_open HW breakpoint) ou de LP.
 
 `ESTADO`: objetivo não atingido; causa do `0xce` ainda não identificada (agora sabe-se que é um global `0x564dcf910` escrito pelo vgc nativo antes do snapshot de 4 threads; no rk183 (int3) a global ainda é 0 → a escrita ocorre depois do int3 no fluxo nativo).
+
+### Atualização 2026-12-30 (217) — HWBP via `perf_event_open` (ferramenta própria `hwbp_watch.c`, validada num probe: pega o IP da escrita) no vgc nativo em `0x564dcf910`: root consegue abrir o evento (uid 1000 não — `perf_event_open: Permission denied` com `perf_event_paranoid=4`; root com CapEff full pode), o vgc nativo (parado no map-waiter, `SIGCONT`) vive 4–5 s, mas o watchpoint **não dispara** e a global lê `0x0` em `/proc/<pid>/mem` durante t=0.3–1.5 s até o vgc morrer — ou seja, neste fluxo nativo (parado no map, sem gdb) a global não recebe `0xe00000ce` antes do fim; ela é `0xe00000ce` no snapshot de 4 threads do rk240 (outro ponto do fluxo). O valor `0xe00000ce` da global não é o mesmo caminho do `286` nativo?
+
+`FATO`:
+- `perf_event_open` HW breakpoint: com uid 1000 (debugger) + `perf_event_paranoid=4` → `Permission denied`; como root (CapEff `000001ffffffffff` inclui perfmon) → fd ok; probe uid 1000 (`bp_probe2`, escrita em `x`) → `HWBP hit pid=… tid=… ip=0x…81f9` (ferramenta OK).
+- vgc nativo (waiter `map` para no 1º mapeamento, `SIGCONT`): base `0x564700000` (mapa `564700000-564701000 vgcf.exe`), `perf_event_open(pid, 0x564dcf910, 4)` ok; a cada 1 s o `/proc/<pid>/mem` mostra `[0x564dcf910] = 0x0` (t=0.3..1.5) e o vgc morre em t≈4–5 s; **HWBP sem hit**.
+- O log nativo do mesmo fluxo (natw5) = `0/108/16 vgk/27 vgm.exe/28 0/286: 0xe00000ce` — o vgc decide 0xce nativamente mesmo sem escrever a global `0x564dcf910` (que no snap rk240, 4 threads, era `0xe00000ce`).
+- ⇒ a global `0x564dcf910` é escrita em outro ponto do fluxo (o do rk240, depois de 4 threads) e não é necessariamente a fonte do 286 nativo; o `0xce` do log nativo vem de outro lugar (a global `0x564dcf910` permanece 0 no nativo até o processo terminar).
+
+`ESTADO`: objetivo não atingido; `hwbp_watch` funciona (perf root), mas o watch na global não captura a decisão do 0xce nativo; o caminho que escreve `0xe00000ce` no log nativo segue não identificado.
