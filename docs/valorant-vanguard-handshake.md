@@ -5506,3 +5506,12 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - O elemento é empurrado no vector em `0x56482098b` (loop de push_back C++ visto em §222).
 
 `ESTADO`: objetivo não atingido; a fonte do código 206 (checagem que falha) segue não identificada; agora sabe-se que é um código de erro do vgc com tabela de descrição (`206: `) e não um número arbitrário.
+
+### Atualização 2026-12-30 (224) — dump da imagem do vgc nativo em memória (163 MB, t=3 s, `/proc/pid/mem`, `lwk-tools/out` não copiado — descartado): o código em `0x56482098b` dessa amostra é diferente do de §222 (bytes `48 8d 53 08 …` vs `89 06 48 8b 1f …`) — a imagem é **self-modifying/decryptada por partes** (muda entre execuções/instantes); as strings `'206: '`/`'286: '` (UTF-16) não existem na imagem em t=3 s (só montadas perto do log, em heap) → a via "dump da imagem + análise estática" não é confiável para achar a condição; o `0xe00000ce` segue como código de erro do vgc (206), texto `'206: '` montado no heap em t≈4 s
+
+`FATO`:
+- natw16: dump de `0x564700000..0x564f00000` (163 MB) em t=3 s: `0x56482098b` = `48 8d 53 08 48 8d 4e 28 e8 98 fb ff ff 48 89 3e` (≠ §222 `89 06 48 8b …`) → código muta (decrypt on-the-fly / reentrância de código virtual).
+- `'206: '` UTF-16 e `'286: '` ausentes da imagem em t=3 s; só aparecem no heap em t≈4 s (montadas para o log).
+- A descrição do erro 206 não existe como string estática (texto é só `206: \n` no elemento).
+
+`ESTADO`: objetivo não atingido; causa do 0xce (código 206) não identificada; vias nativas (data/anon/heap/imm/HWBP/perf) e a via dump+estático esgotadas/secas; Ghidra do arquivo (encriptado por partes) tende a ser inútil para o código runtime-decryptado.
