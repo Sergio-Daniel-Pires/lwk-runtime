@@ -5543,3 +5543,20 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - Falta: `-qemu-children`/`LWK_QCHILD_MATCH` (para rodar o vgc do SCM sob qemu, §152–§156) e o emitter RKTRACE; o `qemu-x86_64` upstream+USD já permite rodar o vgc sob qemu se ele for exec'd como filho qemu (ou direto) — testar.
 
 `ESTADO`: objetivo não atingido; QEMU upstream com USD emulado funciona (probe) e está pronto para re-testar o vgc sob qemu; falta o wrapper `-qemu-children` e o trace.
+
+### Atualização 2026-12-30 (228) — incidente OOM/100% CPU por varredura O(n²) de RKTRACE + guardrail no `rktrace.py`
+
+`FATO` (causa do host morto ~04:40, boot novo 04:38:58):
+- Um one-off em `python3.10` iterou `for j,(first,off,count) in enumerate(idx[5000:])` chamando **`iter_records_from_offset(p, off, hdr)` por bloco**; cada chamada decodifica **até o EOF** (não para em `count`), então num trace de 12,8M registros (14.632 blocos) isso vira ~9.600 re-decodificações completas do resto do arquivo (~10¹⁰ decodes) → 100% CPU + objeto por registro crescente até o host reiniciar. Não foi o QEMU/wine (não havia run ativo).
+- Observação: a máquina já estava em `MemAvailable` ~1,5–2 GB e `SwapFree` ~2–3 GB antes; qualquer varredura longa piora.
+
+`FIX` (guardrail em `lwk-tools/rktrace.py`, submodule commit separado):
+- `iter_block_records(path, offset, count, header)`: itera **exatamente** `count` registros de UM bloco (para no fim do bloco; erro se faltar). Regra: **nunca** chamar `iter_records_from_offset` por bloco (é até EOF).
+- `scan_rips(path, targets, start_seq, end_seq, max_records=50_000_000, light=True)`: varredura **linear** O(1) memória com o decodificador light dict-free; respeita `start_seq/end_seq`; cap duro de registros visitados (`RuntimeError`); `_mem_preflight` recusa se `MemAvailable < 512 MB`.
+- CLI: `rktrace.py <path> --scan-rip 0x... [--start-seq N --end-seq M --max-records K]` (além do validate posicional antigo).
+- Verificado no rk240 (12,85M, 401 MB) em `systemd-run --scope MemoryMax=1G MemorySwapMax=0 MemoryHigh=700M`: `--scan-rip 0x56810e95a` → 5 hits (seq 2350851, 5424420, 8851408, 11462175, 12517391), **23 s, RSS 19 MB**.
+- Testes: `lwk-tools/tests/test_rktrace_scan_guard.py` (5 passed).
+- Regra operacional: varredura/análise pesada de RKTRACE sempre em `systemd-run --scope -p MemoryMax=1G -p MemorySwapMax=1G -p MemoryHigh=700M`, preferir `scan_rips`/light reader, sempre com `start_seq/end_seq` e `max_records`.
+
+`OBSERVAÇÃO` (topologia rk240, `vgc.frames.csv`): as 5 chamadas `NtWriteFile` (callsite `0x56810E95A`) são a frame 1585; cadeia do 5º write: `0x56810E95A` ← `0x565550440` (frame 1584) ← `0x565AC639F` ← `0x565443FEE` ← `0x565443BB8` ← `0x5664ECC25` (frame 1580, 12332017..12524314) ← `0x564821A20` (frame 282, 2171131..12851771? — a frame 282 é `0x5690111A1 -> 0x564821A20` cobrindo 2.17M..fim). O 5º write (buffer `0xca3def0`, len 0x62) é a escrita do record `286: 0xe00000ce`; a frame 1580 `0x5664ECC25 -> 0x564821A20` cobre 12332017..12524314 (antes do write).
+`PRÓXIMO`: usar `scan_rips`/frames (rápido, bounded) para achar quem preenche o buffer `0xca3def0` com `286: 0xe00000ce` (a string formatada no heap é o vetor de `0x56482098b`); causa do código 206 segue não identificada.
