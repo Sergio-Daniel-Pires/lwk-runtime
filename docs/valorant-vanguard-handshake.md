@@ -5515,3 +5515,12 @@ Próximo teste concreto (barato): pre-seed/ajuste `vgkbootstatus.dat` com `pvpv`
 - A descrição do erro 206 não existe como string estática (texto é só `206: \n` no elemento).
 
 `ESTADO`: objetivo não atingido; causa do 0xce (código 206) não identificada; vias nativas (data/anon/heap/imm/HWBP/perf) e a via dump+estático esgotadas/secas; Ghidra do arquivo (encriptado por partes) tende a ser inútil para o código runtime-decryptado.
+
+### Atualização 2026-12-30 (225) — tentativa de capturar registradores no HWBP perf (PERF_SAMPLE_REGS_USER/REGS_INTR) para ver `[rbx]` (fonte do `0xe00000ce` no push `0x56482098b`): `perf_event_open: Invalid argument` mesmo num probe (breakpoint events não suportam amostragem de registradores neste kernel); as IPs de escrita em `0x147d50` (`0x566aa9aa7`, `0x56602847b`, …) e de `0x755600` (`0x56482098b`) não estão nos opcodes do rk240/rk183 (código só do fluxo nativo, self-modifying)
+
+`FATO`:
+- `hwbp_regs` (PERF_SAMPLE_IP|TID|REGS_USER e REGS_INTR, `sample_regs_* = 0xffff`) → `open: Invalid argument` no probe e no vgc; sem regs (`hwbp_watch_multi`) funciona.
+- `0x56482098b` (IP que escreve `0x755600/0x75f790/0x76abc0`) e os 17 IPs de `0x147d50` ausentes dos índices de opcodes do rk240 (618k) e do slice rk183 6–7M (200k) → código nativo-only (mutável).
+- A origem do código 206 (quem o gera antes do push) segue não capturada: sem regs no HWBP, sem código estável no arquivo/imagem.
+
+`ESTADO`: objetivo não atingido; causa do 0xce (código 206) não identificada; a via HWBP sem registradores + código self-modifying bloqueia a rastreabilidade nativa.
